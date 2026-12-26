@@ -211,6 +211,65 @@ async fn an_inline_target_start_takes_the_declared_values() {
     assert_eq!(row.chain_execution_timeout, chrono_of(2 * HOUR));
 }
 
+/// The worker that writes the terminal does not register the target type.
+/// Its registry has no declared values, so the inline start takes none. The
+/// SQLite twins are
+/// `remote_frozen_triggers::late::a_held_trigger_of_a_type_that_no_process_registers_starts_at_once`
+/// and `an_inline_trigger_of_a_type_the_driver_does_not_register_starts_at_once`.
+/// A SQLite remote settle defers the start instead when the decider could
+/// have frozen the values. Postgres has no such settle.
+#[tokio::test]
+async fn an_inline_target_of_a_type_the_worker_does_not_register_takes_no_declared_values() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let (source, target) = (leaked("rd_src"), leaked("rd_tgt"));
+    let _globals = Globals::install(
+        leaked("rd_other"),
+        (Some(HOUR), Some(2 * HOUR), Some(30 * MINUTE)),
+        None,
+        (None, None),
+    )
+    .await;
+    let row = inline_target(&url, source, target).await;
+    assert_eq!(row.execution_timeout, None);
+    assert_eq!(row.chain_execution_timeout, None);
+    assert!(row.deadline_at.is_none(), "no run deadline");
+    assert!(row.sla_deadline_at.is_none(), "no SLA deadline");
+}
+
+/// AC1: the cancel seal fires a cancel trigger with the declared values of
+/// the target type. The worker that seals the run reads its own registry,
+/// as for a completed source. The SQLite twin is
+/// `remote_frozen_triggers::closes::a_cancel_target_of_a_cleanup_that_completes_takes_the_frozen_admission`.
+/// There the decider freezes the target for the cancel close.
+#[tokio::test]
+async fn a_cancel_trigger_target_start_takes_the_declared_values() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let (source, target) = (leaked("rd_src"), leaked("rd_tgt"));
+    let _globals = Globals::install(
+        target,
+        (Some(HOUR), Some(2 * HOUR), None),
+        None,
+        (None, None),
+    )
+    .await;
+    let mut conn = connect(&url).await;
+    install_global_router(ShardRouter::single());
+    let source_exec = start_source(&mut conn, source).await;
+    let trigger =
+        CompletionTrigger::new(source, target).with_terminal_states(vec![TerminalState::Cancelled]);
+    sync_completion_triggers(&mut conn, &[trigger])
+        .await
+        .expect("register trigger");
+    autumn_harvest::cancel_workflow_execution(&mut conn, source_exec, "stop", &NoOpMetrics)
+        .await
+        .expect("cancel source");
+    let rows = target_rows(&mut conn, target).await;
+    assert_eq!(rows.len(), 1, "the cancel seal starts one target run");
+    assert_eq!(rows[0].execution_timeout, chrono_of(HOUR));
+    assert_eq!(rows[0].chain_execution_timeout, chrono_of(2 * HOUR));
+    assert!(rows[0].deadline_at.is_some(), "the run deadline is set");
+}
+
 /// AC1: the fleet ceilings cap the override.
 #[tokio::test]
 async fn the_fleet_ceilings_cap_an_inline_target_start() {

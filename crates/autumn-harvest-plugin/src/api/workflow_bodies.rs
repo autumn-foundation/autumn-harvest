@@ -216,8 +216,11 @@ pub(super) struct FailActivityNowResponse {
 }
 
 /// Response row for `GET /workflows/{id}/completion-deliveries`.
+///
+/// Each backend builds it from the neutral delivery view of core, so both
+/// serve one wire shape.
 #[derive(Debug, Serialize)]
-pub(super) struct CompletionDeliveryResponse {
+pub struct CompletionDeliveryResponse {
     delivery_id: uuid::Uuid,
     callback_index: i32,
     target_url: String,
@@ -236,8 +239,8 @@ pub(super) struct CompletionDeliveryResponse {
     delivered_at: Option<jiff::Timestamp>,
 }
 
-impl From<autumn_harvest::models::CompletionDelivery> for CompletionDeliveryResponse {
-    fn from(d: autumn_harvest::models::CompletionDelivery) -> Self {
+impl From<autumn_harvest::completion_callback::DeliveryView> for CompletionDeliveryResponse {
+    fn from(d: autumn_harvest::completion_callback::DeliveryView) -> Self {
         Self {
             delivery_id: d.id,
             callback_index: d.callback_index,
@@ -255,15 +258,16 @@ impl From<autumn_harvest::models::CompletionDelivery> for CompletionDeliveryResp
     }
 }
 
+/// Response of `POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive`.
 #[derive(Debug, Serialize)]
-pub(super) struct RedriveCompletionDeliveryResponse {
-    pub(super) ok: bool,
-    pub(super) execution_id: String,
-    pub(super) delivery_id: String,
+pub struct RedriveCompletionDeliveryResponse {
+    pub ok: bool,
+    pub execution_id: String,
+    pub delivery_id: String,
     /// `redriven` | `not_found` | `not_failed`.
-    pub(super) outcome: &'static str,
+    pub outcome: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_state: Option<String>,
+    pub current_state: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

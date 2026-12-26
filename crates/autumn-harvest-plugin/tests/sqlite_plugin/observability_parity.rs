@@ -405,6 +405,24 @@ mod scrape {
         assert!(body.contains("autumn_http_requests_total"));
     }
 
+    /// A drive pass samples the dead-letter depth of the file, as the
+    /// Postgres sampler samples each shard. So the scrape renders the
+    /// gauge, as `dlq_entries_is_a_gauge_labeled_by_shard` checks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_scrape_renders_the_dead_letter_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = boot(dir.path(), plugin().with_metrics_scrape());
+        let exec = start(&client, "obs_tick").await;
+        super::super::wait_completed(&client, &exec).await;
+        let body = scrape(&client).await;
+        for expected in [
+            "# TYPE harvest_dlq_entries gauge",
+            "harvest_dlq_entries{shard=\"0\"} 0",
+        ] {
+            assert!(body.contains(expected), "missing `{expected}` in:\n{body}");
+        }
+    }
+
     /// A family that nothing recorded is not rendered. It mirrors
     /// `no_family_emitted_for_a_metric_that_was_never_recorded`.
     #[tokio::test(flavor = "multi_thread")]

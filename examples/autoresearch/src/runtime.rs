@@ -147,9 +147,11 @@ pub async fn drive_report(rt: &mut SqliteRuntime, run: &str) -> Result<(), Strin
             RunState::Completed(_) => return Ok(()),
             RunState::ContinuedAsNew(next) => exec = next,
             // A retry waits on a timer, a peer holds a mutex, or a child waits.
+            // A relay can also deliver a request to another slot file.
             RunState::WaitingTimer
             | RunState::WaitingMutex(_)
             | RunState::WaitingWorkflow(_)
+            | RunState::WaitingDelivery
             | RunState::InProgress => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -161,6 +163,11 @@ pub async fn drive_report(rt: &mut SqliteRuntime, run: &str) -> Result<(), Strin
             }
             RunState::Paused => {
                 return Err(format!("the report {run} is paused; resume it first"));
+            }
+            RunState::QueueHeld(queue) => {
+                return Err(format!(
+                    "the queue {queue} of the report {run} is held; release it first"
+                ));
             }
             RunState::Failed(why)
             | RunState::Cancelled(why)

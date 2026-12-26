@@ -272,9 +272,10 @@ pub struct EraseWorkflowPayloadsRequest {
 }
 
 /// `POST /workflows/{id}/erase-payloads` — tombstone all payload-bearing
-/// fields for a completed workflow execution (and its terminal children on the
-/// same shard). Admin-guarded. Returns 409 if the execution is not terminal,
-/// 404 if not found, 200 on success (including idempotent re-runs).
+/// fields for a completed workflow execution. The erasure also reaches its
+/// terminal children on the same shard and each trigger target it started.
+/// Admin-guarded. Returns 409 if the execution is not terminal, 404 if not
+/// found, 200 on success (including idempotent re-runs).
 pub(super) async fn erase_workflow_payloads_handler(
     Extension(api_state): Extension<HarvestApiState>,
     Path(id): Path<String>,

@@ -63,8 +63,8 @@ pub(super) const fn command_name(cmd: &WorkflowCommand) -> &'static str {
 ///     { ScheduleToClose }`.
 ///   - `default_retry_policy` and `default_start_to_close`: the TYPED path
 ///     carries them on the command. The RAW path reads the registry at claim.
-///   - `default_queue`: recorded. Its routing is a gap, because one writer
-///     drains every queue.
+///   - `default_queue`: the queue of a call with an empty queue, as on
+///     Postgres.
 ///   - `is_local`: `RunLocalActivity` runs the body inline (issue #2029).
 ///   - The dispatch options: `default_heartbeat_timeout`,
 ///     `default_schedule_to_start`, `circuit_breaker`, `rate_limit_*`,

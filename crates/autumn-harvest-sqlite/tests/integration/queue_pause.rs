@@ -5,8 +5,8 @@
 //! of the queue and writes nothing to the history. A held task does not time
 //! out on its start budget. A resume credits the held time back to it.
 //!
-//! A run on this backend has no task queue, so a queue pause holds activity
-//! tasks only. The decision cycles of a run keep going.
+//! A pause also holds the decision cycles of each run on the queue, as a
+//! Postgres pause holds the workflow tasks of the queue.
 
 // The `#[workflow]` macro reads its input through an underscore binding.
 #![allow(clippy::used_underscore_binding)]
@@ -16,7 +16,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use autumn_harvest::prelude::*;
-use autumn_harvest_sqlite::{ActivitySpec, SqliteError, SqliteRuntime};
+use autumn_harvest_sqlite::{
+    ActivitySpec, ExecutionOutcome, RunState, SqliteError, SqliteRuntime, StartOptions,
+};
 use serde_json::{Value, json};
 
 use super::dispatch_support::{
@@ -48,6 +50,13 @@ async fn waits(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
     ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
 }
 
+/// Sleeps one second, then returns `rested`.
+#[workflow]
+async fn naps(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
+    ctx.timer("nap", 1).await.map_err(|e| e.to_string())?;
+    Ok(json!("rested"))
+}
+
 /// A job with a 3 s start budget on the `gpu` queue. It needs a GPU, so a
 /// worker with no labels parks it.
 #[activity(schedule_to_start = "3s", requires = "gpu = true")]
@@ -60,6 +69,31 @@ async fn render(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
 async fn renders(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
     match ctx
         .execute_activity_with_opts::<_, i64>(&render_info(), n, Some("gpu"), None, None)
+        .await
+    {
+        Ok(v) => Ok(format!("completed {v}")),
+        Err(autumn_harvest::HarvestError::Timeout { timeout_type, .. }) => {
+            Ok(format!("timed out {timeout_type}"))
+        }
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+/// The count of the bodies of [`upscale`] that ran.
+static UPSCALES: AtomicUsize = AtomicUsize::new(0);
+
+/// A job with a 3 s start budget that any worker runs.
+#[activity(schedule_to_start = "3s")]
+async fn upscale(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    UPSCALES.fetch_add(1, Ordering::SeqCst);
+    Ok(n)
+}
+
+/// Runs `upscale` on the `gpu` queue and reports a timeout as a value.
+#[workflow]
+async fn upscales(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
+    match ctx
+        .execute_activity_with_opts::<_, i64>(&upscale_info(), n, Some("gpu"), None, None)
         .await
     {
         Ok(v) => Ok(format!("completed {v}")),
@@ -88,11 +122,14 @@ impl Fixture {
             pays_info(),
             pays_default_info(),
             waits_info(),
+            naps_info(),
             renders_info(),
+            upscales_info(),
         ] {
             rt.register_workflow(&info);
         }
         rt.register_activity(&render_info());
+        rt.register_activity(&upscale_info());
         let calls = Arc::clone(&charges);
         rt.register_activity_raw(
             "charge",
@@ -200,19 +237,162 @@ async fn schedule_to_start_is_suspended_while_paused_and_credited_on_resume() {
     .await;
 }
 
-/// A queue pause holds activity tasks only. A run has no queue on this
-/// backend, so its decision cycles keep going.
+/// A queue pause holds the decision cycles of each run on the queue, as a
+/// Postgres pause holds the workflow tasks of the queue. A run on another
+/// queue keeps going. The resume releases the held run. Twin of
+/// `a_queue_pause_holds_the_workflow_tasks_of_the_queue`.
 #[tokio::test]
-async fn a_queue_pause_does_not_hold_decision_cycles() {
+async fn a_queue_pause_holds_the_decision_cycles_of_its_runs() {
     let mut f = Fixture::new();
     f.rt.pause_queue("default", "hold", "oncall").unwrap();
-    let exec = f.rt.start_workflow("waits", json!(0)).unwrap();
-    f.rt.send_signal(exec, "go", json!("ok")).unwrap();
+    let held = f.rt.start_workflow("waits", json!(0)).unwrap();
+    let free =
+        f.rt.start_workflow_with_options("waits", json!(1), StartOptions::new().queue("fast"))
+            .unwrap()
+            .exec_id;
+    f.rt.send_signal(held, "go", json!("held")).unwrap();
+    f.rt.send_signal(free, "go", json!("free")).unwrap();
+
+    let state = f.rt.run_until_blocked(held).await.unwrap();
+    assert!(
+        matches!(&state, RunState::QueueHeld(queue) if queue == "default"),
+        "{state:?}"
+    );
+    assert_completed(
+        &f.rt.run_until_blocked(free).await.unwrap(),
+        &json!("free"),
+        "a run on another queue is not held",
+    );
+    f.rt.run_until_idle().await.unwrap();
+    assert!(
+        matches!(f.rt.outcome(held).unwrap(), ExecutionOutcome::Running),
+        "a fleet pass does not drive a held run either"
+    );
+
+    f.rt.resume_queue("default", "oncall").unwrap();
+    assert_completed(
+        &f.rt.run_until_blocked(held).await.unwrap(),
+        &json!("held"),
+        "the resume releases the held run",
+    );
+    assert_replays(
+        "waits",
+        waits_info().handler,
+        f.rt.load_history(held).unwrap(),
+    )
+    .await;
+}
+
+/// A held run waits for a resume, not for a time. So its due timer is no
+/// wake of the file, and a drive past the timer runs no cycle. The resume
+/// makes the timer due again.
+#[tokio::test]
+async fn a_queue_pause_holds_the_timers_of_its_runs() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("naps", json!(0)).unwrap();
+    assert!(matches!(
+        f.rt.run_until_blocked(exec).await.unwrap(),
+        RunState::WaitingTimer
+    ));
+    assert_eq!(f.rt.next_wake_at().unwrap(), Some(T0 + 1_000));
+    f.rt.pause_queue("default", "hold", "oncall").unwrap();
+    assert_eq!(
+        f.rt.next_wake_at().unwrap(),
+        None,
+        "the timer of a held run is no wake"
+    );
+    f.clock.advance(2_000);
+    let state = f.rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::QueueHeld(_)), "{state:?}");
+
+    f.rt.resume_queue("default", "oncall").unwrap();
+    assert_eq!(f.rt.next_wake_at().unwrap(), Some(T0 + 1_000));
     assert_completed(
         &f.rt.run_until_blocked(exec).await.unwrap(),
-        &json!("ok"),
-        "",
+        &json!("rested"),
+        "the resume fires the timer",
     );
+}
+
+/// A hold of the workflow queue of a run holds its decision cycles, not
+/// its activity tasks of another queue. So that task runs in the hold, and
+/// its start budget does not run out. A Postgres worker of the other queue
+/// claims it in the hold. Twin:
+/// `a_queue_pause_does_not_hold_the_activity_tasks_of_another_queue`.
+#[tokio::test]
+async fn a_queue_hold_runs_the_activity_tasks_of_another_queue() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("upscales", json!(4)).unwrap();
+    // A hold of `gpu` keeps the task `PENDING` until `default` is held too.
+    f.rt.pause_queue("gpu", "driver update", "oncall").unwrap();
+    assert_waiting(&f.rt.run_until_blocked(exec).await.unwrap(), "held");
+    assert_eq!(task_states(&f.path, exec), ["PENDING"]);
+    f.rt.pause_queue("default", "decider outage", "oncall")
+        .unwrap();
+    f.rt.resume_queue("gpu", "oncall").unwrap();
+    assert!(
+        f.rt.next_wake_at().unwrap().is_some(),
+        "the ready task of a held run is a wake"
+    );
+
+    let before = UPSCALES.load(Ordering::SeqCst);
+    let state = f.rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(&state, RunState::QueueHeld(queue) if queue == "default"),
+        "{state:?}"
+    );
+    assert_eq!(
+        UPSCALES.load(Ordering::SeqCst),
+        before + 1,
+        "the task of another queue runs in the hold"
+    );
+
+    f.clock.advance(10_000);
+    f.rt.resume_queue("default", "oncall").unwrap();
+    assert_completed(
+        &f.rt.run_until_blocked(exec).await.unwrap(),
+        &json!("completed 4"),
+        "the task ran before its start budget ran out",
+    );
+    assert_replays(
+        "upscales",
+        upscales_info().handler,
+        f.rt.load_history(exec).unwrap(),
+    )
+    .await;
+}
+
+/// A queue hold counts the held decision cycles, as a Postgres hold counts
+/// its held workflow tasks. A run counts when its next drive has work: a
+/// first drive or a staged signal. A run that only waits counts no task.
+/// Twin: `a_queue_pause_holds_the_workflow_tasks_of_the_queue`.
+#[tokio::test]
+async fn a_queue_pause_counts_the_held_decision_cycles() {
+    let mut f = Fixture::new();
+    let waiting = f.rt.start_workflow("waits", json!(0)).unwrap();
+    assert!(matches!(
+        f.rt.run_until_blocked(waiting).await.unwrap(),
+        RunState::WaitingSignal(_)
+    ));
+    let fresh = f.rt.start_workflow("waits", json!(1)).unwrap();
+
+    let paused = f.rt.pause_queue("default", "hold", "oncall").unwrap();
+    assert_eq!(paused.held_task_count, 1, "the first drive is held");
+    f.rt.send_signal(waiting, "go", json!("late")).unwrap();
+    let listed = f.rt.list_paused_queues().unwrap();
+    assert_eq!(listed[0].held_task_count, 2, "a staged signal is held too");
+
+    let resumed = f.rt.resume_queue("default", "oncall").unwrap();
+    assert_eq!(resumed.released_task_count, 2);
+    assert_completed(
+        &f.rt.run_until_blocked(waiting).await.unwrap(),
+        &json!("late"),
+        "the resume releases the signal",
+    );
+    assert!(matches!(
+        f.rt.run_until_blocked(fresh).await.unwrap(),
+        RunState::WaitingSignal(_)
+    ));
 }
 
 // ── Idempotency, provenance, validation and the read ─────────────────────────

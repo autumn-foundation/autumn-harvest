@@ -17,6 +17,7 @@ use autumn_harvest::types::ExecutionId;
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use axum::response::sse::Event;
+use axum::response::{IntoResponse as _, Response};
 use futures::SinkExt as _;
 
 use crate::api::is_terminal_state;
@@ -68,6 +69,25 @@ pub fn listen_closed_frame() -> Event {
 /// modest default keeps close latency bounded.
 pub const PROGRESS_STREAM_KEEPALIVE: Duration = Duration::from_secs(5);
 
+/// The tick of a progress stream: the configured SSE keepalive, capped at
+/// [`PROGRESS_STREAM_KEEPALIVE`].
+pub fn progress_stream_tick(configured: Duration) -> Duration {
+    configured.min(PROGRESS_STREAM_KEEPALIVE)
+}
+
+/// The SSE response over `rx`. axum sends a `: ping` comment at each
+/// `keepalive`, so a proxy does not idle the connection.
+pub fn sse_response(
+    rx: futures::channel::mpsc::Receiver<Result<Event, Infallible>>,
+    keepalive: Duration,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    use axum::response::sse::{KeepAlive, Sse};
+    Sse::new(rx)
+        .keep_alive(KeepAlive::new().interval(keepalive).text("ping"))
+        .into_response()
+}
+
 /// Bounded producer→SSE channel capacity for the progress stream.
 ///
 /// Progress is a best-effort side channel. Chunks are sent non-blocking
@@ -101,6 +121,18 @@ pub enum ProgressPoll {
     /// The run left the request's shard fence. The stream ends with `event: error`, and the client
     /// reconnects.
     LeftFence,
+}
+
+/// The terminal-state poll of a run whose row read succeeded.
+///
+/// `None` means that the row is gone. Retention deletes only a terminal run,
+/// so the stream ends with `deleted`. A live state waits for the next tick.
+pub fn poll_of_state(state: Option<&str>) -> ProgressPoll {
+    match state {
+        None => ProgressPoll::End("deleted".to_string()),
+        Some(state) if is_terminal_state(state) => ProgressPoll::End(end_reason_of_state(state)),
+        Some(_) => ProgressPoll::Wait,
+    }
 }
 
 /// The SSE frame of one chunk on the progress channel.
@@ -589,6 +621,55 @@ pub fn slow_consumer_frame(drop_after_event_id: Option<i32>) -> Event {
     )
 }
 
+/// The `400` of a `Last-Event-ID` that is not an `event_id`. It names
+/// `invalid_last_event_id`, as the Postgres route always did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidLastEventId;
+
+impl axum::response::IntoResponse for InvalidLastEventId {
+    fn into_response(self) -> Response {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "invalid_last_event_id",
+                "message": "Last-Event-ID must be a non-negative event_id",
+            })),
+        )
+            .into_response()
+    }
+}
+
+/// The resume cursor of the execution event stream: the `event_id` in the
+/// `Last-Event-ID` header. An absent header reads from the first event.
+///
+/// # Errors
+///
+/// Returns [`InvalidLastEventId`] for a header that is not an `event_id`.
+pub fn event_stream_cursor(
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<i32>, InvalidLastEventId> {
+    let Some(value) = headers.get("last-event-id") else {
+        return Ok(None);
+    };
+    match value.to_str().ok().and_then(|s| s.parse::<i32>().ok()) {
+        Some(event_id) if event_id >= 0 => Ok(Some(event_id)),
+        _ => Err(InvalidLastEventId),
+    }
+}
+
+/// The `409` of a client whose resume cursor is more than the buffer depth
+/// behind. `drop_after_event_id` is the last row that the backfill read.
+pub fn slow_consumer_response(drop_after_event_id: Option<i32>) -> Response {
+    (
+        axum::http::StatusCode::CONFLICT,
+        axum::Json(serde_json::json!({
+            "error": "slow_consumer",
+            "drop_after_event_id": drop_after_event_id,
+        })),
+    )
+        .into_response()
+}
+
 /// One stored event, ready for its frame.
 pub struct StreamedEvent {
     /// The per-run `event_id`, the wire cursor.
@@ -662,6 +743,10 @@ pub struct EventStreamStart {
 /// and whether a send failed. The cursor moves only after a row is sent. Reading the last row of
 /// `rows` instead would report a row that this call never sent when `try_send` fails partway. That
 /// would hand a reconnecting client a cursor past events it never received.
+///
+/// A row at or before `last_sent` is dropped. The `event_id` of a run only grows, so the client
+/// already holds that row. A source cursor that falls back to the start of the run then replays
+/// no event to the client.
 fn send_event_rows(
     rows: &[StreamedEvent],
     mut last_sent: Option<i32>,
@@ -669,6 +754,9 @@ fn send_event_rows(
 ) -> (Option<i32>, Option<&'static str>, bool) {
     let mut found_terminal: Option<&'static str> = None;
     for row in rows {
+        if last_sent.is_some_and(|sent| row.event_id <= sent) {
+            continue;
+        }
         let frame = execution_event_frame(row.event_id, &row.event_type, row.data.clone());
         if tx.try_send(Ok(frame)).is_err() {
             return (last_sent, None, true);
@@ -745,8 +833,12 @@ pub async fn run_event_stream<S: EventSource>(
         return;
     }
 
+    // A shared wake channel carries the wakes of every run. A follow on each
+    // wake would cost one resolve per foreign append. So the loop follows the
+    // run at most once per keepalive, and each idle tick passes one interval.
+    let mut recheck = ShardRecheck::new(keepalive);
     loop {
-        if source.follow().await.is_err() {
+        if recheck.due() && source.follow().await.is_err() {
             let _ = tx.send(Ok(shard_fence_error_event())).await;
             return;
         }
@@ -810,7 +902,16 @@ pub struct WorkflowChangeSignal {
 impl WorkflowChangeSignal {
     /// Count one change and wake the producer.
     pub fn note(&self) {
-        self.count.fetch_add(1, Ordering::Relaxed);
+        self.note_changes(1);
+    }
+
+    /// Count `count` changes and wake the producer. A count of zero does
+    /// nothing.
+    pub fn note_changes(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.count.fetch_add(count, Ordering::Relaxed);
         self.notify.notify_one();
     }
 
@@ -818,6 +919,15 @@ impl WorkflowChangeSignal {
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.notify.notify_one();
+    }
+
+    /// The changes that no frame counted yet, and whether a source closed.
+    #[cfg(all(test, feature = "sqlite"))]
+    pub(crate) fn pending(&self) -> (u64, bool) {
+        (
+            self.count.load(Ordering::Relaxed),
+            self.closed.load(Ordering::Acquire),
+        )
     }
 }
 
@@ -879,7 +989,6 @@ mod tests {
     use std::collections::VecDeque;
 
     use autumn_web::reexports::axum;
-    use axum::response::IntoResponse as _;
     use serde_json::{Value, json};
 
     use super::*;
@@ -1268,18 +1377,40 @@ mod tests {
         wakes: VecDeque<EventWake>,
         reads: VecDeque<EventRead>,
         state: Option<String>,
+        /// The calls of `follow`: each is a shard resolve on Postgres.
+        follows: usize,
+    }
+
+    impl FakeEvents {
+        fn new(wakes: Vec<EventWake>, reads: Vec<EventRead>, state: Option<&str>) -> Self {
+            Self {
+                wakes: wakes.into(),
+                reads: reads.into(),
+                state: state.map(ToOwned::to_owned),
+                follows: 0,
+            }
+        }
     }
 
     impl EventSource for FakeEvents {
         fn follow(&mut self) -> impl std::future::Future<Output = Result<(), LeftFence>> + Send {
+            self.follows += 1;
             std::future::ready(Ok(()))
         }
 
+        /// A timed-out wait takes its whole timeout. Each other wake comes
+        /// at once.
         fn wait(
             &mut self,
-            _timeout: Duration,
+            timeout: Duration,
         ) -> impl std::future::Future<Output = EventWake> + Send {
-            std::future::ready(self.wakes.pop_front().unwrap_or(EventWake::Failed))
+            let wake = self.wakes.pop_front().unwrap_or(EventWake::Failed);
+            async move {
+                if matches!(wake, EventWake::TimedOut) {
+                    tokio::time::sleep(timeout).await;
+                }
+                wake
+            }
         }
 
         fn read_after(&mut self) -> impl std::future::Future<Output = EventRead> + Send {
@@ -1312,11 +1443,7 @@ mod tests {
     #[tokio::test]
     async fn a_terminal_backfill_ends_the_event_stream_with_the_row_state() {
         let exec_id = ExecutionId::new();
-        let mut source = FakeEvents {
-            wakes: VecDeque::new(),
-            reads: VecDeque::new(),
-            state: Some("TERMINATED".into()),
-        };
+        let mut source = FakeEvents::new(Vec::new(), Vec::new(), Some("TERMINATED"));
         let backfill = vec![event(4, "TimerFired"), event(5, "WorkflowCancelled")];
         let text = body_of(|mut tx| async move {
             run_event_stream(&mut source, start(exec_id, backfill), &mut tx).await;
@@ -1335,17 +1462,17 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_live_event_loop_skips_foreign_wakes_and_ends_on_a_terminal_event() {
         let exec_id = ExecutionId::new();
-        let mut source = FakeEvents {
-            wakes: VecDeque::from([EventWake::Foreign, EventWake::Notified, EventWake::TimedOut]),
-            reads: VecDeque::from([
+        let mut source = FakeEvents::new(
+            vec![EventWake::Foreign, EventWake::Notified, EventWake::TimedOut],
+            vec![
                 EventRead::Rows(vec![event(4, "TimerFired")]),
                 EventRead::Rows(vec![event(5, "WorkflowCompleted")]),
-            ]),
-            state: None,
-        };
+            ],
+            None,
+        );
         let text = body_of(|mut tx| async move {
             run_event_stream(&mut source, start(exec_id, Vec::new()), &mut tx).await;
         })
@@ -1361,11 +1488,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_backfill_of_a_terminal_run_echoes_the_client_cursor() {
         let exec_id = ExecutionId::new();
-        let mut source = FakeEvents {
-            wakes: VecDeque::new(),
-            reads: VecDeque::new(),
-            state: Some("COMPLETED".into()),
-        };
+        let mut source = FakeEvents::new(Vec::new(), Vec::new(), Some("COMPLETED"));
         let mut begin = start(exec_id, Vec::new());
         begin.terminal_at_open = Some("completed".into());
         let text = body_of(|mut tx| async move {
@@ -1378,15 +1501,15 @@ mod tests {
     #[tokio::test]
     async fn a_full_live_buffer_ends_with_slow_consumer() {
         let exec_id = ExecutionId::new();
-        let mut source = FakeEvents {
-            wakes: VecDeque::from([EventWake::Notified]),
-            reads: VecDeque::from([EventRead::Rows(vec![
+        let mut source = FakeEvents::new(
+            vec![EventWake::Notified],
+            vec![EventRead::Rows(vec![
                 event(4, "TimerFired"),
                 event(5, "TimerFired"),
                 event(6, "TimerFired"),
-            ])]),
-            state: None,
-        };
+            ])],
+            None,
+        );
         // A zero buffer still holds one frame for the sender, so the
         // second event does not fit.
         let (mut tx, mut rx) = futures::channel::mpsc::channel(0);
@@ -1399,6 +1522,135 @@ mod tests {
         // The full buffer also refuses the slow-consumer frame, and the
         // loop returns at once.
         assert_eq!(sent, 1, "one buffered frame");
+    }
+
+    /// The Postgres wake channel carries the events of every run of the
+    /// shard. A burst of foreign wakes must cost no shard resolve. Each
+    /// resolve takes a pool connection and runs a query.
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_of_foreign_wakes_costs_no_shard_follow() {
+        let exec_id = ExecutionId::new();
+        let mut wakes: Vec<EventWake> = (0..500).map(|_| EventWake::Foreign).collect();
+        wakes.push(EventWake::Notified);
+        let mut source = FakeEvents::new(
+            wakes,
+            vec![EventRead::Rows(vec![event(4, "WorkflowCompleted")])],
+            Some("COMPLETED"),
+        );
+        let text = body_of(|mut tx| {
+            let source = &mut source;
+            async move {
+                run_event_stream(source, start(exec_id, Vec::new()), &mut tx).await;
+            }
+        })
+        .await;
+        assert!(text.contains("event: stream-end"), "{text:?}");
+        assert_eq!(source.follows, 0, "a foreign wake resolves no shard");
+    }
+
+    /// The loop still follows the run once per keepalive. An idle tick
+    /// waits two keepalives, so each tick follows once.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_tick_follows_the_run_once() {
+        let exec_id = ExecutionId::new();
+        let mut source = FakeEvents::new(
+            vec![
+                EventWake::TimedOut,
+                EventWake::TimedOut,
+                EventWake::Notified,
+            ],
+            vec![
+                EventRead::Rows(Vec::new()),
+                EventRead::Rows(Vec::new()),
+                EventRead::Rows(vec![event(4, "WorkflowCompleted")]),
+            ],
+            Some("COMPLETED"),
+        );
+        let text = body_of(|mut tx| {
+            let source = &mut source;
+            async move {
+                run_event_stream(source, start(exec_id, Vec::new()), &mut tx).await;
+            }
+        })
+        .await;
+        assert!(text.contains("event: stream-end"), "{text:?}");
+        assert_eq!(source.follows, 2, "one follow after each idle tick");
+    }
+
+    /// A read can return events that the stream already sent, for example
+    /// after a cursor falls back to the start of the run. The loop sends
+    /// each `event_id` once, in order.
+    #[tokio::test(start_paused = true)]
+    async fn the_live_event_loop_sends_no_event_id_twice() {
+        let exec_id = ExecutionId::new();
+        let mut source = FakeEvents::new(
+            vec![EventWake::Notified, EventWake::Notified],
+            vec![
+                EventRead::Rows(vec![
+                    event(2, "TimerFired"),
+                    event(3, "TimerFired"),
+                    event(4, "TimerFired"),
+                ]),
+                EventRead::Rows(vec![
+                    event(0, "WorkflowStarted"),
+                    event(4, "TimerFired"),
+                    event(5, "WorkflowCompleted"),
+                ]),
+            ],
+            Some("COMPLETED"),
+        );
+        let text = body_of(|mut tx| async move {
+            run_event_stream(&mut source, start(exec_id, Vec::new()), &mut tx).await;
+        })
+        .await;
+        let ids: Vec<&str> = text
+            .split("\n\n")
+            .filter(|frame| !frame.contains("event: stream-end"))
+            .filter_map(|frame| frame.lines().find_map(|l| l.strip_prefix("id: ")))
+            .collect();
+        assert_eq!(ids, ["4", "5"], "{text:?}");
+        assert!(text.contains("id: 5\nevent: stream-end\n"), "{text:?}");
+    }
+
+    fn cursor_of(value: Option<&str>) -> Result<Option<i32>, u16> {
+        let mut headers = axum::http::HeaderMap::new();
+        if let Some(value) = value {
+            headers.insert("last-event-id", value.parse().unwrap());
+        }
+        event_stream_cursor(&headers).map_err(|error| error.into_response().status().as_u16())
+    }
+
+    #[test]
+    fn the_event_stream_cursor_is_a_non_negative_event_id() {
+        assert_eq!(cursor_of(None), Ok(None));
+        assert_eq!(cursor_of(Some("0")), Ok(Some(0)));
+        assert_eq!(cursor_of(Some("41")), Ok(Some(41)));
+        assert_eq!(
+            cursor_of(Some("-1")),
+            Err(400),
+            "a negative cursor is refused"
+        );
+        assert_eq!(cursor_of(Some("not-a-number")), Err(400));
+        assert_eq!(
+            cursor_of(Some("4294967296")),
+            Err(400),
+            "an event_id is an i32"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_cursor_names_invalid_last_event_id() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("last-event-id", "-3".parse().unwrap());
+        let response = event_stream_cursor(&headers)
+            .expect_err("refused")
+            .into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "invalid_last_event_id", "{body}");
+        assert!(body["message"].is_string(), "{body}");
     }
 
     #[tokio::test(start_paused = true)]

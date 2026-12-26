@@ -53,7 +53,7 @@ use super::strikes::{
 };
 use super::suspended::{
     decision_boundary_reserve, fail_execution_on_error, fail_workflow_execution_clearing_strikes,
-    record_decision_boundary, recover_from_child_quota_exceeded,
+    fails_the_run_after_rollback, record_decision_boundary, recover_from_child_quota_exceeded,
 };
 use super::task_dispatch::CycleFailure;
 use super::terminal_persist::{
@@ -587,6 +587,7 @@ pub(super) async fn process_workflow_task(
                 // consumed by the LOCAL activity path in `execute_local_activity_with_opts`.
                 registry.default_activity_retry_policy(),
                 registry.default_activity_start_to_close(),
+                crate::executor::CycleRouter::Global,
             )
             // A typed activity call resolves the operator override here.
             .with_activity_overrides(Arc::clone(registry.run_defaults()))
@@ -3007,6 +3008,22 @@ pub(super) async fn process_workflow_task(
                 {
                     return Ok(());
                 }
+                return fail_execution_on_error(
+                    conn,
+                    task,
+                    worker_id,
+                    Err::<(), _>(error),
+                    registry.payload_codecs(),
+                )
+                .await;
+            }
+            // A permanent refusal fails the run here, after the rollback. An
+            // example is a child start with a quota key over the key cap. The
+            // suspended path wrote that failure inside the transaction, and
+            // the rollback discarded it. A propagated error resets the task,
+            // and replay then repeats the same refusal with no end. The write
+            // has its own transaction, so the run fails once, with no retry.
+            if fails_the_run_after_rollback(&error) {
                 return fail_execution_on_error(
                     conn,
                     task,

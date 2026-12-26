@@ -136,7 +136,7 @@ pub use apply::apply_outcome;
 #[cfg(feature = "db")]
 pub use apply::release_claim;
 pub use builder_config::AuditExportBuilderConfig;
-pub(crate) use builder_config::redact_webhook_url;
+pub use builder_config::redact_webhook_url;
 #[cfg(feature = "db")]
 pub use checker::spawn_audit_export_checker_for_shard;
 #[cfg(feature = "db")]

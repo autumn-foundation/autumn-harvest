@@ -1,6 +1,6 @@
 //! Emit helpers that skip synthetic canary runs.
 
-use super::label_values::WorkflowStatus;
+use super::label_values::{ActivityStatus, WorkflowStatus};
 use super::recorder::MetricsRecorder;
 
 /// Emit the once-per-terminal-outcome business counter `harvest.workflow.terminal`
@@ -134,4 +134,139 @@ pub fn emit_quota_supersede_credit_not_shed<M: MetricsRecorder + ?Sized>(
         return;
     }
     metrics.record_quota_supersede_credit_not_shed(workflow_name, gap);
+}
+
+/// Record the outcome metrics of one counted activity attempt (issues #528,
+/// #1814).
+///
+/// Each backend records each attempt through this function, so the two
+/// backends cannot drift. It records the duration and the attempt counter
+/// with `status`. A failed attempt passes its error type and its
+/// non-retryable flag in `failure`. The duration then carries the error type,
+/// and `harvest.activity.failed` records both. `build_id` is a value from
+/// [`build_id_label`](super::build_id_label).
+///
+/// The `workflow.type` label of the failure counter is empty. A lookup of
+/// the workflow type costs a read for each failure. The
+/// [`MetricsRecorder`] contract allows an empty value.
+pub fn emit_activity_attempt<M: MetricsRecorder + ?Sized>(
+    metrics: &M,
+    activity_name: &str,
+    queue: &str,
+    build_id: &str,
+    duration_secs: f64,
+    status: ActivityStatus,
+    failure: Option<(&str, bool)>,
+) {
+    metrics.record_activity_completed_for_build(
+        activity_name,
+        queue,
+        build_id,
+        duration_secs,
+        status,
+        failure.map(|(error_type, _)| error_type),
+    );
+    metrics.record_activity_attempt_for_build(activity_name, queue, build_id, status);
+    if let Some((error_type, non_retryable)) = failure {
+        metrics.record_activity_failed(activity_name, "", error_type, non_retryable);
+    }
+}
+
+/// Record the metrics of the losers that one or more races cancelled
+/// (issues #1247, #1787).
+///
+/// Each backend calls this after the last fallible step of the write that
+/// cancels the losers. So a rolled-back write records nothing. Each pair is
+/// `(name, queue)`.
+///
+/// - Each cancelled child records its `cancelled` terminal through
+///   [`emit_workflow_terminal`], which skips a canary probe.
+/// - Each cancelled activity records one failed attempt with no duration
+///   and the error type `Error`. `harvest.activity.failed` counts it as
+///   non-retryable, because the loser never runs again.
+pub fn emit_race_loser_metrics<M: MetricsRecorder + ?Sized>(
+    metrics: &M,
+    children: &[(String, String)],
+    activities: &[(String, String)],
+) {
+    for (child_workflow_name, queue_name) in children {
+        emit_workflow_terminal(
+            metrics,
+            child_workflow_name,
+            queue_name,
+            WorkflowStatus::Cancelled,
+        );
+    }
+    for (activity_name, queue_name) in activities {
+        metrics.record_activity_completed_with_error_type(
+            activity_name,
+            queue_name,
+            0.0,
+            ActivityStatus::Failed,
+            Some(RACE_LOSER_ERROR_TYPE),
+        );
+        metrics.record_activity_failed(activity_name, "", RACE_LOSER_ERROR_TYPE, true);
+        metrics.record_activity_attempt(activity_name, queue_name, ActivityStatus::Failed);
+    }
+}
+
+/// The error type of the synthetic `ActivityFailed` of a race loser.
+const RACE_LOSER_ERROR_TYPE: &str = "Error";
+
+/// Emit `harvest.activity.panic` once if `result` is a contained handler
+/// panic (issue #782).
+///
+/// A contained panic carries the typed `HandlerPanic` error type in its
+/// envelope. A worker calls this once for each attempt, before any write of
+/// the result, because that write can repeat (issue #1788). The Postgres
+/// worker and the `SQLite` runtime share this rule.
+pub fn emit_activity_panic<M: MetricsRecorder + ?Sized>(
+    metrics: &M,
+    activity_name: &str,
+    queue_name: &str,
+    result: &Result<serde_json::Value, String>,
+) {
+    if let Err(error) = result
+        && crate::failure::parse_error_payload_full(error).error_type
+            == crate::failure::ERROR_TYPE_HANDLER_PANIC
+    {
+        metrics.record_activity_panic(activity_name, queue_name);
+    }
+}
+
+/// Emit the breaker metric of `transition`, if there is one.
+///
+/// A trip records `harvest.activity.circuit.tripped`, and a close records
+/// `harvest.activity.circuit.closed`. The Postgres worker and the `SQLite`
+/// runtime share this rule.
+pub fn emit_circuit_transition<M: MetricsRecorder + ?Sized>(
+    metrics: &M,
+    activity_name: &str,
+    transition: Option<crate::circuit_breaker::CircuitTransition>,
+) {
+    match transition {
+        Some(crate::circuit_breaker::CircuitTransition::Tripped) => {
+            metrics.record_circuit_tripped(activity_name);
+        }
+        Some(crate::circuit_breaker::CircuitTransition::Closed) => {
+            metrics.record_circuit_closed(activity_name);
+        }
+        None => {}
+    }
+}
+
+/// Emit the metrics of a debounced start that fired.
+///
+/// The fire records `harvest.workflow.debounce_fired`. The fired start skips
+/// the admission gate, so it also records the exempt bypass of the
+/// `debounce` producer (issue #2290). Call it once for each held start that
+/// the fire started or found, after the write commits. The Postgres scanner
+/// and the `SQLite` runtime share this rule.
+pub fn emit_debounce_fired<M: MetricsRecorder + ?Sized>(
+    metrics: &M,
+    workflow_name: &str,
+    queue_name: &str,
+) {
+    metrics.record_debounce_fired(workflow_name, queue_name);
+    metrics.record_admission_bypassed(crate::admission_gate::StartProducer::Debounce.as_str());
 }

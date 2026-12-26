@@ -11,8 +11,8 @@ use super::state::HarvestApiState;
 use super::workflow_detail::is_terminal_state;
 use crate::stream_core::{
     DurableRead, DurableSource, DurableStart, DurableWake, LeftFence,
-    PROGRESS_STREAM_CHANNEL_CAPACITY, PROGRESS_STREAM_KEEPALIVE, ProgressPoll,
-    durable_stream_cursor, end_reason_of_state, run_durable_stream,
+    PROGRESS_STREAM_CHANNEL_CAPACITY, ProgressPoll, durable_stream_cursor, end_reason_of_state,
+    progress_stream_tick, run_durable_stream, sse_response,
 };
 use autumn_harvest::notify::{DurableStreamListener, DurableStreamWait};
 use autumn_harvest::types::{ExecutionId, ShardId};
@@ -118,6 +118,7 @@ impl DurableSource for PgDurableSource {
 /// The frames are the `/stream` frames, and the SSE `id:` is the offset.
 /// Auth and the 400 and 404 responses are the same as for `/stream`. The 503
 /// for a missing or unreachable LISTEN database applies to a live run only.
+/// The SQLite plugin needs no LISTEN database, so it never answers it.
 /// A live stream holds one `LISTEN` connection. A pooled connection is held
 /// for one page read only.
 pub(super) async fn stream_workflow_progress_durable(
@@ -126,7 +127,7 @@ pub(super) async fn stream_workflow_progress_durable(
     Query(query): Query<DurableStreamQuery>,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
-    use axum::response::sse::{Event, KeepAlive, Sse};
+    use axum::response::sse::Event;
 
     let exec_id = match parse_execution_id(&exec_id_raw) {
         Ok(id) => id,
@@ -170,9 +171,7 @@ pub(super) async fn stream_workflow_progress_durable(
         }
     };
 
-    let keepalive = api_state
-        .sse_keepalive_interval()
-        .min(PROGRESS_STREAM_KEEPALIVE);
+    let keepalive = progress_stream_tick(api_state.sse_keepalive_interval());
     let (tx, rx) = futures::channel::mpsc::channel::<Result<Event, std::convert::Infallible>>(
         PROGRESS_STREAM_CHANNEL_CAPACITY,
     );
@@ -187,7 +186,5 @@ pub(super) async fn stream_workflow_progress_durable(
         run_durable_stream(source, cursor, start, keepalive, tx),
     ));
 
-    Sse::new(rx)
-        .keep_alive(KeepAlive::new().interval(keepalive).text("ping"))
-        .into_response()
+    sse_response(rx, keepalive)
 }

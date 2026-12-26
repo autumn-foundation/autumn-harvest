@@ -4,11 +4,13 @@
 //! says that a run names a blob of the `PayloadStore`. Retention deletes a
 //! blob only when no row names it, so a blob lives as long as its last run.
 //!
-//! The fan-out result writer is the one writer of a new blob on this
-//! backend. It uploads the result before its transaction opens, because a
-//! store call is async and a transaction here is not. The completion event
-//! and the reference row then commit together. A rolled-back completion
-//! leaves a blob with no row, and the orphan sweep deletes it.
+//! Two writers add a blob on this backend. The fan-out result writer
+//! uploads the result before its transaction opens. The completion event
+//! and the reference row then commit together. The size offload uploads
+//! each field over the threshold inside the codec function of an append.
+//! The trigger `harvest_events_payload_refs_trg` then adds its reference row
+//! in the same transaction. A rolled-back write leaves a blob with no row,
+//! and the orphan sweep deletes it.
 
 use std::collections::HashSet;
 use std::path::Path;

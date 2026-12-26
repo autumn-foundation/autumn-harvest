@@ -1,0 +1,27 @@
+["offload_threshold"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+
+["encode_value"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+
+["stored_cell_holds"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+
+["decode_value"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"

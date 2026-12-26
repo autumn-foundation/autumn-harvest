@@ -18,7 +18,7 @@ use crate::error::{SqliteError, SqliteResult};
 /// One named calendar, as the Postgres `GET /calendars` lists it.
 ///
 /// It is `non_exhaustive`, so a later field is not a breaking change.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct CalendarRow {
     /// The unique name that a schedule names.

@@ -1,7 +1,7 @@
 //! Vantage on the SQLite backend (issue #2468).
 //!
-//! `.api(path)` serves two read-only pages under `{path}/ui`, as on
-//! Postgres. A tenant route serves them under `{path}/tenants/{key}/ui`:
+//! `.api(path)` serves the run pages under `{path}/ui`, as on Postgres. A
+//! tenant route serves them under `{path}/tenants/{key}/ui`:
 //!
 //! - `ui/workflows`: the run list, with the state, name and id filters of
 //!   `GET /workflows`, and a cursor for the next page.
@@ -11,12 +11,13 @@
 //!   retention deleted. It is admin only, as on Postgres. When an archiver is
 //!   set, the 404 page of a missing run links an admin to it.
 //!
-//! The pages use the Vantage style and helpers. They link only to SQLite
-//! pages and JSON routes. The Postgres pages for DAGs, workers, schedules
-//! and dead letters read tables that this backend does not have. The pages
-//! hold no form that writes, so the #1802 mutation gate has nothing to
-//! guard. `maud` escapes every stored value.
+//! The pages use the Vantage style and helpers. The run page shows the
+//! cancel, terminate, pause, resume and signal forms of the Postgres page.
+//! `super::ui_pages` serves those forms and the schedule, DAG, timeline and
+//! dead-letter pages. Each route passes the same-origin check, and the API
+//! router adds the #1802 mutation gate. `maud` escapes every stored value.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use autumn_harvest::ExecutionId;
@@ -34,6 +35,7 @@ use serde_json::Value;
 use super::api::{ApiState, map_error, parse_exec};
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::HarvestApiState;
+use crate::shard_fanout::UnavailableShard;
 use crate::tenant::VerifiedTenant;
 use crate::ui::{STYLE, format_timestamp, json_card, kv, short_id, state_badge, url_encode};
 use autumn_harvest::audit::SOURCE_UI;
@@ -52,7 +54,8 @@ const ARCHIVE_PAGE_ROUTE: &str = "GET /ui/workflows/{id}/archived-history";
 
 /// The Vantage routes, relative to the API mount.
 ///
-/// The archive page takes the admin gate of the archive route.
+/// The archive page takes the admin gate of the archive route. The pages of
+/// [`super::ui_pages`] join them.
 pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
     let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
     Router::new()
@@ -64,6 +67,10 @@ pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
             "/ui/workflows/{id}/archived-history",
             get(archived_history).route_layer(admin),
         )
+        .merge(super::ui_pages::routes(flags))
+        // A cross-site form post gets `403` before any handler or admin
+        // gate, as on Postgres. The API router adds the mutation gate.
+        .layer(middleware::from_fn(crate::same_origin::require_same_origin))
 }
 
 /// `GET ui` goes to the run list, with the Postgres `Location`.
@@ -76,12 +83,24 @@ async fn index() -> Redirect {
 
 /// The page shell. `up` leads from the page to the `ui` directory.
 fn layout(title: &str, up: &str, body: &Markup) -> Markup {
+    layout_based(title, up, body, None)
+}
+
+/// [`layout`] with an optional `<base href>`.
+///
+/// A refused form post renders the run page at its action URL, one segment
+/// below the run page. The base gives the links of the page the directory of
+/// the run page, as on Postgres.
+fn layout_based(title: &str, up: &str, body: &Markup, base: Option<&str>) -> Markup {
     html! {
         (PreEscaped("<!DOCTYPE html>"))
         html lang="en" {
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width,initial-scale=1";
+                @if let Some(base) = base {
+                    base href=(base);
+                }
                 title { (title) }
                 style { (PreEscaped(STYLE)) }
             }
@@ -93,10 +112,14 @@ fn layout(title: &str, up: &str, body: &Markup) -> Markup {
                     }
                     nav {
                         a.active href={ (up) "workflows" } { "Workflows" }
+                        a href={ (up) "dags" } { "DAGs" }
+                        a href={ (up) "workers" } { "Workers" }
+                        a href={ (up) "schedules" } { "Schedules" }
+                        a href={ (up) "dead-letters" } { "Dead Letters" }
                     }
                 }
                 main { (body) }
-                footer { "Read-only dashboard — autumn-harvest on SQLite" }
+                footer { "Harvest dashboard — autumn-harvest on SQLite" }
             }
         }
     }
@@ -115,11 +138,6 @@ fn error_page(status: StatusCode, up: &str, message: &str) -> Response {
     page(status, layout("Error · Vantage", up, &body))
 }
 
-fn error_response(error: HarvestSqliteError, up: &str) -> Response {
-    let error = map_error(error);
-    error_page(error.status(), up, &error.to_string())
-}
-
 // ── The run list ────────────────────────────────────────────────────────────
 
 /// The filters of the list page. A bad value shows inline and is not
@@ -129,7 +147,9 @@ struct ListParams {
     state: Option<String>,
     workflow_name: Option<String>,
     workflow_id_prefix: Option<String>,
-    cursor: Option<i64>,
+    /// The raw cursor. One file reads a row position, and a fan-out reads
+    /// a position for each file.
+    cursor: Option<String>,
     errors: Vec<String>,
 }
 
@@ -158,10 +178,7 @@ impl ListParams {
                 },
                 "workflow_name" => params.workflow_name = blank(&value),
                 "workflow_id_prefix" => params.workflow_id_prefix = blank(&value),
-                "cursor" => match value.trim().parse() {
-                    Ok(cursor) => params.cursor = Some(cursor),
-                    Err(_) => params.errors.push(format!("invalid cursor '{value}'")),
-                },
+                "cursor" => params.cursor = blank(&value),
                 // Other keys are ignored, as on the Postgres page.
                 _ => {}
             }
@@ -169,6 +186,7 @@ impl ListParams {
         params
     }
 
+    /// The filter of the page, with no cursor.
     fn filter(&self) -> ExecutionFilter {
         let mut filter = ExecutionFilter::new().limit(LIST_PAGE);
         filter.workflow_name.clone_from(&self.workflow_name);
@@ -176,13 +194,35 @@ impl ListParams {
             .workflow_id_prefix
             .clone_from(&self.workflow_id_prefix);
         filter.states.extend(self.state.clone());
-        filter.before = self.cursor.map(ListCursor::from_raw);
         filter
     }
 
+    /// The cursor of one file. A bad cursor shows inline and is not
+    /// applied.
+    fn file_cursor(&mut self) -> Option<ListCursor> {
+        let raw = self.cursor.clone()?;
+        let parsed = raw.parse().ok().map(ListCursor::from_raw);
+        if parsed.is_none() {
+            self.errors.push(format!("invalid cursor '{raw}'"));
+        }
+        parsed
+    }
+
+    /// The cursor of a fan-out: a position for each file. A bad cursor
+    /// shows inline and is not applied.
+    fn file_positions(&mut self) -> BTreeMap<i32, ListCursor> {
+        let Some(raw) = self.cursor.clone() else {
+            return BTreeMap::new();
+        };
+        super::fanout::parse_positions(&raw).unwrap_or_else(|| {
+            self.errors.push(format!("invalid cursor '{raw}'"));
+            BTreeMap::new()
+        })
+    }
+
     /// The query string of the next page.
-    fn next(&self, cursor: ListCursor) -> String {
-        let mut query = format!("cursor={}", cursor.raw());
+    fn next(&self, cursor: &str) -> String {
+        let mut query = format!("cursor={}", url_encode(cursor));
         for (key, value) in [
             ("state", &self.state),
             ("workflow_name", &self.workflow_name),
@@ -262,25 +302,74 @@ fn list_rows(rows: &[ExecutionSummary]) -> Markup {
     }
 }
 
-/// `GET ui/workflows`.
+/// One page of the run list.
+struct Listing {
+    rows: Vec<ExecutionSummary>,
+    /// The cursor of the next page.
+    next: Option<String>,
+    /// The files that a fan-out could not read.
+    unavailable: Vec<UnavailableShard>,
+}
+
+/// The page of the one file of the request.
+async fn file_listing(
+    state: &ApiState,
+    params: &mut ListParams,
+) -> Result<Listing, autumn_web::error::AutumnError> {
+    let mut filter = params.filter();
+    filter.before = params.file_cursor();
+    let listing = state.handle()?.list(filter).await.map_err(map_error)?;
+    Ok(Listing {
+        rows: listing.executions,
+        next: listing.next.map(|cursor| cursor.raw().to_string()),
+        unavailable: Vec::new(),
+    })
+}
+
+/// The page of every file of a slot fleet, merged as the JSON list merges
+/// it. A file that cannot be read makes the page partial, as a Postgres
+/// shard does.
+async fn fanout_listing(state: &ApiState, params: &mut ListParams) -> Listing {
+    let positions = params.file_positions();
+    let base = params.filter();
+    let order = base.order;
+    let observations = super::fanout::observe(state, |shard, handle| {
+        let mut filter = base.clone();
+        filter.before = positions.get(&shard).copied();
+        async move { handle.list(filter).await.map(|page| vec![(shard, page)]) }
+    })
+    .await;
+    let collected = crate::shard_fanout::collect_fanout_rows(observations);
+    let size = usize::try_from(LIST_PAGE).unwrap_or(usize::MAX);
+    let (rows, next) = super::fanout::merge_pages(collected.rows, positions, size, order);
+    Listing {
+        rows,
+        next,
+        unavailable: collected.unavailable_shards,
+    }
+}
+
+/// `GET ui/workflows`. In slot mode it reads each slot file and the
+/// control file, as the Postgres page reads each shard.
 async fn list(State(state): State<ApiState>, RawQuery(raw): RawQuery) -> Response {
-    let params = ListParams::parse(raw.as_deref());
-    let handle = match state.handle() {
-        Ok(handle) => handle,
-        Err(error) => return error_page(error.status(), "", &error.to_string()),
-    };
-    let listing = match handle.list(params.filter()).await {
-        Ok(listing) => listing,
-        Err(error) => return error_response(error, ""),
+    let mut params = ListParams::parse(raw.as_deref());
+    let listing = if super::fanout::expected(&state).len() > 1 {
+        fanout_listing(&state, &mut params).await
+    } else {
+        match file_listing(&state, &mut params).await {
+            Ok(listing) => listing,
+            Err(error) => return error_page(error.status(), "", &error.to_string()),
+        }
     };
     let body = html! {
         h2 { "Workflows" }
+        (crate::ui::partial_list_banner(&listing.unavailable))
         @for error in &params.errors {
             div.banner.Warning { "Not applied: " (error) }
         }
         (filters(&params))
-        (list_rows(&listing.executions))
-        @if let Some(next) = listing.next {
+        (list_rows(&listing.rows))
+        @if let Some(next) = &listing.next {
             nav.pagination {
                 a href={ "workflows?" (params.next(next)) } { "Next page →" }
             }
@@ -302,6 +391,54 @@ struct Detail {
     parent: Option<ExecutionId>,
     children: Vec<autumn_harvest_sqlite::ChildRun>,
     history: autumn_harvest_sqlite::HistoryPage,
+    shown: Shown,
+}
+
+/// The payloads that the run page shows, as response copies.
+///
+/// The decode gate changes these copies only. The stored row stays as it
+/// is.
+struct Shown {
+    /// The run fields that the page shows: `input`, `output` and `error`.
+    run: Value,
+    /// The value of each event of the history page, in page order.
+    events: Vec<Value>,
+}
+
+impl Shown {
+    fn of(
+        description: &autumn_harvest_sqlite::ExecutionDescription,
+        history: &autumn_harvest_sqlite::HistoryPage,
+    ) -> Self {
+        let run = serde_json::json!({
+            "input": payload(&description.input_json),
+            "output": payload(&description.output_json),
+            "error": description.error.value(),
+        });
+        let events = history
+            .events
+            .iter()
+            .map(|paged| serde_json::to_value(&paged.event).unwrap_or(Value::Null))
+            .collect();
+        Self { run, events }
+    }
+
+    /// Decode each copy with `codecs`, as the Postgres page decodes the
+    /// fields that it renders.
+    fn decode(
+        &mut self,
+        codecs: &autumn_harvest::payload_codec::PayloadCodecs,
+    ) -> autumn_harvest::payload_codec::LossyDecodeOutcome {
+        let mut outcome = super::api::decode_execution_fields(codecs, &mut self.run);
+        for event in &mut self.events {
+            outcome = outcome.merged(codecs.decode_value_lossy(event));
+        }
+        outcome
+    }
+
+    fn field(&self, name: &str) -> Option<&Value> {
+        self.run.get(name).filter(|value| !value.is_null())
+    }
 }
 
 async fn read_detail(
@@ -311,12 +448,15 @@ async fn read_detail(
 ) -> Result<Detail, HarvestSqliteError> {
     handle
         .read(move |reader| {
+            let description = reader.describe(exec)?;
+            let history =
+                reader.history_page(exec, &HistoryFilter::new().after(after).limit(EVENT_PAGE))?;
             Ok(Detail {
-                description: reader.describe(exec)?,
+                shown: Shown::of(&description, &history),
+                description,
                 parent: reader.parent(exec)?,
                 children: reader.children(&[exec], Some(LIST_PAGE))?,
-                history: reader
-                    .history_page(exec, &HistoryFilter::new().after(after).limit(EVENT_PAGE))?,
+                history,
             })
         })
         .await
@@ -376,17 +516,18 @@ fn children_table(exec: ExecutionId, children: &[autumn_harvest_sqlite::ChildRun
     }
 }
 
-fn events_table(exec: ExecutionId, history: &autumn_harvest_sqlite::HistoryPage) -> Markup {
+fn events_table(
+    exec: ExecutionId,
+    history: &autumn_harvest_sqlite::HistoryPage,
+    shown: &Shown,
+) -> Markup {
     html! {
         h3 { "History (" (history.total_events) " events)" }
         table {
             thead { tr { th { "#" } th { "Type" } th { "Recorded" } th { "Data" } } }
             tbody {
-                @for paged in &history.events {
-                    @let data = serde_json::to_value(&paged.event)
-                        .ok()
-                        .and_then(|mut value| value.get_mut("data").map(Value::take))
-                        .unwrap_or(Value::Null);
+                @for (paged, event) in history.events.iter().zip(&shown.events) {
+                    @let data = event.get("data").cloned().unwrap_or(Value::Null);
                     tr {
                         td { (paged.event_id) }
                         td { code { (paged.event.type_name()) } }
@@ -404,23 +545,35 @@ fn events_table(exec: ExecutionId, history: &autumn_harvest_sqlite::HistoryPage)
     }
 }
 
-fn detail_body(exec: ExecutionId, detail: &Detail) -> Markup {
+/// The body of the run page. `admin` says whether the caller sees the
+/// admin forms, as on Postgres.
+fn detail_body(
+    exec: ExecutionId,
+    detail: &Detail,
+    actions: &RunActions<'_>,
+    admin: bool,
+) -> Markup {
     let id = exec.to_string();
+    let state = text(&detail.description.summary.state);
     html! {
         p { a href="../workflows" { "← All workflows" } }
         h2 { "Workflow " code { (short_id(&id)) } }
+        @if let Some(message) = actions.flash {
+            div.flash role="status" tabindex="-1" autofocus { (message) }
+        }
+        (crate::ui::render_operator_actions(&id, state, admin, actions.echo))
         (summary_card(exec, detail))
-        @if let Some(input) = payload(&detail.description.input_json) {
-            (json_card("Input", &input))
+        @if let Some(input) = detail.shown.field("input") {
+            (json_card("Input", input))
         }
-        @if let Some(output) = payload(&detail.description.output_json) {
-            (json_card("Output", &output))
+        @if let Some(output) = detail.shown.field("output") {
+            (json_card("Output", output))
         }
-        @if let Some(error) = detail.description.error.value() {
+        @if let Some(error) = detail.shown.field("error").and_then(Value::as_str) {
             div.card { h3 { "Error" } pre { (error) } }
         }
         (children_table(exec, &detail.children))
-        (events_table(exec, &detail.history))
+        (events_table(exec, &detail.history, &detail.shown))
         p {
             "JSON: "
             a href={ "../../workflows/" (id) } { "run" } " · "
@@ -432,21 +585,42 @@ fn detail_body(exec: ExecutionId, detail: &Detail) -> Markup {
     }
 }
 
-/// `after` of the run page, or `None`. A bad value starts at the first
-/// event.
-fn parse_after(raw: Option<&str>) -> Option<i64> {
+/// The action state of the run page: the flash of the last action and the
+/// values of a refused form post.
+pub(super) struct RunActions<'a> {
+    pub(super) flash: Option<&'a str>,
+    pub(super) echo: &'a crate::ui::WorkflowActionEcho,
+}
+
+/// The value of the query key `name`, or `None`.
+fn query_value(raw: Option<&str>, name: &str) -> Option<String> {
     crate::strict_query::decode_or_autumn_error(raw)
         .ok()?
         .into_iter()
-        .find(|(key, _)| key == "after")
-        .and_then(|(_, value)| value.trim().parse().ok())
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value)
 }
 
+/// `after` of the run page, or `None`. A bad value starts at the first
+/// event.
+fn parse_after(raw: Option<&str>) -> Option<i64> {
+    query_value(raw, "after").and_then(|value| value.trim().parse().ok())
+}
+
+/// The route template of the run page, for its audit row, as on Postgres.
+const DETAIL_PAGE_ROUTE: &str = "GET /ui/workflows/{id}";
+
 /// `GET ui/workflows/{id}`.
+///
+/// For an admin with `decode_payloads_on_read`, the page decodes the fields
+/// that it shows, as the Postgres page does. A page that decodes an envelope
+/// writes one `payload.decode_read` row with the source `ui`.
+#[allow(clippy::too_many_arguments)]
 async fn detail(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
     session: Option<Extension<Session>>,
     token: Option<Extension<crate::api_token::TokenPrincipal>>,
     role: Option<Extension<crate::roles::RolePrincipal>>,
@@ -460,15 +634,21 @@ async fn detail(
         Ok(handle) => handle,
         Err(error) => return error_page(error.status(), up, &error.to_string()),
     };
-    match read_detail(&handle, exec, parse_after(raw.as_deref())).await {
-        Ok(detail) => page(
-            StatusCode::OK,
-            layout(
-                &format!("{} · Vantage", short_id(&exec.to_string())),
-                up,
-                &detail_body(exec, &detail),
-            ),
-        ),
+    let flash = query_value(raw.as_deref(), "flash");
+    let echo = crate::ui::WorkflowActionEcho::default();
+    let actions = RunActions {
+        flash: flash.as_deref(),
+        echo: &echo,
+    };
+    let shown = RunPage {
+        exec,
+        after: parse_after(raw.as_deref()),
+        route: DETAIL_PAGE_ROUTE,
+        up,
+        base: None,
+    };
+    match render_run(&state, &handle, &shown, &actions, &headers, session.clone()).await {
+        Ok(markup) => page(StatusCode::OK, markup),
         Err(error) => {
             let error = map_error(error);
             if error.status() != StatusCode::NOT_FOUND {
@@ -484,6 +664,56 @@ async fn detail(
             missing_run_page(&handle, exec, admin, &error.to_string())
         }
     }
+}
+
+/// Where and how the run page renders.
+pub(super) struct RunPage<'a> {
+    pub(super) exec: ExecutionId,
+    /// The history cursor of the page.
+    pub(super) after: Option<i64>,
+    /// The route of the decode audit row.
+    pub(super) route: &'static str,
+    /// The path from the run page to the `ui` directory.
+    pub(super) up: &'a str,
+    /// The `<base href>` of a page that renders at an action URL.
+    pub(super) base: Option<&'a str>,
+}
+
+/// The run page in the Vantage shell.
+///
+/// For an admin with `decode_payloads_on_read`, the page decodes the fields
+/// that it shows. A page that decodes an envelope writes one
+/// `payload.decode_read` row with the source `ui` and the route of `shown`.
+pub(super) async fn render_run(
+    state: &ApiState,
+    handle: &HarvestSqlite,
+    shown: &RunPage<'_>,
+    actions: &RunActions<'_>,
+    headers: &HeaderMap,
+    session: Option<Extension<Session>>,
+) -> Result<Markup, HarvestSqliteError> {
+    let exec = shown.exec;
+    let mut detail = read_detail(handle, exec, shown.after).await?;
+    let caller = session.as_ref().map(|Extension(session)| session.clone());
+    let admin = crate::api::has_harvest_admin_access(&state.flags, caller).await;
+    if let Some(codecs) = super::decode::decoder(state, session).await {
+        let outcome = detail.shown.decode(&codecs);
+        super::decode::audit_decoded_from(
+            state,
+            headers,
+            exec,
+            shown.route,
+            outcome,
+            Some(SOURCE_UI),
+        )
+        .await;
+    }
+    Ok(layout_based(
+        &format!("{} · Vantage", short_id(&exec.to_string())),
+        shown.up,
+        &detail_body(exec, &detail, actions, admin),
+        shown.base,
+    ))
 }
 
 /// The 404 page of a missing run.

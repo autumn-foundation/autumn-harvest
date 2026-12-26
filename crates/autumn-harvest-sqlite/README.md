@@ -21,7 +21,13 @@ Postgres backend would write, so it replays unchanged on the core
 
 - **Edge / local-first / embedded** — the workflow engine ships *inside* your
   binary; there is no separate service to deploy or operate.
-- **Single server** — one writer process against one SQLite file.
+- **One volume, or a slot fleet over several hosts** — each SQLite file has
+  one writer process. Several plugin processes on one volume elect that
+  writer, take over the files of a process that exits, and share tasks
+  through the task market. Slot mode spreads the runs over many files, and
+  slot ownership spreads those files over several hosts. A slot of another
+  host answers through its owner. See
+  [`docs/sqlite-plugin.md`](../../docs/sqlite-plugin.md#slot-mode).
 - **Development, tests, demos, CLIs** — an in-memory database gives you a full
   durable-workflow runtime with zero setup.
 
@@ -30,12 +36,24 @@ Postgres backend would write, so it replays unchanged on the core
 Reach for the Postgres core ([`autumn-harvest`](../autumn-harvest)) instead when
 you need:
 
-- **Distributed / multi-worker** execution or **multi-server** crash recovery.
+- **Crash recovery across hosts with no data loss.** A process on the same
+  volume takes over the files of a process that exits. A slot fleet host
+  takes over the slot files of a failed host from their replica. It loses
+  up to `rpo_secs` of acknowledged writes, and Postgres loses none. Without
+  a replica, the new owner starts from its own copy of each file, or from
+  none. The control Harvest file does not move to another host (#2948).
 - **High throughput** — a single writer with `BEGIN IMMEDIATE` is not built for
   a fleet claiming thousands of tasks per second.
-- **`LISTEN`/`NOTIFY` push wake-ups**, the full management API, or
-  sharding. These are gaps, not non-goals: each has an issue
-  under epic #2019 (see below).
+- **The rest of sharding and of the management API.** A search, a batch
+  operation and a runtime schedule still use the control file only. Some
+  fleet reads, such as the run list, read only the slot files of their own
+  host (#2949). Three task routes answer `501` (#2948).
+- **Load shedding, or the retry jitter of a dispatched activity.** The
+  `load_shed` option sheds no start, and a dispatched activity retries at
+  the base delay of its policy (#3195).
+
+These are gaps, not non-goals: each has an issue under epic #2019 (see
+below).
 
 A `#[dag]` runs here too: `register_dag` and `trigger_dag` (issue #2934).
 So does a worker session: `ctx.create_session(..)` pins its members to this
@@ -94,7 +112,9 @@ A complete, runnable version is in
   Postgres's `SELECT … FOR UPDATE SKIP LOCKED`. `open` enforces the contract
   (issue #1834): it locks `<database>.lock`, and a second runtime on the same
   file fails fast with `SqliteError::DatabaseLocked`. The lock dies with its
-  process, so a crash leaves no stale lock.
+  process, so a crash leaves no stale lock. `held_by_another_process(path)`
+  probes the lock with no wait. The plugin uses it to share one volume of
+  Harvest files between several processes (#2948).
 - **Write fence of a fleet file.** `SqliteRuntime::open_fenced(path, fence)`
   installs a commit hook before the first write, migration included. A closed
   `WriteFence` rolls each commit back with `SqliteError::Fenced`, and the first
@@ -103,7 +123,8 @@ A complete, runnable version is in
 - **Polling drive model.** SQLite has no push notification, so instead of
   `LISTEN`/`NOTIFY` you *drive* the runtime: `poll_once` / `run_until_blocked` /
   `run_until_idle` drain all ready work and re-run the workflow until every run
-  is terminal or blocked on external input.
+  is terminal or blocked on external input. Live progress goes to a
+  `ProgressSink` after each commit, in the same process only.
 - **Queries (issue #2022).** `rt.query(exec, "name", args).await` calls a
   handler that `ctx.register_query` registered. It replays the stored history
   to the run's frontier and writes nothing. A terminal run answers with the
@@ -144,8 +165,8 @@ A complete, runnable version is in
   actor)` and `pause_queue(name, reason, actor)` hold the pending tasks of
   one activity type or one queue. A resume credits the held time to the
   start budget of each held task. The rules and result types follow
-  Postgres. A run has no queue here, so a queue hold holds activity tasks
-  only.
+  Postgres. A queue hold also holds the decision cycles of each run on the
+  queue, as a Postgres hold holds its workflow tasks.
 - **Fork and rerun (issue #2939).** `fork(exec, request)` copies a history
   prefix of a run to a new run, and leaves the source as it was.
   `rerun(exec, request)` starts a new run from the recorded start parameters
@@ -192,7 +213,7 @@ A complete, runnable version is in
   fires the due slots. A reopen keeps every slot. The tick honors each
   schedule field that Postgres honors, such as catch-up, the overlap
   policies, jitter and calendars. An operator override can set each field
-  that a Postgres override sets, except `queue_name`. `create_calendar`,
+  that a Postgres override sets, `queue_name` included. `create_calendar`,
   `replace_calendar_exclusions` and `delete_calendar` manage the named
   calendars, under the Postgres rules. `schedule_runs` lists the runs of a
   schedule with their origin and slot. `backfill_schedule` starts the runs
@@ -221,12 +242,17 @@ Every feature is meant to run on both backends. Each gap has an issue under
 epic #2019, and `docs/sqlite-backend.md` §12 lists them. Until its issue
 ships, a gap is rejected by name:
 
-- Distributed / multi-writer workers; multi-server crash recovery (#2948).
-- `LISTEN`/`NOTIFY` push wake-ups (#2948).
-- The full management API (`HarvestPlugin` serves the core routes, issue
-  #2467, the dead-letter routes, the TLS key exchange policy routes, the
-  run-defaults routes and the activity defaults routes; the rest is #2941)
-  and sharding (#2949).
+- Distributed / multi-writer workers; the takeover of the control Harvest
+  file across hosts (#2948). A fleet host takes over the tenant and slot
+  files of a lapsed host from their replica.
+- Sharding (#2949). `HarvestPlugin` serves the management API of
+  Postgres since issue #2941. Slot mode places runs and code schedules on
+  slot files. An `all_writable_shards` schedule fires on each slot file.
+  A `Distributed`, `Shard` or `ResidencyKey` child starts in the file of
+  its slot through the relay.
+
+Two gaps are silent, not rejected: load shedding and the retry jitter of a
+dispatched activity (#3195). `docs/sqlite-backend.md` §12 states both.
 
 A batch that breaks a solo rule is not a gap. Postgres refuses it too: a
 mutex acquire or an external activity beside another awaitable, or a local

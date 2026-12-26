@@ -29,12 +29,12 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::{SqliteError, SqliteResult};
-use crate::shard_identity::IdMint;
 use crate::store::RunConfig;
 
 use super::SqliteRuntime;
 use super::admission::Admission;
 use super::checks::too_deep;
+use super::completion::{Fire, TerminalEffects};
 use super::outcome::{StartOptions, StartOutcome};
 use super::run_rows::RunFields;
 use super::spec::WorkflowPolicy;
@@ -51,7 +51,7 @@ pub struct BatchStartRequest {
 }
 
 /// The answer to a batch start.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BatchStartReport {
     /// One result for each item, in item order. Postgres answers `200`.
     Results(Vec<BatchStartItemResult>),
@@ -112,6 +112,7 @@ fn duplicate(index: usize, workflow_id: &str, exec: ExecutionId) -> BatchStartIt
 /// The start options of `item` under `workflow_id`.
 fn item_options(item: &BatchStartItem, workflow_id: &str) -> SqliteResult<StartOptions> {
     let mut options = StartOptions::new().workflow_id(workflow_id);
+    options.context_headers.clone_from(&item.context_headers);
     match &item.search_attributes {
         None | Some(Value::Null) => {}
         Some(Value::Object(attrs)) => options.search_attributes.clone_from(attrs),
@@ -134,7 +135,7 @@ fn start_item_in_tx(
     workflow_name: &str,
     workflow_id: &str,
     item: Prepared,
-    mint: IdMint<'_>,
+    effects: &TerminalEffects<'_>,
 ) -> SqliteResult<StartOutcome> {
     let debounced = policy.is_some_and(|p| p.admission().resolves_debounce(&item.input));
     let attrs = &item.options.search_attributes;
@@ -151,12 +152,16 @@ fn start_item_in_tx(
             fields: RunFields {
                 memo: None,
                 search_attrs: (!attrs.is_empty()).then_some(attrs),
-                tenant: None,
+                context_headers: item.options.context_headers.as_ref(),
+                ..RunFields::default()
             },
             input_check: None,
             admission: policy.map(crate::runtime::WorkflowPolicy::admission),
-            gated: true,
-            mint,
+            frozen_keys: None,
+            gated: Some(effects.gates),
+            mint: effects.mint,
+            superseded: Fire::All(effects),
+            metrics: effects.metrics,
         },
     )?;
     if outcome.created {
@@ -195,10 +200,11 @@ impl BatchStartReport {
 impl SqliteRuntime {
     /// Start each item of `request`. See the module documentation.
     ///
-    /// The item fields `priority`, `fairness_key` and `context_headers` have
-    /// no meaning on this backend, so an item that sets one is rejected. An
-    /// item `idempotency_key` is not read, as on Postgres. A workflow id
-    /// makes a retry idempotent.
+    /// The item fields `priority` and `fairness_key` have no meaning on this
+    /// backend, so an item that sets one is rejected. The run of an item
+    /// keeps its `context_headers`, as on Postgres. An item
+    /// `idempotency_key` is not read, as on Postgres. A workflow id makes a
+    /// retry idempotent.
     ///
     /// # Errors
     ///
@@ -362,7 +368,6 @@ impl SqliteRuntime {
             ));
         }
         let unsupported: Vec<&str> = [
-            ("context_headers", item.context_headers.is_some()),
             ("priority", item.priority.is_some()),
             ("fairness_key", item.fairness_key.is_some()),
         ]
@@ -419,7 +424,7 @@ impl SqliteRuntime {
             name,
             workflow_id,
             prepared,
-            IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+            &super::completion::terminal_effects!(self),
         )?;
         tx.commit()?;
         // A start can seal an overdue prior, and its cascade can seal
@@ -489,7 +494,7 @@ impl SqliteRuntime {
                 name,
                 &workflow_id,
                 item,
-                IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+                &super::completion::terminal_effects!(self),
             );
             // Each return before the commit drops `tx`, so it rolls back
             // each earlier item.

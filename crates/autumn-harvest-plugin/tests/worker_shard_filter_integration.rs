@@ -39,6 +39,9 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 type HarvestApiApp = axum::Router;
 
 /// Derive a per-shard database URL from the admin/base URL, replacing the
@@ -160,6 +163,25 @@ async fn seed_worker(url: &str, worker_id: &str, shard_assignments_json: &str) {
     conn.batch_execute(&sql).await.expect("seed worker");
 }
 
+/// Seed one run with a parked task that `worker_id` holds by sticky routing.
+async fn seed_pinned_run(url: &str, worker_id: &str, shard: i32) {
+    let mut conn = <AsyncPgConnection as AsyncConnection>::establish(url)
+        .await
+        .expect("connect");
+    let exec_id = Uuid::new_v4();
+    let sql = format!(
+        "INSERT INTO harvest_workflow_executions \
+            (id, workflow_name, workflow_id, shard_id, input, queue_name) \
+         VALUES ('{exec_id}', 'pinned_wf', 'pinned-1', {shard}, '{{}}'::jsonb, 'default'); \
+         INSERT INTO harvest_task_queue \
+            (id, workflow_exec_id, task_type, queue_name, state, scheduled_at, input, \
+             sticky_worker_id, sticky_until) \
+         VALUES (gen_random_uuid(), '{exec_id}', 'workflow', 'default', 'PENDING', NOW(), \
+                 '{{}}'::jsonb, '{worker_id}', NOW() + INTERVAL '5 minutes')"
+    );
+    conn.batch_execute(&sql).await.expect("seed pinned run");
+}
+
 fn worker_ids(rows: &[Value]) -> Vec<&str> {
     rows.iter()
         .filter_map(|w| w["worker_id"].as_str())
@@ -258,4 +280,86 @@ async fn drain_preview_shard_id_filter_excludes_an_empty_assignment_worker_from_
         "drain-preview must apply the same source-aware shard filter as \
          /workers: {body}"
     );
+}
+
+// ── The wire contract of the worker routes ────────────────────────────────
+
+/// Send `body` as JSON with `POST`, and read the JSON answer.
+async fn post_json(app: &HarvestApiApp, uri: &str, body: &Value) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("request");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// The SQLite suite runs the same checks on its own worker routes.
+#[tokio::test]
+async fn the_worker_routes_keep_the_wire_contract() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    seed_worker(&url0, "contract-a", "[0]").await;
+    seed_worker(&url1, "contract-b", "[1]").await;
+    let app = build_app(&url0, &url1);
+
+    let (status, body) = get_json(&app, "/workers").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    let rows = body.as_array().expect("bare array response");
+    assert_eq!(worker_ids(rows), vec!["contract-a", "contract-b"]);
+    rows.iter().for_each(wire_contract::worker_row_shape);
+
+    let (status, body) = get_json(&app, "/workers/contract-a").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    wire_contract::worker_row_shape(&body);
+    let (status, _) = get_json(&app, "/workers/contract-none").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, body) = get_json(&app, "/workers/health").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    wire_contract::fleet_health_shape(&body);
+    assert_eq!(body["healthy"], 2, "{body}");
+
+    let (status, body) = get_json(&app, "/workers/drain-preview").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    let items = body.as_array().expect("bare array response");
+    assert_eq!(items.len(), 2, "{body}");
+    items
+        .iter()
+        .for_each(wire_contract::drain_preview_item_shape);
+
+    let (status, body) = post_json(&app, "/workers/contract-a/drain", &serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    wire_contract::drain_response_shape(&body);
+    assert_eq!(body["outcome"], "accepted", "{body}");
+    let (_, again) = post_json(&app, "/workers/contract-a/drain", &serde_json::json!({})).await;
+    assert_eq!(again["outcome"], "already_draining", "{again}");
+    let (status, _) = post_json(&app, "/workers/contract-none/drain", &serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, body) = get_json(&app, "/workers/contract-a/pinned").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body, serde_json::json!([]));
+
+    // The SQLite twin is `pinned_lists_the_runs_of_the_file_that_a_worker_drives`.
+    seed_pinned_run(&url1, "contract-b", 1).await;
+    let (status, body) = get_json(&app, "/workers/contract-b/pinned").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    let rows = body.as_array().expect("bare array response");
+    assert_eq!(rows.len(), 1, "{body}");
+    wire_contract::pinned_row_shape(&rows[0]);
+    assert_eq!(rows[0]["workflow_id"], "pinned-1", "{body}");
 }

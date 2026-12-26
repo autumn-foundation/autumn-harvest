@@ -5,8 +5,9 @@
 Proposed. Issues #2949 and #2948, epic #2019. It replaces the shared-file
 draft of the earlier plan for issue #2948. The commit-hook fence of
 decision 4 is built. Decisions 1, 2, 3 and 11 are built for tenant mode
-and slot mode. Slot mode routes each start surface, an exec id and a
-by-id lookup. Other routes still read the control file, and slot files
+and slot mode. Slot mode routes each start surface, an exec id, a
+by-id lookup and a route of one schedule. Code schedules run on the slot
+files. Other routes still read the control file, and slot files
 have no replica yet. The later decisions land slice by slice, and each slice keeps
 this record true.
 
@@ -79,7 +80,10 @@ this record true.
    control file has a standby driver. A sibling probe never blocks. A
    crash frees the `flock`, the wake row is due, and the open reclaim
    runs. Across hosts, the lease lapses, another host claims the slot,
-   restores the file and reclaims.
+   restores the file and reclaims. Each process watches
+   `PRAGMA data_version` of the control database. A commit there wakes
+   the inbox drain, the relay and each waiting front. The tick stays the
+   floor.
 9. **The registry, the task market, build routing and the fairness weights
    live on the control database.** Queues stay a column in each file. A
    decision or a task of an unserved queue goes through the market. The
@@ -176,6 +180,7 @@ this record true.
   handler.
 - Slot mode, its routes and the layout row:
   `crates/autumn-harvest-plugin/tests/sqlite_plugin_slots.rs`.
+- The process election, the control standby and the crash takeover on one
+  volume: `crates/autumn-harvest-plugin/tests/sqlite_plugin_processes.rs`.
 - The later decisions add their test files as they land: the relay, the
-  inbox, the process election, the remote decisions and the multi-host
-  takeover.
+  inbox, the remote decisions and the multi-host takeover.

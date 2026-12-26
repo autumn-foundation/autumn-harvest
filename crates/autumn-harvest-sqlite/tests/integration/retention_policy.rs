@@ -182,6 +182,82 @@ async fn a_batch_limit_splits_a_purge_into_short_calls() {
     assert!(unbounded.complete);
 }
 
+/// A batch size bounds the runs of one write transaction, as the Postgres
+/// `RetentionConfig::batch_size` does. A one-batch call then removes that
+/// many runs.
+#[tokio::test]
+async fn a_purge_honours_the_configured_batch_size() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&short_info());
+    for n in 0..5 {
+        rt.start_workflow("short", json!(n)).unwrap();
+    }
+    rt.run_until_idle().await.unwrap();
+
+    let policy = PurgePolicy::new()
+        .max_age(HOUR)
+        .batch_size(2)
+        .batch_limit(1);
+    let first = rt.purge_with_as_of(two_hours_on(), &policy).unwrap();
+    assert_eq!(first.removed, 2, "one batch removes two runs");
+    assert!(!first.complete, "more runs remain after one batch");
+
+    let rest = PurgePolicy::new().max_age(HOUR).batch_size(2);
+    let report = rt.purge_with_as_of(two_hours_on(), &rest).unwrap();
+    assert_eq!(report.removed, 3, "the unbounded call removes the rest");
+    assert!(report.complete);
+}
+
+/// A batch size of zero counts as one, as on Postgres.
+#[tokio::test]
+async fn a_zero_purge_batch_size_counts_as_one() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&short_info());
+    for n in 0..3 {
+        rt.start_workflow("short", json!(n)).unwrap();
+    }
+    rt.run_until_idle().await.unwrap();
+
+    let policy = PurgePolicy::new()
+        .max_age(HOUR)
+        .batch_size(0)
+        .batch_limit(1);
+    let first = rt.purge_with_as_of(two_hours_on(), &policy).unwrap();
+    assert_eq!(
+        first.removed, 1,
+        "a zero batch size removes one run a batch"
+    );
+    assert!(!first.complete);
+}
+
+/// A run limit stops a call after it reads that many candidates, as the
+/// Postgres tick stops after `batch_size` candidates. The next call starts
+/// at the cursor of the call before.
+#[tokio::test]
+async fn a_run_limit_stops_a_purge_after_its_candidates() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&short_info());
+    for n in 0..5 {
+        rt.start_workflow("short", json!(n)).unwrap();
+    }
+    rt.run_until_idle().await.unwrap();
+
+    let policy = PurgePolicy::new().max_age(HOUR).run_limit(3);
+    let first = rt.purge_with_as_of(two_hours_on(), &policy).unwrap();
+    assert_eq!(
+        first.removed, 3,
+        "the limit stops the call after three runs"
+    );
+    assert_eq!(first.scanned, 3);
+    assert!(!first.complete, "more runs remain past the limit");
+
+    let next = policy.resume_from(first.next_cursor);
+    let rest = rt.purge_with_as_of(two_hours_on(), &next).unwrap();
+    assert_eq!(rest.removed, 2, "the next call removes the rest");
+    assert_eq!(rest.scanned, 2);
+    assert!(rest.complete);
+}
+
 /// Start `workflow` with `tenant` as `workflow_id`, and drive it to its end.
 ///
 /// The history replays on the core replayer before the purge.

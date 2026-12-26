@@ -1,6 +1,7 @@
 //! Cancel, terminate and the overdue seal.
 
 use autumn_harvest::ExecutionId;
+use autumn_harvest::telemetry::WorkflowStatus;
 
 use crate::error::SqliteResult;
 use crate::history_cap::CapCheck;
@@ -13,6 +14,7 @@ use super::cancel_seal::{
     TERMINATED_STATE, fail_dropped_tasks, reason_or, seal_with_cancel_event,
 };
 use super::checks::refuse_unless_running;
+use super::completion::Fire;
 use super::outcome::RunState;
 use super::terminal::{TerminalCycle, TerminalDrain, persist_terminal_pending_commands};
 
@@ -81,6 +83,8 @@ impl SqliteRuntime {
         if store::execution_state(&self.conn, exec)? == PAUSED_STATE {
             let now = (self.now_fn)().as_millisecond();
             self.seal_cancelled(exec, &reason, None, now)?;
+            // No cycle ends this run, so the call records its terminal.
+            self.record_call_seal(exec, WorkflowStatus::Cancelled);
             return self.forget_sealed_strikes();
         }
         store::request_cancel(&self.conn, exec, &reason)
@@ -106,8 +110,21 @@ impl SqliteRuntime {
         let reason = reason_or(reason, DEFAULT_TERMINATE_REASON);
         let tx = self.conn.transaction()?;
         let now = (self.now_fn)().as_millisecond();
-        seal_with_cancel_event(&tx, exec, TERMINATED_STATE, &reason, now)?;
+        let effects = super::completion::terminal_effects!(self);
+        seal_with_cancel_event(
+            &tx,
+            exec,
+            TERMINATED_STATE,
+            &reason,
+            now,
+            Fire::All(&effects),
+        )?;
         tx.commit()?;
+        // No cycle ends this run, so the call records its terminal.
+        self.record_call_seal(exec, WorkflowStatus::Terminated);
+        // A decision of the run waits no more. Each descendant that the
+        // cascade sealed drops its decision at the next market pass.
+        self.forget_remote_decision(exec);
         // The cascade can seal detached descendants too (issue #2026).
         self.forget_sealed_strikes()
     }
@@ -137,8 +154,15 @@ impl SqliteRuntime {
         if autumn_harvest::erase::is_terminal_state(&state) || state == PAUSED_STATE {
             return Ok(());
         }
-        if let Some(fired) = store::run_config(&self.conn, exec)?.fired_timeout(now) {
+        let config = store::run_config(&self.conn, exec)?;
+        if let Some(fired) = config.fired_timeout(now) {
+            // No cycle ends this run, so this seal records its start and its
+            // terminal. A later drive reads the stored outcome and records
+            // nothing.
+            let workflow_name = store::workflow_name_of(&self.conn, exec)?;
+            self.record_first_cycle(exec, &workflow_name, true)?;
             self.seal_timed_out(exec, fired, now)?;
+            self.record_sealed_terminal(exec, &workflow_name, config.queue());
         }
         Ok(())
     }
@@ -188,26 +212,43 @@ impl SqliteRuntime {
             let tx = self.conn.transaction()?;
             batch.ingest.apply(&tx, exec)?;
             let history = store::load_history(&tx, exec)?;
+            let effects = super::completion::terminal_effects!(self);
             let drain = TerminalDrain {
                 registry: composition::Registry {
                     workflows: &self.workflows,
                     policies: &self.workflow_policies,
                     ceilings: self.run_ceilings,
+                    fire: Fire::All(&effects),
+                    metrics: effects.metrics,
+                    delivery: super::delivery_of(
+                        self.shard_identity.as_ref(),
+                        self.fleet_occupancy.is_some(),
+                    ),
+                    frozen: self.remote_decisions.frozen.as_ref(),
                 },
                 history: &history,
                 cycle: TerminalCycle::Completing,
                 now,
                 log_policy: self.log_policy,
             };
-            persist_terminal_pending_commands(&tx, &drain, exec, batch.pending)?;
+            let losers = persist_terminal_pending_commands(&tx, &drain, exec, batch.pending)?;
             // The seal writes one cascade event per detached child it closes.
             // Both checks count them, as the terminal arms do (issue #2026).
             let cascade = composition::cascade_event_count(&tx, exec)?;
             if batch.caps.reached_with(&tx, exec, cascade)?.is_none() {
                 fail_dropped_tasks(&tx, exec, &self.activities)?;
                 if caps.reached_with(&tx, exec, cascade)?.is_none() {
-                    seal_with_cancel_event(&tx, exec, CANCELLED_STATE, reason, now)?;
+                    seal_with_cancel_event(
+                        &tx,
+                        exec,
+                        CANCELLED_STATE,
+                        reason,
+                        now,
+                        Fire::All(&effects),
+                    )?;
                     tx.commit()?;
+                    self.deliver_progress(exec, batch.pending);
+                    losers.record(self.metrics.as_ref());
                     return Ok(RunState::Cancelled(reason.to_string()));
                 }
             }
@@ -223,11 +264,13 @@ impl SqliteRuntime {
         if caps.reached_with(&tx, exec, cascade)?.is_some() {
             drop(tx);
             let tx = self.conn.transaction()?;
-            seal_with_cancel_event(&tx, exec, CANCELLED_STATE, reason, now)?;
+            let effects = super::completion::terminal_effects!(self);
+            seal_with_cancel_event(&tx, exec, CANCELLED_STATE, reason, now, Fire::All(&effects))?;
             tx.commit()?;
             return Ok(RunState::Cancelled(reason.to_string()));
         }
-        seal_with_cancel_event(&tx, exec, CANCELLED_STATE, reason, now)?;
+        let effects = super::completion::terminal_effects!(self);
+        seal_with_cancel_event(&tx, exec, CANCELLED_STATE, reason, now, Fire::All(&effects))?;
         tx.commit()?;
         Ok(RunState::Cancelled(reason.to_string()))
     }

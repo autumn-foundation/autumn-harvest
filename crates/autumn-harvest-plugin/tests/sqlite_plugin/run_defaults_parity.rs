@@ -303,6 +303,17 @@ async fn audit_failures(client: &TestClient) -> Vec<String> {
         .collect()
 }
 
+/// The stored concurrency limit of the run `exec_id`.
+fn stored_limit(dir: &Path, exec_id: &str) -> Option<i64> {
+    raw(dir)
+        .query_row(
+            "SELECT concurrency_limit FROM harvest_executions WHERE exec_id = ?1",
+            rusqlite::params![exec_id],
+            |row| row.get(0),
+        )
+        .expect("read the stored limit")
+}
+
 fn raw(dir: &Path) -> rusqlite::Connection {
     let conn = rusqlite::Connection::open(harvest_file(dir)).expect("open the Harvest file");
     conn.busy_timeout(Duration::from_secs(5))
@@ -812,8 +823,8 @@ async fn a_latest_wins_type_refuses_an_override() {
     }
 }
 
-/// Mirrors `the_route_refuses_a_limit_that_cannot_apply`. One workflow task
-/// runs at a time on SQLite, so a raise reports no task row.
+/// Mirrors `the_route_refuses_a_limit_that_cannot_apply`. No run is live,
+/// so the raise reports no raised run.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_route_refuses_a_limit_that_cannot_apply() {
     let dir = tempfile::tempdir().unwrap();
@@ -971,8 +982,9 @@ async fn a_lower_limit_applies_to_the_next_start_only() {
     );
 }
 
-/// Mirrors `a_higher_limit_admits_waiting_starts`. No start waits on
-/// SQLite, so the raise reports no task row.
+/// Mirrors `a_higher_limit_admits_waiting_starts`. The raise lifts the
+/// stored limit of each live run of the type, as Postgres lifts each live
+/// task row.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_higher_limit_admits_waiting_starts() {
     let dir = tempfile::tempdir().unwrap();
@@ -987,9 +999,10 @@ async fn a_higher_limit_admits_waiting_starts() {
     wire_contract::run_defaults_patch_shape(&body, DEFER_WF);
     assert_eq!(
         body["concurrency_raise"]["raised_tasks"],
-        json!(0),
-        "{body}"
+        json!(3),
+        "the three live runs: {body}"
     );
+    assert_eq!(stored_limit(dir.path(), &runs[0]), Some(4), "{body}");
     assert_eq!(body["concurrency_raise"]["superseded"], json!(false));
     assert_eq!(
         body["concurrency_raise"]["unavailable_shards"],
@@ -1023,9 +1036,10 @@ async fn clearing_a_lower_limit_admits_waiting_starts() {
     assert_eq!(body["effective"]["concurrency_limit"], json!(2));
     assert_eq!(
         body["concurrency_raise"]["raised_tasks"],
-        json!(0),
-        "{body}"
+        json!(2),
+        "the waiting start and the running one: {body}"
     );
+    assert_eq!(stored_limit(dir.path(), &waiting), Some(2), "{body}");
     let entry = concurrency_entry(&client, "acme", DEFER_WF).await;
     assert_eq!(entry["effective_limit"], json!(2), "{entry}");
     assert_eq!(entry["override_limit"], Value::Null, "{entry}");
@@ -1035,9 +1049,8 @@ async fn clearing_a_lower_limit_admits_waiting_starts() {
     assert_replays(&client, &waiting, rd_tenant_sync_info()).await;
 }
 
-/// Mirrors `the_settle_passes_raise_a_late_start`. SQLite stores no task
-/// cap, so no settle pass runs. A late start reads the new limit, and the
-/// change reports no raised task.
+/// Mirrors `the_settle_passes_raise_a_late_start`. No run is live at the
+/// change, so the first pass raises none. A late start reads the new limit.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_settle_passes_raise_a_late_start() {
     let dir = tempfile::tempdir().unwrap();

@@ -2,13 +2,15 @@
 
 use std::collections::HashMap;
 
-use autumn_harvest::activity_defaults::ActivityDefaults;
+use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::run_defaults::RunDefaultsCache;
-use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent};
+use autumn_harvest::{ActivityExecId, ExecutionId, WorkflowCommand, WorkflowEvent};
 use rusqlite::Connection;
+use serde_json::Value;
 
 use crate::dispatch::{self, TaskDispatch};
 use crate::error::SqliteResult;
+use crate::remote_decision::FrozenActivity;
 use crate::{queue, store};
 
 use super::commands::persist_scheduled_activity;
@@ -22,9 +24,8 @@ use super::support::duration_to_millis_saturating;
 /// author-declared field on `ScheduleActivity` is either HONORED or REJECTED
 /// LOUDLY. None is silently ignored.
 /// - `activity_id`/`name`/`input`/`queue`: honored and persisted onto the task
-///   row. One worker drains all queues in a single process, so `queue`
-///   *routing* is a no-op. It is still recorded for fidelity. This backend
-///   records an empty `queue` as `default`.
+///   row. One worker drains all queues in a single process. An empty `queue`
+///   takes the default queue of the activity, else `default`, as on Postgres.
 /// - `retry_policy_override`: honored IN FULL (issue #1069). The WHOLE policy
 ///   is serialized onto the task row (`retry_policy_json`). So the worker uses
 ///   its `max_attempts` over the registered [`ActivitySpec`] default. It also
@@ -74,7 +75,14 @@ use super::support::duration_to_millis_saturating;
 ///   first, as on the Postgres worker. A command override still wins. An
 ///   engine activity takes no override.
 ///
+/// - A remote cycle: the verdict carries the defaults that the deciding
+///   process resolved, in `remote`. They win over the registry of this
+///   runtime, as the Postgres worker that claims the workflow task
+///   resolves them from its own registry. So the driver freezes the row
+///   with no registration of the activity.
+///
 /// Returns `true` iff a durable row was produced (a fresh schedule).
+#[allow(clippy::too_many_arguments)] // the cycle inputs and the remote defaults
 pub(super) fn apply_schedule_activity(
     conn: &Connection,
     activities: &HashMap<String, ActivitySpec>,
@@ -83,6 +91,7 @@ pub(super) fn apply_schedule_activity(
     history: &[WorkflowEvent],
     cmd: &WorkflowCommand,
     now: i64,
+    remote: Option<&FrozenActivity>,
 ) -> SqliteResult<bool> {
     let WorkflowCommand::ScheduleActivity {
         activity_id,
@@ -106,7 +115,7 @@ pub(super) fn apply_schedule_activity(
         return Ok(false);
     }
 
-    // Resolve the four defaults ONCE (issue #1068). For a registered activity,
+    // Resolve the defaults ONCE (issue #1068). For a registered activity,
     // resolve the retry policy / `max_attempts` / `start_to_close` /
     // `schedule_to_close` deadline. The command override (typed path) wins over
     // the registered spec (raw path / declared defaults). FREEZE them onto the
@@ -117,46 +126,34 @@ pub(super) fn apply_schedule_activity(
     // The worker resolves and freezes the defaults from the spec at first claim,
     // anchored to the stable `scheduled_at` (== `now` here). `enqueue_activity`
     // records `now` as `scheduled_at`; the initial `run_at` doubles as it.
+    let reserved = autumn_harvest::is_reserved_session_activity_name(name);
+    let frozen = match (reserved, remote, activities.get(name.as_str())) {
+        (true, _, _) | (false, None, None) => None,
+        (false, Some(remote), _) => Some(remote.clone()),
+        (false, None, Some(spec)) => Some(frozen_activity(
+            spec,
+            &ScheduleCall {
+                activity_id: *activity_id,
+                name,
+                retry_policy_override: retry_policy_override.as_ref(),
+                start_to_close_override: *start_to_close_override,
+            },
+            overrides,
+            activities,
+            || store::execution_input(conn, exec),
+        )?),
+    };
     let (max_attempts, retry_policy_json, start_to_close_ms, schedule_to_close_at, defaults_frozen) =
-        if autumn_harvest::is_reserved_session_activity_name(name) {
+        if reserved {
             (Some(1), None, None, None, true)
-        } else if let Some(spec) = activities.get(name.as_str()) {
-            // The resolved defaults: the declared values of the spec, with the
-            // operator override applied, as the Postgres worker resolves them.
-            let defaults = spec.schedule_defaults(name, overrides, activities);
-            // The command override (typed path) wins; otherwise the resolved
-            // `default_retry_policy` (raw path). Serialize the WHOLE
-            // policy so the worker honors backoff timing + `non_retryable_errors`,
-            // not just the attempt cap.
-            let retry_policy = retry_policy_override
-                .clone()
-                .or_else(|| defaults.retry_policy.clone());
-            let retry_json = retry_policy
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()?;
-            // The attempt cap: the override's cap wins; otherwise the cap of the
-            // resolved default policy, so it agrees with `retry_json`.
-            let max_attempts = retry_policy_override.as_ref().map_or_else(
-                || spec.attempts_under(defaults.retry_policy.as_ref()),
-                |p| p.max_attempts,
-            );
-            // The per-attempt start-to-close budget: override (typed) wins, else the
-            // resolved `default_start_to_close` (raw path).
-            let start_to_close_ms = start_to_close_override
-                .map(duration_to_millis_saturating)
-                .or_else(|| defaults.start_to_close.map(duration_to_millis_saturating));
+        } else if let Some(frozen) = &frozen {
             // The total (cross-retry) deadline: `scheduled_at (== now) +
-            // default_schedule_to_close`. There is no per-call schedule_to_close
-            // override, so the resolved defaults always supply it.
-            let deadline = defaults
-                .schedule_to_close
-                .map(|d| now.saturating_add(duration_to_millis_saturating(d)));
+            // schedule_to_close`. There is no per-call override of it.
             (
-                Some(max_attempts),
-                retry_json,
-                start_to_close_ms,
-                deadline,
+                Some(frozen.max_attempts),
+                frozen.retry_policy_json.clone(),
+                frozen.start_to_close_ms,
+                frozen.schedule_to_close_ms.map(|ms| now.saturating_add(ms)),
                 true,
             )
         } else {
@@ -171,10 +168,16 @@ pub(super) fn apply_schedule_activity(
             (max_attempts, retry_json, start_to_close_ms, None, false)
         };
 
-    // A DAG task with no queue sends an empty queue. Postgres records the
-    // default queue of the activity, or `default`. This backend records
-    // `default`, because the default queue of an activity is a listed gap.
-    let queue = if queue.is_empty() { "default" } else { queue };
+    // A call with no queue sends an empty queue. It takes the default queue
+    // of the activity, or `default`, as the Postgres enqueue does.
+    let queue = if queue.is_empty() {
+        frozen
+            .as_ref()
+            .and_then(|frozen| frozen.default_queue.as_deref())
+            .unwrap_or("default")
+    } else {
+        queue
+    };
     let task_id = persist_scheduled_activity(
         conn,
         exec,
@@ -198,15 +201,13 @@ pub(super) fn apply_schedule_activity(
         queue::set_result_writer(conn, &task_id)?;
     }
     // A reserved session activity has no registered spec, so it stores no
-    // dispatch snapshot.
-    let declared = activities
-        .get(name.as_str())
-        .filter(|_| !autumn_harvest::is_reserved_session_activity_name(name))
-        .map(|spec| (spec, spec.schedule_defaults(name, overrides, activities)));
+    // dispatch snapshot. The bucket of a rate limit needs the declared rate.
+    // The frozen defaults carry it, from the registry of this runtime or of
+    // the deciding process. A late registration adds the bucket at the claim.
     stamp_dispatch(
         conn,
-        declared.as_ref(),
-        exec,
+        frozen.as_ref().map(dispatch_of),
+        frozen.as_ref().and_then(|frozen| frozen.rate_limit),
         &task_id,
         *schedule_to_start_override,
         now,
@@ -214,27 +215,114 @@ pub(super) fn apply_schedule_activity(
     Ok(true)
 }
 
-/// Resolve the dispatch snapshot of a new task and store it on its row.
+/// The fields of one `ScheduleActivity` call that its defaults read.
+pub(super) struct ScheduleCall<'a> {
+    /// The activity of the call.
+    pub(super) activity_id: ActivityExecId,
+    /// The activity name.
+    pub(super) name: &'a str,
+    /// The retry policy of the call, if any.
+    pub(super) retry_policy_override: Option<&'a RetryPolicy>,
+    /// The attempt budget of the call, if any.
+    pub(super) start_to_close_override: Option<std::time::Duration>,
+}
+
+/// Resolve the defaults that a schedule of `call` freezes onto its row.
 ///
-/// `declared` holds the spec of the activity and its resolved defaults. The
-/// command override of the start budget wins over the declared one. The
-/// first schedule of a bucket key adds the bucket.
+/// The declared values of `spec` take the operator override of
+/// `overrides`, as the Postgres worker resolves them. A command override
+/// wins. A driver and a deciding process both call it, so a remote cycle
+/// freezes the same values as a local one. `input` reads the workflow
+/// input. Only a dynamic bucket key calls it.
+///
+/// # Errors
+///
+/// Returns a serialization error, or the error of `input`.
+pub(super) fn frozen_activity(
+    spec: &ActivitySpec,
+    call: &ScheduleCall<'_>,
+    overrides: &RunDefaultsCache,
+    activities: &HashMap<String, ActivitySpec>,
+    input: impl FnOnce() -> SqliteResult<Value>,
+) -> SqliteResult<FrozenActivity> {
+    let defaults = spec.schedule_defaults(call.name, overrides, activities);
+    // The command override (typed path) wins; otherwise the resolved
+    // `default_retry_policy` (raw path). Serialize the WHOLE policy so the
+    // worker honors backoff timing + `non_retryable_errors`, not just the
+    // attempt cap.
+    let retry_policy = call
+        .retry_policy_override
+        .cloned()
+        .or_else(|| defaults.retry_policy.clone());
+    let retry_policy_json = retry_policy
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    // The attempt cap: the override's cap wins; otherwise the cap of the
+    // resolved default policy, so it agrees with `retry_policy_json`.
+    let max_attempts = call.retry_policy_override.map_or_else(
+        || spec.attempts_under(defaults.retry_policy.as_ref()),
+        |p| p.max_attempts,
+    );
+    // The per-attempt budget: override (typed) wins, else the resolved
+    // `default_start_to_close` (raw path).
+    let start_to_close_ms = call
+        .start_to_close_override
+        .map(duration_to_millis_saturating)
+        .or_else(|| defaults.start_to_close.map(duration_to_millis_saturating));
+    let dispatch = TaskDispatch::resolve(&spec.dispatch, input)?.with_defaults_of(&defaults);
+    Ok(FrozenActivity {
+        activity_id: call.activity_id,
+        max_attempts,
+        retry_policy_json,
+        start_to_close_ms,
+        schedule_to_close_ms: defaults
+            .schedule_to_close
+            .map(duration_to_millis_saturating),
+        default_queue: spec.default_queue.map(ToOwned::to_owned),
+        heartbeat_timeout_ms: dispatch.heartbeat_timeout_ms,
+        schedule_to_start_ms: dispatch.schedule_to_start_ms,
+        concurrency_key: dispatch.concurrency_key,
+        concurrency_cap: dispatch.concurrency_cap,
+        rate_limit_key: dispatch.rate_limit_key,
+        required_capabilities: dispatch.required_capabilities,
+        rate_limit: spec
+            .dispatch
+            .rate_limit
+            .as_ref()
+            .map(dispatch::RateLimit::bucket),
+        max_result_bytes: dispatch.max_result_bytes,
+    })
+}
+
+/// The dispatch fields of the row of `frozen`.
+fn dispatch_of(frozen: &FrozenActivity) -> TaskDispatch {
+    TaskDispatch {
+        heartbeat_timeout_ms: frozen.heartbeat_timeout_ms,
+        schedule_to_start_ms: frozen.schedule_to_start_ms,
+        concurrency_key: frozen.concurrency_key.clone(),
+        concurrency_cap: frozen.concurrency_cap,
+        rate_limit_key: frozen.rate_limit_key.clone(),
+        required_capabilities: frozen.required_capabilities.clone(),
+        max_result_bytes: frozen.max_result_bytes,
+    }
+}
+
+/// Store the dispatch snapshot of a new task on its row.
+///
+/// `dispatch` holds the frozen fields of the task, and `rate` the declared
+/// rate and burst of its bucket. The command override of the start budget wins
+/// over the frozen one. The first schedule of a bucket key adds the
+/// bucket.
 fn stamp_dispatch(
     conn: &Connection,
-    declared: Option<&(&ActivitySpec, ActivityDefaults)>,
-    exec: ExecutionId,
+    dispatch: Option<TaskDispatch>,
+    rate: Option<dispatch::BucketRate>,
     task_id: &str,
     schedule_to_start_override: Option<std::time::Duration>,
     now: i64,
 ) -> SqliteResult<()> {
-    let spec = declared.map(|(spec, _)| *spec);
-    let mut dispatch = match declared {
-        Some((spec, defaults)) => {
-            TaskDispatch::resolve(&spec.dispatch, || store::execution_input(conn, exec))?
-                .with_defaults_of(defaults)
-        }
-        None => TaskDispatch::default(),
-    };
+    let mut dispatch = dispatch.unwrap_or_default();
     // The command override of the start budget wins over the declared one.
     if let Some(budget) = schedule_to_start_override {
         dispatch.schedule_to_start_ms = Some(duration_to_millis_saturating(budget));
@@ -245,10 +333,7 @@ fn stamp_dispatch(
             .map(|ms| now.saturating_add(ms));
         queue::set_dispatch_fields(conn, task_id, &dispatch, schedule_to_start_at)?;
     }
-    if let (Some(key), Some(rate)) = (
-        &dispatch.rate_limit_key,
-        spec.and_then(|spec| spec.dispatch.rate_limit.as_ref()),
-    ) {
+    if let (Some(key), Some(rate)) = (&dispatch.rate_limit_key, rate) {
         dispatch::ensure_bucket(conn, key, rate, now)?;
     }
     Ok(())

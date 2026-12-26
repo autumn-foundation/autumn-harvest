@@ -4,9 +4,9 @@ use autumn_harvest::WorkflowIdReusePolicy;
 use autumn_harvest::policy::{OverlapPolicy, WorkflowSchedule};
 use autumn_harvest::workflow_retry::RetryPolicySource;
 
+use super::completion::Fire;
 use crate::error::{SqliteError, SqliteResult};
 use crate::schedule::{ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger};
-use crate::shard_identity::IdMint;
 use crate::{schedule, store};
 
 use super::SqliteRuntime;
@@ -14,7 +14,7 @@ use super::admission::{self, SlotGate};
 use super::checks::{check_depth, check_input_cap};
 use super::run_rows::RunFields;
 use super::spec::stored_retry_json;
-use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
+use super::start_tx::{FreshRun, StartMatrix, stamp_schedule_source, start_in_tx};
 
 impl SqliteRuntime {
     /// Insert or update the schedule of `schedule.workflow_name` (issue
@@ -43,9 +43,6 @@ impl SqliteRuntime {
     /// - [`SqliteError::PayloadTooLarge`]: the input is over the workflow-input
     ///   cap.
     /// - [`SqliteError::InvalidSchedule`]: the spec does not validate.
-    /// - [`SqliteError::Unsupported`]: `queue_name` is not `default`, or
-    ///   `all_writable_shards` is set. The message starts with
-    ///   `WorkflowSchedule.<field>`.
     /// - [`SqliteError::Sqlite`]: the write fails.
     pub fn upsert_schedule(&mut self, schedule: &WorkflowSchedule) -> SqliteResult<()> {
         self.check_start(&schedule.workflow_name, &schedule.input)?;
@@ -149,14 +146,14 @@ impl SqliteRuntime {
     /// [`clear_schedule_override`](Self::clear_schedule_override).
     ///
     /// The backend can override each field that a Postgres override sets,
-    /// except `queue_name`. A change of cadence counts the next slot from
+    /// `queue_name` included. A change of cadence counts the next slot from
     /// now. The stored jitter is whole seconds, as on Postgres.
     ///
     /// # Errors
     ///
-    /// - [`SqliteError::Unsupported`]: `patch` sets `queue_name`, or the code
-    ///   value has a field that this backend cannot honor. The message names
-    ///   the field. Nothing is written.
+    /// - [`SqliteError::Unsupported`]: `patch` or the code value has a field
+    ///   that this backend cannot honor. The message names the field.
+    ///   Nothing is written.
     /// - [`SqliteError::PayloadTooDeep`]: `patch.input` nests past the depth
     ///   cap. This check comes first, and nothing is written.
     /// - [`SqliteError::ScheduleNotFound`]: no schedule exists.
@@ -205,6 +202,80 @@ impl SqliteRuntime {
         schedule::load_override(&self.conn, workflow_name)
     }
 
+    /// Move the schedule of `workflow_name` off this file, for the slots
+    /// `targets`.
+    ///
+    /// One transaction copies the pause and the override into a handoff
+    /// row, and deletes the schedule. So a crash loses no operator state.
+    /// [`schedule_handoffs`](Self::schedule_handoffs) reads the row, and
+    /// [`take_schedule_handoff`](Self::take_schedule_handoff) applies it on
+    /// a slot file. A new move of the name replaces the old row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ScheduleNotFound`] when no schedule exists,
+    /// and [`SqliteError::Sqlite`] when a write fails. Nothing is written
+    /// then.
+    pub fn hand_off_schedule(
+        &mut self,
+        workflow_name: &str,
+        targets: &[autumn_harvest::types::ShardId],
+    ) -> SqliteResult<()> {
+        let now = (self.now_fn)().as_millisecond();
+        crate::schedule_handoff::hand_off(&self.conn, workflow_name, targets, now)
+    }
+
+    /// Move each schedule of `moves` off this file, in one transaction.
+    ///
+    /// Each move names a workflow and its target slots, as
+    /// [`hand_off_schedule`](Self::hand_off_schedule) takes them. A standby
+    /// process reads the result with
+    /// [`SqliteReader::schedule_handoff_state`](crate::SqliteReader::schedule_handoff_state).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ScheduleNotFound`] when a schedule of `moves`
+    /// does not exist, and [`SqliteError::Sqlite`] when a write fails.
+    /// Nothing is written then.
+    pub fn hand_off_schedules(
+        &mut self,
+        moves: &[(String, Vec<autumn_harvest::types::ShardId>)],
+    ) -> SqliteResult<()> {
+        let now = (self.now_fn)().as_millisecond();
+        crate::schedule_handoff::hand_off_all(&self.conn, moves, now)
+    }
+
+    /// Every schedule that moved off this file, by workflow name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a stored value that does not
+    /// parse, and [`SqliteError::Sqlite`] if the query fails.
+    pub fn schedule_handoffs(&self) -> SqliteResult<Vec<crate::ScheduleHandoff>> {
+        crate::schedule_handoff::list(&self.conn)
+    }
+
+    /// Give the schedule row of `handoff` on this file its carried pause and
+    /// override, once.
+    ///
+    /// One transaction applies the state and records the take. Returns
+    /// `false`, and writes nothing, when this file took the handoff before.
+    /// So a later operator change on this file stays. An override that no
+    /// longer validates is left out with a warning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ScheduleNotFound`] when this file holds no row
+    /// of the name, and [`SqliteError::Sqlite`] when a write fails. Nothing
+    /// is written then.
+    pub fn take_schedule_handoff(
+        &mut self,
+        handoff: &crate::ScheduleHandoff,
+    ) -> SqliteResult<bool> {
+        let now = (self.now_fn)().as_millisecond();
+        crate::schedule_handoff::take(&self.conn, handoff, now)
+    }
+
     /// Every stored schedule, by workflow name (issue #2031).
     ///
     /// # Errors
@@ -213,6 +284,17 @@ impl SqliteRuntime {
     /// and [`SqliteError::Sqlite`] if the query fails.
     pub fn list_schedules(&self) -> SqliteResult<Vec<ScheduleSummary>> {
         schedule::list(&self.conn)
+    }
+
+    /// The plain value of the stored column cell `stored`, decoded by the
+    /// installed codecs. A listed schedule input keeps its stored form, so
+    /// an edit that writes it back decodes it first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the codec error for a cell that does not decode.
+    pub fn decode_column(&self, stored: &serde_json::Value) -> SqliteResult<serde_json::Value> {
+        crate::codec::decode_value(&self.conn, stored)
     }
 
     /// The decisions of the schedule tick, newest first, as the Postgres
@@ -273,7 +355,33 @@ impl SqliteRuntime {
     ///   workflow. The call spends no slot of the run budget.
     /// - [`SqliteError::Corrupt`] or [`SqliteError::Sqlite`]: a stored value
     ///   does not parse, or the write fails.
+    ///
+    /// Each call records `harvest.schedule.manual_trigger` with its outcome,
+    /// as the Postgres route does. See [`trigger_outcome`].
     pub fn trigger_schedule(
+        &mut self,
+        workflow_name: &str,
+        force: bool,
+        overlap: Option<OverlapPolicy>,
+    ) -> SqliteResult<ScheduleTrigger> {
+        let result = self.trigger_schedule_once(workflow_name, force, overlap);
+        if matches!(result, Ok(ScheduleTrigger::Deferred { .. })) {
+            self.metrics.record_start_throttled(workflow_name);
+        }
+        let throttled = self
+            .workflow_policies
+            .get(workflow_name)
+            .is_some_and(|policy| policy.admission().throttle.is_some());
+        if let Some(outcome) = trigger_outcome(&result, throttled) {
+            self.metrics
+                .record_schedule_manual_trigger(workflow_name, outcome);
+        }
+        result
+    }
+
+    /// The body of [`trigger_schedule`](Self::trigger_schedule), with no
+    /// metric.
+    fn trigger_schedule_once(
         &mut self,
         workflow_name: &str,
         force: bool,
@@ -296,8 +404,10 @@ impl SqliteRuntime {
         let workflow_id = schedule::manual_workflow_id(workflow_name, now);
         let policy = overlap.unwrap_or(manual.overlap_policy);
         // The gate binds before the overlap check and before the trigger
-        // spends a slot of the run budget, as on Postgres.
-        admission::gate::check(&tx, workflow_name, owner)?;
+        // spends a slot of the run budget, as on Postgres. The run takes the
+        // queue of the schedule.
+        let queue = manual.queue_name.as_str();
+        admission::gate::check_in!(self, &tx, workflow_name, queue, owner)?;
         if policy == OverlapPolicy::Skip
             && schedule::active_runs(&tx, workflow_name, now)? >= manual.max_active_runs
         {
@@ -308,8 +418,9 @@ impl SqliteRuntime {
             return Err(SqliteError::UnknownWorkflow(workflow_name.to_string()));
         }
         check_input_cap(&manual.input, cap)?;
-        // The retry policy of the schedule wins over the type policy, as on
-        // a slot.
+        // The retry policy of the schedule wins over the type policy, and
+        // the run takes the queue of the schedule, as on a slot.
+        config.queue_name = Some(manual.queue_name.clone());
         if let Some(retry) = &manual.retry_policy {
             config.retry_policy_json = Some(stored_retry_json(
                 retry,
@@ -338,6 +449,7 @@ impl SqliteRuntime {
                 retry: manual.retry_policy.as_ref(),
                 origin: schedule::ORIGIN_MANUAL_TRIGGER,
                 scheduled_for: None,
+                queue: Some(&manual.queue_name),
             },
             now,
         )?;
@@ -345,14 +457,18 @@ impl SqliteRuntime {
             tx.commit()?;
             return Ok(ScheduleTrigger::Deferred { workflow_id });
         }
+        let effects = super::completion::terminal_effects!(self);
         let fresh = FreshRun {
             config: &config,
             started_at: now,
             fields: RunFields::default(),
             input_check: None,
             admission,
-            gated: false,
-            mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+            frozen_keys: None,
+            gated: None,
+            mint: effects.mint,
+            superseded: Fire::All(&effects),
+            metrics: effects.metrics,
         };
         let outcome = start_in_tx(
             &tx,
@@ -370,10 +486,45 @@ impl SqliteRuntime {
             schedule::ORIGIN_MANUAL_TRIGGER,
             None,
         )?;
+        stamp_schedule_source(
+            &tx,
+            outcome.exec_id,
+            workflow_name,
+            schedule::ORIGIN_MANUAL_TRIGGER,
+            effects.mint,
+        )?;
         tx.commit()?;
         Ok(ScheduleTrigger::Fired {
             exec_id: outcome.exec_id,
             workflow_id,
         })
+    }
+}
+
+/// The `outcome` label of a manual trigger that ended with `result`, as the
+/// Postgres route names it. `throttled` tells whether the workflow has a
+/// start throttle.
+///
+/// An unknown schedule and an admission gate record no outcome, as on
+/// Postgres. A gate records `harvest.admission.blocked` instead. The
+/// Postgres route checks the input cap of a throttled trigger itself, as
+/// `rejected_oversized_input`. Without a throttle, the start meets the cap,
+/// so a refusal is a failed start. Each other error is a failed start too.
+const fn trigger_outcome(
+    result: &SqliteResult<ScheduleTrigger>,
+    throttled: bool,
+) -> Option<&'static str> {
+    use autumn_harvest::telemetry as t;
+    match result {
+        Ok(ScheduleTrigger::Fired { .. }) => Some(t::MANUAL_TRIGGER_FIRED),
+        Ok(ScheduleTrigger::SkippedOverlap { .. }) => Some(t::MANUAL_TRIGGER_SKIPPED_OVERLAP),
+        Ok(ScheduleTrigger::Deferred { .. }) => Some(t::MANUAL_TRIGGER_DEFERRED),
+        Ok(ScheduleTrigger::Paused) => Some(t::MANUAL_TRIGGER_REJECTED_PAUSED),
+        Ok(ScheduleTrigger::Exhausted) => Some(t::MANUAL_TRIGGER_REJECTED_EXHAUSTED),
+        Err(SqliteError::ScheduleNotFound(_) | SqliteError::AdmissionBlocked { .. }) => None,
+        Err(SqliteError::PayloadTooLarge { .. }) if throttled => {
+            Some(t::MANUAL_TRIGGER_REJECTED_OVERSIZED_INPUT)
+        }
+        Err(_) => Some(t::MANUAL_TRIGGER_START_FAILED),
     }
 }

@@ -11,9 +11,10 @@
 //!
 //! The backend honors each field of the core [`WorkflowSchedule`] that
 //! Postgres honors. These include catch-up, every overlap policy, jitter,
-//! calendars, the run bounds, the failure limit and the retry policy. It
-//! rejects, by name, `queue_name` other than `default` and
-//! `all_writable_shards`.
+//! calendars, the run bounds, the failure limit, the retry policy and the
+//! queue. A run of the schedule stores its queue. One file is one
+//! writable shard, so it stores one row of an `all_writable_shards`
+//! schedule. In slot mode, the plugin upserts that row on each slot file.
 //! `execution_timeout` and `chain_execution_timeout` are inert, as on
 //! Postgres: a run takes the deadlines of its type.
 
@@ -53,7 +54,9 @@ pub struct ScheduleSummary {
     pub schedule: Schedule,
     /// The run limit of `skip` (issue #2390).
     pub max_active_runs: u32,
-    /// The input of each run (issue #2471).
+    /// The input of each run (issue #2471), in its stored column form. An
+    /// operator read returns it as the Postgres `workflow_input` does. A
+    /// start decodes it.
     pub input: Value,
     /// The overlap policy: `Skip` or `AllowAll` (issue #2471).
     pub overlap_policy: OverlapPolicy,
@@ -151,6 +154,39 @@ pub fn schedule_id(workflow_name: &str) -> uuid::Uuid {
     uuid::Uuid::new_v5(&SCHEDULE_ID_NAMESPACE, workflow_name.as_bytes())
 }
 
+/// The key of the schedule of `workflow_name` on a slot file.
+///
+/// `slot` is `None` on the default slot and on a file with no slot. The key
+/// is then the workflow name. Each other slot of an `all_writable_shards`
+/// schedule holds its own row. Its key names the slot, as `name@slot`. So
+/// each slot row has its own schedule id and its own fire workflow ids. Each
+/// Postgres shard row also has its own id.
+#[must_use]
+pub fn schedule_key(
+    workflow_name: &str,
+    slot: Option<autumn_harvest::types::ShardId>,
+) -> std::borrow::Cow<'_, str> {
+    slot.map_or(std::borrow::Cow::Borrowed(workflow_name), |slot| {
+        std::borrow::Cow::Owned(format!("{workflow_name}@{}", slot.as_i32()))
+    })
+}
+
+/// The id of the schedule of `workflow_name` on the slot `slot`. See
+/// [`schedule_key`]. With no slot it is [`schedule_id`].
+///
+/// The jitter of a fire takes [`schedule_id`] on each slot file. So each
+/// slot file fires a due time at the same offset.
+#[must_use]
+pub fn schedule_id_on(
+    workflow_name: &str,
+    slot: Option<autumn_harvest::types::ShardId>,
+) -> uuid::Uuid {
+    uuid::Uuid::new_v5(
+        &SCHEDULE_ID_NAMESPACE,
+        schedule_key(workflow_name, slot).as_bytes(),
+    )
+}
+
 /// A due schedule, read inside its fire transaction.
 pub struct Due {
     /// The schedule key and the workflow to start.
@@ -182,13 +218,34 @@ pub struct Due {
 /// every open. An update with the same effective spec also keeps the next
 /// slot, so a reopen never moves a slot. A changed spec counts its next slot
 /// from `now`.
+///
+/// A stored input cell that already holds its input keeps its bytes, as on
+/// Postgres. So an upsert that changes nothing writes nothing, and it needs
+/// no encoder.
+///
+/// An override input that the codecs of `conn` cannot decode holds back
+/// this schedule only, as on Postgres. The upsert then writes nothing and
+/// returns `Ok`, so a loop over the schedules of an app goes on.
 pub fn upsert(conn: &Connection, schedule: &WorkflowSchedule, now: i64) -> SqliteResult<()> {
     check_supported(schedule)?;
     autumn_harvest::policy::validate_schedule(&schedule.schedule)
         .map_err(SqliteError::InvalidSchedule)?;
     let tx = conn.unchecked_transaction()?;
-    let effective = match load_override(&tx, &schedule.workflow_name)? {
-        Some(stored) => effective_under(schedule, &stored.fields)?,
+    let effective = match load_override_fields(&tx, &schedule.workflow_name)? {
+        Some(Readable::Fields(fields)) => effective_under(schedule, &fields)?,
+        Some(Readable::UnreadableInput { .. }) => {
+            // Postgres holds back this schedule only, so the other schedules
+            // of the file still converge. The effective row keeps its last
+            // value. The code value still moves, as the code registry of a
+            // Postgres process does, so a later patch reads the new one.
+            tracing::warn!(
+                schedule = %schedule.workflow_name,
+                "the schedule override input does not decode; the schedule keeps its row"
+            );
+            write_code_only(&tx, schedule)?;
+            tx.commit()?;
+            return Ok(());
+        }
         None => schedule.clone(),
     };
     write_row(&tx, &effective, schedule, now)?;
@@ -210,7 +267,8 @@ fn write_row(
     let spec = serde_json::to_string(&effective.schedule)?;
     let stored = conn
         .prepare_cached(
-            "SELECT schedule_json, next_run_at, runs_started, exhausted_at, buffered_runs_json \
+            "SELECT schedule_json, next_run_at, runs_started, exhausted_at, buffered_runs_json, \
+               input_json, code_json \
              FROM harvest_schedules WHERE workflow_name = ?1",
         )?
         .query_row([&effective.workflow_name], |row| {
@@ -220,6 +278,8 @@ fn write_row(
                 runs_started: row.get(2)?,
                 exhausted: row.get::<_, Option<i64>>(3)?.is_some(),
                 buffered: row.get(4)?,
+                input: row.get(5)?,
+                code: row.get(6)?,
             })
         })
         .optional()?;
@@ -232,6 +292,17 @@ fn write_row(
             .or_else(|| first_slot(&effective.schedule, now)),
         _ => first_slot(&effective.schedule, now),
     };
+    // The input takes the column form in each of the three cells, as the
+    // Postgres `workflow_input` does. The effective cells share one
+    // envelope. A cell that already holds its input keeps its bytes, so a
+    // converged row needs no encode.
+    let name = effective.workflow_name.as_str();
+    let stored_input = stored.as_ref().and_then(PriorRow::input_cell);
+    let stored_code = stored.as_ref().and_then(PriorRow::code_input_cell);
+    let input = kept_or_encoded(conn, name, stored_input.as_ref(), &effective.input)?;
+    let code_input = kept_or_encoded(conn, name, stored_code.as_ref(), &code.input)?;
+    // The update writes only a changed row. So a second registration of the
+    // same schedule commits no write, as on Postgres.
     conn.prepare_cached(
         "INSERT INTO harvest_schedules (workflow_name, schedule_json, input_json, \
            overlap_policy, max_active_runs, paused, next_run_at, code_json, effective_json, \
@@ -242,19 +313,27 @@ fn write_row(
            overlap_policy = excluded.overlap_policy, \
            max_active_runs = excluded.max_active_runs, next_run_at = excluded.next_run_at, \
            code_json = excluded.code_json, effective_json = excluded.effective_json, \
-           due_at = excluded.due_at",
+           due_at = excluded.due_at \
+         WHERE schedule_json IS NOT excluded.schedule_json \
+            OR input_json IS NOT excluded.input_json \
+            OR overlap_policy IS NOT excluded.overlap_policy \
+            OR max_active_runs IS NOT excluded.max_active_runs \
+            OR next_run_at IS NOT excluded.next_run_at \
+            OR code_json IS NOT excluded.code_json \
+            OR effective_json IS NOT excluded.effective_json \
+            OR due_at IS NOT excluded.due_at",
     )?
     .execute(params![
-        effective.workflow_name,
+        name,
         spec,
-        serde_json::to_string(&effective.input)?,
+        input.to_string(),
         effective.overlap_policy.as_str(),
         i64::from(effective.max_active_runs),
         effective.paused,
         next_run_at,
-        serde_json::to_string(code)?,
-        serde_json::to_string(effective)?,
-        next_run_at.map(|slot| due_at(&effective.workflow_name, effective, slot)),
+        sealed_schedule(code, code_input)?,
+        sealed_schedule(effective, input)?,
+        next_run_at.map(|slot| due_at(name, effective, slot)),
     ])?;
     if let Some(row) = &stored {
         let kept = kept_buffer(effective, row.spec == spec, &buffered_of(&row.buffered)?);
@@ -283,20 +362,88 @@ fn write_row(
     }
     if effective.consecutive_failure_limit.is_none_or(|n| n == 0) {
         conn.prepare_cached(
-            "UPDATE harvest_schedules SET auto_paused_at = NULL WHERE workflow_name = ?1",
+            "UPDATE harvest_schedules SET auto_paused_at = NULL \
+             WHERE workflow_name = ?1 AND auto_paused_at IS NOT NULL",
         )?
         .execute([&effective.workflow_name])?;
     }
     Ok(())
 }
 
+/// Store the code value `code` of a row whose effective value is held back.
+/// The effective columns keep their bytes. With no row, nothing changes.
+fn write_code_only(conn: &Connection, code: &WorkflowSchedule) -> SqliteResult<()> {
+    let name = code.workflow_name.as_str();
+    let stored: Option<Option<String>> = conn
+        .prepare_cached("SELECT code_json FROM harvest_schedules WHERE workflow_name = ?1")?
+        .query_row([name], |row| row.get(0))
+        .optional()?;
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    let prior = PriorRow {
+        code: stored,
+        ..PriorRow::default()
+    };
+    let code_input = kept_or_encoded(conn, name, prior.code_input_cell().as_ref(), &code.input)?;
+    conn.prepare_cached(
+        "UPDATE harvest_schedules SET code_json = ?2 \
+         WHERE workflow_name = ?1 AND code_json IS NOT ?2",
+    )?
+    .execute(params![name, sealed_schedule(code, code_input)?])?;
+    Ok(())
+}
+
+/// The cell to store for the input `value` of the schedule `name`.
+///
+/// The stored cell `stored` stays when it already holds `value`, under the
+/// shared rule of Postgres registration. Else `value` takes a new encode. A
+/// cell that does not decode reads as drift, so the write replaces it. The
+/// warning holds no payload text.
+fn kept_or_encoded(
+    conn: &Connection,
+    name: &str,
+    stored: Option<&Value>,
+    value: &Value,
+) -> SqliteResult<Value> {
+    if let Some(stored) = stored {
+        match crate::codec::stored_cell_holds(conn, stored, value)? {
+            Ok(true) => return Ok(stored.clone()),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                schedule = %name,
+                error = %error,
+                "schedule input could not be decoded; registration replaces it"
+            ),
+        }
+    }
+    crate::codec::encode_value(conn, value)
+}
+
 /// The columns of a stored row that an upsert reads before it writes.
+#[derive(Default)]
 struct PriorRow {
     spec: String,
     next_run_at: Option<i64>,
     runs_started: i64,
     exhausted: bool,
     buffered: String,
+    input: String,
+    code: Option<String>,
+}
+
+impl PriorRow {
+    /// The stored effective input cell. A cell that does not parse reads as
+    /// drift, so the write replaces it.
+    fn input_cell(&self) -> Option<Value> {
+        serde_json::from_str(&self.input).ok()
+    }
+
+    /// The stored code input cell. A row from before issue #2390 has none.
+    fn code_input_cell(&self) -> Option<Value> {
+        let mut code: Value = serde_json::from_str(self.code.as_deref()?).ok()?;
+        code.get_mut("input").map(Value::take)
+    }
 }
 
 /// The buffered fire times that an update keeps, as in the Postgres update.
@@ -481,6 +628,8 @@ struct OverrideFieldsJson {
         skip_serializing_if = "Option::is_none"
     )]
     retry_policy: Option<Option<RetryPolicy>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    queue_name: Option<String>,
 }
 
 /// Read a present key as `Some`, so that a JSON `null` is `Some(None)` and
@@ -522,6 +671,7 @@ impl OverrideFieldsJson {
             max_runs: fields.max_runs,
             catchup_policy: fields.catchup_policy,
             retry_policy: fields.retry_policy.clone(),
+            queue_name: fields.queue_name.clone(),
         }
     }
 
@@ -529,8 +679,7 @@ impl OverrideFieldsJson {
         WorkflowSchedulePatch {
             schedule: self.schedule,
             input: self.input,
-            // `queue_name` is refused, so no stored override sets it.
-            queue_name: None,
+            queue_name: self.queue_name,
             catchup: self.catchup,
             max_active_runs: self.max_active_runs,
             jitter: self.jitter_secs.map(std::time::Duration::from_secs),
@@ -576,16 +725,95 @@ pub fn load_override(
     let Some((fields, reason, updated_by, created_at, updated_at)) = row else {
         return Ok(None);
     };
-    let fields: OverrideFieldsJson = serde_json::from_str(&fields)
-        .map_err(|_| SqliteError::corrupt("harvest_schedule_overrides.fields_json"))?;
+    let fields = override_fields(conn, &fields, "harvest_schedule_overrides.fields_json")?;
     Ok(Some(ScheduleOverride {
         workflow_name: workflow_name.to_string(),
-        fields: fields.into_fields(),
+        fields,
         reason,
         updated_by,
         created_at: to_time(created_at),
         updated_at: to_time(updated_at),
     }))
+}
+
+/// The stored override fields of a schedule, read for a write.
+enum Readable {
+    /// The fields, with the decoded input.
+    Fields(WorkflowSchedulePatch),
+    /// The fields without the input. The codecs of the connection cannot
+    /// decode the stored input.
+    UnreadableInput {
+        /// Every field but the input.
+        fields: WorkflowSchedulePatch,
+    },
+}
+
+/// The override fields of `workflow_name`, if a row is stored. An input
+/// that does not decode gives [`Readable::UnreadableInput`], not an error.
+fn load_override_fields(conn: &Connection, workflow_name: &str) -> SqliteResult<Option<Readable>> {
+    let json: Option<String> = conn
+        .prepare_cached(
+            "SELECT fields_json FROM harvest_schedule_overrides WHERE workflow_name = ?1",
+        )?
+        .query_row([workflow_name], |row| row.get(0))
+        .optional()?;
+    let Some(json) = json else {
+        return Ok(None);
+    };
+    let mut fields = serde_json::from_str::<OverrideFieldsJson>(&json)
+        .map(OverrideFieldsJson::into_fields)
+        .map_err(|_| SqliteError::corrupt("harvest_schedule_overrides.fields_json"))?;
+    let Some(input) = fields.input.take() else {
+        return Ok(Some(Readable::Fields(fields)));
+    };
+    Ok(Some(match crate::codec::try_decode_value(conn, &input)? {
+        Ok(plain) => {
+            fields.input = Some(plain);
+            Readable::Fields(fields)
+        }
+        Err(_) => Readable::UnreadableInput { fields },
+    }))
+}
+
+/// The refusal of a write that keeps an override input that does not
+/// decode. The text is the Postgres text. It never holds the payload.
+fn unreadable_override_input(workflow_name: &str) -> SqliteError {
+    SqliteError::InvalidSchedule(format!(
+        "schedule override for workflow schedule '{workflow_name}' holds a workflow_input that \
+         the registered payload codecs cannot decode; clear it through PATCH /schedules/{{id}}"
+    ))
+}
+
+/// The override fields that the column `column` stores as `json`. The input
+/// is decoded by the codec function of `conn`, as the Postgres override
+/// read decodes `workflow_input`.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Corrupt`] for fields that do not parse, and the
+/// codec error for an input that does not decode.
+pub fn override_fields(
+    conn: &Connection,
+    json: &str,
+    column: &str,
+) -> SqliteResult<WorkflowSchedulePatch> {
+    let mut fields = serde_json::from_str::<OverrideFieldsJson>(json)
+        .map(OverrideFieldsJson::into_fields)
+        .map_err(|_| SqliteError::corrupt(column))?;
+    if let Some(input) = &fields.input {
+        fields.input = Some(crate::codec::decode_value(conn, input)?);
+    }
+    Ok(fields)
+}
+
+/// The stored text of the override `fields`. The input takes the column
+/// form, as the Postgres `workflow_input` does.
+fn sealed_override(conn: &Connection, fields: &WorkflowSchedulePatch) -> SqliteResult<String> {
+    let mut stored = OverrideFieldsJson::from_fields(fields);
+    if let Some(input) = &stored.input {
+        stored.input = Some(crate::codec::encode_value(conn, input)?);
+    }
+    Ok(serde_json::to_string(&stored)?)
 }
 
 /// Merge `patch` over the stored override of `workflow_name` at `now`
@@ -603,9 +831,24 @@ pub fn set_override(
     reason: Option<&str>,
     now: i64,
 ) -> SqliteResult<WorkflowSchedule> {
+    let tx = conn.unchecked_transaction()?;
+    let effective = set_override_in(&tx, workflow_name, patch, (actor, reason), now)?;
+    tx.commit()?;
+    Ok(effective)
+}
+
+/// [`set_override`] inside the open transaction of `conn`. The caller
+/// commits, so the override can share its transaction with other writes.
+pub fn set_override_in(
+    conn: &Connection,
+    workflow_name: &str,
+    patch: &WorkflowSchedulePatch,
+    (actor, reason): (&str, Option<&str>),
+    now: i64,
+) -> SqliteResult<WorkflowSchedule> {
     refuse_unsupported_override(patch)?;
     let edit = |stored: WorkflowSchedulePatch| merge_workflow_fields(patch, &stored);
-    replace_override(conn, workflow_name, edit, (actor, reason), now)
+    replace_override_in(conn, workflow_name, edit, (actor, reason), now)
 }
 
 /// Replace the stored override of `workflow_name` with `edit` of it at
@@ -623,11 +866,32 @@ pub fn replace_override(
     now: i64,
 ) -> SqliteResult<WorkflowSchedule> {
     let tx = conn.unchecked_transaction()?;
-    let code = load_code(&tx, workflow_name)?;
-    let stored = load_override(&tx, workflow_name)?
-        .map(|stored| stored.fields)
-        .unwrap_or_default();
+    let effective = replace_override_in(&tx, workflow_name, edit, (actor, reason), now)?;
+    tx.commit()?;
+    Ok(effective)
+}
+
+/// [`replace_override`] inside the open transaction `tx`. The caller
+/// commits.
+fn replace_override_in(
+    tx: &Connection,
+    workflow_name: &str,
+    edit: impl FnOnce(WorkflowSchedulePatch) -> WorkflowSchedulePatch,
+    (actor, reason): (&str, Option<&str>),
+    now: i64,
+) -> SqliteResult<WorkflowSchedule> {
+    let code = load_code(tx, workflow_name)?;
+    let (stored, unreadable) = match load_override_fields(tx, workflow_name)? {
+        Some(Readable::Fields(fields)) => (fields, false),
+        Some(Readable::UnreadableInput { fields }) => (fields, true),
+        None => (WorkflowSchedulePatch::default(), false),
+    };
     let merged = edit(stored);
+    // A patch that sets a new input does not need the old one. Any other
+    // patch keeps the stored input, so it fails as on Postgres.
+    if unreadable && merged.input.is_none() {
+        return Err(unreadable_override_input(workflow_name));
+    }
     refuse_unsupported_override(&merged)?;
     // Postgres checks the merged value, then stores and applies its stored
     // form. Only the jitter differs between the two.
@@ -648,31 +912,43 @@ pub fn replace_override(
         )?
         .execute(params![
             workflow_name,
-            serde_json::to_string(&OverrideFieldsJson::from_fields(&merged))?,
+            sealed_override(tx, &merged)?,
             reason,
             actor,
             now,
         ])?;
     }
-    write_row(&tx, &effective, &code, now)?;
+    write_row(tx, &effective, &code, now)?;
     // `write_row` keeps the stored pause. Return that pause, not the code one.
     let mut effective = effective;
     effective.paused = tx
         .prepare_cached("SELECT paused FROM harvest_schedules WHERE workflow_name = ?1")?
         .query_row([workflow_name], |row| row.get(0))?;
-    tx.commit()?;
     Ok(effective)
 }
 
 /// Delete the override of `workflow_name` at `now` (issue #2390), so the
 /// schedule takes its code value again. Returns whether an override existed.
+///
+/// The clear needs no key. When the codecs of `conn` cannot decode the
+/// stored code input, the row keeps its value until the next upsert.
 pub fn clear_override(conn: &Connection, workflow_name: &str, now: i64) -> SqliteResult<bool> {
     let tx = conn.unchecked_transaction()?;
-    let code = load_code(&tx, workflow_name)?;
+    let mut code = load_stored_code(&tx, workflow_name)?;
     let removed = tx
         .prepare_cached("DELETE FROM harvest_schedule_overrides WHERE workflow_name = ?1")?
         .execute([workflow_name])?;
-    write_row(&tx, &code, &code, now)?;
+    // A clear never needs a key, as on Postgres. A code input that does not
+    // decode leaves the row to the next registration, which converges it.
+    if let Ok(plain) = crate::codec::try_decode_value(&tx, &code.input)? {
+        code.input = plain;
+        write_row(&tx, &code, &code, now)?;
+    } else {
+        tracing::warn!(
+            schedule = %workflow_name,
+            "the schedule code input does not decode; the next registration converges the row"
+        );
+    }
     tx.commit()?;
     Ok(removed > 0)
 }
@@ -698,14 +974,21 @@ pub fn stored_code(conn: &Connection, workflow_name: &str) -> SqliteResult<Store
     match code {
         None => Ok(StoredCode::Missing),
         Some(None) => Ok(StoredCode::Legacy),
-        Some(Some(json)) => serde_json::from_str(&json)
-            .map(|code| StoredCode::Code(Box::new(code)))
-            .map_err(|_| SqliteError::corrupt("harvest_schedules.code_json")),
+        Some(Some(json)) => {
+            let code = serde_json::from_str(&json)
+                .map_err(|_| SqliteError::corrupt("harvest_schedules.code_json"))?;
+            Ok(StoredCode::Code(Box::new(opened(conn, code)?)))
+        }
     }
 }
 
 /// The code value of a stored schedule.
 fn load_code(conn: &Connection, workflow_name: &str) -> SqliteResult<WorkflowSchedule> {
+    opened(conn, load_stored_code(conn, workflow_name)?)
+}
+
+/// The stored code value of a schedule, with its input in the column form.
+fn load_stored_code(conn: &Connection, workflow_name: &str) -> SqliteResult<WorkflowSchedule> {
     let code: Option<Option<String>> = conn
         .prepare_cached("SELECT code_json FROM harvest_schedules WHERE workflow_name = ?1")?
         .query_row([workflow_name], |row| row.get(0))
@@ -738,9 +1021,9 @@ fn effective_under(
 /// Refuse each override field that this backend cannot honor, by name
 /// (issue #2390).
 ///
-/// The backend honors each field that Postgres honors, except `queue_name`.
-/// A queue override is refused, not dropped, so an operator never sees a
-/// silent no-op.
+/// The backend honors each field that Postgres honors, so the table is
+/// empty. A field that the backend cannot honor goes in the table. It is
+/// refused, not dropped, so an operator never sees a silent no-op.
 fn refuse_unsupported_override(patch: &WorkflowSchedulePatch) -> SqliteResult<()> {
     first(OVERRIDE_REFUSALS, patch).map_or(Ok(()), |refusal| {
         Err(SqliteError::Unsupported(format!(
@@ -751,12 +1034,23 @@ fn refuse_unsupported_override(patch: &WorkflowSchedulePatch) -> SqliteResult<()
 }
 
 /// The override fields that this backend refuses, in report order.
-pub const OVERRIDE_REFUSALS: &[Refusal<WorkflowSchedulePatch>] =
-    &[Refusal::new("queue_name", |p| p.queue_name.is_some())];
+pub const OVERRIDE_REFUSALS: &[Refusal<WorkflowSchedulePatch>] = &[];
 
 /// Remove the schedule of `workflow_name`. Its runs keep running.
 pub fn delete(conn: &Connection, workflow_name: &str) -> SqliteResult<()> {
     let tx = conn.unchecked_transaction()?;
+    let removed = delete_in(&tx, workflow_name)?;
+    tx.commit()?;
+    if !removed {
+        return Err(SqliteError::ScheduleNotFound(workflow_name.to_string()));
+    }
+    Ok(())
+}
+
+/// [`delete`] inside the open transaction `tx`. Returns whether a schedule
+/// row existed. The caller commits, so the delete can share its
+/// transaction with other writes.
+pub fn delete_in(tx: &Connection, workflow_name: &str) -> SqliteResult<bool> {
     let removed = tx
         .prepare_cached("DELETE FROM harvest_schedules WHERE workflow_name = ?1")?
         .execute([workflow_name])?;
@@ -768,11 +1062,7 @@ pub fn delete(conn: &Connection, workflow_name: &str) -> SqliteResult<()> {
     // schedule has a new id, so it shows no backfill.
     tx.prepare_cached("DELETE FROM harvest_backfill_log WHERE schedule_name = ?1")?
         .execute([workflow_name])?;
-    tx.commit()?;
-    if removed == 0 {
-        return Err(SqliteError::ScheduleNotFound(workflow_name.to_string()));
-    }
-    Ok(())
+    Ok(removed > 0)
 }
 
 /// Pause or resume the schedule of `workflow_name`.
@@ -789,6 +1079,19 @@ pub fn set_paused(
     now: i64,
 ) -> SqliteResult<()> {
     let tx = conn.unchecked_transaction()?;
+    set_paused_in(&tx, workflow_name, paused, reason, now)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// [`set_paused`] inside the open transaction `tx`. The caller commits.
+pub fn set_paused_in(
+    tx: &Connection,
+    workflow_name: &str,
+    paused: bool,
+    reason: Option<&str>,
+    now: i64,
+) -> SqliteResult<()> {
     let Some((spec, was_paused, effective)) = tx
         .prepare_cached(
             "SELECT schedule_json, paused, effective_json FROM harvest_schedules \
@@ -832,12 +1135,28 @@ pub fn set_paused(
             ])?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
-/// The effective schedule of a row. A row from before the schedule fields
-/// has no stored value. It ran with every field at its default and no
+/// The stored text of `schedule` with the column form `input` as its input.
+fn sealed_schedule(schedule: &WorkflowSchedule, input: Value) -> SqliteResult<String> {
+    let mut stored = serde_json::to_value(schedule)?;
+    if let Some(map) = stored.as_object_mut() {
+        map.insert("input".to_owned(), input);
+    }
+    Ok(stored.to_string())
+}
+
+/// `schedule` with its stored input decoded by the codec function of
+/// `conn`. A fire, a merge and a code read need the plain input.
+fn opened(conn: &Connection, mut schedule: WorkflowSchedule) -> SqliteResult<WorkflowSchedule> {
+    schedule.input = crate::codec::decode_value(conn, &schedule.input)?;
+    Ok(schedule)
+}
+
+/// The effective schedule of a row. Its input keeps the stored column form,
+/// so a read that needs no input needs no key. A row from before the
+/// schedule fields has no stored value. It ran with every field at its default and no
 /// jitter, so that is its value until its next upsert.
 fn effective_of(
     workflow_name: &str,
@@ -1195,13 +1514,34 @@ fn load_row(
     let spec = parse_spec(&spec)?;
     Ok(Some(Due {
         workflow_name: workflow_name.to_string(),
-        cfg: effective_of(workflow_name, effective.as_deref(), &spec)?,
+        cfg: opened(
+            conn,
+            effective_of(workflow_name, effective.as_deref(), &spec)?,
+        )?,
         slot: next.unwrap_or_default(),
         next_run_at: next,
         runs_started: count_of(runs_started, "harvest_schedules.runs_started")?,
         failure_count: count_of(failures, "harvest_schedules.consecutive_failure_count")?,
         buffered: buffered_of(&buffered)?,
     }))
+}
+
+/// The stored input cell of the schedule `workflow_name`, as the file holds
+/// it. A codec envelope stays an envelope. `None` for an unknown schedule.
+///
+/// # Errors
+///
+/// Returns a corrupt-row error for a cell that is not JSON.
+pub fn stored_input(conn: &Connection, workflow_name: &str) -> SqliteResult<Option<Value>> {
+    let text: Option<String> = conn
+        .prepare_cached("SELECT input_json FROM harvest_schedules WHERE workflow_name = ?1")?
+        .query_row([workflow_name], |row| row.get(0))
+        .optional()?;
+    text.map(|text| {
+        serde_json::from_str(&text)
+            .map_err(|_| SqliteError::corrupt("harvest_schedules.input_json"))
+    })
+    .transpose()
 }
 
 /// The schedule `workflow_name`, if it is still due at `now`. The caller
@@ -1549,7 +1889,7 @@ pub fn on_run_closed(
 /// What a trigger of a schedule did (issue #2471).
 ///
 /// It is `non_exhaustive`, so a later outcome is not a breaking change.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum ScheduleTrigger {
     /// The trigger started a run.
@@ -1597,6 +1937,8 @@ pub struct Manual {
     pub runs_started: u32,
     /// `true` once a tick has marked the schedule exhausted.
     pub exhausted: bool,
+    /// The queue of each run of the schedule.
+    pub queue_name: String,
 }
 
 impl Manual {
@@ -1619,8 +1961,8 @@ impl Manual {
 pub fn load_manual(conn: &Connection, workflow_name: &str) -> SqliteResult<Option<Manual>> {
     let row = conn
         .prepare_cached(
-            "SELECT input_json, overlap_policy, max_active_runs, paused, schedule_json, \
-               effective_json, runs_started, exhausted_at \
+            "SELECT harvest_decode_column(input_json), overlap_policy, max_active_runs, \
+               paused, schedule_json, effective_json, runs_started, exhausted_at \
              FROM harvest_schedules WHERE workflow_name = ?1",
         )?
         .query_row([workflow_name], |row| {
@@ -1656,7 +1998,36 @@ pub fn load_manual(conn: &Connection, workflow_name: &str) -> SqliteResult<Optio
         max_runs: cfg.max_runs,
         runs_started: count_of(runs, "harvest_schedules.runs_started")?,
         exhausted: exhausted.is_some(),
+        queue_name: cfg.queue_name,
     }))
+}
+
+/// The task queue of the schedule `workflow_name`, or `None` when the file
+/// holds no such row.
+///
+/// The read takes the effective value of the row and no payload column. So
+/// a read only connection with no codec can run it. A completion trigger
+/// reads it in its own file and in the file of the default slot.
+///
+/// # Errors
+///
+/// Returns a persistence error, or a corrupt row error for a value that
+/// does not parse.
+pub fn stored_queue(conn: &Connection, workflow_name: &str) -> SqliteResult<Option<String>> {
+    let row = conn
+        .prepare_cached(
+            "SELECT schedule_json, effective_json FROM harvest_schedules \
+             WHERE workflow_name = ?1",
+        )?
+        .query_row([workflow_name], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .optional()?;
+    row.map(|(spec, effective)| {
+        effective_of(workflow_name, effective.as_deref(), &parse_spec(&spec)?)
+            .map(|cfg| cfg.queue_name)
+    })
+    .transpose()
 }
 
 /// Count one more run of the schedule `workflow_name`, for a manual
@@ -1684,13 +2055,13 @@ pub fn manual_workflow_id(workflow_name: &str, now: i64) -> String {
 }
 
 /// The `workflow_id` of the run of one slot. It mirrors the Postgres form
-/// `sched:<schedule id>:<workflow>:<seconds>`. The workflow name is the key
-/// here, so it stands for the schedule id.
-pub fn slot_workflow_id(workflow_name: &str, slot: i64) -> String {
+/// `sched:<schedule id>:<workflow>:<seconds>`. The schedule key stands for
+/// the schedule id. See [`schedule_key`].
+pub fn slot_workflow_id(key: &str, slot: i64) -> String {
     let secs = slot.div_euclid(1000);
     match slot.rem_euclid(1000) {
-        0 => format!("sched:{workflow_name}:{secs}"),
-        millis => format!("sched:{workflow_name}:{secs}.{:06}", millis * 1000),
+        0 => format!("sched:{key}:{secs}"),
+        millis => format!("sched:{key}:{secs}.{:06}", millis * 1000),
     }
 }
 
@@ -1706,10 +2077,7 @@ fn check_supported(schedule: &WorkflowSchedule) -> SqliteResult<()> {
 }
 
 /// The `WorkflowSchedule` fields that this backend refuses, in report order.
-pub const SCHEDULE_REFUSALS: &[Refusal<WorkflowSchedule>] = &[
-    Refusal::new("all_writable_shards", |s| s.all_writable_shards),
-    Refusal::new("queue_name", |s| s.queue_name != "default"),
-];
+pub const SCHEDULE_REFUSALS: &[Refusal<WorkflowSchedule>] = &[];
 
 /// The first slot of `schedule` after `now`, in epoch milliseconds.
 fn first_slot(schedule: &Schedule, now: i64) -> Option<i64> {
@@ -1736,8 +2104,8 @@ mod tests {
     use super::{ACTIVE_RUNS_SQL, OverrideFieldsJson, active_runs, slot_workflow_id};
     use crate::{schema, store};
 
-    /// A row from before the new keys still parses, and an unknown key is
-    /// damage.
+    /// A row from before the new keys still parses, a queue reads back, and
+    /// an unknown key is damage.
     #[test]
     fn an_old_override_row_still_parses() {
         let old: OverrideFieldsJson =
@@ -1745,7 +2113,9 @@ mod tests {
         let fields = old.into_fields();
         assert_eq!(fields.max_active_runs, Some(2));
         assert!(fields.input.is_none() && fields.calendar.is_none());
-        assert!(serde_json::from_str::<OverrideFieldsJson>(r#"{"queue_name":"q"}"#).is_err());
+        let queued: OverrideFieldsJson = serde_json::from_str(r#"{"queue_name":"q"}"#).unwrap();
+        assert_eq!(queued.into_fields().queue_name.as_deref(), Some("q"));
+        assert!(serde_json::from_str::<OverrideFieldsJson>(r#"{"queue":"q"}"#).is_err());
     }
 
     /// An absent key, a JSON null and a value read back apart. A null input
@@ -1779,6 +2149,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(schema::SCHEMA).unwrap();
         schema::migrate(&conn).unwrap();
+        crate::codec::install_identity(&conn).unwrap();
         conn
     }
 

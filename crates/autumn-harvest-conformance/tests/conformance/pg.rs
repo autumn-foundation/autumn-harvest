@@ -146,6 +146,16 @@ async fn history(conn: &mut AsyncPgConnection, exec: ExecutionId) -> Vec<Workflo
         .events
 }
 
+/// The stored durable stream chunks of `exec`, in offset order.
+async fn durable_chunks(conn: &mut AsyncPgConnection, exec: ExecutionId) -> Vec<(i64, Value)> {
+    store::load_stream_chunks(conn, exec, None, i64::MAX)
+        .await
+        .expect("read the durable chunks")
+        .into_iter()
+        .map(|row| (row.stream_offset, row.chunk))
+        .collect()
+}
+
 fn is_terminal(state: &str) -> bool {
     autumn_harvest::erase::is_terminal_state(state)
 }
@@ -433,6 +443,7 @@ pub async fn run(scenario: &Scenario) -> Run {
             role,
             workflow,
             events: history(&mut conn, id).await,
+            durable_chunks: durable_chunks(&mut conn, id).await,
         });
     }
     let last = chain[chain.len() - 1];

@@ -21,6 +21,11 @@ use crate::{lock, queue, schema};
 use super::outcome::{STATEMENT_CACHE_CAPACITY, UPDATE_TIMEOUT};
 use super::{Checkpointer, SqliteRuntime};
 
+/// How often a slot file with a pending external request wakes for its
+/// relay, in milliseconds. The Postgres outbox sweeps on each tick of its
+/// timeout scanner, which follows the poll interval of the worker.
+const OUTBOX_RECHECK_MS: i64 = 1_000;
+
 impl SqliteRuntime {
     /// Open (creating if absent) the `SQLite` database at `path`.
     ///
@@ -212,9 +217,12 @@ impl SqliteRuntime {
     ///
     /// In a claimed file, such a start takes an id that the router hashes to
     /// the slot of the file. A later start that names the id then routes to
-    /// this file. The router never reaches the workflow context. So a
-    /// non-default child placement keeps its `Config` refusal, and a child
-    /// never lands outside this file.
+    /// this file. The router also reaches the workflow context and each
+    /// update handler. So a `Distributed`, `Shard` or `ResidencyKey` child
+    /// resolves to a slot, as on a Postgres worker. A child of another slot
+    /// gets a row of `harvest_cross_shard_children` in this file, and the
+    /// relay of the fleet creates it in its own file. Without a fleet, the
+    /// cycle of such a child fails closed and waits.
     pub fn set_shard_router(&mut self, router: Option<autumn_harvest::shard::ShardRouter>) {
         self.shard_router = router;
     }
@@ -296,15 +304,14 @@ impl SqliteRuntime {
         //   writer plus an occasional external reader (a monitoring/inspector
         //   connection coexists with the writer without an immediate
         //   `SQLITE_BUSY`). Persisted in the file header; a harmless no-op on an
-        //   in-memory database (always "memory"-journalled).
+        //   in-memory database (always "memory"-journalled). The busy handler
+        //   does not cover the switch, so [`crate::wal_mode::enter`] retries it.
         // - `busy_timeout = 5000` (ms): a second connection that races the
         //   writer's `BEGIN IMMEDIATE` claim lock retries briefly instead of
         //   failing instantly with `SQLITE_BUSY`.
-        conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;\n\
-             PRAGMA journal_mode = WAL;\n\
-             PRAGMA synchronous = FULL;",
-        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        crate::wal_mode::enter(conn)?;
+        conn.execute_batch("PRAGMA synchronous = FULL;")?;
         conn.execute_batch(schema::SCHEMA)?;
         conn.execute_batch(schema::APPEND_ONLY_GUARD)?;
         // A sanction row that a crash left would open the guard.
@@ -317,9 +324,15 @@ impl SqliteRuntime {
         // introduced since the file was created (e.g. `harvest_tasks`'s freeze
         // columns) before any read or insert touches it. A no-op on a fresh file.
         schema::migrate(conn)?;
+        // The outbox of the pending external requests, as on Postgres. Its
+        // trigger reads `recorded_at`, so it follows the migration.
+        crate::outbox::install(conn)?;
         // Record each run that this connection seals, so the history cache
         // can drop it. The objects are `TEMP`, so the file never holds them.
         conn.execute_batch(super::sealed_runs::INSTALL)?;
+        // Record each run that a start supersedes, so the runtime counts it
+        // after the commit.
+        conn.execute_batch(super::superseded_runs::INSTALL)?;
         // Each append and each replay load goes through the codec functions.
         crate::codec::install_identity(conn)?;
         // Single-server crash recovery. A process that exited without finalizing
@@ -374,6 +387,13 @@ impl SqliteRuntime {
             log_policy: None,
             update_timeout: UPDATE_TIMEOUT,
             workflow_panic_strikes: HashMap::new(),
+            workflow_task_timeout:
+                autumn_harvest::workflow_task_timeout::DEFAULT_WORKFLOW_TASK_TIMEOUT,
+            poison_pill_threshold:
+                autumn_harvest::workflow_task_timeout::DEFAULT_POISON_PILL_THRESHOLD,
+            workflow_task_timeout_strikes: HashMap::new(),
+            quarantined_run: None,
+            cycle_watch: None,
             now_fn: Arc::new(Timestamp::now),
             writer_lock,
             fence: None,
@@ -401,15 +421,31 @@ impl SqliteRuntime {
             activity_input_caps: HashMap::new(),
             max_workflow_pause_duration: DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
             run_ceilings: super::RunCeilings::default(),
+            start_idempotency_window_ms: super::start::window_ms(
+                autumn_harvest::start_idempotency::DEFAULT_START_IDEMPOTENCY_WINDOW,
+            ),
             payload_offloader: None,
             payload_ref_scope: None,
             payload_scope_off_logged: false,
             payload_codecs: autumn_harvest::payload_codec::PayloadCodecs::default(),
             codec_column_cursor: crate::codec_rotation::ColumnCursor::default(),
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
+            relay_cursor: std::cell::Cell::new(None),
+            cross_slot_cursor: std::cell::RefCell::new(None),
             shard_identity,
             shard_router: None,
             fleet_occupancy: None,
+            gate_store: None,
+            gates_gauge_at: None,
+            dlq_gauge_at: None,
+            rate_gauge_at: None,
+            rate_gauge_seat: super::rate_gauges::GaugeSeat::alone(),
+            progress_sink: None,
+            change_notes: crate::change_notes::Recording::Off,
+            callback_config: None,
+            served_queues: None,
+            worker_build: String::new(),
+            remote_decisions: super::remote_decisions::Decisions::default(),
         })
     }
 
@@ -488,7 +524,9 @@ impl SqliteRuntime {
             pause_ceiling_ms: self.pause_ceiling_ms(),
             cost_held: self.cost_held_now(),
         };
-        self.with_cost_hold_wake(crate::wake::next_wake_after(&self.conn, &wake)?, &wake)
+        let deadline =
+            self.with_cost_hold_wake(crate::wake::next_wake_after(&self.conn, &wake)?, &wake)?;
+        self.with_outbox_wake(deadline, &wake)
     }
 
     /// As [`next_wake_since`](Self::next_wake_since), but only the deadlines
@@ -511,7 +549,36 @@ impl SqliteRuntime {
             pause_ceiling_ms: self.pause_ceiling_ms(),
             cost_held: self.cost_held_now(),
         };
-        self.with_cost_hold_wake(crate::wake::next_wake_after(&self.conn, &wake)?, &wake)
+        let deadline =
+            self.with_cost_hold_wake(crate::wake::next_wake_after(&self.conn, &wake)?, &wake)?;
+        self.with_outbox_wake(deadline, &wake)
+    }
+
+    /// `deadline`, or the recheck of a pending external request when that
+    /// comes first.
+    ///
+    /// In slot mode, a request to a run in another file waits in the outbox
+    /// for the relay of the plugin. The relay runs after each drive. So a
+    /// pending request of a running caller is due at the recheck time, as
+    /// each sweep of the Postgres outbox is. A row of a child in another
+    /// slot file is due at the same time. A single file never relays, so
+    /// its pending await adds no deadline.
+    fn with_outbox_wake(
+        &self,
+        deadline: Option<i64>,
+        wake: &crate::wake::Wake<'_>,
+    ) -> SqliteResult<Option<i64>> {
+        if self.fleet_occupancy.is_none()
+            || (crate::outbox::pending(&self.conn, 1)?.is_empty()
+                && !crate::cross_slot_child::any(&self.conn)?)
+        {
+            return Ok(deadline);
+        }
+        let recheck = wake.now.saturating_add(OUTBOX_RECHECK_MS);
+        if recheck <= wake.after {
+            return Ok(deadline);
+        }
+        Ok(Some(deadline.map_or(recheck, |at| at.min(recheck))))
     }
 
     /// The activity types that the cost hold holds now. The last claim
@@ -569,6 +636,11 @@ impl SqliteRuntime {
     /// `HarvestBuilder::payload_codec`. The default codecs are the identity
     /// codecs, which store each payload as it is.
     ///
+    /// With column encoding on, as `HarvestBuilder::encode_payload_columns`
+    /// sets it, each write of a codec column encodes too. The codec columns
+    /// are the input, the output and the memo of a run, each signal payload
+    /// and the completion and outbox payloads. Each engine read decodes them.
+    ///
     /// # Errors
     ///
     /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when
@@ -577,7 +649,11 @@ impl SqliteRuntime {
         &mut self,
         codecs: autumn_harvest::payload_codec::PayloadCodecs,
     ) -> SqliteResult<()> {
-        crate::codec::install(&self.conn, codecs.clone())?;
+        crate::codec::install_with_store(
+            &self.conn,
+            codecs.clone(),
+            self.payload_offloader.clone(),
+        )?;
         self.payload_codecs = codecs;
         Ok(())
     }
@@ -591,9 +667,13 @@ impl SqliteRuntime {
     ///
     /// The engine lifecycle counters go to it too, as on Postgres. A run
     /// records its start, its end, each activity attempt and each timer.
+    /// Each quota refusal records `harvest.quota.rejected`. The context of
+    /// each activity attempt gets the recorder, so `ctx.metrics()` in an
+    /// activity records on it.
     /// A schedule records each run that it creates. Call it before the
     /// first drive, so that no start goes to the old recorder. A cost hold
-    /// reports its gauge to the new recorder too.
+    /// reports its gauge to the new recorder too. So does the payload
+    /// offloader, for `harvest.payload.offloaded`.
     pub fn set_metrics(
         &mut self,
         metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
@@ -605,6 +685,13 @@ impl SqliteRuntime {
             .take()
             .map(|hold| hold.with_metrics(std::sync::Arc::clone(&metrics)));
         self.metrics = metrics;
+        // The offloader records each offload on the recorder of the runtime.
+        // A failed install keeps the old functions, which still offload.
+        if let Some(offloader) = self.payload_offloader.clone()
+            && let Err(error) = self.set_payload_offloader(Some(offloader))
+        {
+            tracing::warn!(%error, "the payload offloader keeps its old recorder");
+        }
     }
 
     /// The metrics recorder of this runtime. A host that runs a pass beside

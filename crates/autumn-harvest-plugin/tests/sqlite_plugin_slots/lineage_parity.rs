@@ -1,0 +1,683 @@
+//! The lineage reads of a run whose children live in other slot files.
+//!
+//! A Postgres children read and a tree read walk the lineage one level at a
+//! time, and each level reads every shard. A child on another shard is in
+//! the answer, and a shard that the read cannot reach makes it `partial`.
+//! Slot mode keeps these rules over its files. The relay may not have run
+//! the start of a child yet. Then the child is only a relay row in the file
+//! of its parent. It shows as `PendingStart`, with the state `PENDING_START`
+//! in the tree. A Postgres relay row shows the same way.
+
+use autumn_harvest::shard::ChildPlacement;
+
+use super::*;
+
+/// The slots of a four-slot deployment, in slot order.
+const SLOTS: [i32; 4] = [0, 4096, 8192, 12288];
+
+/// Awaits one `xlineage_leaf` child pinned to the slot `slot`.
+#[workflow]
+async fn xlineage_middle(ctx: &WorkflowContext, slot: i32) -> Result<Value, String> {
+    ctx.spawn_child_workflow_raw_placed(
+        "xlineage_leaf",
+        json!(slot),
+        &ChildPlacement::Shard(ShardId::new(slot)),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Completes with its input.
+#[workflow]
+async fn xlineage_leaf(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(json!({ "leaf": input }))
+}
+
+/// Awaits one `xlineage_middle` child pinned to `slots[0]`. That child
+/// places its own child on `slots[1]`.
+#[workflow]
+async fn xlineage_root(ctx: &WorkflowContext, slots: Vec<i32>) -> Result<Value, String> {
+    ctx.spawn_child_workflow_raw_placed(
+        "xlineage_middle",
+        json!(slots[1]),
+        &ChildPlacement::Shard(ShardId::new(slots[0])),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Awaits one `xlineage_leaf` child pinned to the slot `slot`.
+#[workflow]
+async fn xlineage_pinned(ctx: &WorkflowContext, slot: i32) -> Result<Value, String> {
+    ctx.spawn_child_workflow_raw_placed(
+        "xlineage_leaf",
+        json!(slot),
+        &ChildPlacement::Shard(ShardId::new(slot)),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Awaits one `xlineage_leaf` child on `slots[0]`, then one on `slots[1]`.
+#[workflow]
+async fn xlineage_pair(ctx: &WorkflowContext, slots: Vec<i32>) -> Result<Value, String> {
+    let mut outputs = Vec::new();
+    for slot in slots {
+        let output = ctx
+            .spawn_child_workflow_raw_placed(
+                "xlineage_leaf",
+                json!(slot),
+                &ChildPlacement::Shard(ShardId::new(slot)),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        outputs.push(output);
+    }
+    Ok(json!(outputs))
+}
+
+/// The workflows of this module, for the plugin of the slot tests.
+pub fn workflows() -> Vec<WorkflowInfo> {
+    vec![
+        xlineage_middle_info(),
+        xlineage_leaf_info(),
+        xlineage_root_info(),
+        xlineage_pinned_info(),
+        xlineage_pair_info(),
+    ]
+}
+
+/// The body of a `GET` of `path`, which must answer `200`.
+async fn read(client: &TestClient, path: &str) -> Value {
+    let response = client.get(&format!("/harvest{path}")).send().await;
+    response.assert_ok();
+    response.json()
+}
+
+/// The child ids that the history of `exec` records as started.
+async fn child_of(client: &TestClient, exec: &str) -> String {
+    let body = read(client, &format!("/workflows/{exec}/history")).await;
+    body["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|event| event["type"] == "ChildWorkflowStarted")
+        .and_then(|event| event["data"]["child_id"].as_str())
+        .unwrap_or_else(|| panic!("{exec} started no child: {body}"))
+        .to_owned()
+}
+
+/// Start an `xlineage_root` on slot 0 with its child on slot 4096 and its
+/// grandchild on slot 8192. Wait until the root completes. Returns the
+/// root, the child and the grandchild.
+async fn three_file_lineage(host: &Host, prefix: &str) -> (String, String, String) {
+    let id = id_on(4, "xlineage_root", slot(SLOTS[0]), prefix);
+    let root = start(
+        &host.client,
+        "xlineage_root",
+        &id,
+        json!([SLOTS[1], SLOTS[2]]),
+    )
+    .await;
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{root}"),
+        |body| {
+            assert_ne!(body["execution"]["state"], "FAILED", "{body}");
+            body["execution"]["state"] == "COMPLETED"
+        },
+    )
+    .await;
+    let child = child_of(&host.client, &root).await;
+    let grandchild = child_of(&host.client, &child).await;
+    (root, child, grandchild)
+}
+
+/// The item of `exec` in a children answer.
+fn item<'a>(body: &'a Value, exec: &str) -> &'a Value {
+    body["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["exec_id"] == exec)
+        .unwrap_or_else(|| panic!("{exec} is not an item: {body}"))
+}
+
+/// The child nodes of a tree node.
+fn nodes(node: &Value) -> Vec<Value> {
+    node["children"].as_array().cloned().unwrap_or_default()
+}
+
+/// A child in another slot file and a grandchild in a third file are in the
+/// children read and in the tree read. Each row carries the shard of its file. The
+/// read is complete. Twin of the Postgres
+/// `children_and_tree_read_a_lineage_over_three_shards`.
+#[tokio::test(flavor = "multi_thread")]
+async fn children_and_tree_gather_a_lineage_over_three_slot_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let (root, child, grandchild) = three_file_lineage(&host, "lineage").await;
+
+    let deep = read(&host.client, &format!("/workflows/{root}/children?depth=1")).await;
+    wire_contract::children_shape(&deep);
+    assert_eq!(deep["items"].as_array().map(Vec::len), Some(2), "{deep}");
+    let first = item(&deep, &child);
+    assert_eq!(first["shard_id"], SLOTS[1], "{deep}");
+    assert_eq!(first["depth"], 0, "{deep}");
+    assert_eq!(first["workflow_name"], "xlineage_middle", "{deep}");
+    assert_eq!(first["status"], "Completed", "{deep}");
+    let second = item(&deep, &grandchild);
+    assert_eq!(second["shard_id"], SLOTS[2], "{deep}");
+    assert_eq!(second["depth"], 1, "{deep}");
+
+    let direct = read(&host.client, &format!("/workflows/{root}/children")).await;
+    wire_contract::children_shape(&direct);
+    assert_eq!(
+        direct["items"].as_array().map(Vec::len),
+        Some(1),
+        "{direct}"
+    );
+    assert_eq!(direct["items"][0]["exec_id"], child, "{direct}");
+
+    let tree = read(&host.client, &format!("/workflows/{root}/tree")).await;
+    wire_contract::tree_shape(&tree);
+    assert_eq!(tree["node_count"], 3, "{tree}");
+    let middle = nodes(&tree["root"]);
+    assert_eq!(middle.len(), 1, "{tree}");
+    assert_eq!(middle[0]["execution_id"], child, "{tree}");
+    assert_eq!(middle[0]["shard_id"], SLOTS[1], "{tree}");
+    let leaves = nodes(&middle[0]);
+    assert_eq!(leaves.len(), 1, "{tree}");
+    assert_eq!(leaves[0]["execution_id"], grandchild, "{tree}");
+    assert_eq!(leaves[0]["shard_id"], SLOTS[2], "{tree}");
+    assert_eq!(leaves[0]["parent_id"], child, "{tree}");
+
+    let summary = read(
+        &host.client,
+        &format!("/workflows/{root}/tree?summary=true"),
+    )
+    .await;
+    assert_eq!(summary["total_descendants"], 2, "{summary}");
+    assert_eq!(summary["status"], "complete", "{summary}");
+    host.close_all().await;
+}
+
+/// Open the Harvest file at `path` for a test write.
+fn open(path: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(path).expect("open the Harvest file");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    conn
+}
+
+/// The status of the cross-slot row of `child` in the file at `path`, or
+/// `None` when the file holds no row of it.
+fn relay_status(path: &Path, child: &str) -> Option<String> {
+    open(path)
+        .query_row(
+            "SELECT status FROM harvest_cross_shard_children WHERE child_exec_id = ?1",
+            [child],
+            |row| row.get(0),
+        )
+        .ok()
+}
+
+/// Whether the file at `path` holds the run `child`.
+fn holds(path: &Path, child: &str) -> bool {
+    open(path)
+        .query_row(
+            "SELECT count(*) FROM harvest_executions WHERE exec_id = ?1",
+            [child],
+            |row| row.get::<_, i64>(0),
+        )
+        .is_ok_and(|count| count > 0)
+}
+
+/// A child whose start the relay could not run yet is only a relay row in
+/// the file of its parent. The children read and the tree read show it as
+/// a pending start on its target shard, and the read stays complete. Once
+/// the relay starts it, the read shows the child of the target file, once.
+/// Twin of the Postgres `a_pending_cross_shard_start_shows_in_children_and_tree`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undelivered_cross_slot_start_shows_as_a_pending_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let away = 8192;
+    // A run on the away slot creates its file.
+    let warm = id_on(2, "slot_flow", slot(away), "warm");
+    start(&host.client, "slot_flow", &warm, json!(true)).await;
+    let away_file = host.slot_file(slot(away));
+    open(&away_file)
+        .execute_batch(
+            "CREATE TRIGGER test_refuse_leaf BEFORE INSERT ON harvest_executions \
+             WHEN NEW.workflow_name = 'xlineage_leaf' \
+             BEGIN SELECT RAISE(ABORT, 'the test refuses the child'); END;",
+        )
+        .expect("create the refusal trigger");
+
+    let id = id_on(2, "xlineage_pinned", slot(0), "pending");
+    let parent = start(&host.client, "xlineage_pinned", &id, json!(away)).await;
+    let home_file = host.slot_file(slot(0));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let child = loop {
+        let history = read(&host.client, &format!("/workflows/{parent}/history")).await;
+        let started = history["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|event| event["type"] == "ChildWorkflowStarted")
+            .and_then(|event| event["data"]["child_id"].as_str())
+            .map(str::to_owned);
+        if let Some(child) = started
+            && relay_status(&home_file, &child).as_deref() == Some("PENDING_START")
+        {
+            break child;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the parent never recorded its child"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // The relay tries the start at each pass of the parent file. The target
+    // file refuses each try, so the row stays pending.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        relay_status(&home_file, &child).as_deref(),
+        Some("PENDING_START")
+    );
+    assert!(!holds(&away_file, &child), "the target file holds no child");
+
+    let children = read(&host.client, &format!("/workflows/{parent}/children")).await;
+    wire_contract::children_shape(&children);
+    assert_eq!(
+        children["items"].as_array().map(Vec::len),
+        Some(1),
+        "{children}"
+    );
+    let pending = item(&children, &child);
+    assert_eq!(pending["status"], "PendingStart", "{children}");
+    assert_eq!(pending["shard_id"], away, "{children}");
+    assert_eq!(pending["workflow_name"], "xlineage_leaf", "{children}");
+    assert_eq!(pending["depth"], 0, "{children}");
+    assert_eq!(pending["completed_at"], Value::Null, "{children}");
+
+    let tree = read(&host.client, &format!("/workflows/{parent}/tree")).await;
+    wire_contract::tree_shape(&tree);
+    let below = nodes(&tree["root"]);
+    assert_eq!(below.len(), 1, "{tree}");
+    assert_eq!(below[0]["execution_id"], child, "{tree}");
+    assert_eq!(below[0]["state"], "PENDING_START", "{tree}");
+    assert_eq!(below[0]["shard_id"], away, "{tree}");
+    assert_eq!(below[0]["workflow_id"], child, "{tree}");
+    assert_eq!(below[0]["parent_id"], parent, "{tree}");
+    assert_eq!(below[0]["await_mode"], "awaited", "{tree}");
+
+    // The relay starts the child once the target file takes it.
+    open(&away_file)
+        .execute_batch("DROP TRIGGER test_refuse_leaf;")
+        .expect("drop the refusal trigger");
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{parent}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    let started = read(&host.client, &format!("/workflows/{parent}/children")).await;
+    wire_contract::children_shape(&started);
+    assert_eq!(
+        started["items"].as_array().map(Vec::len),
+        Some(1),
+        "{started}"
+    );
+    assert_eq!(item(&started, &child)["status"], "Completed", "{started}");
+    host.close_all().await;
+}
+
+/// The child ids of a children answer, sorted.
+fn item_ids(body: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = body["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["exec_id"].as_str().map(str::to_owned))
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The ids `ids`, sorted.
+fn sorted(ids: &[&str]) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+    ids.sort();
+    ids
+}
+
+/// The child ids of every page of the children read `base`, one child a
+/// page, sorted.
+async fn paged_ids(client: &TestClient, base: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..10 {
+        let page = cursor.as_ref().map_or_else(
+            || format!("{base}?limit=1"),
+            |cursor| format!("{base}?limit=1&cursor={cursor}"),
+        );
+        let body = read(client, &page).await;
+        ids.extend(item_ids(&body));
+        match body["next_cursor"].as_str() {
+            Some(next) => cursor = Some(next.replace('|', "%7C")),
+            None => break,
+        }
+    }
+    ids.sort();
+    ids
+}
+
+/// Let the relay create the child `pending` in the file at `away_file`,
+/// and keep its relay row in the file at `home_file` as `PENDING_START`.
+/// The home file refuses the mark and the delete of that row.
+async fn hold_the_relay_row(home_file: &Path, away_file: &Path, pending: &str) {
+    open(home_file)
+        .execute_batch(
+            "CREATE TRIGGER test_keep_mark BEFORE UPDATE OF status \
+               ON harvest_cross_shard_children WHEN NEW.status <> OLD.status \
+             BEGIN SELECT RAISE(ABORT, 'the test keeps the relay row'); END; \
+             CREATE TRIGGER test_keep_row BEFORE DELETE ON harvest_cross_shard_children \
+             BEGIN SELECT RAISE(ABORT, 'the test keeps the relay row'); END;",
+        )
+        .expect("create the triggers that keep the relay row");
+    open(away_file)
+        .execute_batch("DROP TRIGGER test_refuse_leaf;")
+        .expect("drop the refusal trigger");
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while !holds(away_file, pending) {
+        assert!(
+            Instant::now() < deadline,
+            "the relay never created the child"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        relay_status(home_file, pending).as_deref(),
+        Some("PENDING_START")
+    );
+}
+
+/// Drop the triggers of [`hold_the_relay_row`]. The reset of the backoff
+/// lets the relay mark the row of `pending` at once.
+fn release_the_relay_row(home_file: &Path, pending: &str) {
+    let home = open(home_file);
+    home.execute_batch("DROP TRIGGER test_keep_mark; DROP TRIGGER test_keep_row;")
+        .expect("drop the triggers that keep the relay row");
+    home.execute(
+        "UPDATE harvest_cross_shard_children SET attempts = 0, last_attempt_at = NULL \
+         WHERE child_exec_id = ?1",
+        [pending],
+    )
+    .expect("reset the backoff of the relay row");
+}
+
+/// The children reads of `base`, while the relay row of the started child
+/// `pending` still waits. No read lists `pending` as a pending start, and
+/// each read lists `done` and `pending` once.
+async fn no_read_lists_a_pending_start(client: &TestClient, base: &str, done: &str, pending: &str) {
+    for query in ["status=PendingStart", "status=PendingStart&depth=1"] {
+        let kept = read(client, &format!("{base}?{query}")).await;
+        wire_contract::children_shape(&kept);
+        assert_eq!(item_ids(&kept), [] as [String; 0], "{query}: {kept}");
+        assert_eq!(kept["status"], "complete", "{query}: {kept}");
+    }
+    for query in ["", "?depth=1"] {
+        let listed = read(client, &format!("{base}{query}")).await;
+        assert_eq!(
+            item_ids(&listed),
+            sorted(&[done, pending]),
+            "{query}: {listed}"
+        );
+        assert_ne!(
+            item(&listed, pending)["status"],
+            "PendingStart",
+            "{query}: {listed}"
+        );
+    }
+    assert_eq!(
+        paged_ids(client, base).await,
+        sorted(&[done, pending]),
+        "each child shows once over the pages"
+    );
+}
+
+/// The children filter `?status=PendingStart` selects the pending starts
+/// only. Each other status leaves them out. A direct read and a deep read
+/// filter in the same way. Twin of the Postgres
+/// `a_status_filter_selects_the_pending_cross_shard_starts`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_filter_selects_the_pending_cross_slot_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let away = 8192;
+    let warm = id_on(2, "slot_flow", slot(away), "warm");
+    start(&host.client, "slot_flow", &warm, json!(true)).await;
+    let away_file = host.slot_file(slot(away));
+    open(&away_file)
+        .execute_batch(
+            "CREATE TRIGGER test_refuse_leaf BEFORE INSERT ON harvest_executions \
+             WHEN NEW.workflow_name = 'xlineage_leaf' \
+             BEGIN SELECT RAISE(ABORT, 'the test refuses the child'); END;",
+        )
+        .expect("create the refusal trigger");
+
+    let id = id_on(2, "xlineage_pair", slot(0), "filter");
+    let parent = start(&host.client, "xlineage_pair", &id, json!([0, away])).await;
+    let home_file = host.slot_file(slot(0));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (done, pending) = loop {
+        let history = read(&host.client, &format!("/workflows/{parent}/history")).await;
+        let started: Vec<String> = history["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|event| event["type"] == "ChildWorkflowStarted")
+            .filter_map(|event| event["data"]["child_id"].as_str().map(str::to_owned))
+            .collect();
+        if let [done, pending] = started.as_slice()
+            && relay_status(&home_file, pending).as_deref() == Some("PENDING_START")
+        {
+            break (done.clone(), pending.clone());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the parent never recorded its second child"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let base = format!("/workflows/{parent}/children");
+
+    let all = read(&host.client, &base).await;
+    wire_contract::children_shape(&all);
+    assert_eq!(item_ids(&all), sorted(&[&done, &pending]), "{all}");
+    assert_eq!(item(&all, &done)["status"], "Completed", "{all}");
+    assert_eq!(item(&all, &pending)["status"], "PendingStart", "{all}");
+
+    for query in ["status=PendingStart", "status=PendingStart&depth=1"] {
+        let only = read(&host.client, &format!("{base}?{query}")).await;
+        wire_contract::children_shape(&only);
+        assert_eq!(item_ids(&only), sorted(&[&pending]), "{query}: {only}");
+        assert_eq!(only["status"], "complete", "{query}: {only}");
+    }
+    for query in ["status=Completed", "status=Completed&depth=1"] {
+        let done_only = read(&host.client, &format!("{base}?{query}")).await;
+        assert_eq!(
+            item_ids(&done_only),
+            sorted(&[&done]),
+            "{query}: {done_only}"
+        );
+    }
+    for query in ["status=Running", "status=Running&depth=1"] {
+        let none = read(&host.client, &format!("{base}?{query}")).await;
+        assert_eq!(item_ids(&none), [] as [String; 0], "{query}: {none}");
+    }
+    let both = read(
+        &host.client,
+        &format!("{base}?status=Completed,PendingStart"),
+    )
+    .await;
+    assert_eq!(item_ids(&both), sorted(&[&done, &pending]), "{both}");
+
+    // The relay creates a child before it marks the relay row. The home
+    // file refuses the mark and the delete, so both rows exist. No read
+    // lists that child as a pending start.
+    hold_the_relay_row(&home_file, &away_file, &pending).await;
+    no_read_lists_a_pending_start(&host.client, &base, &done, &pending).await;
+
+    // Once the relay marks the row, no row is a pending start.
+    release_the_relay_row(&home_file, &pending);
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{parent}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    let after = read(&host.client, &format!("{base}?status=PendingStart")).await;
+    assert_eq!(item_ids(&after), [] as [String; 0], "{after}");
+    let completed = read(&host.client, &format!("{base}?status=Completed")).await;
+    assert_eq!(
+        item_ids(&completed),
+        sorted(&[&done, &pending]),
+        "{completed}"
+    );
+    host.close_all().await;
+}
+
+/// A slot file that the read cannot open makes the children read and the
+/// tree read partial. Each answer names the shard of that file, and keeps
+/// the rows of every other file. Twin of the Postgres
+/// `an_unreachable_shard_degrades_children_and_tree_to_partial`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_slot_file_gives_a_partial_lineage() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    let (root, child, grandchild) = three_file_lineage(&host, "unreadable").await;
+    host.close_open().await;
+    let file = host.slot_file(slot(SLOTS[2]));
+    let moved = file.with_extension("moved");
+    std::fs::rename(&file, &moved).unwrap();
+    std::fs::create_dir_all(&file).unwrap();
+
+    let deep = read(&host.client, &format!("/workflows/{root}/children?depth=1")).await;
+    let tree = read(&host.client, &format!("/workflows/{root}/tree")).await;
+
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&moved, &file).unwrap();
+    for body in [&deep, &tree] {
+        assert_eq!(body["status"], "partial", "{body}");
+        let unavailable = body["unavailable_shards"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(unavailable.len(), 1, "{body}");
+        assert_eq!(unavailable[0]["shard_id"], SLOTS[2], "{body}");
+        assert!(
+            unavailable[0]["reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty()),
+            "{body}"
+        );
+        assert!(!body.to_string().contains(&grandchild), "{body}");
+    }
+    assert_eq!(deep["items"].as_array().map(Vec::len), Some(1), "{deep}");
+    assert_eq!(item(&deep, &child)["shard_id"], SLOTS[1], "{deep}");
+    let middle = nodes(&tree["root"]);
+    assert_eq!(middle.len(), 1, "{tree}");
+    assert_eq!(middle[0]["execution_id"], child, "{tree}");
+    host.close_all().await;
+}
+
+/// The child that a history records as started, if any.
+fn started_child(history: &Value) -> Option<String> {
+    history["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|event| event["type"] == "ChildWorkflowStarted")
+        .and_then(|event| event["data"]["child_id"].as_str())
+        .map(str::to_owned)
+}
+
+/// The child that the history of `parent` records as started, once `done`
+/// holds for it.
+async fn started_child_when(
+    client: &TestClient,
+    parent: &str,
+    done: impl Fn(&str) -> bool,
+) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let history = read(client, &format!("/workflows/{parent}/history")).await;
+        if let Some(child) = started_child(&history).filter(|child| done(child)) {
+            return child;
+        }
+        assert!(Instant::now() < deadline, "{parent} recorded no such child");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The leaf probe of a tree read counts a relay row that waits for its
+/// start as a child. A tree cut at the child names that child as truncated.
+/// Its own child is only a relay row in the file of the child. Twin
+/// of the Postgres `the_leaf_probe_counts_a_pending_cross_shard_start`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_leaf_probe_counts_a_pending_cross_slot_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 4, None);
+    // A run on the away slot creates its file.
+    let warm = id_on(4, "slot_flow", slot(SLOTS[2]), "warm");
+    start(&host.client, "slot_flow", &warm, json!(true)).await;
+    let away_file = host.slot_file(slot(SLOTS[2]));
+    open(&away_file)
+        .execute_batch(
+            "CREATE TRIGGER test_refuse_leaf BEFORE INSERT ON harvest_executions \
+             WHEN NEW.workflow_name = 'xlineage_leaf' \
+             BEGIN SELECT RAISE(ABORT, 'the test refuses the child'); END;",
+        )
+        .expect("create the refusal trigger");
+
+    let id = id_on(4, "xlineage_root", slot(SLOTS[0]), "probe");
+    let root = start(
+        &host.client,
+        "xlineage_root",
+        &id,
+        json!([SLOTS[1], SLOTS[2]]),
+    )
+    .await;
+    let middle_file = host.slot_file(slot(SLOTS[1]));
+    let middle = started_child_when(&host.client, &root, |middle| {
+        middle_file.exists() && holds(&middle_file, middle)
+    })
+    .await;
+    let leaf = started_child_when(&host.client, &middle, |leaf| {
+        relay_status(&middle_file, leaf).as_deref() == Some("PENDING_START")
+    })
+    .await;
+    assert!(!holds(&away_file, &leaf), "the target file holds no leaf");
+
+    let tree = read(&host.client, &format!("/workflows/{root}/tree?max_depth=1")).await;
+    wire_contract::tree_shape(&tree);
+    assert_eq!(tree["node_count"], 2, "{tree}");
+    assert_eq!(tree["status"], "complete", "{tree}");
+    assert_eq!(tree["truncated"], true, "{tree}");
+    assert_eq!(tree["truncation_reason"], "max_depth", "{tree}");
+    assert_eq!(tree["truncated_parent_ids"], json!([middle]), "{tree}");
+
+    open(&away_file)
+        .execute_batch("DROP TRIGGER test_refuse_leaf;")
+        .expect("drop the refusal trigger");
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{root}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    host.close_all().await;
+}

@@ -3976,6 +3976,57 @@ async fn retention_follows_the_scheduler_placement() {
     runner.stop().await;
 }
 
+/// With retention off, no process owns a retention pass. So `run-now` is a
+/// `503` that says so, with a failed audit row, and never a `200` for a pass
+/// that never runs. Twin of `run_now_with_retention_off_is_a_503` on SQLite.
+#[tokio::test]
+async fn retention_run_now_with_retention_off_is_a_503() {
+    let (database_url, _container) = setup_test_database_url().await;
+    let pool = build_test_pool(&database_url);
+    let mut conn = <AsyncPgConnection as AsyncConnection>::establish(&database_url)
+        .await
+        .expect("connect");
+    let mut off = RetentionConfig {
+        audit_retention_days: 0,
+        schedule_decision_retention_days: 0,
+        rate_limit_bucket_retention_secs: None,
+        terminal_task_retention_secs: None,
+        ..RetentionConfig::default()
+    };
+    off.partitions.enabled = false;
+    assert!(!off.enabled(), "every horizon is off");
+    let built = autumn_harvest::HarvestBuilder::new().retention(off).build();
+    let runner = HarvestRunner::start(
+        built,
+        &placement_config(&database_url, true, RetentionRunOn::Scheduler),
+        HarvestRunnerResources::new(pool.clone()),
+    )
+    .await
+    .expect("the runner starts");
+    let api_state = HarvestApiState::new();
+    api_state.set_admin_auth_boundary(true);
+    api_state.install_storage_pool(runner.storage_pool());
+    api_state.install(runner.api_runtime());
+    let app = harvest_api_router(api_state);
+
+    let (status, body) = post_json(&app, "/admin/retention/run-now", json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body.to_string()
+            .contains("retention run-now unavailable: no local retention runtime owner"),
+        "{body}"
+    );
+    let summary: Option<String> = harvest_audit_log::table
+        .filter(harvest_audit_log::operation.eq("retention.run_now"))
+        .select(harvest_audit_log::error_summary)
+        .order(harvest_audit_log::id.desc())
+        .first(&mut conn)
+        .await
+        .expect("run-now writes an audit row");
+    assert_eq!(summary.as_deref(), Some("no local retention runtime owner"));
+    runner.stop().await;
+}
+
 /// Issue #2479: `[harvest.worker] queues` narrows the worker of one
 /// process. A tier pinned to `priority` drains `priority` runs only. A run on
 /// `default` waits for another tier. `GET /admin/config` reports both lists.
@@ -4601,6 +4652,56 @@ async fn harvest_api_triggers_manual_only_unified_dag_on_declared_default_queue(
     assert_eq!(
         execution.queue_name, "dag-workers",
         "manual-only unified DAGs must use their default_queue without requiring a schedule row"
+    );
+}
+
+/// A DAG trigger records `schedule`. The reference is the id of the DAG
+/// schedule row. The SQLite twin is `a_dag_trigger_reads_the_schedule_source`.
+#[tokio::test]
+async fn dag_trigger_records_schedule_source_referencing_schedule_id() {
+    let (database_url, _container) = setup_test_database_url().await;
+    let pool = build_test_pool(&database_url);
+    let dag_name = "source_manual_unified";
+    let dag_catalog = Arc::new(
+        compile_dag_catalog(vec![unified_manual_dag_info_named(dag_name, "dag-workers")])
+            .expect("manual-only unified DAG should compile"),
+    );
+    let registry = Arc::new(HandlerRegistry::new(
+        vec![workflow_info_named(dag_name)],
+        vec![],
+    ));
+
+    let api_state = HarvestApiState::new();
+    // Issue #1802: set the opt-out. This test exercises the handler, not auth.
+    api_state.set_allow_unauthenticated_mutations(true);
+    api_state.install_storage_pool(HarvestDbPool::from(pool.clone()));
+    api_state.install(HarvestApiRuntime::new(
+        registry,
+        dag_catalog,
+        Arc::new(Vec::new()),
+        Some("scheduler-only".to_string()),
+        vec!["dag-workers".to_string()],
+        SchedulerMonitor::offline(),
+        HarvestRetentionRuntime::disabled(autumn_harvest::RetentionConfig::default()),
+        ShardRouter::single(),
+    ));
+    let app = harvest_api_router(api_state);
+
+    let (trigger_status, _trigger_json) =
+        post_json(&app, &format!("/dags/{dag_name}/trigger"), json!({})).await;
+
+    assert_eq!(trigger_status, StatusCode::CREATED);
+    let execution = load_latest_workflow_execution_by_name_from_url(&database_url, dag_name)
+        .await
+        .expect("the DAG trigger creates an execution");
+    let schedule_id = execution
+        .schedule_id
+        .expect("the trigger attributes the run to the DAG schedule");
+    assert_eq!(execution.start_source.as_deref(), Some("schedule"));
+    assert_eq!(
+        execution.start_source_ref,
+        Some(schedule_id.to_string()),
+        "the reference is the DAG schedule id"
     );
 }
 

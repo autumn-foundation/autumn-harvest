@@ -16,11 +16,7 @@ impl HistoryMatcher {
     /// Returns `true` for operator pause/resume lifecycle events (issue #383),
     /// which are transparent no-ops for command-dispatch replay.
     pub(super) const fn is_pause_lifecycle_event(event: &WorkflowEvent) -> bool {
-        matches!(
-            event,
-            WorkflowEvent::WorkflowExecutionPaused { .. }
-                | WorkflowEvent::WorkflowExecutionResumed { .. }
-        )
+        event.is_pause_lifecycle()
     }
 
     /// Returns `true` for the DLQ redrive reactivation event (issue #510).

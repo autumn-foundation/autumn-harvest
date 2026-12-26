@@ -55,29 +55,6 @@ pub async fn stop_connectors(connectors: Vec<ConnectorRuntimeHandle>) {
     }
 }
 
-/// Whether a `Starts` binding dedupes on broker coordinates (issue #2471).
-///
-/// That mode stores its claim in the Postgres start-idempotency table
-/// (issue #808). SQLite has none, so a redelivery would start a second run.
-#[cfg(all(feature = "sqlite", feature = "connectors"))]
-pub(super) fn sqlite_coordinate_starts(
-    connectors: &[ConnectorRegistration],
-    workflows: &[WorkflowInfo],
-) -> bool {
-    let by_name = workflow_infos_by_name(workflows);
-    connectors.iter().any(|connector| {
-        let binding = &connector.binding;
-        matches!(
-            binding.target,
-            crate::connector::ConnectorTarget::Starts { .. }
-        ) && crate::connector::resolve_idempotency_mode(
-            binding.target,
-            binding.idempotency_mode,
-            by_name.get(binding.target.workflow()).copied(),
-        ) == crate::connector::IdempotencyMode::BrokerCoordinates
-    })
-}
-
 /// Validate the broker bindings (issue #944). Both backends run it before
 /// the builder is stashed, because `workflow_infos()` exists only pre-build.
 /// A misconfigured binding is a startup panic, never a consumer that

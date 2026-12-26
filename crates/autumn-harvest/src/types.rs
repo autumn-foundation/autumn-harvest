@@ -203,12 +203,7 @@ impl ExecutionId {
     }
 
     fn new_with_shard_bytes(uuid: Uuid, shard: ShardId) -> Self {
-        let raw = u16::try_from(shard.as_i32() & 0xFFFF).unwrap_or(0xFFFF);
-        let [hi, lo] = raw.to_be_bytes();
-        let mut bytes = *uuid.as_bytes();
-        bytes[0] = hi;
-        bytes[1] = lo;
-        Self(Uuid::from_bytes(bytes))
+        Self(with_shard_bytes(uuid, shard))
     }
 
     /// Extracts the encoded [`ShardId`] from the first two bytes of the UUID.
@@ -252,6 +247,19 @@ impl ExecutionId {
     pub const fn as_uuid(&self) -> Uuid {
         self.0
     }
+}
+
+/// `uuid` with `shard` in its first two bytes.
+///
+/// An [`ExecutionId`] and an [`ExternalActivityToken`] share this layout.
+/// So a router reads the shard of either one with no lookup.
+fn with_shard_bytes(uuid: Uuid, shard: ShardId) -> Uuid {
+    let raw = u16::try_from(shard.as_i32() & 0xFFFF).unwrap_or(0xFFFF);
+    let [hi, lo] = raw.to_be_bytes();
+    let mut bytes = *uuid.as_bytes();
+    bytes[0] = hi;
+    bytes[1] = lo;
+    Uuid::from_bytes(bytes)
 }
 
 impl Default for ExecutionId {
@@ -524,6 +532,36 @@ impl ExternalActivityToken {
     #[must_use]
     pub fn new() -> Self {
         Self(Uuid::new_v4())
+    }
+
+    /// A fresh token with `shard` in its first two bytes, as
+    /// [`ExecutionId::new_for_shard`] encodes it.
+    ///
+    /// A workflow mints the token of an external activity on the shard of
+    /// its run. A token route then reads the shard of the run from the
+    /// token alone. The other 14 bytes stay random.
+    ///
+    /// ## Examples
+    ///
+    /// ```rust
+    /// use autumn_harvest::types::{ExternalActivityToken, ShardId};
+    ///
+    /// let token = ExternalActivityToken::new_for_shard(ShardId::new(2));
+    /// assert_eq!(token.shard(), ShardId::new(2));
+    /// ```
+    #[must_use]
+    pub fn new_for_shard(shard: ShardId) -> Self {
+        Self(with_shard_bytes(Uuid::new_v4(), shard))
+    }
+
+    /// The shard in the first two bytes of the token.
+    ///
+    /// A token from [`ExternalActivityToken::new`] has random bits there.
+    /// So a router treats the shard as a hint, and checks the file of that
+    /// shard before it trusts it.
+    #[must_use]
+    pub fn shard(&self) -> ShardId {
+        ShardId::from_uuid(&self.0)
     }
 
     /// The nil token (all-zero UUID), useful as a sentinel in tests.

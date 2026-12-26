@@ -242,7 +242,9 @@ pub mod batch;
 /// Batch workflow start types: caps and per-item request/result structs (issue #357).
 pub mod batch_start;
 /// Worker build-id routing for safe rolling deploys (issue #171).
-#[cfg(feature = "db")]
+///
+/// The policy, ramp and compat rules build without `db`, so the SQLite
+/// backend shares them.
 pub mod build_routing;
 pub mod builder;
 pub mod cache;
@@ -269,6 +271,8 @@ pub mod chaos;
 /// Per-activity circuit breaker that stops dispatch during downstream
 /// outages (issues #369, #1809).
 pub mod circuit_breaker;
+/// The rules of the durable codec key state, shared by each backend.
+pub mod codec_key_state;
 /// Payload-codec key rotation and the lazy re-encryption sweep (issue #948).
 ///
 /// Home of **sanctioned in-place mutation exception #3** — see the module docs
@@ -461,6 +465,9 @@ pub mod metrics_rs_adapter;
 pub mod migrate;
 /// Durable mutual-exclusion locks for workflow code (`ctx.mutex`, issue #691).
 pub mod mutex;
+/// Pure rules of the non-terminal replay-divergence block: the backoff and
+/// the search-attrs diagnostic. Every backend shares them.
+pub mod nd_block;
 /// The log of agent profile overlays (issue #2371).
 pub mod overlay_log;
 /// The owner-local disk cache of decided histories (issue #2258).
@@ -751,6 +758,8 @@ pub mod worker_outlier;
 pub mod workers;
 /// The operator override of a workflow retry policy (issue #2409).
 pub mod workflow_retry;
+/// The workflow task timeout rules that both backends share (issue #494).
+pub mod workflow_task_timeout;
 /// The write ledger record and its OCSF shape (issue #3071).
 pub mod write_ledger;
 

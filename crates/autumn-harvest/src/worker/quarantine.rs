@@ -206,10 +206,10 @@ async fn quarantine_workflow_task_timeout_outcome(
         }
     };
 
-    let reason = crate::dlq::DeadLetterReason::WorkflowTaskTimeout {
-        task_timeout_strikes: new_strikes,
-        timeout_secs,
-    };
+    let reason = crate::workflow_task_timeout::dead_letter_reason(
+        new_strikes,
+        std::time::Duration::from_secs(timeout_secs),
+    );
     let error_msg = reason.to_string();
 
     // A failed lookup is not a missing row (issue #1788). A session timeout

@@ -241,6 +241,26 @@ Nothing detects that split automatically — run one rotation to completion
 before starting another, and if you suspect a race happened, re-run
 `activate_codec_key` with your intended key to converge every shard.
 
+### On the SQLite backend
+
+Each Harvest file is a shard with its own key state table. Pass each file
+of the deployment to `CodecKeyFiles`, with the live workers of each file:
+
+```rust
+use autumn_harvest_sqlite::codec_keys::{CodecKeyFile, CodecKeyFiles, NoWorkerRegistry};
+
+let files = CodecKeyFiles::new(vec![CodecKeyFile::new(0, "harvest.db")]);
+files.activate_codec_key(files.known(), &codecs, "2026-q3", &NoWorkerRegistry)?;
+```
+
+`retire_codec_key` takes the same arguments as the Postgres call, with the
+files in place of the pool. The checks, the errors and the fail-closed
+rules are the same. A process that is the only worker of its files passes
+`NoWorkerRegistry`. With the SQLite plugin, pass the `RegistryLiveWorkers`
+extension of the app state. It reads the worker registry and keeps a row
+under the Postgres liveness rule, so a stopped or stale worker never
+blocks. See [the SQLite plugin guide](../sqlite-plugin.md#codec-key-rotation).
+
 ## Retiring the old key
 
 ```rust

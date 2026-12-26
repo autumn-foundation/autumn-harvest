@@ -631,6 +631,44 @@ async fn the_workflow_name_filter_samples_one_type() {
     );
 }
 
+/// `queue_name` samples the runs of one queue. The SQLite twin is
+/// `the_queue_name_filter_samples_one_queue` in `replay_canary_parity.rs`.
+#[tokio::test]
+async fn the_queue_name_filter_samples_one_queue() {
+    use autumn_harvest::schema::harvest_workflow_executions;
+
+    let (pool, _db) = make_pool().await;
+    let codecs = PayloadCodecs::default();
+    seed_running(&pool, "hello", &[started(json!("hi"))], &codecs, 0).await;
+    let billing = seed_running(&pool, "hello", &[started(json!("hi"))], &codecs, 0).await;
+    let mut conn = pool
+        .pool_for(pool.default_shard())
+        .get()
+        .await
+        .expect("connection");
+    diesel::update(harvest_workflow_executions::table.find(billing.as_uuid()))
+        .set(harvest_workflow_executions::queue_name.eq("billing".to_string()))
+        .execute(&mut conn)
+        .await
+        .expect("move the run to billing");
+    drop(conn);
+
+    let replayer = WorkflowReplayer::new().register_fn("hello", hello_workflow);
+    for (queue, sampled) in [("default", 1), ("billing", 1), ("email", 0)] {
+        let report = replayer
+            .run_canary(
+                &pool,
+                ReplayCanaryOptions {
+                    queue_name: Some(queue.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("canary run");
+        assert_eq!(report.sampled, sampled, "{queue}: {report:?}");
+    }
+}
+
 /// The canary samples no run of a skipped name with no handler, such as a
 /// classic DAG. Such a run used to fail the verdict as not registered.
 #[tokio::test]

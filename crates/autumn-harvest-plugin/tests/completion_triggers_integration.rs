@@ -1,4 +1,8 @@
 //! Integration tests for Declarative Completion Triggers (issue #517).
+//!
+//! Set `HARVEST_TEST_DATABASE_URL` to a Postgres admin URL to run each
+//! test in fresh databases on that cluster. Otherwise each test starts a
+//! testcontainers Postgres 16.
 
 #![allow(
     clippy::similar_names,
@@ -33,6 +37,9 @@ use autumn_harvest_plugin::api::{
 };
 
 static TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
 use autumn_harvest_plugin::HarvestDbPool;
 use autumn_web::reexports::axum;
 use axum::body::Body;
@@ -56,7 +63,40 @@ fn init_sql() -> Vec<u8> {
 
 type HarvestApiApp = axum::Router;
 
-async fn setup_database() -> (String, ContainerAsync<Postgres>) {
+/// Keeps a test database alive: its container, if the test started one.
+struct DbGuard {
+    _container: Option<Box<ContainerAsync<Postgres>>>,
+}
+
+fn with_db(base: &str, db: &str) -> String {
+    let (before, _after) = base.rsplit_once('/').expect("url has a database segment");
+    format!("{before}/{db}")
+}
+
+/// A fresh database for one test.
+///
+/// Set `HARVEST_TEST_DATABASE_URL` to a Postgres admin URL to create the
+/// database on that cluster. Otherwise the test starts a testcontainers
+/// Postgres 16.
+async fn setup_database() -> (String, DbGuard) {
+    if let Ok(admin_url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
+        let db_name = format!("harvest_ctrig_{}", uuid::Uuid::new_v4().simple());
+        let mut admin = AsyncPgConnection::establish(&admin_url)
+            .await
+            .expect("connect admin");
+        diesel::sql_query(format!("CREATE DATABASE \"{db_name}\""))
+            .execute(&mut admin)
+            .await
+            .expect("create test database");
+        let url = with_db(&admin_url, &db_name);
+        let mut conn = AsyncPgConnection::establish(&url)
+            .await
+            .expect("connect test db");
+        conn.batch_execute(&autumn_harvest::test_init_sql())
+            .await
+            .expect("run migrations");
+        return (url, DbGuard { _container: None });
+    }
     let container = Postgres::default()
         .with_init_sql(init_sql())
         .with_tag("16")
@@ -66,21 +106,40 @@ async fn setup_database() -> (String, ContainerAsync<Postgres>) {
     let host = container.get_host().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+    (
+        url,
+        DbGuard {
+            _container: Some(Box::new(container)),
+        },
+    )
 }
 
-async fn setup_sharded_databases() -> ((String, String), ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres container should start");
-    let host = container.get_host().await.unwrap();
-    let port = container.get_host_port_ipv4(5432).await.unwrap();
-    let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+/// Two fresh shard databases on one cluster.
+///
+/// With `HARVEST_TEST_DATABASE_URL` set, both databases are on that
+/// cluster. Otherwise the test starts a testcontainers Postgres 16.
+async fn setup_sharded_databases() -> ((String, String), DbGuard) {
+    let (admin_url, guard, suffix) =
+        if let Ok(admin_url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
+            let suffix = format!("_{}", uuid::Uuid::new_v4().simple());
+            (admin_url, DbGuard { _container: None }, suffix)
+        } else {
+            let container = Postgres::default()
+                .with_tag("16")
+                .start()
+                .await
+                .expect("postgres container should start");
+            let host = container.get_host().await.unwrap();
+            let port = container.get_host_port_ipv4(5432).await.unwrap();
+            let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+            let guard = DbGuard {
+                _container: Some(Box::new(container)),
+            };
+            (admin_url, guard, String::new())
+        };
 
-    let shard0_db = "shard_zero";
-    let shard1_db = "shard_one";
+    let shard0_db = format!("shard_zero{suffix}");
+    let shard1_db = format!("shard_one{suffix}");
 
     let mut admin_conn = AsyncPgConnection::establish(&admin_url).await.unwrap();
     diesel::sql_query(format!("CREATE DATABASE {shard0_db}"))
@@ -92,8 +151,8 @@ async fn setup_sharded_databases() -> ((String, String), ContainerAsync<Postgres
         .await
         .unwrap();
 
-    let shard0_url = format!("postgres://postgres:postgres@{host}:{port}/{shard0_db}");
-    let shard1_url = format!("postgres://postgres:postgres@{host}:{port}/{shard1_db}");
+    let shard0_url = with_db(&admin_url, &shard0_db);
+    let shard1_url = with_db(&admin_url, &shard1_db);
 
     for url in [&shard0_url, &shard1_url] {
         let mut conn = AsyncPgConnection::establish(url).await.unwrap();
@@ -102,7 +161,7 @@ async fn setup_sharded_databases() -> ((String, String), ContainerAsync<Postgres
             .unwrap();
     }
 
-    ((shard0_url, shard1_url), container)
+    ((shard0_url, shard1_url), guard)
 }
 
 /// Wait until `pool` holds a run with `workflow_id`, and return it.
@@ -440,11 +499,15 @@ async fn test_completion_triggers_crud_api() {
     assert_eq!(created["terminal_states"], json!(["Completed"]));
     assert_eq!(created["input_mapping"], json!({"type": "Passthrough"}));
 
+    assert_eq!(created["is_static"], false);
+    wire_contract::completion_trigger_view_shape(&created);
+
     // 3. GET lists the created trigger
     let (status, list) = get_json(&app, "/admin/completion-triggers").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["id"], trigger_id.to_string());
+    wire_contract::completion_trigger_view_shape(&list[0]);
 }
 
 #[tokio::test]
@@ -2388,6 +2451,96 @@ async fn test_trigger_compensating_rollback_restores_existing() {
     assert_eq!(trigger.target_workflow_name, "initial_target_wf");
 }
 
+/// A failed compensating restore is reported, not dropped.
+///
+/// Shard 1 refuses the insert, so the route restores shard 0. Shard 0
+/// refuses the delete, so it keeps the new row. The error body names
+/// shard 0 and the trigger id. The status stays the `503` of the failed
+/// write.
+#[tokio::test]
+async fn test_trigger_failed_restore_names_the_unrestored_shard() {
+    use autumn_harvest::schema::harvest_completion_triggers::dsl as triggers_dsl;
+    let _lock = TEST_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ((shard0_url, shard1_url), _container) = setup_sharded_databases().await;
+    let pool0 = build_pool(&shard0_url);
+    let pool1 = build_pool(&shard1_url);
+
+    let refuse = |operation: &str| {
+        format!(
+            "CREATE FUNCTION refuse_trigger_write() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'test refuses the {operation}'; END $$; \
+             CREATE TRIGGER refuse_trigger_write BEFORE {operation} \
+             ON harvest_completion_triggers FOR EACH ROW \
+             EXECUTE FUNCTION refuse_trigger_write();"
+        )
+    };
+    let mut conn0 = pool0.get().await.unwrap();
+    conn0.batch_execute(&refuse("DELETE")).await.unwrap();
+    let mut conn1 = pool1.get().await.unwrap();
+    conn1.batch_execute(&refuse("INSERT")).await.unwrap();
+    drop(conn1);
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), pool0.clone());
+    pools.insert(ShardId::new(1), pool1.clone());
+    let sharded_pool = ShardedDbPool::from_map(pools, ShardId::new(0));
+    let router = ShardRouter::new(
+        vec![ShardId::new(0), ShardId::new(1)],
+        vec![ShardId::new(0), ShardId::new(1)],
+        ShardId::new(0),
+    );
+
+    let api_state = HarvestApiState::new();
+    api_state.set_admin_auth_boundary(true);
+    api_state.install_storage_pool(HarvestDbPool::sharded(sharded_pool));
+    api_state.install(HarvestApiRuntime::new(
+        test_registry(),
+        Arc::new(DagCatalog::default()),
+        Arc::new(Vec::new()),
+        Some("completion-trigger-test-failed-restore".to_string()),
+        vec!["default".to_string()],
+        SchedulerMonitor::offline(),
+        HarvestRetentionRuntime::disabled(autumn_harvest::RetentionConfig::default()),
+        router.clone(),
+    ));
+    let app = harvest_api_router(api_state);
+
+    let trigger_id = uuid::Uuid::new_v4();
+    let (status, body) = post_json(
+        &app,
+        "/admin/completion-triggers",
+        json!({
+            "id": trigger_id,
+            "source_workflow_name": "source_wf",
+            "terminal_states": ["Completed"],
+            "target_workflow_name": "target_wf",
+            "input_mapping": {"type": "Passthrough"}
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
+    let detail = body["detail"].as_str().expect("the error has a detail");
+    assert!(
+        detail.contains("unrestored shards: [0]"),
+        "the detail names shard 0: {detail}"
+    );
+    assert!(
+        detail.contains(&trigger_id.to_string()),
+        "the detail names the trigger: {detail}"
+    );
+
+    let kept = triggers_dsl::harvest_completion_triggers
+        .find(trigger_id)
+        .first::<autumn_harvest::models::CompletionTriggerDb>(&mut conn0)
+        .await
+        .optional()
+        .unwrap();
+    assert!(kept.is_some(), "shard 0 keeps the row it could not restore");
+}
+
 #[tokio::test]
 async fn test_exact_pool_routing_cross_shard() {
     use autumn_harvest::completion_trigger::enforce_completion_triggers_outbox;
@@ -3483,4 +3636,154 @@ async fn test_condition_registration_rejects_invalid_with_400() {
     let (_, list) = get_json(&app, "/admin/completion-triggers").await;
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["condition"], serde_json::Value::Null);
+}
+
+/// A reserved target type is a `403` before any other check. An unknown
+/// source or target is a `404`. A refused request stores nothing. The
+/// SQLite twin is `the_create_refusals_answer_403_and_404`.
+#[tokio::test]
+async fn test_create_refusals_answer_403_and_404() {
+    let _lock = TEST_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let app = build_app(&pool);
+
+    let (status, body) = post_json(
+        &app,
+        "/admin/completion-triggers",
+        json!({
+            "source_workflow_name": "source_wf",
+            "target_workflow_name": "agent_compensation",
+            "condition": {"type": "Regex", "data": {}}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error_code"], "reserved_workflow_type", "{body}");
+
+    for (source, target, missing) in [
+        ("missing_source", "target_wf", "missing_source"),
+        ("source_wf", "missing_target", "missing_target"),
+    ] {
+        let (status, body) = post_json(
+            &app,
+            "/admin/completion-triggers",
+            json!({ "source_workflow_name": source, "target_workflow_name": target }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.to_string().contains(missing), "{body}");
+    }
+
+    let (status, list) = get_json(&app, "/admin/completion-triggers").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list, json!([]));
+}
+
+/// A static trigger belongs to the builder. The next boot sync overwrites
+/// or deletes a route change, so a create with its id is a `409`. The row
+/// stays as the sync wrote it. The SQLite twin is
+/// `a_create_with_the_id_of_a_static_trigger_is_a_409`.
+#[tokio::test]
+async fn test_create_with_a_static_trigger_id_is_refused_with_409() {
+    let _lock = TEST_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let app = build_app(&pool);
+    let mut conn = pool.get().await.unwrap();
+
+    let trigger =
+        autumn_harvest::completion_trigger::CompletionTrigger::new("source_wf", "target_wf");
+    autumn_harvest::completion_trigger::sync_completion_triggers(
+        &mut conn,
+        std::slice::from_ref(&trigger),
+    )
+    .await
+    .unwrap();
+    let (_, before) = get_json(&app, "/admin/completion-triggers").await;
+
+    let (status, body) = post_json(
+        &app,
+        "/admin/completion-triggers",
+        json!({
+            "id": trigger.id,
+            "source_workflow_name": "source_wf",
+            "terminal_states": ["Failed"],
+            "target_workflow_name": "target_wf",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("static"), "{body}");
+
+    let (_, after) = get_json(&app, "/admin/completion-triggers").await;
+    assert_eq!(after, before, "a refused create changes nothing");
+    assert_eq!(after[0]["is_static"], true);
+    assert_eq!(after[0]["terminal_states"], json!(["Completed"]));
+}
+
+/// A stored `terminal_states` value that does not decode matches no state.
+/// The trigger skips with a warning and the `terminal_states_invalid`
+/// skip metric, and writes no fires row. A repaired row fires on a
+/// re-entry. The SQLite twin is
+/// `an_unparseable_terminal_states_skips_with_a_metric`.
+#[tokio::test]
+async fn test_unparseable_terminal_states_skips_with_a_metric() {
+    use autumn_harvest::schema::harvest_completion_triggers::dsl as triggers_dsl;
+    let _lock = TEST_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let app = build_app(&pool);
+    let mut conn = pool.get().await.unwrap();
+
+    let trigger_id = uuid::Uuid::new_v4();
+    let (status, _) = post_json(
+        &app,
+        "/admin/completion-triggers",
+        json!({
+            "id": trigger_id,
+            "source_workflow_name": "source_wf",
+            "target_workflow_name": "target_wf",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    diesel::update(triggers_dsl::harvest_completion_triggers.find(trigger_id))
+        .set(triggers_dsl::terminal_states.eq(json!(["Completed", "Exploded"])))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let metrics = GuardCapturingMetrics::default();
+    let source = start_and_complete_source(&mut conn, "states-src-invalid", json!({})).await;
+    evaluate_triggers_for_execution(&mut conn, source, TerminalState::Completed, Some(&metrics))
+        .await
+        .unwrap();
+    assert_eq!(target_exec_count(&mut conn, trigger_id, source).await, 0);
+    assert!(load_fire_row(&mut conn, source, trigger_id).await.is_none());
+    assert_eq!(
+        metrics.skips.lock().unwrap().clone(),
+        vec![(
+            trigger_id.to_string(),
+            "terminal_states_invalid".to_string()
+        )]
+    );
+
+    diesel::update(triggers_dsl::harvest_completion_triggers.find(trigger_id))
+        .set(triggers_dsl::terminal_states.eq(json!(["Completed"])))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let repaired = GuardCapturingMetrics::default();
+    evaluate_triggers_for_execution(&mut conn, source, TerminalState::Completed, Some(&repaired))
+        .await
+        .unwrap();
+    assert_eq!(target_exec_count(&mut conn, trigger_id, source).await, 1);
+    assert!(repaired.skips.lock().unwrap().is_empty());
 }

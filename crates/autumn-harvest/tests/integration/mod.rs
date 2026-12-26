@@ -207,6 +207,7 @@ mod entity_tests;
 mod erasure_dead_letter_db_tests;
 mod erasure_hook_db_tests;
 mod erasure_task_queue_db_tests;
+mod erasure_trigger_target_db_tests;
 #[cfg(feature = "db")]
 mod event_batch_fire_scan_perf;
 mod event_batch_tests;
@@ -440,6 +441,8 @@ mod scheduler_overdue_tests;
 mod scheduler_registration_pass_perf;
 #[cfg(feature = "db")]
 mod scheduler_registration_tests;
+#[cfg(feature = "db")]
+mod seal_metrics_tests;
 mod security;
 #[cfg(feature = "db")]
 mod shard_database_sweep_tests;
@@ -561,6 +564,7 @@ mod workflow_schema_contract_tests;
 mod workflow_sim_ingest_tests;
 #[cfg(feature = "testing")]
 mod workflow_sim_tests;
+mod workflow_task_key_gate_db_tests;
 mod workflow_task_timeout_tests;
 #[cfg(feature = "testing")]
 mod workflow_test_env_mid_run_tests;

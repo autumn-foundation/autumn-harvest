@@ -373,6 +373,132 @@ async fn a_woken_tenant_streams_its_ledger_rows_before_it_closes() {
     host.fleet.close_all().await;
 }
 
+/// A deliverer that answers 503 to its first call and 200 after that. It
+/// counts its calls.
+#[derive(Default)]
+struct FailOnce(std::sync::atomic::AtomicUsize);
+
+impl autumn_harvest::completion_callback::CompletionCallbackDeliverer for FailOnce {
+    fn deliver<'a>(
+        &'a self,
+        _target_url: &'a str,
+        _body: &'a [u8],
+        _headers: &'a [(&'static str, String)],
+    ) -> autumn_harvest::completion_callback::DeliverFuture<'a> {
+        let call = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let status = if call == 0 { 503 } else { 200 };
+        Box::pin(
+            async move { autumn_harvest::completion_callback::DeliveryAttempt::success(status) },
+        )
+    }
+}
+
+impl FailOnce {
+    fn calls(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Boot one host, as [`boot`] does, with completion callbacks sent by
+/// `deliverer` after a fixed backoff of `backoff`.
+fn boot_with_callbacks(
+    dir: &Path,
+    fleet: DatabaseFleet,
+    deliverer: Arc<FailOnce>,
+    backoff: Duration,
+) -> Host {
+    use autumn_harvest::completion_callback::{CompletionCallbackBuilderConfig, HostAllowlist};
+    let callbacks = CompletionCallbackBuilderConfig {
+        allowlist: HostAllowlist::new().with_pattern("hook.example"),
+        deliverer: Some(deliverer),
+        retry_policy: autumn_harvest::policy::RetryPolicy::fixed(5, backoff)
+            .with_jitter(autumn_harvest::policy::JitterPolicy::None),
+        ..CompletionCallbackBuilderConfig::default()
+    };
+    let mut config = AutumnConfig::default();
+    config.database.url = Some(control_url(dir));
+    let plugin = HarvestPlugin::new()
+        .workflows(workflows![beat])
+        .completion_callbacks(callbacks)
+        .sqlite_per_tenant()
+        .sqlite_path(dir.join("a.harvest.db"))
+        .api("/harvest");
+    let client = TestApp::new()
+        .config(config)
+        .profile("dev")
+        .with_db(control_pool(dir))
+        .with_fleet(fleet.clone())
+        .plugin(plugin)
+        .build();
+    Host { fleet, client }
+}
+
+/// The state of the one delivery row in `file`, read only.
+fn delivery_state(file: &Path) -> Option<String> {
+    let conn =
+        rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    conn.busy_timeout(Duration::from_secs(5)).ok()?;
+    conn.query_row(
+        "SELECT state FROM harvest_completion_deliveries",
+        [],
+        |row| row.get(0),
+    )
+    .ok()
+}
+
+/// A delivery fails once and backs off, then its tenant closes. The tenant
+/// wakes when the backoff ends, and the wake sends the delivery before the
+/// fleet closes the tenant again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_tenant_wakes_to_send_a_due_callback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("fleet");
+    let deliverer = Arc::new(FailOnce::default());
+    let backoff = Duration::from_secs(2);
+    let host = boot_with_callbacks(dir.path(), fleet_at(&root), Arc::clone(&deliverer), backoff);
+    drop(
+        host.fleet
+            .provision(&key(&host.fleet, "acme"))
+            .await
+            .expect("provision"),
+    );
+    let response = host
+        .client
+        .post("/harvest/tenants/acme/workflows/beat/start")
+        .json(&json!({
+            "input": 1,
+            "completion_callbacks": [
+                { "url": "https://hook.example/done", "filter": { "type": "AnyTerminal" } }
+            ]
+        }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let file = harvest_file(&host.fleet, "acme");
+    // The row is `INFLIGHT` from the claim to the apply of the attempt.
+    eventually(
+        Duration::from_secs(10),
+        "the first attempt backs off",
+        || deliverer.calls() == 1 && delivery_state(&file).as_deref() == Some("PENDING"),
+    )
+    .await;
+    close(&host, "acme").await;
+
+    eventually(backoff + TICK + SLACK * 4, "the woken tenant sends", || {
+        delivery_state(&file).as_deref() == Some("DELIVERED")
+    })
+    .await;
+    assert_eq!(deliverer.calls(), 2);
+    let harvest = harvest_fleet(&host);
+    let acme = key(&host.fleet, "acme");
+    eventually(Duration::from_secs(10), "the tenant closes again", || {
+        host.fleet.get_open(&acme).is_none() && harvest.open_tenants().is_empty()
+    })
+    .await;
+    host.fleet.close_all().await;
+}
+
 /// Create a schedule of `beat` every `secs` seconds on `tenant`.
 async fn schedule(client: &TestClient, tenant: &str, secs: u64) {
     let response = client

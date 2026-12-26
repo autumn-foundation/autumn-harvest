@@ -47,7 +47,7 @@ pub(super) fn ensure_bucket(
 }
 
 /// The stored state of one throttle bucket.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ThrottleBucket {
     /// The declared refill rate, in tokens per second.
     pub refill_rate: f64,
@@ -287,7 +287,8 @@ pub(super) struct HeldStart<'a> {
     pub(super) options: &'a StoredOptions,
 }
 
-/// Hold `start` at `now`, until a token is free or `expires_at`.
+/// Hold `start` at `now`, until a token is free or `expires_at`. The row
+/// stores the input and the payload options in the column form.
 pub(super) fn hold(
     conn: &Connection,
     start: &HeldStart<'_>,
@@ -304,8 +305,8 @@ pub(super) fn hold(
         start.throttle_key,
         start.bucket,
         start.workflow_id,
-        serde_json::to_string(start.input)?,
-        serde_json::to_string(start.options)?,
+        crate::codec::encode_value(conn, start.input)?.to_string(),
+        super::deferred::seal_options(conn, start.options)?,
         now,
         expires_at.map(Timestamp::as_millisecond),
     ])?;

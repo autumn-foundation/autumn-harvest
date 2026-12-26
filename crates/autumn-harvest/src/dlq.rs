@@ -170,10 +170,7 @@ fn requeue_params(
     not_before: Option<Timestamp>,
     codecs: &PayloadCodecs,
 ) -> (EnqueueParams, bool) {
-    let (input, decoded) = match codecs.decode_column(&entry.input) {
-        Ok(input) => (input, true),
-        Err(_) => (entry.input, false),
-    };
+    let (input, decoded) = open_dead_letter_input(codecs, entry.input);
     let mut params = EnqueueParams::new(entry.queue_name, task_type, input);
     params.workflow_exec_id = entry.workflow_exec_id;
     params.activity_name = entry.activity_name;
@@ -213,23 +210,6 @@ fn replay_codecs(registry: Option<&HandlerRegistry>) -> &PayloadCodecs {
     })
 }
 
-/// The input as a dead-letter row stores it (issue #1979, issue #2043).
-///
-/// Every caller passes the input as its source row stores it. That is the
-/// column form, for a workflow task, an activity task and a callback
-/// delivery. So the input is decoded once before it is encoded, which keeps
-/// the row to one envelope layer. An input this registry cannot decode is
-/// already ciphertext, so it is kept as it is. A quarantine must not fail on
-/// a missing key.
-fn dead_letter_input(
-    codecs: &PayloadCodecs,
-    input: &serde_json::Value,
-) -> HarvestResult<serde_json::Value> {
-    codecs
-        .decode_column(input)
-        .map_or_else(|_| Ok(input.clone()), |plain| codecs.encode_column(&plain))
-}
-
 fn dead_letter_task_type(dead_letter_id: Uuid, task_type: &str) -> HarvestResult<TaskType> {
     if task_type.eq_ignore_ascii_case("workflow") {
         Ok(TaskType::Workflow)
@@ -240,49 +220,6 @@ fn dead_letter_task_type(dead_letter_id: Uuid, task_type: &str) -> HarvestResult
             "dead-letter {dead_letter_id} has invalid task_type '{task_type}'"
         )))
     }
-}
-
-/// Convenience struct for building a new dead-letter entry.
-///
-/// Mirrors [`NewDeadLetter`] but owns its strings, making it easier to
-/// construct from runtime data without lifetime gymnastics.
-///
-/// `input` is the input as the source row stores it (issue #2043). That is
-/// the column form for a workflow task, an activity task and a callback
-/// delivery. The writer decodes it once and then encodes it, so the dead
-/// letter keeps one envelope layer.
-///
-/// ## Examples
-///
-/// ```rust
-/// use uuid::Uuid;
-/// use autumn_harvest::dlq::NewDeadLetterEntry;
-///
-/// let entry = NewDeadLetterEntry {
-///     original_task_id: Uuid::new_v4(),
-///     queue_name: "default".to_string(),
-///     task_type: "ACTIVITY".to_string(),
-///     workflow_exec_id: Some(Uuid::new_v4()),
-///     activity_name: Some("send_email".to_string()),
-///     input: serde_json::json!({"to": "user@example.com"}),
-///     error: "connection refused".to_string(),
-///     attempts: 3,
-///     owner: None,
-///     severity: None,
-/// };
-/// ```
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct NewDeadLetterEntry {
-    pub original_task_id: Uuid,
-    pub queue_name: String,
-    pub task_type: String,
-    pub workflow_exec_id: Option<Uuid>,
-    pub activity_name: Option<String>,
-    pub input: serde_json::Value,
-    pub error: String,
-    pub attempts: i32,
-    pub owner: Option<String>,
-    pub severity: Option<String>,
 }
 
 /// Insert a task into the dead-letter queue and return the generated DLQ entry ID.
@@ -495,9 +432,11 @@ pub async fn list_dead_letters(
 ///
 /// # Errors
 ///
-/// Returns [`HarvestError::NotFound`] if the DLQ entry does not exist,
-/// [`HarvestError::Config`] if the stored task type is invalid, or
-/// [`HarvestError::Database`] if requeue/delete work fails.
+/// - [`HarvestError::NotFound`] if the DLQ entry does not exist.
+/// - [`HarvestError::ExecutionNotFound`] if its run is gone.
+/// - [`HarvestError::WorkflowNotRunning`] if its run is not running.
+/// - [`HarvestError::Config`] if the stored task type is invalid.
+/// - [`HarvestError::Database`] if requeue/delete work fails.
 pub async fn replay_dead_letter(
     conn: &mut AsyncPgConnection,
     dead_letter_id: Uuid,
@@ -578,40 +517,40 @@ pub async fn replay_dead_letter_at(
                         .await
                         .optional()
                         .map_err(crate::error::database_error)?;
-                if let Some((build_id, workflow_name, state)) = row {
-                    // Refuse to revive a task into a workflow that has already
-                    // reached a terminal state. Re-running the activity/workflow
-                    // task would execute user code and append events against a
-                    // dead execution, corrupting its history (issue #367). This
-                    // is what makes a poison-pill activity DLQ entry — whose
-                    // owning workflow is failed at quarantine time —
-                    // non-replayable.
-                    if state != "RUNNING" {
-                        return Err(HarvestError::WorkflowNotRunning(
-                            exec_id.to_string().parse().map_err(|_| {
-                                HarvestError::Database(format!(
-                                    "execution id {exec_id} is not a valid ExecutionId"
-                                ))
-                            })?,
-                        ));
-                    }
-                    params.required_build_id = build_id;
-                    // Concurrency policy lives on WorkflowInfo and governs
-                    // workflow-task slots only. The workflow-level cap does not
-                    // apply to activity tasks. The claim query enforces caps
-                    // per task_type, so a mix would throttle activities
-                    // against the wrong budget.
-                    if task_type == TaskType::Workflow
-                        && decoded
-                        && let Some(reg) = registry
-                        && let Some(policy) = reg.concurrency_policy(&workflow_name)
-                    {
-                        params.concurrency_key = crate::concurrency::resolve_concurrency_key(
-                            policy.key_expr,
-                            &params.input,
-                        );
-                        params.max_concurrent = Some(policy.limit);
-                    }
+                // A dead letter has no foreign key to its run, so the run can
+                // be gone. The task row has one. Refuse before the enqueue, as
+                // SQLite does, so the caller gets a 404 and not the key text.
+                let Some((build_id, workflow_name, state)) = row else {
+                    return Err(HarvestError::ExecutionNotFound(
+                        crate::types::ExecutionId::from_uuid(exec_id),
+                    ));
+                };
+                // Refuse to revive a task into a workflow that has already
+                // reached a terminal state. Re-running the activity/workflow
+                // task would execute user code and append events against a
+                // dead execution, corrupting its history (issue #367). This
+                // is what makes a poison-pill activity DLQ entry — whose
+                // owning workflow is failed at quarantine time —
+                // non-replayable.
+                if state != "RUNNING" {
+                    return Err(HarvestError::WorkflowNotRunning(
+                        crate::types::ExecutionId::from_uuid(exec_id),
+                    ));
+                }
+                params.required_build_id = build_id;
+                // Concurrency policy lives on WorkflowInfo and governs
+                // workflow-task slots only. The workflow-level cap does not
+                // apply to activity tasks. The claim query enforces caps
+                // per task_type, so a mix would throttle activities
+                // against the wrong budget.
+                if task_type == TaskType::Workflow
+                    && decoded
+                    && let Some(reg) = registry
+                    && let Some(policy) = reg.concurrency_policy(&workflow_name)
+                {
+                    params.concurrency_key =
+                        crate::concurrency::resolve_concurrency_key(policy.key_expr, &params.input);
+                    params.max_concurrent = Some(policy.limit);
                 }
             }
             restore_activity_concurrency(&mut params, task_type, registry);

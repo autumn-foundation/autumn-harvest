@@ -3,7 +3,7 @@
 use crate::shard_fanout::UnavailableShard;
 use autumn_harvest::WorkflowEvent;
 use autumn_harvest::models::WorkflowExecution;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
 #[derive(Debug, Serialize)]
@@ -58,16 +58,9 @@ pub struct WorkflowStackResponse {
     pub(crate) last_event_id: i64,
 }
 
-/// Coarse classification of why a workflow appears stalled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StallReason {
-    PendingActivity,
-    PendingChild,
-    AwaitingSignal,
-    SleepingTimer,
-    NoPendingWork,
-}
+/// Coarse classification of why a workflow appears stalled. Both backends
+/// name it with the shared rule of `autumn_harvest::stall_diagnosis`.
+pub use autumn_harvest::stall_diagnosis::StallReason;
 
 /// A workflow execution row augmented with stall-discovery fields.
 ///
@@ -387,7 +380,7 @@ pub fn apply_checkpoint_response_budget(activities: &mut [PendingActivity], budg
 /// still reported. Returns `true` when at least one input was withheld for budget. Only call when
 /// read-path decoding is active — with decoding off every `input` is `None` and the response field
 /// must stay absent.
-pub(super) fn apply_input_response_budget(activities: &mut [PendingActivity], budget: u64) -> bool {
+pub fn apply_input_response_budget(activities: &mut [PendingActivity], budget: u64) -> bool {
     // Only entries with an included input participate in the budget; absent or
     // individually-truncated entries (`input == None`) map to `None`.
     let sizes: Vec<Option<u64>> = activities

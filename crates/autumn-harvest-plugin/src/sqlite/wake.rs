@@ -39,6 +39,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::fleet::HarvestFleet;
+use super::handle::HarvestSqliteError;
 
 /// DDL of the wake table on the control database.
 ///
@@ -348,8 +349,11 @@ impl WakeBook {
         Ok(page.into_iter().map(|(_, name)| name).collect())
     }
 
-    /// The pending change of `tenant`, for a test.
+    /// The pending change of `tenant`, for a test. `None` is no change.
+    /// `Some(None)` is a change that clears the wake, and the tests tell
+    /// the two apart.
     #[cfg(test)]
+    #[allow(clippy::option_option)]
     fn pending_at(&self, tenant: &FleetDbKey) -> Option<Option<i64>> {
         match self.lock().get(&tenant.name()) {
             Some(Pending::Set { at, .. }) => Some(*at),
@@ -440,8 +444,8 @@ pub fn report_value(
     Some(later().map_or(retry, |at| at.min(retry)))
 }
 
-/// The wake of a write ledger backlog that is due at `due`, for a stopped
-/// driver.
+/// The wake of a write ledger backlog or a completion delivery that is due
+/// at `due`, for a stopped driver.
 ///
 /// A closed file runs no pump, so rows that wait need a wake. A backlog
 /// that is due already waited through the last open. The wake drained what
@@ -488,6 +492,8 @@ pub struct WakeReport {
     last_pass: i64,
     /// Work ran since the last idle point.
     dirty: bool,
+    /// The driver recorded its final value.
+    exited: bool,
 }
 
 impl WakeReport {
@@ -503,6 +509,7 @@ impl WakeReport {
             last: None,
             last_pass: i64::MIN,
             dirty: true,
+            exited: false,
         }
     }
 
@@ -555,7 +562,8 @@ impl WakeReport {
     /// A driver that stops with work in flight records now, so the next
     /// sweep opens the tenant and finishes it. A value that came due after
     /// the last idle pass is not stuck: the next sweep fires it.
-    pub fn exit(&self, runtime: &SqliteRuntime) {
+    pub fn exit(&mut self, runtime: &SqliteRuntime) {
+        self.exited = true;
         let now = now_ms();
         if self.dirty {
             self.book
@@ -572,8 +580,31 @@ impl WakeReport {
             .ok()
             .flatten()
             .map(|due| ledger_wake(due, now));
-        self.book
-            .record_in(&self.tenant, earliest(value, ledger), self.generation);
+        // A delivery backoff wakes the tenant as a ledger backlog does.
+        let delivery = runtime
+            .completion_delivery_due_at()
+            .ok()
+            .flatten()
+            .map(|due| ledger_wake(due, now));
+        self.book.record_in(
+            &self.tenant,
+            earliest(earliest(value, ledger), delivery),
+            self.generation,
+        );
+    }
+}
+
+impl Drop for WakeReport {
+    /// A driver that stops with no final value records now.
+    ///
+    /// The fleet aborts a driver that does not stop in time, such as one
+    /// inside an activity. Its work is then still in flight, so the next
+    /// sweep, here or in a sibling process, opens the file and finishes it.
+    fn drop(&mut self) {
+        if !self.exited {
+            self.book
+                .record_in(&self.tenant, Some(now_ms()), self.generation);
+        }
     }
 }
 
@@ -690,8 +721,10 @@ impl WakeSweep {
             }
         };
         // Skip a key that another host owns or that a driver runs now. A held
-        // range can lapse, and the row then stays for the next owner.
-        if !fleet.owns(&key) || self.fleet.has_driver(&key) {
+        // range can lapse, and the row then stays for the next owner. A key
+        // that a sibling process drives keeps its row. The sweep of the next
+        // tick tries it again, so a sibling that dies hands it over then.
+        if !fleet.owns(&key) || self.fleet.has_driver(&key) || self.fleet.sibling_driven(&key) {
             return false;
         }
         let Some(guard) = InFlight::claim(&self.in_flight, &key) else {
@@ -741,15 +774,37 @@ impl Drop for InFlight {
 ///
 /// A failed wake tries again after the retry delay, so a broken tenant does
 /// not reopen on each tick. Only a fleet delete removes a row. A missing
-/// file can be a takeover that has not restored the tenant yet.
+/// file can be a takeover that has not restored the tenant yet. A
+/// background open never restores a file, so the wake then uses a request
+/// open. See [`restores`].
 async fn wake(fleet: &HarvestFleet, book: &WakeBook, key: &FleetDbKey) {
     // A delete during the wake drops each retry that the wake records.
     let generation = book.generation(key);
+    if restores(fleet.database_fleet(), key) {
+        match fleet.open_driven(key).await {
+            // The fleet closes the file when it is idle, as after a request.
+            Ok(handle) => settle(key, handle).await,
+            Err(
+                HarvestSqliteError::DrivenElsewhere { .. }
+                | HarvestSqliteError::Fleet(
+                    FleetError::Deleting { .. } | FleetError::NotOwner { .. },
+                ),
+            ) => {}
+            Err(error) => {
+                tracing::warn!(tenant = %key, %error, "cannot restore the woken tenant: it waits a minute");
+                book.defer(key, generation);
+            }
+        }
+        return;
+    }
     let background = match fleet.database_fleet().open_background(key).await {
         Ok(Some(background)) => background,
         // No room now, a delete that removes the row, or another host that
         // serves the key now. The row stays as it is.
         Ok(None) | Err(FleetError::Deleting { .. } | FleetError::NotOwner { .. }) => return,
+        // A sibling process drives the file. The row stays due, so the next
+        // tick tries again, not the retry delay.
+        Err(_) if fleet.sibling_driven(key) => return,
         Err(error) => {
             tracing::warn!(tenant = %key, %error, "cannot wake the tenant: it waits a minute");
             book.defer(key, generation);
@@ -758,26 +813,8 @@ async fn wake(fleet: &HarvestFleet, book: &WakeBook, key: &FleetDbKey) {
     };
     let opened = background.opened;
     match fleet.handle_of(background.db).await {
-        Ok(handle) => {
-            // The pump runs apart from the driver. So the wake streams the
-            // ledger rows of the drive itself before the fleet closes the
-            // tenant.
-            let settle = async {
-                handle.settle().await?;
-                super::ledger::drain(&handle).await;
-                Ok::<(), crate::sqlite::HarvestSqliteError>(())
-            };
-            match tokio::time::timeout(WAKE_BUDGET, settle).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    tracing::info!(tenant = %key, %error, "the woken tenant stopped before it was idle");
-                }
-                Err(_) => {
-                    tracing::info!(tenant = %key, "the woken tenant is still busy: the fleet closes it");
-                }
-            }
-            drop(handle);
-        }
+        Ok(handle) => settle(key, handle).await,
+        Err(HarvestSqliteError::DrivenElsewhere { .. }) => {}
         Err(error) => {
             tracing::warn!(tenant = %key, %error, "cannot start the woken tenant: it waits a minute");
             book.defer(key, generation);
@@ -785,6 +822,43 @@ async fn wake(fleet: &HarvestFleet, book: &WakeBook, key: &FleetDbKey) {
     }
     if opened {
         let _ = fleet.database_fleet().close_if_unused(key);
+    }
+}
+
+/// Whether a wake of `key` must restore its file first: the file is
+/// missing here, and the fleet restores a missing file from its replica.
+///
+/// A host that takes a slot range over has no copy of each file of the
+/// range. The due row of such a file stays in the control database. So the
+/// new owner restores the file at the first wake, with no request.
+fn restores(fleet: &DatabaseFleet, key: &FleetDbKey) -> bool {
+    fleet
+        .replication()
+        .is_some_and(|replication| replication.restores_missing())
+        && !fleet.exists(key)
+}
+
+/// Run the driver of the woken `handle` until it is idle, within the wake
+/// budget.
+///
+/// The pumps run apart from the driver. So the wake streams the ledger rows
+/// of the drive itself before the fleet closes the tenant. It also sends
+/// each completion callback that is due.
+async fn settle(key: &FleetDbKey, handle: super::handle::HarvestSqlite) {
+    let settle = async {
+        handle.settle().await?;
+        super::ledger::drain(&handle).await;
+        super::completion_callbacks::drain(&handle).await;
+        Ok::<(), HarvestSqliteError>(())
+    };
+    match tokio::time::timeout(WAKE_BUDGET, settle).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::info!(tenant = %key, %error, "the woken tenant stopped before it was idle");
+        }
+        Err(_) => {
+            tracing::info!(tenant = %key, "the woken tenant is still busy: the fleet closes it");
+        }
     }
 }
 
@@ -899,7 +973,7 @@ mod tests {
         book.record(&bee, Some(9_000));
         book.forget(&acme);
         book.flush().await.expect("flush");
-        assert!(book.due_names(5_000).await.unwrap().is_empty());
+        assert_eq!(book.due_names(5_000).await.unwrap(), [] as [String; 0]);
         assert_eq!(book.due_names(9_000).await.unwrap(), vec![bee.name()]);
     }
 
@@ -1055,7 +1129,7 @@ mod tests {
 
     /// A runtime at a fixed clock with two timers: 5 s and 90 s out.
     async fn two_timers(dir: &std::path::Path, t0: i64) -> SqliteRuntime {
-        let mut runtime = SqliteRuntime::open(&dir.join("t.harvest.db")).expect("open");
+        let mut runtime = SqliteRuntime::open(dir.join("t.harvest.db")).expect("open");
         runtime.set_clock(move || jiff::Timestamp::from_millisecond(t0).expect("time"));
         runtime.register_workflow(&dozing_info());
         runtime
@@ -1081,6 +1155,36 @@ mod tests {
         assert!(at >= before && at <= now_ms());
     }
 
+    /// A driver that the fleet aborts records now, so the next sweep finishes
+    /// its work. A driver that exits keeps its final value.
+    #[tokio::test]
+    async fn a_report_dropped_without_an_exit_records_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = book(dir.path()).await;
+        let acme = tenant("acme");
+        let t0 = now_ms() + 3_600_000;
+        let runtime = two_timers(dir.path(), t0).await;
+
+        let mut report = WakeReport::new(Arc::clone(&book), acme.clone());
+        report.idle(&runtime, t0);
+        let idle = book.pending_at(&acme).flatten().expect("a value");
+        assert!(idle > now_ms(), "the idle point records the timer");
+        let before = now_ms();
+        drop(report);
+        let at = book.pending_at(&acme).flatten().expect("a value");
+        assert!(
+            at >= before && at <= now_ms(),
+            "an aborted driver records now"
+        );
+
+        let mut report = WakeReport::new(Arc::clone(&book), acme.clone());
+        report.idle(&runtime, t0);
+        report.exit(&runtime);
+        let exited = book.pending_at(&acme).flatten().expect("a value");
+        drop(report);
+        assert_eq!(book.pending_at(&acme).flatten(), Some(exited));
+    }
+
     /// A delete wins over each driver that began before it. A sweep can wake
     /// a tenant just before its delete. The late reports of that driver then
     /// write no row. A driver that begins after the delete writes its row.
@@ -1099,7 +1203,7 @@ mod tests {
         report.touch();
         report.exit(&runtime);
         book.flush().await.expect("flush");
-        assert!(book.due_names(i64::MAX).await.unwrap().is_empty());
+        assert_eq!(book.due_names(i64::MAX).await.unwrap(), [] as [String; 0]);
 
         let mut later = WakeReport::new(Arc::clone(&book), acme.clone());
         later.idle(&runtime, t0);

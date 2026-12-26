@@ -1,6 +1,10 @@
 //! Update ingress.
 
-use autumn_harvest::context::WorkflowContext;
+use autumn_harvest::context::{WorkflowCommand, WorkflowContext};
+use autumn_harvest::telemetry::{
+    MetricsRecorder, collect_update_result_metrics, emit_update_result_metrics,
+};
+use autumn_harvest::types::StartSource;
 use autumn_harvest::{
     ExecutionId, HistoryMatch, HistoryMatcher, UpdateHandlerInfo, UpdateId, WorkflowEvent,
     WorkflowHistoryPolicy,
@@ -15,8 +19,10 @@ use crate::{store, update};
 use super::SqliteRuntime;
 use super::cancel_seal::CANCEL_CLEANUP_EVENT_BUDGET;
 use super::checks::{capped, capped_pair, refuse_unless_running};
+use super::completion::Fire;
 use super::outcome::{AdmittedUpdate, UpdateWithStart, UpdateWithStartOutcome};
 use super::run_rows::RunFields;
+use super::spec::WorkflowPolicy;
 use super::start::{check_tenant, refuse_crossed_replay};
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 use super::terminal::settle_update_context;
@@ -35,6 +41,10 @@ impl SqliteRuntime {
     /// `UpdateAdmitted` and its `UpdateCompleted` or `UpdateFailed`, so a crash
     /// leaves no admitted update without a result. The events are the core
     /// update events, so the history replays on any backend.
+    ///
+    /// After the commit, the update records `harvest.update.admitted`, its
+    /// result counter and `harvest.update.duration`. A validator refusal
+    /// records `harvest.update.rejected`.
     ///
     /// The update does not drive the run. Drive it with
     /// [`run_until_blocked`](Self::run_until_blocked), as after
@@ -133,6 +143,7 @@ impl SqliteRuntime {
             });
         }
         tx.commit()?;
+        prepared.record(self.metrics.as_ref());
         Ok(prepared.into_admitted())
     }
 
@@ -179,6 +190,8 @@ impl SqliteRuntime {
         }
 
         let (ctx, run_input, base) = self.update_context(exec, &workflow_name, &declarative)?;
+        // The context reports the queue of the run. The metrics name it.
+        let queue = ctx.queue_name().to_owned();
         settle_update_context(exec, &ctx, handler, run_input).await?;
         // A validator is user code. Contain its panic, as the handler poll does.
         let validated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -189,17 +202,25 @@ impl SqliteRuntime {
                 "update validator panicked: {}",
                 autumn_harvest::error::panic_message(panic)
             ))
-        })?;
-        validated.map_err(|error| match error {
-            autumn_harvest::HarvestError::UpdateRejected { reason } => rejected(reason),
-            autumn_harvest::HarvestError::UpdateHandlerNotFound(_) => {
-                SqliteError::UpdateHandlerNotFound {
-                    execution_id: exec,
-                    name: name.to_string(),
+        })
+        .and_then(|validated| {
+            validated.map_err(|error| match error {
+                autumn_harvest::HarvestError::UpdateRejected { reason } => rejected(reason),
+                autumn_harvest::HarvestError::UpdateHandlerNotFound(_) => {
+                    SqliteError::UpdateHandlerNotFound {
+                        execution_id: exec,
+                        name: name.to_string(),
+                    }
                 }
-            }
-            other => rejected(other.to_string()),
-        })?;
+                other => rejected(other.to_string()),
+            })
+        });
+        // A refusal of the validator counts before admission, as the
+        // Postgres route counts it. An unknown name counts nothing.
+        if matches!(validated, Err(SqliteError::UpdateRejected { .. })) {
+            self.metrics.record_update_rejected(&workflow_name, name);
+        }
+        validated?;
 
         // The rebuild replayed every event, so the new update has no result in
         // history. `execute_admitted_update` therefore runs the handler live.
@@ -240,7 +261,9 @@ impl SqliteRuntime {
             policy: self.cancel_policy(budget_end),
             base,
             workflow_name,
+            queue,
             now: now.as_millisecond(),
+            at: now,
             result,
         })
     }
@@ -302,6 +325,7 @@ impl SqliteRuntime {
             update_id,
             idempotency_key,
             tenant,
+            queue,
         } = request;
         // The depth cap binds an attach and a keyed retry too. Each check below
         // recurses over a payload, or drops it by recursion on a refusal.
@@ -324,17 +348,22 @@ impl SqliteRuntime {
             return self.replay_admission(prior, update_id);
         }
         // The Postgres route checks the gate before its attach decision. So
-        // a matching gate refuses an attach to a live run too.
-        super::admission::gate::check(&self.conn, workflow_name, self.gate_owner(workflow_name))?;
+        // a matching gate refuses an attach to a live run too. A new run
+        // takes the queue of the call.
+        self.check_gate(workflow_name, queue)?;
         // The Postgres route checks the input before the attach decision.
         self.check_input_schema(workflow_name, &input)?;
         // An overdue prior ends first, so the call replaces it.
         self.seal_key_if_overdue(workflow_name, workflow_id)?;
         let now = (self.now_fn)().as_millisecond();
-        let mut config = self.start_config(workflow_name, now)?;
-        config.tenant = tenant.map(str::to_owned);
+        let config = self
+            .start_config(workflow_name, now)?
+            .of_caller(tenant, queue);
         let deferrable = self.refuse_deferrable(workflow_name, &input);
         let mut scope = StartScope::begin(self)?;
+        let effects = super::completion::terminal_effects!(scope);
+        let policy = effects.policies.get(workflow_name);
+        let admission = policy.as_ref().map(WorkflowPolicy::admission);
         let started = start_in_tx(
             &scope.conn,
             workflow_name,
@@ -345,26 +374,23 @@ impl SqliteRuntime {
             FreshRun {
                 config: &config,
                 started_at: now,
-                fields: RunFields::default(),
+                // The reference is the idempotency key, or else the workflow
+                // id, as on Postgres.
+                fields: RunFields {
+                    start_source: Some(StartSource::UpdateWithStart.as_str()),
+                    start_source_ref: Some(idempotency_key.unwrap_or(workflow_id)),
+                    ..RunFields::default()
+                },
                 input_check: None,
-                admission: scope
-                    .workflow_policies
-                    .get(workflow_name)
-                    .as_ref()
-                    .map(crate::runtime::WorkflowPolicy::admission),
-                gated: false,
-                mint: scope.id_mint(),
+                admission,
+                frozen_keys: None,
+                gated: None,
+                mint: effects.mint,
+                superseded: Fire::All(&effects),
+                metrics: effects.metrics,
             },
         )
-        .and_then(|started| {
-            deferrable.map(|()| started).or_else(|error| {
-                if started.created {
-                    Err(error)
-                } else {
-                    Ok(started)
-                }
-            })
-        });
+        .and_then(|started| refuse_created(started, deferrable));
         let started = match started {
             Ok(started) => started,
             Err(error) => {
@@ -376,31 +402,45 @@ impl SqliteRuntime {
         if !started.created {
             // An attach writes nothing here. The plain update path admits.
             scope.end(true)?;
-            let admitted = self
-                .admit_update(exec, update_name, update_input, update_id)
-                .await?;
-            return Ok(UpdateWithStartOutcome {
-                exec_id: exec,
-                state: store::execution_state(&self.conn, exec)?,
-                started_fresh: false,
-                update_id,
-                update_admitted: true,
-                result: Some(admitted.result),
-            });
+            return self
+                .attach_update(exec, update_name, update_input, update_id)
+                .await;
         }
         // A caller can drop this future while the handler runs. The scope
         // then rolls the start back when it drops.
-        let result = scope
+        let prepared = scope
             .admit_to_fresh_run(exec, update_name, update_input, update_id)
             .await;
-        scope.end(result.is_ok())?;
+        scope.end(prepared.is_ok())?;
+        let prepared = prepared?;
+        prepared.record(self.metrics.as_ref());
         Ok(UpdateWithStartOutcome {
             exec_id: exec,
             state: "RUNNING".to_string(),
             started_fresh: true,
             update_id,
             update_admitted: true,
-            result: Some(result?),
+            result: Some(prepared.result),
+        })
+    }
+
+    /// Admit the update `update_id` to the live run `exec` that an
+    /// update-with-start attached to.
+    async fn attach_update(
+        &mut self,
+        exec: ExecutionId,
+        name: &str,
+        input: Value,
+        update_id: UpdateId,
+    ) -> SqliteResult<UpdateWithStartOutcome> {
+        let admitted = self.admit_update(exec, name, input, update_id).await?;
+        Ok(UpdateWithStartOutcome {
+            exec_id: exec,
+            state: store::execution_state(&self.conn, exec)?,
+            started_fresh: false,
+            update_id,
+            update_admitted: true,
+            result: Some(admitted.result),
         })
     }
 
@@ -413,7 +453,7 @@ impl SqliteRuntime {
         name: &str,
         input: Value,
         update_id: UpdateId,
-    ) -> SqliteResult<Result<Value, String>> {
+    ) -> SqliteResult<PreparedUpdate> {
         let prepared = self.prepare_update(exec, name, input, update_id).await?;
         if let Some(reason) = prepared.append(&self.conn, exec)? {
             return Err(SqliteError::UpdateHistoryCapReached {
@@ -422,7 +462,7 @@ impl SqliteRuntime {
                 reason,
             });
         }
-        Ok(prepared.result)
+        Ok(prepared)
     }
 
     /// The outcome of a keyed retry: the run that admitted `update_id`, and
@@ -476,7 +516,10 @@ impl SqliteRuntime {
         let parent = store::parent_link(&self.conn, exec)?.map(|(parent, _)| parent);
         // The drive's deadline, so `ctx.deadline()` replays the same branch
         // (issue #2029).
-        let (timeout, deadline) = store::run_config(&self.conn, exec)?.context_deadline();
+        let config = store::run_config(&self.conn, exec)?;
+        let (timeout, deadline) = config.context_deadline();
+        // The drive's headers, so a header branch replays the same path.
+        let headers = store::context_headers(&self.conn, exec)?.unwrap_or_default();
         // The same policy as the drive, so `should_continue_as_new` replays the
         // same branch (issue #2023).
         let ctx = WorkflowContext::for_replay_with_state_and_history_policy(
@@ -491,10 +534,13 @@ impl SqliteRuntime {
         .with_pending_cancellation(cancel_reason)
         .with_execution_timeout(timeout)
         .with_deadline(deadline)
+        .with_context_headers(headers)
+        // The queue of the run, as the drive reports it.
+        .with_queue_name(config.queue())
         // The same shard and router as the drive, so a child spawn replays
         // the same id and the same refusal.
         .with_current_shard_id(Some(self.id_mint().context_shard_id()))
-        .with_placement_router(None);
+        .with_placement_router(self.shard_router.clone());
         for info in declarative {
             ctx.register_declarative_update_handler(info);
         }
@@ -512,8 +558,12 @@ struct PreparedUpdate {
     /// The stored history before the two new events.
     base: store::StoredMark,
     workflow_name: String,
+    /// The queue of the run, the `queue` label of each update metric.
+    queue: String,
     /// The epoch-millisecond time of the admission.
     now: i64,
+    /// The time of the admission, which `UpdateAdmitted` records.
+    at: jiff::Timestamp,
     result: Result<Value, String>,
 }
 
@@ -530,6 +580,25 @@ impl PreparedUpdate {
         store::append_event(conn, exec, &self.admitted)?;
         store::append_event(conn, exec, &self.outcome)?;
         CapCheck::appending(self.policy, self.base, &self.workflow_name).reached(conn, exec)
+    }
+
+    /// Record the update metrics, after the commit of both events.
+    ///
+    /// The admission counts as on Postgres. The handler ran before the
+    /// commit, so its result counts at the same commit, through the rule
+    /// that the Postgres worker uses. Its duration is the time from the
+    /// admission to the result, so it is zero here.
+    fn record(&self, metrics: &dyn MetricsRecorder) {
+        metrics.record_update_admitted(&self.workflow_name, &self.queue);
+        let command = WorkflowCommand::RecordUpdateResult {
+            update_id: self.update_id,
+            result: self.result.clone(),
+        };
+        let results = collect_update_result_metrics(
+            std::slice::from_ref(&self.admitted),
+            std::slice::from_ref(&command),
+        );
+        emit_update_result_metrics(metrics, &self.workflow_name, &self.queue, &results, self.at);
     }
 
     fn into_admitted(self) -> AdmittedUpdate {
@@ -582,6 +651,11 @@ impl<'a> StartScope<'a> {
             .conn
             .execute_batch("RELEASE harvest_update_with_start")?;
         self.open = false;
+        // A kept start can replace a live prior. The end of the prior counts
+        // after the release commits it.
+        if keep {
+            self.runtime.forget_sealed_strikes()?;
+        }
         Ok(())
     }
 }
@@ -638,6 +712,19 @@ impl SqliteRuntime {
             });
         }
         Ok(())
+    }
+}
+
+/// The start of an update-with-start, or the refusal `deferrable` of a
+/// deferring type when the start created the run. An attach ignores the
+/// refusal, because it creates no run.
+fn refuse_created(
+    started: super::StartOutcome,
+    deferrable: SqliteResult<()>,
+) -> SqliteResult<super::StartOutcome> {
+    match deferrable {
+        Err(error) if started.created => Err(error),
+        _ => Ok(started),
     }
 }
 

@@ -142,6 +142,25 @@ fn diverged_workflow<'a>(
     })
 }
 
+/// Runs `gold_step` when the `tier` header is `gold`, else `plain_step`.
+/// Then it waits for `go`. A replay with no headers takes the other step.
+fn header_branch_workflow<'a>(
+    ctx: &'a WorkflowContext,
+    _input: Value,
+) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        let step = if ctx.header("tier") == Some("gold") {
+            "gold_step"
+        } else {
+            "plain_step"
+        };
+        ctx.execute_activity_raw(step, Value::Null, "default")
+            .await
+            .map_err(|e| e.to_string())?;
+        ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
+    })
+}
+
 fn wf_info(name: &'static str, handler: autumn_harvest::info::WorkflowHandlerFn) -> WorkflowInfo {
     WorkflowInfo {
         mcp_hints: autumn_harvest::McpHints::DEFAULT,
@@ -247,6 +266,7 @@ fn build_api_state(pool: &DbPool) -> HarvestApiState {
                 wf_info("completes_wf", completes_workflow),
                 wf_info("panics_wf", panics_workflow),
                 wf_info("diverged_wf", diverged_workflow),
+                wf_info("header_branch_wf", header_branch_workflow),
             ],
             vec![],
         )),
@@ -388,6 +408,54 @@ async fn parked_signal_wait_names_the_awaited_signal() {
     );
     // The shared shape check that the SQLite suite runs too (issue #2468).
     wire_contract::awaitables_shape(&body);
+}
+
+/// The awaitables replay reads the context headers of the row. A replay
+/// with no headers takes the other step and degrades the report.
+#[tokio::test]
+async fn the_awaitables_replay_reads_the_context_headers() {
+    let (url, _guard) = setup_database().await;
+    let pool = build_pool(&url);
+    let app = build_api_app(&pool);
+
+    let activity_id = ActivityExecId::new();
+    let exec_id = seed_execution(
+        &pool,
+        "header_branch_wf",
+        "RUNNING",
+        Value::Null,
+        vec![
+            started_event(Value::Null),
+            WorkflowEvent::ActivityScheduled {
+                activity_id,
+                name: "gold_step".into(),
+                input: Value::Null,
+                queue: "default".into(),
+            },
+            WorkflowEvent::ActivityCompleted {
+                activity_id,
+                output: Value::Null,
+            },
+        ],
+    )
+    .await;
+    {
+        let mut conn = pool.get().await.expect("pooled conn");
+        diesel::sql_query(
+            "UPDATE harvest_workflow_executions SET context_headers = $1 WHERE id = $2",
+        )
+        .bind::<diesel::sql_types::Jsonb, _>(json!({ "tier": "gold" }))
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .execute(&mut conn)
+        .await
+        .expect("set the context headers");
+    }
+
+    let (status, body) = get_json(&app, &format!("/workflows/{exec_id}/awaitables"), true).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["wait_set"], "replayed", "body: {body}");
+    assert_eq!(kinds(&body), vec!["signal".to_string()], "body: {body}");
+    assert_eq!(body["awaitables"][0]["name"], "go", "body: {body}");
 }
 
 /// A pending activity reports name + id + since, and the deadline is enriched

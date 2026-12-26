@@ -12,8 +12,8 @@ non-terminally:
 - **State stays `RUNNING`.** The execution remains re-claimable; the workflow
   task is re-pended with `scheduled_at = now + backoff`.
 - **Bounded retry rate.** Backoff is capped-exponential: `5s * 2^n`, ceiling
-  **300s** (`ND_BLOCK_BACKOFF_BASE_SECS` / `ND_BLOCK_BACKOFF_CAP_SECS` in
-  `worker.rs`). Retries are otherwise **unbounded** — the block is
+  **300s** (`BACKOFF_BASE_SECS` / `BACKOFF_CAP_SECS` in
+  `crates/autumn-harvest/src/nd_block.rs`). Retries are otherwise **unbounded** — the block is
   rate-limited, not attempt-capped, so a rollback at *any* later time still
   resumes the execution. A permanently diverging history costs one dispatch
   every 150s to 300s, never a hot loop.
@@ -25,6 +25,11 @@ non-terminally:
   `nd_block_count` (consecutive blocks — drives the backoff); `search_attrs`
   carries the structured fields `failure_cause=non_determinism`, `expected`,
   `actual`, `event_index`, `workflow_type`, `build_id`.
+- **SQLite blocks the same way.** The SQLite runtime has no workflow task.
+  It sets `local_retry_at` to the end of the backoff, so a drive runs no
+  cycle before it. It stamps the same columns and diagnostic, with no
+  `build_id`, because this backend has no build id. See
+  `docs/sqlite-backend.md`.
 - **Parents are not notified.** A blocked child workflow never delivers
   `ChildWorkflowFailed`; its parent simply stays suspended and resumes when
   the child completes after the rollback.
@@ -45,7 +50,9 @@ non-terminally:
   ```
   Lists every RUNNING execution currently blocked, with the diagnostic columns
   on each row. Composes with the other list filters (`workflow_name=`,
-  `no_progress_minutes=`, pagination).
+  `no_progress_minutes=`, pagination). The SQLite list serves the same filter
+  and the same row fields. It refuses `no_progress_minutes=` with a `400`, so
+  use `workflow_name=`, `state=` and pagination there.
 
 ## Identify the offending build
 
@@ -183,7 +190,8 @@ and continues from exactly where it was — zero data loss, no manual reset.
   timeouts.
 - **Sticky affinity is cleared** on block, so the re-dispatch can be claimed
   by any worker — including one already running the rolled-back build during
-  a mixed-fleet rollout.
+  a mixed-fleet rollout. SQLite has no sticky affinity. One driver runs every
+  cycle of its file.
 
 ## Escalation: reset-from-history
 

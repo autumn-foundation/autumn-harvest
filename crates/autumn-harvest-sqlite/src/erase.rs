@@ -5,9 +5,16 @@
 //! [`SqliteRuntime::erase_workflow_payloads`](crate::SqliteRuntime::erase_workflow_payloads).
 //! An event keeps its type, its `seq` and its append time. Only the payload
 //! fields under `data` change, under the `erase` sanction of the guard.
+//!
+//! The reads of the trigger target cascade are here too. They read the
+//! started fires and the tenant of a run, and the runs and the summaries of
+//! a target key.
 
 use autumn_harvest::append_only::EventRewrite;
-use autumn_harvest::erase::{EraseGate, erasure_tombstone, tombstone_payload_fields};
+use autumn_harvest::erase::{
+    EraseFailure, EraseGate, KeyRun, StartedFire, StoredParent, erasure_tombstone,
+    tombstone_payload_fields,
+};
 use autumn_harvest::time::from_microsecond_clamped;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -18,6 +25,24 @@ use crate::error::{SqliteError, SqliteResult};
 /// The tombstone as stored JSON text.
 fn tombstone_text() -> String {
     erasure_tombstone().to_string()
+}
+
+/// `true` when an erasure tombstoned the run row of `exec`.
+///
+/// An erasure writes the tombstone over the input of the run row, and no
+/// other write does. A run with no row reads as `false`.
+///
+/// # Errors
+///
+/// Returns a persistence error if the read fails.
+pub fn run_erased(conn: &Connection, exec: ExecutionId) -> SqliteResult<bool> {
+    let input: Option<String> = conn
+        .prepare_cached("SELECT input_json FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row([exec.to_string()], |row| row.get(0))
+        .optional()?;
+    Ok(input
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|input| autumn_harvest::erase::execution_input_is_erased(&input)))
 }
 
 /// Read the state and the legal hold of `exec`. `None` for an unknown run.
@@ -69,6 +94,114 @@ pub fn child_ids(conn: &Connection, exec: ExecutionId) -> SqliteResult<Vec<Execu
         .collect()
 }
 
+/// The children that the history of `exec` names as started, in history
+/// order.
+///
+/// The relay deletes its row of a child in another file when it delivers
+/// the result. The history is append-only, so it still names that child.
+/// The id is not a payload field, so an erased history keeps it. The read
+/// takes the stored text, so no codec key is needed.
+pub fn started_child_ids(conn: &Connection, exec: ExecutionId) -> SqliteResult<Vec<ExecutionId>> {
+    let [started, detached] = autumn_harvest::erase::CHILD_START_EVENT_TYPES;
+    let mut stmt = conn.prepare_cached(
+        "SELECT json_extract(event_json, '$.data.child_id') FROM harvest_events \
+         WHERE exec_id = ?1 AND json_extract(event_json, '$.type') IN (?2, ?3) ORDER BY seq",
+    )?;
+    let ids = stmt.query_map(params![exec.to_string(), started, detached], |r| {
+        r.get::<_, Option<String>>(0)
+    })?;
+    let mut children = Vec::new();
+    for id in ids {
+        let id = id?.ok_or_else(|| SqliteError::corrupt("harvest_events.child_id"))?;
+        children.push(
+            id.parse()
+                .map_err(|_| SqliteError::corrupt("harvest_events.child_id"))?,
+        );
+    }
+    Ok(children)
+}
+
+/// `true` when the relay row of `child` still waits to create the child.
+pub fn relay_pending_start(conn: &Connection, child: &str) -> SqliteResult<bool> {
+    Ok(conn
+        .prepare_cached("SELECT status FROM harvest_cross_shard_children WHERE child_exec_id = ?1")?
+        .query_row(params![child], |r| r.get::<_, String>(0))
+        .optional()?
+        .is_some_and(|status| status == autumn_harvest::erase::RELAY_PENDING_START))
+}
+
+/// The parent that the run row or the summary of `exec` names, as the
+/// Postgres `stored_parent_of` reads it.
+pub fn stored_parent(conn: &Connection, exec: ExecutionId) -> SqliteResult<StoredParent> {
+    let id = exec.to_string();
+    let mut stored: Option<Option<String>> = conn
+        .prepare_cached("SELECT parent_exec_id FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row(params![id], |r| r.get(0))
+        .optional()?;
+    if stored.is_none() {
+        stored = conn
+            .prepare_cached(
+                "SELECT parent_exec_id FROM harvest_execution_summaries WHERE exec_id = ?1",
+            )?
+            .query_row(params![id], |r| r.get(0))
+            .optional()?;
+    }
+    let Some(parent) = stored else {
+        return Ok(StoredParent::NoRow);
+    };
+    let parent = parent
+        .map(|parent| {
+            parent
+                .parse()
+                .map_err(|_| SqliteError::corrupt("parent_exec_id"))
+        })
+        .transpose()?;
+    Ok(StoredParent::Row(parent))
+}
+
+/// Tombstone the relay copy of the spec of `child`, once the file of the
+/// child answered. Returns `true` when the copy changed.
+///
+/// Only the row of `parent` changes. A copied history names the child of
+/// another run, and the row of that run keeps its spec.
+/// [`relay_spec_scrub`](autumn_harvest::erase::relay_spec_scrub) decides on
+/// the status of the row, as on Postgres. The read takes the stored text,
+/// so no codec key is needed. An encoded spec becomes the tombstone whole.
+pub fn scrub_relay_spec(
+    conn: &Connection,
+    (parent, child): (ExecutionId, ExecutionId),
+    erased: bool,
+    gone: bool,
+) -> SqliteResult<bool> {
+    let id = child.to_string();
+    let row: Option<(String, String)> = conn
+        .prepare_cached(
+            "SELECT status, child_spec FROM harvest_cross_shard_children \
+             WHERE child_exec_id = ?1 AND parent_exec_id = ?2",
+        )?
+        .query_row(params![id, parent.to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let Some((status, stored)) = row else {
+        return Ok(false);
+    };
+    if !autumn_harvest::erase::relay_spec_scrub(erased, gone, &status) {
+        return Ok(false);
+    }
+    let mut spec: Value = serde_json::from_str(&stored)?;
+    autumn_harvest::erase::tombstone_child_spec(&mut spec);
+    let scrubbed = spec.to_string();
+    if scrubbed == stored {
+        return Ok(false);
+    }
+    conn.prepare_cached(
+        "UPDATE harvest_cross_shard_children SET child_spec = ?2 WHERE child_exec_id = ?1",
+    )?
+    .execute(params![id, scrubbed])?;
+    Ok(true)
+}
+
 /// Tombstone the result and the search attributes of the summary of
 /// `exec`, as the Postgres `erase_execution_summary` does. The error text
 /// stays, as it does on the run row. Returns `false` when `exec` has no
@@ -117,11 +250,13 @@ pub fn scrub_events(conn: &Connection, exec: ExecutionId) -> SqliteResult<(usize
 /// Tombstone the payload columns of the run row of `exec`.
 ///
 /// `input_json`, `output_json`, `memo` and `search_attrs` take the
-/// tombstone, as the Postgres row scrub writes it.
+/// tombstone, as the Postgres row scrub writes it. The scrub clears
+/// `context_headers` to NULL, as on Postgres. A run with no headers reads
+/// as an empty map, so a later read needs no tombstone check.
 pub fn scrub_execution_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> {
     conn.prepare_cached(
         "UPDATE harvest_executions SET input_json = ?2, output_json = ?2, memo = ?2, \
-           search_attrs = ?2 \
+           search_attrs = ?2, context_headers = NULL \
          WHERE exec_id = ?1",
     )?
     .execute(params![exec.to_string(), tombstone_text()])?;
@@ -168,13 +303,28 @@ pub fn scrub_activity_rows(conn: &Connection, exec: ExecutionId) -> SqliteResult
 /// Tombstone the input of each dead letter of `exec`. Returns the row count.
 ///
 /// A history cap copies the input of the run into its dead letter, so the
-/// row holds the same PII as the run row. Each row counts, as the Postgres
+/// row holds the same PII as the run row. A `CALLBACK` dead letter copies
+/// the envelope of its delivery, and retention keeps it after the run. Each row counts, as the Postgres
 /// scrub counts each dead letter of the run. The error text, the attempts
 /// and the triage tags stay. A redrive refuses a run with an erased input,
 /// so a scrubbed row never runs again.
 pub fn scrub_dead_letters(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
     Ok(conn
         .prepare_cached("UPDATE harvest_dead_letters SET input_json = ?2 WHERE exec_id = ?1")?
+        .execute(params![exec.to_string(), tombstone_text()])?)
+}
+
+/// Tombstone the payload of each completion delivery of `exec`. Returns the
+/// row count.
+///
+/// A delivery freezes the envelope of the run, with its result or its
+/// error. Retention keeps a delivery that is not `DELIVERED`, so it can
+/// outlive the run. Only the payload changes. The state, the attempt and
+/// the due time stay, so a pending delivery posts the tombstone. Each row
+/// counts, as the Postgres scrub counts each delivery of the run.
+pub fn scrub_completion_deliveries(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached("UPDATE harvest_completion_deliveries SET payload = ?2 WHERE exec_id = ?1")?
         .execute(params![exec.to_string(), tombstone_text()])?)
 }
 
@@ -218,4 +368,142 @@ pub fn scrub_external_inputs(conn: &Connection, exec: ExecutionId) -> SqliteResu
              WHERE exec_id = ?1 AND input_json IS NOT ?2",
         )?
         .execute(params![exec.to_string(), tombstone_text()])?)
+}
+
+/// Delete each waiting completion-trigger start of `exec` from the outbox.
+/// Returns the number of rows deleted.
+///
+/// A full quota at the target keeps a start in the outbox. Its
+/// `target_input` holds a copy of the source output, so an erasure must not
+/// leave it. The erasure deletes the row and does not tombstone it. A
+/// tombstone would start the target with the tombstone as its input, and
+/// that input never met the target schema. Rerun, reset, fork and redrive
+/// refuse an erased input for the same reason.
+///
+/// Every row of the source goes. The row does not record its input
+/// mapping, so a static input cannot be told apart from a copy of the
+/// output. So a static start that waits when its source is erased never
+/// starts.
+///
+/// The fires row of each pair then records `source_erased`. A resolved
+/// outcome keeps a re-evaluation from a second start. A fire that resolved
+/// before keeps its outcome. The single writer keeps a relay pass out of the
+/// erase transaction, so no pass relays a row that this deletes.
+pub fn drop_trigger_starts(conn: &Connection, exec: ExecutionId) -> SqliteResult<usize> {
+    let source = exec.to_string();
+    conn.prepare_cached(
+        "UPDATE harvest_completion_trigger_fires SET outcome = ?2 \
+         WHERE source_exec_id = ?1 AND outcome IS NULL \
+           AND trigger_id IN (SELECT trigger_id FROM harvest_completion_trigger_outbox \
+                              WHERE source_exec_id = ?1)",
+    )?
+    .execute(params![
+        source,
+        autumn_harvest::completion_trigger::OUTCOME_SOURCE_ERASED
+    ])?;
+    Ok(conn
+        .prepare_cached("DELETE FROM harvest_completion_trigger_outbox WHERE source_exec_id = ?1")?
+        .execute(params![source])?)
+}
+
+/// The fires of `exec` that can have a started target, in fire order. A
+/// fire that names no target type is a failure.
+///
+/// A fires row with no outcome started a target. The outcome
+/// `source_erased` can hide one too, as on Postgres. Here one transaction
+/// relays a row, so no relay leaves a stale row behind. The read still
+/// takes both outcomes, and a key with no run erases nothing.
+///
+/// A row with no target type takes the type of the trigger row, as on
+/// Postgres. The primary keys serve the read and the join.
+pub fn started_trigger_fires(
+    conn: &Connection,
+    exec: ExecutionId,
+) -> SqliteResult<Vec<Result<StartedFire, EraseFailure>>> {
+    let rows: Vec<(String, Option<i32>, Option<String>)> = conn
+        .prepare_cached(
+            "SELECT f.trigger_id, f.target_shard, \
+                    COALESCE(f.target_workflow_name, t.target_workflow_name) \
+             FROM harvest_completion_trigger_fires f \
+             LEFT JOIN harvest_completion_triggers t ON t.id = f.trigger_id \
+             WHERE f.source_exec_id = ?1 AND (f.outcome IS NULL OR f.outcome = ?2) \
+             ORDER BY f.fired_at_us, f.trigger_id",
+        )?
+        .query_map(
+            params![
+                exec.to_string(),
+                autumn_harvest::completion_trigger::OUTCOME_SOURCE_ERASED
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
+        .collect::<Result<_, _>>()?;
+    rows.into_iter()
+        .map(|(trigger_id, target_shard, target_workflow_name)| {
+            let trigger_id = trigger_id
+                .parse()
+                .map_err(|_| SqliteError::corrupt("trigger_id"))?;
+            Ok(StartedFire::named(
+                exec,
+                trigger_id,
+                target_shard,
+                target_workflow_name,
+            ))
+        })
+        .collect()
+}
+
+/// The tenant of the run `exec`. `None` for a run with no tenant, and for
+/// an unknown run.
+pub fn run_tenant(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<String>> {
+    Ok(conn
+        .prepare_cached("SELECT tenant FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row(params![exec.to_string()], |r| r.get::<_, Option<String>>(0))
+        .optional()?
+        .flatten())
+}
+
+/// One stored run of a target key: the id, the tenant, the start source
+/// and the start source reference.
+type KeyRunRow = (String, Option<String>, Option<String>, Option<String>);
+
+/// Each run of the key `(name, workflow_id)`, in start order.
+pub fn key_runs(conn: &Connection, name: &str, workflow_id: &str) -> SqliteResult<Vec<KeyRun>> {
+    let rows: Vec<KeyRunRow> = conn
+        .prepare_cached(
+            "SELECT exec_id, tenant, start_source, start_source_ref FROM harvest_executions \
+             WHERE workflow_name = ?1 AND workflow_id = ?2 ORDER BY started_at, rowid",
+        )?
+        .query_map(params![name, workflow_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    rows.into_iter()
+        .map(|(id, tenant, start_source, start_source_ref)| {
+            Ok(KeyRun {
+                execution_id: id.parse().map_err(|_| SqliteError::corrupt("exec_id"))?,
+                tenant,
+                start_source,
+                start_source_ref,
+            })
+        })
+        .collect()
+}
+
+/// The id of each summary of the key `(name, workflow_id)`, in start
+/// order. A summary keeps no tenant.
+pub fn key_summaries(
+    conn: &Connection,
+    name: &str,
+    workflow_id: &str,
+) -> SqliteResult<Vec<uuid::Uuid>> {
+    let ids: Vec<String> = conn
+        .prepare_cached(
+            "SELECT exec_id FROM harvest_execution_summaries \
+             WHERE workflow_name = ?1 AND workflow_id = ?2 ORDER BY started_at, exec_id",
+        )?
+        .query_map(params![name, workflow_id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    ids.into_iter()
+        .map(|id| id.parse().map_err(|_| SqliteError::corrupt("exec_id")))
+        .collect()
 }

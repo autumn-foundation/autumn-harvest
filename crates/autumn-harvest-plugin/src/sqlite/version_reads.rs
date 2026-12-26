@@ -14,8 +14,9 @@
 //! - `POST /admin/workflows/replay-canary` replays a sample of the running
 //!   runs on the handlers of this app. It writes one audit row.
 //!
-//! The file is one shard. A `shard_id` filter that names another shard
-//! gives an unavailable shard, as a shard with no pool does on Postgres.
+//! Each file is one shard, as `super::fanout` names it. A `shard_id` filter
+//! that names no file gives an unavailable shard, as a shard with no pool
+//! does on Postgres.
 //! The pure steps of the Postgres routes build each body, so the two
 //! backends cannot drift on a field.
 
@@ -49,9 +50,6 @@ use crate::version_gate_retirement::{
 };
 use crate::version_usage::{VersionUsageQuery, VersionUsageReport, VersionUsageReportFilters};
 use crate::workflow_reachability::{WorkflowReachabilityQuery, WorkflowReachabilityReport};
-
-/// The one shard of a Harvest file.
-const SHARD: i32 = 0;
 
 /// The version gate, reachability and diagnosis routes. Each needs harvest
 /// admin, as on Postgres.
@@ -96,35 +94,42 @@ const fn in_group(group: VersionExecutionStateGroup, terminal: bool) -> bool {
     }
 }
 
-/// Run `read` on the file, unless the `shard_id` filter names another
-/// shard. The answer is the observation of the one shard the filter names.
-async fn observe<R: Send + 'static>(
-    handle: &HarvestSqlite,
+/// Run `read` on each file, by its shard. A `shard_id` filter keeps the
+/// observation of that shard only. A filter that names no file gives one
+/// unavailable shard, as a shard with no pool does on Postgres.
+async fn observe<R, F>(
+    state: &ApiState,
     shard_filter: Option<i32>,
-    read: impl FnOnce(&autumn_harvest_sqlite::SqliteReader) -> Result<Vec<R>, SqliteError>
-    + Send
-    + 'static,
-) -> ShardObservation<R> {
-    let shard_id = shard_filter.unwrap_or(SHARD);
-    if shard_id != SHARD {
-        return ShardObservation {
+    read: F,
+) -> Vec<ShardObservation<R>>
+where
+    R: Send + 'static,
+    F: Fn(&autumn_harvest_sqlite::SqliteReader, i32) -> Result<Vec<R>, SqliteError>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    let observations = super::fanout::observe(state, |shard, handle| {
+        let read = read.clone();
+        async move { handle.read(move |reader| read(reader, shard)).await }
+    })
+    .await;
+    let Some(shard_id) = shard_filter else {
+        return observations;
+    };
+    let kept: Vec<_> = observations
+        .into_iter()
+        .filter(|observation| observation.shard_id == shard_id)
+        .collect();
+    if kept.is_empty() {
+        return vec![ShardObservation {
             shard_id,
             rows: Vec::new(),
             error: Some(format!("shard {shard_id} has no configured storage pool")),
-        };
+        }];
     }
-    match handle.read(read).await {
-        Ok(rows) => ShardObservation {
-            shard_id,
-            rows,
-            error: None,
-        },
-        Err(error) => ShardObservation {
-            shard_id,
-            rows: Vec::new(),
-            error: Some(error.to_string()),
-        },
-    }
+    kept
 }
 
 // ── Version usage ───────────────────────────────────────────────────────────
@@ -136,12 +141,11 @@ async fn version_usage(
 ) -> Result<Json<VersionUsageReport>, AutumnError> {
     let observed_at = Timestamp::now();
     let group = state_group(query.state_group.as_deref())?;
-    let handle = state.handle()?;
     let (workflow_name, change_id) = (query.workflow_name.clone(), query.change_id.clone());
     let recorded_version = query.recorded_version;
-    let observation = observe(&handle, query.shard_id, move |reader| {
+    let observations = observe(&state, query.shard_id, move |reader, shard| {
         let markers = reader.version_markers(workflow_name.as_deref(), change_id.as_deref())?;
-        Ok(usage_rows(&markers, recorded_version, group))
+        Ok(usage_rows(&markers, recorded_version, group, shard))
     })
     .await;
     Ok(Json(crate::version_usage::build_report_from_observations(
@@ -153,7 +157,7 @@ async fn version_usage(
             state_group: group,
             shard_id: query.shard_id,
         },
-        vec![observation],
+        observations,
     )))
 }
 
@@ -221,6 +225,7 @@ fn usage_rows(
     markers: &[VersionMarkerRow],
     recorded_version: Option<u32>,
     group: VersionExecutionStateGroup,
+    shard_id: i32,
 ) -> Vec<VersionUsageShardRow> {
     let runs = markers.iter().filter_map(|marker| {
         let MarkerVersion::Plain(version) = marker.version else {
@@ -253,7 +258,7 @@ fn usage_rows(
                 terminal_executions: counts.terminal,
                 oldest_matching_started_at: counts.oldest,
                 newest_matching_started_at: counts.newest,
-                shard_id: SHARD,
+                shard_id,
             },
         )
         .collect()
@@ -268,10 +273,9 @@ async fn retirement_check(
 ) -> Result<Json<RetirementCheckReport>, AutumnError> {
     let observed_at = Timestamp::now();
     let group = state_group(query.state_group.as_deref())?;
-    let handle = state.handle()?;
     let (workflow_name, change_id) = (query.workflow_name.clone(), query.change_id.clone());
     let min_safe_version = query.min_safe_version;
-    let observation = observe(&handle, query.shard_id, move |reader| {
+    let observations = observe(&state, query.shard_id, move |reader, shard| {
         let markers = reader.version_markers(workflow_name.as_deref(), Some(&change_id))?;
         let pre_gate = match workflow_name.as_deref() {
             Some(name) => reader.runs_without_marker(name, &change_id)?,
@@ -293,6 +297,7 @@ async fn retirement_check(
             &pre_gate,
             min_safe_version,
             group,
+            shard,
         ))
     })
     .await;
@@ -306,7 +311,7 @@ async fn retirement_check(
                 state_group: group,
                 shard_id: query.shard_id,
             },
-            vec![observation],
+            observations,
         ),
     ))
 }
@@ -320,6 +325,7 @@ fn retirement_rows(
     pre_gate: &[VersionMarkerRow],
     min_safe_version: u32,
     group: VersionExecutionStateGroup,
+    shard_id: i32,
 ) -> Vec<RetirementCheckShardRow> {
     let sample = usize::try_from(SAMPLE_BLOCKER_LIMIT).unwrap_or(usize::MAX);
     let markers = markers.iter().filter_map(|marker| {
@@ -366,7 +372,7 @@ fn retirement_rows(
                         .take(sample)
                         .map(|(_, id)| id)
                         .collect(),
-                    shard_id: SHARD,
+                    shard_id,
                 }
             },
         )
@@ -392,7 +398,7 @@ async fn reachability(
         .chain(catalog.dags.iter().map(|dag| dag.name.to_owned()))
         .collect();
     let filter = query.workflow_type.clone();
-    let observation = observe(&handle, None, move |reader| {
+    let observations = observe(&state, None, move |reader, _| {
         reader.open_runs_by_workflow(filter.as_deref(), REACHABILITY_SAMPLE_CAP)
     })
     .await;
@@ -401,7 +407,7 @@ async fn reachability(
             observed_at,
             query.workflow_type,
             &registered,
-            vec![non_terminal_counts(observation)],
+            observations.into_iter().map(non_terminal_counts).collect(),
         ),
     ))
 }
@@ -451,6 +457,27 @@ struct IdParams {
     id: String,
 }
 
+/// The history policy and the query timeout of a replay of `handle`.
+///
+/// A local driver gives the values of its runtime. A front handle has no
+/// runtime. The plugin never changes either value on a runtime. So a front
+/// uses the values that each runtime opens with, and both processes replay
+/// alike.
+async fn replay_settings(
+    handle: &HarvestSqlite,
+) -> Result<(autumn_harvest::WorkflowHistoryPolicy, std::time::Duration), super::HarvestSqliteError>
+{
+    if handle.is_front() {
+        return Ok((
+            autumn_harvest::WorkflowHistoryPolicy::default(),
+            autumn_harvest_sqlite::DEFAULT_QUERY_TIMEOUT,
+        ));
+    }
+    handle
+        .run(|runtime| (runtime.history_policy(), runtime.query_timeout()))
+        .await
+}
+
 /// `POST /workflows/{id}/replay-diagnosis`, as on Postgres.
 ///
 /// The verdicts and status codes are those of Postgres:
@@ -462,10 +489,11 @@ struct IdParams {
 ///   of that prefix would read as clean.
 /// - `408` when the replay runs past the query time limit of the runtime.
 ///
-/// The replay uses the history policy and the app state of the drive. This
-/// backend stores no context headers and no start source, so the snapshot
-/// carries none, as the drive does. The drive sets no build id, so the
-/// replay sets none. The history decodes under the read-path gate, as on
+/// The replay uses the history policy and the app state of the drive. The
+/// snapshot carries the stored context headers, as the drive does. This
+/// backend stores no start source, so the snapshot carries none. The drive
+/// sets no build id, so the replay sets none. The history reads each
+/// offloaded payload back and decodes under the read-path gate, as on
 /// Postgres. See [`diagnosis_history`].
 async fn replay_diagnosis(
     State(state): State<ApiState>,
@@ -499,8 +527,20 @@ async fn replay_diagnosis(
         }));
     };
 
-    let decoder = super::decode::decoder(&state, session).await;
-    let events = diagnosis_history(&state, &headers, exec, replay.history(), decoder).await?;
+    let read = DiagnosisRead {
+        offloader: catalog.payload_offloader.as_deref(),
+        decoder: super::decode::decoder(&state, session).await,
+    };
+    // A stored header envelope decodes only under the gate, as an export
+    // does. With no decoder the replay sees no headers.
+    let context_headers = replay.context_headers().cloned().or_else(|| {
+        autumn_harvest::history_export::export_headers(
+            replay.stored_context_headers(),
+            read.decoder.as_ref(),
+            &mut LossyDecodeOutcome::default(),
+        )
+    });
+    let events = diagnosis_history(&state, &headers, exec, replay.history(), read).await?;
     let reached_seal = autumn_harvest::executor::history_reached_terminal_seal(&events);
     let terminal = crate::api::is_terminal_state(&run_state);
     if terminal && !reached_seal {
@@ -510,11 +550,8 @@ async fn replay_diagnosis(
         }));
     }
 
-    let (history_policy, query_timeout) = handle
-        .run(|runtime| (runtime.history_policy(), runtime.query_timeout()))
-        .await
-        .map_err(map_error)?;
-    let snapshot = snapshot(exec, workflow_id, &replay, events);
+    let (history_policy, query_timeout) = replay_settings(&handle).await.map_err(map_error)?;
+    let snapshot = snapshot(exec, workflow_id, &replay, context_headers, events);
     let replayer = autumn_harvest::testing::WorkflowReplayer::new()
         .with_shared_state(catalog.state())
         .with_history_policy(history_policy)
@@ -542,9 +579,6 @@ const CANARY_ROUTE: &str = "POST /admin/workflows/replay-canary";
 /// The most replays of a canary that run at one time, as on Postgres.
 const CANARY_CONCURRENCY: usize = 20;
 
-/// The one task queue of a run on this backend.
-const CANARY_QUEUE: &str = "default";
-
 /// `POST /admin/workflows/replay-canary`, as on Postgres.
 ///
 /// The body, the clamp of `sample_size` and the report are those of
@@ -552,9 +586,8 @@ const CANARY_QUEUE: &str = "default";
 /// `truncated` when more runs wait. A classic DAG run has no handler, so
 /// the canary leaves it out of the sample.
 ///
-/// This backend has no task queue column. Each run reads as a run of the
-/// `default` queue. So a `queue_name` of `default` matches each run, and
-/// another name matches none.
+/// A `queue_name` samples only the runs that store that queue, as on
+/// Postgres.
 ///
 /// Each history decodes with the codecs of the runtime. The replay uses the
 /// history policy and the app state of the drive, and no build id, as the
@@ -566,7 +599,7 @@ async fn replay_canary(
     Json(options): Json<autumn_harvest::testing::canary::ReplayCanaryOptions>,
 ) -> Result<Json<autumn_harvest::testing::ReplayCanaryReport>, AutumnError> {
     let handle = state.handle()?;
-    let result = run_replay_canary(&handle, options).await;
+    let result = run_replay_canary(&state, &handle, options).await;
     let (status, summary) = match &result {
         Ok(report) => crate::api::replay_canary_audit(Ok(report)),
         Err(error) => crate::api::replay_canary_audit(Err(&error.to_string())),
@@ -581,42 +614,47 @@ async fn replay_canary(
     result.map(Json).map_err(map_error)
 }
 
-/// The sample and the replays of one canary.
+/// The sample and the replays of one canary. The sample reads every file,
+/// so a slot-mode canary sees the runs of each slot. A file that cannot be
+/// read fails the canary, so a report never reads as clean over it.
 async fn run_replay_canary(
+    state: &ApiState,
     handle: &HarvestSqlite,
     options: autumn_harvest::testing::ReplayCanaryOptions,
 ) -> Result<autumn_harvest::testing::ReplayCanaryReport, super::HarvestSqliteError> {
     use futures::StreamExt as _;
 
     let sample_size = options.effective_sample_size();
-    if options
-        .queue_name
-        .as_deref()
-        .is_some_and(|queue| queue != CANARY_QUEUE)
-    {
-        return Ok(autumn_harvest::testing::fold_canary_reports([], false));
-    }
     let catalog = handle.catalog();
     let dags = catalog.dags.iter().map(|dag| dag.name.to_owned());
     let skipped = autumn_harvest::testing::canary_skipped_names(dags, |name| {
         catalog.workflows.iter().any(|info| info.name == name)
     });
-    let workflow_name = options.workflow_name;
-    let rows = handle
-        .read(move |reader| {
+    let (workflow_name, queue_name) = (options.workflow_name, options.queue_name);
+    let mut rows = Vec::new();
+    let mut files = super::fanout::files(state, false);
+    while let Some(file) = files.next().await {
+        let Some(file) = file.file? else {
+            continue;
+        };
+        let (workflow_name, skipped) = (workflow_name.clone(), skipped.clone());
+        let queue_name = queue_name.clone();
+        let read = file.read(move |reader| {
             reader.canary_sample(
                 workflow_name.as_deref(),
+                queue_name.as_deref(),
                 &skipped,
                 sample_size.saturating_add(1),
             )
-        })
-        .await?;
+        });
+        rows.extend(read.await?);
+    }
     let (sample, truncated) =
         autumn_harvest::testing::select_canary_sample(rows, sample_size, |row| {
             (row.started_at, row.exec_id.as_uuid())
         });
 
-    let history_policy = handle.run(|runtime| runtime.history_policy()).await?;
+    let (history_policy, _) = replay_settings(handle).await?;
     let mut replayer = autumn_harvest::testing::WorkflowReplayer::new()
         .with_shared_state(catalog.state())
         .with_history_policy(history_policy);
@@ -630,7 +668,8 @@ async fn run_replay_canary(
                 Ok(replay) => {
                     let workflow_id = replay.workflow_id().to_owned();
                     let events = replay.history().to_vec();
-                    let snapshot = snapshot(row.exec_id, workflow_id, &replay, events);
+                    let headers = replay.context_headers().cloned();
+                    let snapshot = snapshot(row.exec_id, workflow_id, &replay, headers, events);
                     replayer.replay_canary_snapshot(snapshot).await
                 }
                 Err(error) => autumn_harvest::testing::canary_loading_failure(row.exec_id, error),
@@ -651,6 +690,11 @@ const DIAGNOSIS_ROUTE: &str = "POST /workflows/{id}/replay-diagnosis";
 /// The history that a diagnosis replays, decoded from `stored`, as on
 /// Postgres.
 ///
+/// Each offloaded payload is first read back from the payload store, as the
+/// Postgres `load_history_inflated` reads it. That read is no decode, so it
+/// runs with the gate open or closed. A replay then never reads a reference
+/// in place of its payload.
+///
 /// With the read-path gate open, the codecs of the runtime decode it, as a
 /// drive does. The read then writes its audit row. With the gate closed,
 /// only the identity codec decodes. A history under another codec is then
@@ -660,10 +704,14 @@ async fn diagnosis_history(
     headers: &HeaderMap,
     exec: ExecutionId,
     stored: &[WorkflowEvent],
-    decoder: Option<PayloadCodecs>,
+    read: DiagnosisRead<'_>,
 ) -> Result<Vec<WorkflowEvent>, AutumnError> {
+    let DiagnosisRead { offloader, decoder } = read;
+    let inflated = inflate_history(offloader, stored)
+        .await
+        .map_err(crate::api::map_error)?;
     let Some(codecs) = decoder else {
-        return decode_all(&PayloadCodecs::default(), stored).map_err(|error| match error {
+        return decode_all(&PayloadCodecs::default(), inflated).map_err(|error| match error {
             HarvestError::UnknownPayloadCodec { .. } => {
                 crate::api::map_error(HarvestError::HistoryUnavailable {
                     exec_id: exec,
@@ -675,7 +723,7 @@ async fn diagnosis_history(
             error => crate::api::map_error(error),
         });
     };
-    let events = decode_all(&codecs, stored).map_err(crate::api::map_error)?;
+    let events = decode_all(&codecs, inflated).map_err(crate::api::map_error)?;
     // The count comes from a lossy pass over the stored values. It never
     // feeds the replay.
     let mut outcome = LossyDecodeOutcome::default();
@@ -688,14 +736,40 @@ async fn diagnosis_history(
     Ok(events)
 }
 
-/// Decode each stored event with `codecs`. The first failure ends it.
+/// The payload store and the decode gate of one diagnosis read.
+struct DiagnosisRead<'a> {
+    /// The payload store of the driver. `None` leaves each reference as it
+    /// is, as the Postgres load with no offloader does.
+    offloader: Option<&'a autumn_harvest::payload_store::PayloadOffloader>,
+    /// The codecs of the read-path gate, or `None` when the gate is closed.
+    decoder: Option<PayloadCodecs>,
+}
+
+/// The value of each event of `stored`, with each offloaded payload read
+/// back from `offloader`. With no store, each value is the stored value.
+async fn inflate_history(
+    offloader: Option<&autumn_harvest::payload_store::PayloadOffloader>,
+    stored: &[WorkflowEvent],
+) -> Result<Vec<serde_json::Value>, HarvestError> {
+    let mut values = Vec::with_capacity(stored.len());
+    for event in stored {
+        let mut value = serde_json::to_value(event)?;
+        if let Some(offloader) = offloader {
+            offloader.inflate_event_value(&mut value).await?;
+        }
+        values.push(value);
+    }
+    Ok(values)
+}
+
+/// Decode each event value with `codecs`. The first failure ends it.
 fn decode_all(
     codecs: &PayloadCodecs,
-    stored: &[WorkflowEvent],
+    values: Vec<serde_json::Value>,
 ) -> Result<Vec<WorkflowEvent>, HarvestError> {
-    stored
-        .iter()
-        .map(|event| codecs.decode_event(serde_json::to_value(event)?))
+    values
+        .into_iter()
+        .map(|value| codecs.decode_event(value))
         .collect()
 }
 
@@ -703,6 +777,7 @@ fn snapshot(
     exec: ExecutionId,
     workflow_id: String,
     replay: &autumn_harvest_sqlite::ReplayInput,
+    context_headers: Option<std::collections::HashMap<String, String>>,
     events: Vec<WorkflowEvent>,
 ) -> autumn_harvest::testing::HistorySnapshot {
     let (execution_timeout, deadline_at) = replay.deadline();
@@ -713,9 +788,9 @@ fn snapshot(
         execution_timeout,
         deadline_at,
         events,
-        context_headers: None,
+        context_headers,
         start_provenance: None,
         workflow_id: Some(workflow_id),
-        queue_name: None,
+        queue_name: Some(replay.queue_name().to_owned()),
     }
 }

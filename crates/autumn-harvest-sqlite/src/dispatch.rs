@@ -37,6 +37,7 @@ use autumn_harvest::eligibility::{matches_requirements, parse_requirements};
 use autumn_harvest::rate_pacing::BucketPacing;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::SqliteResult;
@@ -73,6 +74,30 @@ pub struct RateLimit {
     pub rps: f64,
     /// The size of the bucket. It is `rps` when the activity declares none.
     pub burst: f64,
+}
+
+/// The refill rate and the size of one token bucket.
+///
+/// A schedule adds the bucket of a key with them. A remote verdict carries
+/// them, so a driver adds the bucket of an activity that only the deciding
+/// process registers.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BucketRate {
+    /// The refill rate, in tokens per second.
+    pub rps: f64,
+    /// The size of the bucket.
+    pub burst: f64,
+}
+
+impl RateLimit {
+    /// The refill rate and the size of the bucket of this limit.
+    #[must_use]
+    pub const fn bucket(&self) -> BucketRate {
+        BucketRate {
+            rps: self.rps,
+            burst: self.burst,
+        }
+    }
 }
 
 /// The source of a bucket key.
@@ -240,9 +265,11 @@ pub struct TaskDispatch {
     pub rate_limit_key: Option<String>,
     /// The `requires` string of the activity.
     pub required_capabilities: Option<String>,
-    /// The declared result cap. The row does not store it. The claim reads
-    /// it from the registered spec, as the Postgres worker reads its
-    /// registry when the result comes back.
+    /// The declared result cap. The schedule stores the cap that it
+    /// resolved. A finalize prefers the registry of the process that ran
+    /// the body, as the Postgres worker reads its registry when the result
+    /// comes back. See [`with_result_cap_of`](Self::with_result_cap_of) and
+    /// [`with_remote_cap`](Self::with_remote_cap).
     pub max_result_bytes: Option<u64>,
 }
 
@@ -315,6 +342,47 @@ impl TaskDispatch {
             && self.concurrency_key.is_none()
             && self.rate_limit_key.is_none()
             && self.required_capabilities.is_none()
+            && self.max_result_bytes.is_none()
+    }
+
+    /// These fields with the result cap that the finalize of an inline
+    /// claim applies.
+    ///
+    /// A registered activity gives its declared cap, as the Postgres worker
+    /// reads its registry. The worker that runs the body registers it. Else
+    /// the cap of the row applies.
+    #[must_use]
+    pub fn with_result_cap_of(self, spec: Option<&DispatchSpec>) -> Self {
+        Self {
+            max_result_bytes: spec.map_or(self.max_result_bytes, |spec| spec.max_result_bytes),
+            ..self
+        }
+    }
+
+    /// These fields with the result cap that the finalize of a remote
+    /// result applies.
+    ///
+    /// The rule of [`with_result_cap_of`](Self::with_result_cap_of) holds:
+    /// the process that ran the body gives the cap. That is the serving
+    /// process, and `served` is the cap that its result carries. A result
+    /// of an older serving process carries none. The cap of the row then
+    /// applies, and `local` fills only a row with no cap, see `frozen_or`.
+    #[must_use]
+    pub fn with_remote_cap(
+        self,
+        served: Option<crate::remote_task::ServedResultCap>,
+        local: Option<&DispatchSpec>,
+    ) -> Self {
+        let max_result_bytes = match served {
+            Some(served) => served.max_result_bytes,
+            None => crate::frozen::frozen_or(self.max_result_bytes, || {
+                local.and_then(|spec| spec.max_result_bytes)
+            }),
+        };
+        Self {
+            max_result_bytes,
+            ..self
+        }
     }
 
     /// The heartbeat timeout as a duration. A value under 1 ms is no
@@ -350,7 +418,7 @@ impl TaskDispatch {
 ///
 /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
 /// write fails.
-pub fn ensure_bucket(conn: &Connection, key: &str, rate: &RateLimit, now: i64) -> SqliteResult<()> {
+pub fn ensure_bucket(conn: &Connection, key: &str, rate: BucketRate, now: i64) -> SqliteResult<()> {
     conn.prepare_cached(
         "INSERT INTO harvest_rate_limit_buckets \
          (bucket_key, tokens, refill_rate, burst, last_refilled_at, created_at, updated_at, \
@@ -375,6 +443,12 @@ pub enum Token {
 /// the next token up to a whole millisecond. The balance at that time can
 /// then be one ulp under a token, and the claim must still take it.
 const TOKEN_EPSILON: f64 = 1e-9;
+
+/// Whether a balance of `available` covers one token. A claim and a
+/// diagnosis decide it by this one rule.
+fn holds_token(available: f64) -> bool {
+    available >= 1.0 - TOKEN_EPSILON
+}
 
 /// The stored state of one bucket, as [`BUCKET_COLUMNS`] reads it.
 #[derive(Debug, Clone, Copy)]
@@ -412,6 +486,11 @@ impl StoredBucket {
     pub fn available(&self, now: i64) -> f64 {
         self.pacing
             .available(self.tokens, millis(self.last_refilled_at), millis(now))
+    }
+
+    /// Whether the bucket holds one token at `now`, as a claim decides it.
+    pub fn has_token(&self, now: i64) -> bool {
+        holds_token(self.available(now))
     }
 
     /// The epoch millisecond at which a balance of `available` at `now`
@@ -467,12 +546,82 @@ pub fn stored_bucket(conn: &Connection, key: &str) -> SqliteResult<Option<Stored
     .map_err(Into::into)
 }
 
+/// Each bucket that the rate-limit gauges sample, with its key.
+///
+/// A `dyn-rate:` key holds caller input, so a label from it has no bound
+/// on its cardinality. The read skips it, as the Postgres sampler does. A
+/// start throttle bucket lives in its own table, so the second rule only
+/// keeps the two filters the same.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
+/// read fails.
+pub fn gauge_buckets(conn: &Connection) -> SqliteResult<Vec<(String, StoredBucket)>> {
+    conn.prepare_cached(
+        "SELECT tokens, last_refilled_at, refill_rate, burst, override_refill_rate, \
+         override_burst, override_expires_at, bucket_key FROM harvest_rate_limit_buckets \
+         WHERE bucket_key NOT LIKE 'dyn-rate:%' AND bucket_key NOT LIKE 'start-throttle:%'",
+    )?
+    .query_map([], |row| Ok((row.get(7)?, stored_bucket_of(row)?)))?
+    .collect::<Result<_, _>>()
+    .map_err(Into::into)
+}
+
+/// The activity names of the due `PENDING` tasks whose bucket holds no
+/// token at `now`, each name once.
+///
+/// It is the rule of the Postgres `queue::check_throttled_keys`. `served`
+/// is the served queue list as a JSON array, and `None` reads each queue.
+/// A task with no bucket row is no throttle, as the Postgres join decides.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
+/// read fails.
+pub fn throttled_activities(
+    conn: &Connection,
+    now: i64,
+    served: Option<&str>,
+) -> SqliteResult<Vec<String>> {
+    let rows = conn
+        .prepare_cached(
+            "SELECT DISTINCT b.tokens, b.last_refilled_at, b.refill_rate, b.burst, \
+             b.override_refill_rate, b.override_burst, b.override_expires_at, t.name \
+             FROM harvest_tasks t \
+             JOIN harvest_rate_limit_buckets b ON b.bucket_key = t.rate_limit_key \
+             WHERE t.state = 'PENDING' AND t.run_at <= ?1 \
+             AND (?2 IS NULL OR t.queue IN (SELECT value FROM json_each(?2)))",
+        )?
+        .query_map(params![now, served], |row| {
+            Ok((row.get::<_, String>(7)?, stored_bucket_of(row)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut names: Vec<String> = rows
+        .into_iter()
+        .filter(|(_, bucket)| !bucket.has_token(now))
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// The wait of a task whose bucket is missing and whose rate is unknown.
+/// A claim checks the bucket again after it.
+pub const MISSING_BUCKET_RECHECK_MS: i64 = 1_000;
+
 /// Take one token from the bucket of `key` at `now`.
 ///
 /// The balance refills at the rate in effect, up to the burst in effect. An
 /// operator override changes both until it ends. A missing bucket comes
 /// back full from `rate`, the declared limit, as a new schedule adds it.
-/// With no declared limit, the task runs unlimited.
+///
+/// A missing bucket with no declared limit fails closed, as the Postgres
+/// claim gate does. The task takes no token and waits
+/// [`MISSING_BUCKET_RECHECK_MS`]. A `rate_limit_key` comes only with a
+/// limit, so the bucket of a frozen row is its frozen limit. A verdict of
+/// an older decider froze the key but no limit.
 ///
 /// # Errors
 ///
@@ -487,14 +636,14 @@ pub fn take_token(
     let Some(bucket) = stored_bucket(conn, key)? else {
         return match rate {
             Some(declared) => {
-                ensure_bucket(conn, key, declared, now)?;
+                ensure_bucket(conn, key, declared.bucket(), now)?;
                 take_token(conn, key, None, now)
             }
-            None => Ok(Token::Taken),
+            None => Ok(Token::NextAt(now.saturating_add(MISSING_BUCKET_RECHECK_MS))),
         };
     };
     let available = bucket.available(now);
-    if available >= 1.0 - TOKEN_EPSILON {
+    if holds_token(available) {
         conn.prepare_cached(
             "UPDATE harvest_rate_limit_buckets SET tokens = ?2, last_refilled_at = ?3 \
              WHERE bucket_key = ?1",
@@ -539,7 +688,37 @@ pub fn millis(ms: i64) -> Timestamp {
     })
 }
 
+/// Whether a worker with `labels` meets the `requires` expression `raw` of
+/// a task. A task with no expression fits each worker.
+///
+/// The inline claim and the claim of a serving process share this rule.
+/// Registration refuses a string that does not parse. So a parse error
+/// comes from a damaged row, and no worker can serve it.
+#[must_use]
+pub fn labels_meet<S: std::hash::BuildHasher>(
+    raw: Option<&str>,
+    labels: &HashMap<String, String, S>,
+) -> bool {
+    raw.is_none_or(|raw| {
+        parse_requirements(raw).is_ok_and(|reqs| matches_requirements(&reqs, labels))
+    })
+}
+
+/// Whether the cost hold `hold` of a worker holds the activity `name` now.
+/// A held activity stays in its queue, and another worker can take it.
+///
+/// The inline claim and the claim of a serving process share this rule.
+#[must_use]
+pub fn cost_holds(hold: Option<&autumn_harvest::cost_hold::CostHold>, name: &str) -> bool {
+    hold.is_some_and(|hold| hold.is_deferrable(name) && hold.holds())
+}
+
 /// The count of `RUNNING` rows of the concurrency key, across all runs.
+///
+/// A remote task counts from the admission of its start, not from its
+/// publish. Postgres counts only the claimed rows of a key. So a published
+/// task that no process claims holds no slot. The admission counts the key
+/// again in the transaction that records the start.
 ///
 /// # Errors
 ///
@@ -549,9 +728,89 @@ pub fn running_with_key(conn: &Connection, key: &str) -> SqliteResult<i64> {
     Ok(conn
         .prepare_cached(
             "SELECT COUNT(*) FROM harvest_tasks \
-             WHERE state = 'RUNNING' AND concurrency_key = ?1",
+             WHERE state = 'RUNNING' AND concurrency_key = ?1 \
+             AND (remote_at IS NULL OR remote_started_at IS NOT NULL)",
         )?
         .query_row(params![key], |row| row.get(0))?)
+}
+
+/// The claim shape of a task that the publish gates on its concurrency key.
+///
+/// A serving process that can take one task of a shape can take each task
+/// of that shape. Its queue, its activity name, its `requires` and its
+/// eligible builds decide the claim. The build of the run decides the
+/// eligible builds.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyShape<'a> {
+    /// The queue of the task.
+    pub queue: &'a str,
+    /// The activity name of the task.
+    pub name: &'a str,
+    /// The frozen `requires` expression of the task.
+    pub requires: Option<&'a str>,
+    /// The run of the task. Its assigned build sets the eligible builds.
+    pub exec: autumn_harvest::ExecutionId,
+}
+
+/// The publish load of the concurrency key for a task of `shape` at `now`.
+///
+/// The count holds the inline attempts and the admitted remote starts of
+/// the key. It adds each published task of the key that waits for an
+/// admission, if its shape is `shape`. It also adds each such task of
+/// another shape whose publish is younger than
+/// [`REMOTE_PUBLISH_HOLD_MS`](crate::remote_task::REMOTE_PUBLISH_HOLD_MS).
+///
+/// The publish gates the key on this count. A process that can take the
+/// candidate can also take each publication of its shape. So such a
+/// publication waits because its processes are busy or absent. One more
+/// task of that shape then only waits too. So the market holds at most the
+/// cap of a key for each shape, also while each process is busy.
+///
+/// A young publication of another shape also counts. So a freed slot
+/// publishes one task, not one task for each queue with a backlog. An old
+/// publication of another shape stops counting. No process can take it,
+/// or its processes are busy, and the publish cannot tell which. So a task
+/// that no process can take never blocks a task of its key that a process
+/// can take.
+///
+/// The inline claim and the admission use [`running_with_key`], so a task
+/// in the market blocks no start. The admission binds the cap across all
+/// shapes.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the read
+/// fails.
+pub fn publish_load_of_key(
+    conn: &Connection,
+    key: &str,
+    shape: &KeyShape<'_>,
+    now: i64,
+) -> SqliteResult<i64> {
+    let fresh_after = now.saturating_sub(crate::remote_task::REMOTE_PUBLISH_HOLD_MS);
+    Ok(conn
+        .prepare_cached(
+            "SELECT COUNT(*) FROM harvest_tasks t \
+             WHERE t.state = 'RUNNING' AND t.concurrency_key = ?1 \
+             AND (t.remote_at IS NULL OR t.remote_started_at IS NOT NULL \
+                  OR t.remote_at > ?2 \
+                  OR (t.queue = ?3 AND t.name = ?4 AND t.required_capabilities IS ?5 \
+                      AND (SELECT e.assigned_build_id FROM harvest_executions e \
+                           WHERE e.exec_id = t.exec_id) \
+                       IS (SELECT e.assigned_build_id FROM harvest_executions e \
+                           WHERE e.exec_id = ?6)))",
+        )?
+        .query_row(
+            params![
+                key,
+                fresh_after,
+                shape.queue,
+                shape.name,
+                shape.requires,
+                shape.exec.to_string()
+            ],
+            |row| row.get(0),
+        )?)
 }
 
 /// What a claim does with one ready row.
@@ -589,13 +848,8 @@ pub fn gate<S: std::hash::BuildHasher>(
         return Ok(Verdict::Take);
     }
     let dispatch = &task.dispatch;
-    if let Some(raw) = &dispatch.required_capabilities {
-        // Registration refuses a string that does not parse. So a parse
-        // error here comes from a damaged row, and no worker can serve it.
-        let met = parse_requirements(raw).is_ok_and(|reqs| matches_requirements(&reqs, labels));
-        if !met {
-            return Ok(Verdict::Park);
-        }
+    if !labels_meet(dispatch.required_capabilities.as_deref(), labels) {
+        return Ok(Verdict::Park);
     }
     if gates.cost_held {
         return Ok(Verdict::Skip);
@@ -605,13 +859,18 @@ pub fn gate<S: std::hash::BuildHasher>(
     {
         return Ok(Verdict::Skip);
     }
-    if let Some(key) = dispatch
-        .rate_limit_key
-        .as_ref()
-        .filter(|_| gates.take_token)
-        && let Token::NextAt(at) = take_token(conn, key, gates.rate, now)?
-    {
-        return Ok(Verdict::Defer(capped_by_deadlines(task, at)));
+    if let Some(key) = &dispatch.rate_limit_key {
+        if gates.take_token
+            && let Token::NextAt(at) = take_token(conn, key, gates.rate, now)?
+        {
+            return Ok(Verdict::Defer(capped_by_deadlines(task, at)));
+        }
+        // A later step takes the token. A task that it would refuse for a
+        // missing bucket waits here, so it never churns through the steps.
+        if !gates.take_token && gates.rate.is_none() && stored_bucket(conn, key)?.is_none() {
+            let at = now.saturating_add(MISSING_BUCKET_RECHECK_MS);
+            return Ok(Verdict::Defer(capped_by_deadlines(task, at)));
+        }
     }
     Ok(Verdict::Take)
 }
@@ -636,7 +895,7 @@ pub struct Gates<'a, S> {
     /// The capability labels of this worker.
     pub labels: &'a HashMap<String, String, S>,
     /// The declared rate limit of the activity. A missing bucket comes back
-    /// from it.
+    /// from it. With no limit, a missing bucket fails closed.
     pub rate: Option<&'a RateLimit>,
     /// `false` leaves the token to the breaker admission. Postgres takes the
     /// token of an activity with a breaker only after the breaker allows the
@@ -734,8 +993,12 @@ mod tests {
         conn.execute_batch(crate::schema::SCHEMA).unwrap();
         assert_eq!(
             take_token(&conn, "absent", None, 0).unwrap(),
-            Token::Taken,
-            "with no declared limit the task runs unlimited"
+            Token::NextAt(MISSING_BUCKET_RECHECK_MS),
+            "with no bucket and no declared limit the task fails closed"
+        );
+        assert!(
+            stored_bucket(&conn, "absent").unwrap().is_none(),
+            "a refused take adds no bucket"
         );
         let rate = RateLimit {
             key: RateKey::Static("lost".to_owned()),
@@ -909,9 +1172,9 @@ mod tests {
             rps: 1.0,
             burst: 3.0,
         };
-        ensure_bucket(&conn, "k", &rate, 0).unwrap();
+        ensure_bucket(&conn, "k", rate.bucket(), 0).unwrap();
         assert_eq!(take_token(&conn, "k", None, 0).unwrap(), Token::Taken);
-        ensure_bucket(&conn, "k", &rate, 0).unwrap();
+        ensure_bucket(&conn, "k", rate.bucket(), 0).unwrap();
         let tokens: f64 = conn
             .query_row("SELECT tokens FROM harvest_rate_limit_buckets", [], |r| {
                 r.get(0)

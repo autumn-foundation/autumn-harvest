@@ -1,5 +1,7 @@
 //! The public result and option types of the runtime.
 
+use std::collections::HashMap;
+
 use autumn_harvest::{ExecutionId, ExternalActivityToken, UpdateId, WorkflowIdReusePolicy};
 use serde_json::Value;
 
@@ -49,6 +51,13 @@ pub enum RunState {
     /// that run itself. The run can also wait on a timer, such as a child
     /// deadline. Drive it again after the deadline.
     WaitingWorkflow(ExecutionId),
+    /// Blocked awaiting the outcome of an external signal, cancel or await
+    /// that the caller file cannot resolve itself.
+    ///
+    /// In slot mode, a request to a run in another file stays pending in the
+    /// outbox of the caller file. The plugin relay delivers it and records
+    /// the outcome. Drive the run again after that.
+    WaitingDelivery,
     /// The run is `PAUSED`. The drive ran no cycle.
     ///
     /// Signals stay staged, and the activities and timers of the run wait,
@@ -58,6 +67,34 @@ pub enum RunState {
     /// [`SqliteRuntime::set_max_workflow_pause_duration`](crate::SqliteRuntime::set_max_workflow_pause_duration)
     /// resumes at the next drive.
     Paused,
+    /// An operator hold holds the task queue of the run, which this names.
+    /// The drive ran no cycle.
+    ///
+    /// A Postgres queue hold holds the workflow tasks of the queue. So this
+    /// hold holds the decision cycles of each run on the queue.
+    /// The timers and the local activities of the run wait, because they
+    /// run inside the cycle. The drive still runs the ready activity tasks
+    /// of the run on a queue with no hold. A Postgres worker of that queue
+    /// claims them too. A run deadline still ends the run. Call
+    /// [`SqliteRuntime::resume_queue`](crate::SqliteRuntime::resume_queue),
+    /// then drive the run again.
+    QueueHeld(String),
+}
+
+impl RunState {
+    /// Whether the run ended in this state. No drive reads its history
+    /// again.
+    pub(crate) const fn ends_run(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed(_)
+                | Self::Failed(_)
+                | Self::Cancelled(_)
+                | Self::Terminated(_)
+                | Self::TimedOut(_)
+                | Self::ContinuedAsNew(_)
+        )
+    }
 }
 
 /// The stored, non-driving outcome of an execution — a pure read accessor.
@@ -100,7 +137,7 @@ pub struct PassReport {
 /// Mirrors the Postgres core start path's `started_fresh` reporting. `created`
 /// tells a freshly inserted run from an attach or a return of an existing run.
 /// So the caller learns whether its call started the run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StartOutcome {
     /// The execution the start resolved to. It is a new id when `created`, or
     /// the existing run's id when the policy attached to or returned it.
@@ -108,6 +145,11 @@ pub struct StartOutcome {
     /// `true` for a fresh insert (a new `WorkflowStarted` was appended); `false`
     /// when the policy returned an existing execution without starting a new run.
     pub created: bool,
+    /// `true` when a live claim of the start idempotency key resolved the
+    /// start to an existing run. `created` is then `false`. A row of an
+    /// older build has no field, and reads as `false`.
+    #[serde(default)]
+    pub deduplicated: bool,
 }
 
 /// Options for [`SqliteRuntime::start_workflow_with_options`](crate::SqliteRuntime::start_workflow_with_options) (issue #2027).
@@ -129,6 +171,31 @@ pub struct StartOptions {
     /// accept it, or the start fails. A start with a tenant never attaches
     /// to, replaces or seals a run of another tenant.
     pub tenant: Option<String>,
+    /// The per-run completion-callback targets, as the JSON list of the
+    /// start request. The run stores the value as given. `None` leaves only
+    /// the default targets of the runtime.
+    pub completion_callbacks: Option<Value>,
+    /// The ambient context headers of the run. The workflow and each of its
+    /// activities read them. A child and each successor run inherit them.
+    /// `None` gives the run an empty map.
+    pub context_headers: Option<HashMap<String, String>>,
+    /// The task queue of a new run. `None` runs it on `default`, as the
+    /// Postgres start does with no worker queue. A successor, a retry and a
+    /// child keep it.
+    pub queue: Option<String>,
+    /// How the new run started. The run stores it in `start_source`, as
+    /// the Postgres start does. `None` stores no source, which a read shows
+    /// as `unknown`. A held start keeps it until its fire.
+    pub start_source: Option<autumn_harvest::types::StartSource>,
+    /// What the new run started from, as the Postgres `start_source_ref`
+    /// column records it. A broker start names the coordinates of its
+    /// message. `None` stores no reference. A held start keeps it.
+    pub start_source_ref: Option<String>,
+    /// The request idempotency key of the start (issue #808). A second
+    /// start of the key within the window returns the run of the first
+    /// start, whatever its workflow id and reuse policy. `None` gives the
+    /// start no key.
+    pub idempotency_key: Option<String>,
 }
 
 impl StartOptions {
@@ -174,11 +241,58 @@ impl StartOptions {
         self.tenant = Some(tenant.into());
         self
     }
+
+    /// Set the per-run completion-callback targets, as the
+    /// `completion_callbacks` field documents them.
+    #[must_use]
+    pub fn completion_callbacks(mut self, targets: Value) -> Self {
+        self.completion_callbacks = Some(targets);
+        self
+    }
+
+    /// Set the ambient context headers, as the `context_headers` field
+    /// documents them.
+    #[must_use]
+    pub fn context_headers(mut self, headers: HashMap<String, String>) -> Self {
+        self.context_headers = Some(headers);
+        self
+    }
+
+    /// Set the task queue of the new run, as the `queue` field documents it.
+    #[must_use]
+    pub fn queue(mut self, queue: impl Into<String>) -> Self {
+        self.queue = Some(queue.into());
+        self
+    }
+
+    /// Set the start source of the new run, as the `start_source` field
+    /// documents it.
+    #[must_use]
+    pub const fn start_source(mut self, source: autumn_harvest::types::StartSource) -> Self {
+        self.start_source = Some(source);
+        self
+    }
+
+    /// Set the start source reference of the new run, as the
+    /// `start_source_ref` field documents it.
+    #[must_use]
+    pub fn start_source_ref(mut self, reference: impl Into<String>) -> Self {
+        self.start_source_ref = Some(reference.into());
+        self
+    }
+
+    /// Set the request idempotency key, as the `idempotency_key` field
+    /// documents it.
+    #[must_use]
+    pub fn idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(key.into());
+        self
+    }
 }
 
 /// An update that the runtime admitted (issue #2489). See
 /// [`SqliteRuntime::update_admitted`](crate::SqliteRuntime::update_admitted).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct AdmittedUpdate {
     /// The id that `UpdateAdmitted` records.
@@ -210,10 +324,16 @@ pub struct UpdateWithStart<'a> {
     /// The verified tenant of a new run, as the `tenant` field of
     /// [`StartOptions`] documents it. `None` means no tenant.
     pub tenant: Option<&'a str>,
+    /// The task queue of a new run, as the `queue` field of
+    /// [`StartOptions`] documents it. An attach ignores it.
+    pub queue: Option<&'a str>,
 }
 
 /// The result of [`SqliteRuntime::update_with_start`](crate::SqliteRuntime::update_with_start).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// A front process reads it in its JSON form, from the answer of the
+/// driver of the file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct UpdateWithStartOutcome {
     /// The run that holds the update.
@@ -261,10 +381,16 @@ pub struct SignalWithStart<'a> {
     /// The verified tenant of a new run, as the `tenant` field of
     /// [`StartOptions`] documents it. `None` means no tenant.
     pub tenant: Option<&'a str>,
+    /// The task queue of a new run, as the `queue` field of
+    /// [`StartOptions`] documents it. An attach ignores it.
+    pub queue: Option<&'a str>,
 }
 
 /// The result of [`SqliteRuntime::signal_with_start`](crate::SqliteRuntime::signal_with_start) (issue #2028).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// A front process reads it in its JSON form, from the answer of the
+/// driver of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SignalWithStartOutcome {
     /// The run that holds the signal.
     pub exec_id: ExecutionId,

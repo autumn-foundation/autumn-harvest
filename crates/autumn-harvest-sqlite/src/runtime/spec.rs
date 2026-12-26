@@ -128,6 +128,11 @@ pub struct ActivitySpec {
     /// [`dispatch`](crate::dispatch).
     #[allow(clippy::redundant_pub_crate)]
     pub(crate) dispatch: crate::dispatch::DispatchSpec,
+    /// The declared default queue (`ActivityInfo::default_queue`). A call
+    /// with an empty queue takes it, as the Postgres enqueue does. Only the
+    /// info-based registration sets it. `None` falls back to `default`.
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) default_queue: Option<&'static str>,
 }
 
 impl ActivitySpec {
@@ -152,6 +157,7 @@ impl ActivitySpec {
             default_retry_policy: None,
             start_to_close: None,
             dispatch: crate::dispatch::DispatchSpec::default(),
+            default_queue: None,
         }
     }
 
@@ -282,6 +288,147 @@ impl WorkflowPolicy {
     /// The admission options of a new run: concurrency, quota and the rest.
     pub(super) const fn admission(&self) -> &super::admission::AdmissionPolicy {
         &self.admission
+    }
+
+    /// The frozen form of this policy for a new run of `workflow_name` with
+    /// `input`. `child_id` names the child of a child start. A remote
+    /// verdict carries it, so a driver of another build starts the run
+    /// with these values.
+    ///
+    /// A quota key over its cap gives a frozen refusal, not an error. The
+    /// start of the driver then fails with the inline error.
+    ///
+    /// # Errors
+    ///
+    /// Returns any other error of the key resolution.
+    pub(super) fn freeze(
+        &self,
+        child_id: Option<autumn_harvest::ExecutionId>,
+        workflow_name: &str,
+        input: &Value,
+    ) -> SqliteResult<crate::remote_decision::FrozenRun> {
+        let (keys, quota_key_refusal) = self.admission.frozen_keys(input)?;
+        let mut run = self.frozen_policy(child_id, workflow_name);
+        run.concurrency_key = keys.concurrency;
+        run.quota_key = keys.quota;
+        run.quota_key_refusal = quota_key_refusal;
+        run.input_digest = Some(Value::String(crate::remote_decision::input_digest(input)));
+        Ok(run)
+    }
+
+    /// The frozen form of this policy with no input: no resolved key, no
+    /// refusal and no input digest.
+    fn frozen_policy(
+        &self,
+        child_id: Option<autumn_harvest::ExecutionId>,
+        workflow_name: &str,
+    ) -> crate::remote_decision::FrozenRun {
+        let millis = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        crate::remote_decision::FrozenRun {
+            child_id,
+            workflow_name: workflow_name.to_owned(),
+            execution_timeout_ms: self.execution_timeout.map(millis),
+            chain_execution_timeout_ms: self.chain_execution_timeout.map(millis),
+            retry_policy: self.retry_policy.clone(),
+            sla_ms: self.sla.map(millis),
+            max_input_bytes: self.admission.max_input_bytes,
+            concurrency_key: None,
+            quota_key: None,
+            quota: self
+                .admission
+                .quota
+                .as_ref()
+                .map(crate::remote_decision::FrozenQuota::of),
+            quota_key_refusal: None,
+            owner: self.admission.owner.map(str::to_owned),
+            concurrency: self.admission.concurrency.map(|policy| {
+                crate::remote_decision::FrozenConcurrency {
+                    limit: policy.limit,
+                    on_conflict: policy.on_conflict,
+                }
+            }),
+            input_digest: None,
+        }
+    }
+
+    /// The frozen policy of the target type `workflow_name`, with no state
+    /// and no input. It keeps the key expressions, so the driver resolves
+    /// the keys of the input that it plans. `input_schema` is the schema
+    /// of the type.
+    pub(super) fn freeze_type(
+        &self,
+        workflow_name: &str,
+        input_schema: Option<Value>,
+    ) -> crate::remote_decision::FrozenTargetType {
+        let exprs = self.admission.key_exprs();
+        crate::remote_decision::FrozenTargetType {
+            policy: self.frozen_policy(None, workflow_name),
+            concurrency_key_expr: exprs.concurrency.map(|(expr, _)| expr.to_owned()),
+            quota_key_expr: exprs.quota.map(str::to_owned),
+            batch: exprs.batch,
+            input_schema,
+        }
+    }
+
+    /// The policy that `run` froze. Its admission holds the quota caps, the
+    /// input cap and the concurrency limit only. The keys of the run come
+    /// resolved in `run`, so no key expression is needed. The owner stays
+    /// in `run`, see [`FrozenRun::owner`](crate::remote_decision::FrozenRun::owner).
+    #[must_use]
+    pub fn thawed(run: &crate::remote_decision::FrozenRun) -> Self {
+        let duration = std::time::Duration::from_millis;
+        Self {
+            execution_timeout: run.execution_timeout_ms.map(duration),
+            chain_execution_timeout: run.chain_execution_timeout_ms.map(duration),
+            retry_policy: run.retry_policy.clone(),
+            sla: run.sla_ms.map(duration),
+            ..Self::admitting(&run.admission())
+        }
+    }
+
+    /// The policy of a new run that `admission` froze, with no timeout and
+    /// no retry policy. Its admission holds the quota caps, the input cap
+    /// and the concurrency limit only, as [`thawed`](Self::thawed) gives.
+    #[must_use]
+    pub fn admitting(admission: &crate::remote_decision::FrozenAdmission) -> Self {
+        Self {
+            execution_timeout: None,
+            chain_execution_timeout: None,
+            retry_policy: None,
+            sla: None,
+            admission: super::admission::AdmissionPolicy {
+                quota: admission
+                    .quota
+                    .map(crate::remote_decision::FrozenQuota::thawed),
+                max_input_bytes: admission.max_input_bytes,
+                concurrency: admission.concurrency.map(|frozen| {
+                    autumn_harvest::concurrency::ConcurrencyPolicy {
+                        key_expr: "",
+                        limit: frozen.limit,
+                        on_conflict: frozen.on_conflict,
+                    }
+                }),
+                ..super::admission::AdmissionPolicy::default()
+            },
+        }
+    }
+
+    /// The admission of a new child `child_id` of the type `workflow_name`
+    /// with `input`, frozen by the file of its parent. A cross-slot child
+    /// carries it to its own file, as a Postgres spec carries the key and
+    /// the caps that the parent shard resolved.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error of the key resolution, see [`freeze`](Self::freeze).
+    pub(crate) fn child_admission(
+        &self,
+        child_id: autumn_harvest::ExecutionId,
+        workflow_name: &str,
+        input: &Value,
+    ) -> SqliteResult<crate::remote_decision::FrozenAdmission> {
+        self.freeze(Some(child_id), workflow_name, input)
+            .map(|run| run.admission())
     }
 }
 
@@ -432,6 +579,8 @@ pub fn fresh_run_config(
         tenant: None,
         chain_execution_timeout_ms: chain_ms,
         chain_deadline_at: chain_ms.and_then(|ms| chain_deadline_at(now, ms)),
+        queue_name: None,
+        build: store::RunBuild::Policy,
     })
 }
 
@@ -489,7 +638,7 @@ pub fn child_run_config(
 /// A deadline past the jiff range but inside the range of a Postgres
 /// timestamp saturates to [`Timestamp::MAX`]. A deadline past that range is
 /// `None`, so the run has no chain deadline. It is never `i64::MAX`.
-pub(super) fn chain_deadline_at(anchor: i64, timeout_ms: i64) -> Option<i64> {
+pub fn chain_deadline_at(anchor: i64, timeout_ms: i64) -> Option<i64> {
     autumn_harvest::time::checked_add_chrono_range(
         autumn_harvest::time::from_millisecond_clamped(anchor),
         jiff::SignedDuration::from_millis(timeout_ms),

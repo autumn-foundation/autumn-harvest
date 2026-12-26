@@ -9,9 +9,10 @@
 //!
 //! The writes need harvest admin, as on Postgres. The reads do not.
 //!
-//! One file is one shard. So a batch answer is always `complete`, and a
-//! preview names shard `0` only. The driver runs a batch job one bounded
-//! chunk per pass, so a large job cannot hold the single writer.
+//! A batch runs on the file of its request. So a batch answer is always
+//! `complete`, and a preview names the shard of that file only. The driver
+//! runs a batch job one bounded chunk per pass, so a large job cannot hold
+//! the single writer.
 
 // An audit route label such as `POST /batch-operations` sits next to path
 // labels with axum parameters, not format arguments.
@@ -29,7 +30,9 @@ use autumn_harvest::batch_start::{
 use autumn_harvest::shard::ShardPlacement;
 use autumn_harvest::shard_rules::{StartPlacementInput, plan_start_shard};
 use autumn_harvest::types::ShardId;
-use autumn_harvest_sqlite::{BatchResetRequest, BatchStartReport, BatchStartRequest, SqliteError};
+use autumn_harvest_sqlite::{
+    BatchResetReport, BatchResetRequest, BatchStartReport, BatchStartRequest, SqliteError,
+};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use axum::Json;
@@ -40,10 +43,12 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::api::{ApiState, Caller, audit_route, map_error};
+use super::forwarded::on_driver;
+use super::front::Forward;
 use super::ops::{Audit, AuditOutcome, audit_outcome};
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::{
@@ -55,9 +60,6 @@ use crate::api::{
 const BATCH_RESET_ROUTE: &str = "POST /workflows/batch_reset";
 const BATCH_START_ROUTE: &str = "POST /workflows/batch_start";
 const BATCH_SUBMIT_ROUTE: &str = "POST /batch-operations";
-
-/// The shard of each run of one file.
-const SHARD: i32 = 0;
 
 /// The batch routes. The writes need harvest admin, as on Postgres.
 pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
@@ -84,17 +86,6 @@ pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
             post(submit_batch_operation).route_layer(admin),
         )
         .route("/batch-operations/{id}", get(get_batch_operation))
-}
-
-/// Run one call on the driver. A storage error and a refusal are both the
-/// error.
-async fn on_driver<T: Send + 'static>(
-    handle: &HarvestSqlite,
-    job: impl FnOnce(&mut autumn_harvest_sqlite::SqliteRuntime) -> Result<T, SqliteError>
-    + Send
-    + 'static,
-) -> Result<T, HarvestSqliteError> {
-    Ok(handle.run(job).await??)
 }
 
 /// A `{"error": ..}` body with `status`, as the Postgres batch routes answer.
@@ -128,7 +119,7 @@ async fn batch_reset(
         Ok(handle) => handle,
         Err(error) => return error.into_response(),
     };
-    let report = match on_driver(&handle, move |rt| rt.batch_reset(&request)).await {
+    let report = match handle.forward(BatchReset { request }).await {
         Ok(report) => report,
         Err(HarvestSqliteError::Sqlite(SqliteError::InvalidBatch(message))) => {
             return error_body(StatusCode::BAD_REQUEST, &message);
@@ -235,7 +226,8 @@ async fn batch_start(State(state): State<ApiState>, headers: HeaderMap, body: By
         Some(fleet) if fleet.slot_placement().is_some() => {
             start_on_slots(fleet, &handle, request).await
         }
-        _ => on_driver(&handle, move |rt| rt.batch_start(&request))
+        _ => handle
+            .forward(BatchStart { request, at: None })
             .await
             .map(Spread::Report),
     };
@@ -332,12 +324,15 @@ async fn start_on_slots(
     request: BatchStartRequest,
 ) -> Result<Spread, HarvestSqliteError> {
     let Some((router, _)) = fleet.slot_placement() else {
-        return on_driver(control, move |rt| rt.batch_start(&request))
+        return control
+            .forward(BatchStart { request, at: None })
             .await
             .map(Spread::Report);
     };
-    let checked = request.clone();
-    let mut results = on_driver(control, move |rt| rt.batch_start_rejections(&checked)).await?;
+    let checked = BatchStartRejections {
+        request: request.clone(),
+    };
+    let mut results = control.forward(checked).await?;
     if request.atomic && !results.is_empty() {
         return Ok(Spread::Report(BatchStartReport::invalid(
             request.items.len(),
@@ -396,7 +391,11 @@ async fn start_on_slots(
             items,
             atomic: request.atomic,
         };
-        match on_driver(&file, move |rt| rt.batch_start_at(&group, &at)).await? {
+        let write = BatchStart {
+            request: group,
+            at: Some(at),
+        };
+        match file.forward(write).await? {
             BatchStartReport::Results(started) => results.extend(started),
             BatchStartReport::Rejected { message, rejected } => {
                 results.extend(rejected);
@@ -462,7 +461,8 @@ async fn submit_batch_operation(
     }
     let handle = state.handle()?;
     if request.dry_run {
-        return preview(&handle, action, request).await;
+        let shard = super::fanout::shard_of(&state, &handle);
+        return preview(&handle, shard, action, request).await;
     }
     if action == BatchAction::Signal
         && let Some(signal_name) = request.signal_name.as_deref()
@@ -495,7 +495,7 @@ async fn submit_batch_operation(
         created_by: request.created_by,
     };
     let row = batch_row(OP_BATCH_SUBMIT, BATCH_SUBMIT_ROUTE);
-    match on_driver(&handle, move |rt| rt.submit_batch_job(&submission)).await {
+    match handle.forward(SubmitBatchJob { submission }).await {
         Ok(id) => {
             let id = id.to_string();
             let row = Audit {
@@ -533,9 +533,11 @@ async fn submit_batch_operation(
 /// The dry-run preview of a submission, with the Postgres fold.
 ///
 /// It skips the signal checks, as on Postgres. A preview reports the blast
-/// radius, not whether the signal is valid.
+/// radius, not whether the signal is valid. A batch runs on the file that
+/// takes its submission, so the preview reads that file only, as `shard`.
 async fn preview(
     handle: &HarvestSqlite,
+    shard: i32,
     action: BatchAction,
     request: SubmitBatchOperationRequest,
 ) -> Result<Response, AutumnError> {
@@ -543,15 +545,18 @@ async fn preview(
         return Err(AutumnError::bad_request_msg(BATCH_EMPTY_FILTER_ERR));
     }
     let filter = request.filter;
-    let (count, sample_rows, filter) = on_driver(handle, move |rt| {
-        let count = rt.count_batch_targets(action, &filter)?;
-        let sample = rt.sample_batch_targets(action, &filter, BATCH_DRY_RUN_SAMPLE_CAP)?;
-        Ok((count, sample, filter))
-    })
-    .await
-    .map_err(map_error)?;
+    // The reader serves the preview, so a front process previews the file
+    // that the driver of the file holds.
+    let (count, sample_rows, filter) = handle
+        .read(move |reader| {
+            let count = reader.count_batch_targets(action, &filter)?;
+            let sample = reader.sample_batch_targets(action, &filter, BATCH_DRY_RUN_SAMPLE_CAP)?;
+            Ok((count, sample, filter))
+        })
+        .await
+        .map_err(map_error)?;
     let outcome = ShardPreviewOutcome::Counted {
-        shard_id: SHARD,
+        shard_id: shard,
         count,
         sample_rows,
     };
@@ -586,7 +591,8 @@ async fn get_batch_operation(
         .parse::<uuid::Uuid>()
         .map_err(|_| AutumnError::bad_request_msg(format!("invalid batch job id '{id}'")))?;
     let handle = state.handle()?;
-    on_driver(&handle, move |rt| rt.batch_job(job))
+    handle
+        .read(move |reader| reader.batch_job(job))
         .await
         .map_err(map_error)?
         .map(Json)
@@ -616,8 +622,110 @@ async fn list_batch_operations(
         limit: query.limit.unwrap_or(50),
     };
     let handle = state.handle()?;
-    on_driver(&handle, move |rt| rt.list_batch_jobs(&filters))
+    handle
+        .read(move |reader| reader.list_batch_jobs(&filters))
         .await
         .map(Json)
         .map_err(map_error)
+}
+
+// ── Forwarded writes ─────────────────────────────────────────────────────────
+
+/// The reset of a cohort of the file. A front sends it to the driver.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchReset {
+    pub request: BatchResetRequest,
+}
+
+impl Forward for BatchReset {
+    type Output = BatchResetReport;
+
+    const MANY_RUNS: bool = true;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { request } = self;
+        on_driver(file, move |rt| rt.batch_reset(&request)).await
+    }
+}
+
+/// A batch start in one file. `at` names the index of each item in the
+/// request of the caller, for a group of the items of one slot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchStart {
+    pub request: BatchStartRequest,
+    pub at: Option<Vec<usize>>,
+}
+
+impl Forward for BatchStart {
+    type Output = BatchStartReport;
+
+    const CREATES_FILE: bool = true;
+    const MANY_RUNS: bool = true;
+
+    /// The input and the search attributes of each item.
+    fn payload(&self) -> Vec<String> {
+        (0..self.request.items.len())
+            .flat_map(|index| {
+                [
+                    format!("/write/request/items/{index}/input"),
+                    format!("/write/request/items/{index}/search_attributes"),
+                ]
+            })
+            .collect()
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { request, at } = self;
+        on_driver(file, move |rt| match at {
+            Some(at) => rt.batch_start_at(&request, &at),
+            None => rt.batch_start(&request),
+        })
+        .await
+    }
+}
+
+/// The checks of a whole batch on the control file, before the slot
+/// groups start. It only reads.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchStartRejections {
+    pub request: BatchStartRequest,
+}
+
+impl Forward for BatchStartRejections {
+    type Output = Vec<BatchStartItemResult>;
+
+    const READ: bool = true;
+    const MANY_RUNS: bool = true;
+
+    /// The input and the search attributes of each item.
+    fn payload(&self) -> Vec<String> {
+        BatchStart {
+            request: self.request.clone(),
+            at: None,
+        }
+        .payload()
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { request } = self;
+        on_driver(file, move |rt| rt.batch_start_rejections(&request)).await
+    }
+}
+
+/// The submission of a batch job. The driver of the file runs the job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmitBatchJob {
+    pub submission: BatchSubmission,
+}
+
+impl Forward for SubmitBatchJob {
+    type Output = uuid::Uuid;
+
+    const PAYLOAD: &'static [&'static str] = &["/write/submission/signal_payload"];
+    const MANY_RUNS: bool = true;
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { submission } = self;
+        on_driver(file, move |rt| rt.submit_batch_job(&submission)).await
+    }
 }

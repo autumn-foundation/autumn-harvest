@@ -127,7 +127,7 @@ pub(super) async fn list_schedules(
 /// Merge and sort per-shard schedule observations (pure, no DB).
 ///
 /// Sort order is by effective name (`dag_name` or `workflow_name`), tie-broken on `id`.
-pub(super) fn build_schedule_fanout(
+pub fn build_schedule_fanout(
     observations: Vec<ShardObservation<HarvestSchedule>>,
 ) -> FanoutRows<HarvestSchedule> {
     let FanoutRows {

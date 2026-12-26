@@ -18,7 +18,8 @@ use autumn_harvest::prelude::*;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::{DagInfo, WorkflowInfo};
 use autumn_harvest_sqlite::{
-    ExecutionFilter, ExecutionId, ExecutionOutcome, RunState, SqliteError, SqliteRuntime, Stored,
+    ExecutionFilter, ExecutionId, ExecutionOutcome, RunState, ScheduleRunFilter, SqliteError,
+    SqliteRuntime, Stored,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -490,6 +491,29 @@ async fn a_trigger_respects_max_active_runs() {
         matches!(&error, SqliteError::DagTriggerRejected { reason, .. } if reason.contains("max_active_runs")),
         "{error:?}"
     );
+}
+
+/// A trigger records the `manual_trigger` origin on its run, as the Postgres
+/// `trigger_unified_dag` does. The origin filter of the run history then
+/// finds the run.
+#[tokio::test]
+async fn a_trigger_records_the_manual_trigger_origin() {
+    let mut rt = runtime();
+    let dag = __autumn_dag_info_sqlite_etl();
+    rt.register_dag(&dag);
+
+    let exec = rt.trigger_dag("sqlite_etl", None).unwrap();
+
+    let runs = rt
+        .schedule_runs(
+            "sqlite_etl",
+            &ScheduleRunFilter::new(10).origins(["manual_trigger"]),
+        )
+        .unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].execution_id, exec);
+    assert_eq!(runs[0].origin.as_deref(), Some("manual_trigger"));
+    assert_eq!(runs[0].nominal_fire_time, None, "a trigger has no slot");
 }
 
 /// An on-demand DAG has no schedule attribute, but its `max_active_runs`

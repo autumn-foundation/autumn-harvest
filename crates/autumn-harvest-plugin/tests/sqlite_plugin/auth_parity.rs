@@ -580,6 +580,19 @@ async fn the_read_only_role_reads_and_cannot_mutate() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // The twin of the event stream half of
+    // `eris_readonly_role_auth_reaches_admin_reads_and_403s_mutations_through_the_nest`.
+    // A read-only principal passes the admin gate of the stream, and the
+    // handler answers the unknown run.
+    assert_eq!(
+        axum_get(
+            &app,
+            "/executions/00000000-0000-4000-8000-000000000001/events/stream",
+            &[]
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
 }
 
 /// A tenant-bound token is minted and stored with its tenant, as on

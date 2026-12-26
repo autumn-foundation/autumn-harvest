@@ -14,6 +14,9 @@
 //! suite runs directly against it. Otherwise it boots a fresh testcontainers
 //! Postgres with the full migration bundle.
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -593,5 +596,94 @@ async fn trigger_now_immediate_records_schedule_source() {
     assert!(
         row.started_by.is_some(),
         "manual trigger-now must attribute the operator in started_by, got None"
+    );
+}
+
+// ── Completion-callback targets on a start ───────────────────────────────────
+
+#[derive(diesel::QueryableByName, Debug)]
+struct StartAuditRow {
+    #[diesel(sql_type = Text)]
+    status: String,
+    #[diesel(sql_type = diesel::sql_types::Nullable<Text>)]
+    error_summary: Option<String>,
+}
+
+/// The `workflow.start` audit rows on the workflow `wf`.
+async fn start_audit_rows(pool: &DbPool, wf: &str) -> Vec<StartAuditRow> {
+    let mut conn = pool.get().await.expect("pool conn");
+    diesel::sql_query(
+        "SELECT status, error_summary FROM harvest_audit_log \
+         WHERE operation = 'workflow.start' AND target_id = $1 ORDER BY id",
+    )
+    .bind::<Text, _>(wf)
+    .load(&mut conn)
+    .await
+    .expect("load audit rows")
+}
+
+const fn reply(status: StatusCode, body: Value) -> wire_contract::Reply {
+    wire_contract::Reply {
+        status: status.as_u16(),
+        retry_after: None,
+        execution_id: None,
+        body,
+    }
+}
+
+/// A list of targets that does not decode is a `400` with a failed audit
+/// row. The SQLite twin is in `completion_callback_parity.rs`.
+#[tokio::test]
+async fn a_start_with_malformed_callbacks_is_a_400_with_an_audit_row() {
+    let (url, _c) = setup_database().await;
+    let pool = build_pool(&url);
+    let wf = format!("ss_cb_malformed_{}", uuid::Uuid::new_v4().simple());
+    let name: &'static str = Box::leak(wf.clone().into_boxed_str());
+    let app = build_app(&pool, vec![plain_info(name)]);
+
+    let (status, body) = post_start(
+        &app,
+        name,
+        json!({ "input": {}, "completion_callbacks": { "url": "https://hook.example/x" } }),
+    )
+    .await;
+    wire_contract::malformed_callbacks_shape(&reply(status, body));
+    let rows = start_audit_rows(&pool, name).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].status, "failed");
+    assert_eq!(
+        rows[0].error_summary.as_deref(),
+        Some("malformed completion_callbacks")
+    );
+}
+
+/// A target that the allowlist refuses is a `422` with a failed audit row.
+/// The SQLite twin is in `completion_callback_parity.rs`.
+#[tokio::test]
+async fn a_start_with_a_refused_target_is_a_422_with_an_audit_row() {
+    let (url, _c) = setup_database().await;
+    let pool = build_pool(&url);
+    let wf = format!("ss_cb_refused_{}", uuid::Uuid::new_v4().simple());
+    let name: &'static str = Box::leak(wf.clone().into_boxed_str());
+    // The default SSRF policy has an empty allowlist, so it refuses any URL.
+    let app = build_app(&pool, vec![plain_info(name)]);
+    let stale = "https://stale-receiver.example.com/hook";
+
+    let (status, body) = post_start(
+        &app,
+        name,
+        json!({
+            "input": {},
+            "completion_callbacks": [{ "url": stale, "filter": { "type": "AnyTerminal" } }]
+        }),
+    )
+    .await;
+    wire_contract::callback_target_rejected_shape(&reply(status, body), stale);
+    let rows = start_audit_rows(&pool, name).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].status, "failed");
+    assert_eq!(
+        rows[0].error_summary.as_deref(),
+        Some("completion callback target rejected")
     );
 }

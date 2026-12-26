@@ -16,58 +16,16 @@ use serde_json::json;
 /// Each Postgres route that SQLite does not serve, as `"METHOD /path"`,
 /// with the issue that ports it. Remove an entry when its route ships.
 /// Never add one.
-const ROUTE_GAPS: &[(&str, u32)] = &[
-    (
-        "DELETE /admin/build-routing/compat/{build_id}/{compat_with}",
-        2948,
-    ),
-    ("DELETE /admin/build-routing/ramp/{queue_name}", 2948),
-    (
-        "DELETE /admin/queues/{queue_name}/fairness/{fairness_key}",
-        2948,
-    ),
-    ("GET /admin/build-routing", 2948),
-    ("GET /admin/build-routing/compat", 2948),
-    ("GET /admin/completion-triggers", 2941),
-    ("GET /admin/queue-coverage", 2948),
-    ("GET /admin/queues/scaling", 2948),
+pub const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /admin/queues/{queue_name}/eligibility", 2948),
-    ("GET /admin/queues/{queue_name}/fairness", 2948),
-    ("GET /admin/shards/health", 2949),
-    ("GET /admin/status", 2949),
     ("GET /admin/tasks/{id}/eligibility", 2948),
-    ("GET /executions/{exec_id}/events/stream", 2941),
-    ("GET /workers", 2948),
-    ("GET /workers/drain-preview", 2948),
-    ("GET /workers/health", 2948),
-    ("GET /workers/{worker_id}", 2948),
-    ("GET /workers/{worker_id}/pinned", 2948),
-    ("GET /workflows/changes/stream", 2941),
-    ("GET /workflows/{id}/completion-deliveries", 2941),
-    ("GET /workflows/{id}/diagnose", 2941),
-    ("GET /workflows/{id}/stream", 2941),
-    ("GET /workflows/{id}/stream/durable", 2941),
     ("PATCH /tasks/{id}", 2948),
-    ("POST /admin/build-routing/compat", 2948),
-    ("POST /admin/build-routing/policies", 2948),
-    ("POST /admin/build-routing/ramp", 2948),
-    ("POST /admin/build-routing/retire", 2948),
-    ("POST /admin/completion-triggers", 2941),
-    (
-        "POST /admin/queues/{queue_name}/fairness/{fairness_key}",
-        2948,
-    ),
-    ("POST /workers/{worker_id}/drain", 2948),
-    (
-        "POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive",
-        2941,
-    ),
 ];
 
 /// Each route whose probe never ends, because it serves a stream. A probe of
 /// any other route that times out fails the test, so a hung handler does not
 /// pass as served.
-const STREAM_ROUTES: &[&str] = &[];
+const STREAM_ROUTES: &[&str] = &["GET /workflows/changes/stream"];
 
 /// The time that one probe waits.
 const PROBE_BUDGET: Duration = Duration::from_secs(2);
@@ -76,7 +34,7 @@ const PROBE_BUDGET: Duration = Duration::from_secs(2);
 ///
 /// An id must be a UUID, or a served route answers `400` before it looks
 /// for the run. The guard needs only "not `501`", so any parse is enough.
-fn concrete(path: &str) -> String {
+pub fn concrete(path: &str) -> String {
     path.split('/')
         .map(|segment| match segment.strip_prefix('{') {
             Some(_) if segment == "{id}" || segment.ends_with("_id}") => {
@@ -191,4 +149,46 @@ fn a_probe_path_fills_every_parameter() {
     for (_, path) in management_api_routes() {
         assert!(!concrete(path).contains('{'), "{path}");
     }
+}
+
+/// The probe of each trigger route reaches its handler. A list is a `200`,
+/// and an empty create body fails the decode with a `400` or `422`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_completion_trigger_routes_answer_the_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = super::app(dir.path(), "dev");
+    let listed = probe(&client, "GET", "/admin/completion-triggers")
+        .await
+        .expect("the list ends");
+    assert_eq!(listed.status.as_u16(), 200);
+    let created = probe(&client, "POST", "/admin/completion-triggers")
+        .await
+        .expect("the create ends");
+    assert!(
+        matches!(created.status.as_u16(), 400 | 422),
+        "{}",
+        created.status
+    );
+}
+
+/// The probe of each completion-delivery route reaches its handler. The
+/// list of an unknown run is an empty `200`, and the redrive of an unknown
+/// delivery is a `404`, as on Postgres.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_completion_delivery_routes_answer_the_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = super::app(dir.path(), "dev");
+    let listed = probe(&client, "GET", "/workflows/{id}/completion-deliveries")
+        .await
+        .expect("the list ends");
+    assert_eq!(listed.status.as_u16(), 200);
+    assert_eq!(&listed.body[..], b"[]");
+    let redriven = probe(
+        &client,
+        "POST",
+        "/workflows/{id}/completion-deliveries/{delivery_id}/redrive",
+    )
+    .await
+    .expect("the redrive ends");
+    assert_eq!(redriven.status.as_u16(), 404);
 }

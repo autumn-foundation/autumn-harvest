@@ -36,6 +36,9 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 fn init_sql() -> Vec<u8> {
     autumn_harvest::test_init_sql().as_bytes().to_vec()
 }
@@ -1159,6 +1162,7 @@ async fn batch_start_rejects_item_with_conflicting_throttle_and_debounce_policie
     .await;
 
     assert_eq!(status, StatusCode::OK, "best-effort batch: {body:?}");
+    wire_contract::batch_start_shape(&body);
     let results = body["results"].as_array().expect("results array");
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["status"], json!("rejected"));
@@ -1495,6 +1499,7 @@ async fn atomic_batch_rejects_item_for_a_throttled_workflow() {
     .await;
 
     assert_eq!(status, StatusCode::CONFLICT, "atomic batch: {body:?}");
+    wire_contract::batch_start_rejected_shape(&body);
     let rejected = body["rejected"].as_array().expect("rejected array");
     assert_eq!(rejected.len(), 1, "{body:?}");
     let err = rejected[0]["error"].as_str().expect("error message");

@@ -38,6 +38,8 @@ impl SqliteRuntime {
     /// Returns [`SqliteError::UnregisteredActivity`] for an unregistered activity.
     /// Returns [`SqliteError::NonDeterministic`] on replay divergence and
     /// [`SqliteError::WorkflowPanicked`] for a contained panic. Returns
+    /// [`SqliteError::WorkflowTaskTimedOut`] for a decision past the workflow
+    /// task budget, under the strike threshold (issue #494). Returns
     /// [`SqliteError::TaskFailed`] when a cycle deadlocks (issue #1797).
     /// Otherwise returns a persistence error.
     pub async fn run_until_blocked(&mut self, exec: ExecutionId) -> SqliteResult<RunState> {
@@ -285,6 +287,9 @@ impl SqliteRuntime {
         // so a later pass drains the rest. Each fire removes its row, so the
         // loop still ends.
         let mut progress = self.fire_due_admissions(now, &mut first_error)?;
+        // A deferred trigger start is due work too. One scan relays a
+        // bounded batch, and a refused row backs off.
+        progress |= self.relay_completion_trigger_outbox(now)?;
         progress |= self.auto_resume_expired(now)?;
         // Each open batch job dispatches one bounded chunk per pass.
         progress |= self.drive_batch_jobs()?;
@@ -301,8 +306,10 @@ impl SqliteRuntime {
                     | RunState::WaitingTimer
                     | RunState::WaitingExternal(_)
                     | RunState::WaitingWorkflow(_)
+                    | RunState::WaitingDelivery
                     | RunState::WaitingMutex(_)
-                    | RunState::Paused,
+                    | RunState::Paused
+                    | RunState::QueueHeld(_),
                 ) => {}
                 Ok(_) => progress = true,
                 Err(err) => {
@@ -318,6 +325,19 @@ impl SqliteRuntime {
             }
         }
         self.scan_sla_breaches((self.now_fn)().as_microsecond())?;
+        // The gate gauge refreshes at most once a second, as the Postgres
+        // gate refresh does. It is no progress.
+        self.refresh_gates_active((self.now_fn)().as_millisecond());
+        // The dead-letter depth samples once per gauge interval, as the
+        // Postgres sampler does. It is no progress either.
+        let end = (self.now_fn)().as_millisecond();
+        self.sample_dlq_depth(end);
+        self.sample_rate_limits(end);
+        // An idle pass counts the tasks that wait for a token, as an idle
+        // Postgres poll does.
+        if !progress {
+            self.record_idle_throttles(end);
+        }
         Ok((progress, first_error))
     }
 
@@ -349,6 +369,7 @@ impl SqliteRuntime {
         let failure_now = move || now;
         let mut first_error = None;
         let mut progress = self.fire_due_admissions(now, &mut first_error)?;
+        progress |= self.relay_completion_trigger_outbox(now)?;
         progress |= self.auto_resume_expired(now)?;
         progress |= self.drive_batch_jobs()?;
         progress |= self.schedules_enabled && self.fire_due_schedules(now, &mut first_error)?;
@@ -359,14 +380,23 @@ impl SqliteRuntime {
                     | RunState::WaitingTimer
                     | RunState::WaitingExternal(_)
                     | RunState::WaitingWorkflow(_)
+                    | RunState::WaitingDelivery
                     | RunState::WaitingMutex(_)
-                    | RunState::Paused,
+                    | RunState::Paused
+                    | RunState::QueueHeld(_),
                 ) => {}
                 Ok(_) => progress = true,
                 Err(err) => record_fleet_error(exec, err, &mut first_error),
             }
         }
         self.scan_sla_breaches(now_us)?;
+        // The dead-letter depth and the rate-limit gauges sample on the
+        // clock of this pass.
+        self.sample_dlq_depth(now);
+        self.sample_rate_limits(now);
+        if !progress {
+            self.record_idle_throttles(now);
+        }
         first_error.map_or_else(|| Ok(progress), Err)
     }
 

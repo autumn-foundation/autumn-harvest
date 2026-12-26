@@ -193,6 +193,10 @@ A client that drops mid-stream and reconnects with the last `event_id` it saw wi
 
 **First connection** (no `Last-Event-ID`): the server starts from the beginning — all existing events are backfilled, then live-tail begins.
 
+A `Last-Event-ID` that is not a non-negative `i32` answers `400` with `{"error":"invalid_last_event_id","message":...}`. A cursor that names no stored event reads from the first event, as a first connection does.
+
+The SQLite backend serves the same route with the same frames and status codes. See [`sqlite-plugin.md`](sqlite-plugin.md#execution-event-stream).
+
 ---
 
 ### Sharding
@@ -332,6 +336,10 @@ data: {"error":"listener_closed","retry":true}
 Each open stream holds one `LISTEN` connection for each shard. The stream
 waits at most 5 s for each shard connection. The
 [proxy notes](#reverse-proxy-and-cdn-notes) above apply.
+
+The SQLite backend serves the same route with the same frames. An
+in-process hub stands in for `LISTEN`, so that backend never answers
+`503`. See [`sqlite-plugin.md`](sqlite-plugin.md#workflow-change-stream).
 
 ---
 

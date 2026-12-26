@@ -232,6 +232,61 @@ async fn a_start_in_a_rolled_back_transaction_never_runs() {
     assert_eq!(runs(&client, "o-rolled-back").await, Vec::<String>::new());
 }
 
+/// Twin of `outbox_relay_records_outbox_source`. A run that the relay
+/// starts reads `outbox`, with no reference, as the Postgres dispatcher
+/// records it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outbox_start_reads_the_outbox_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let state = client.state();
+
+    place_order(state, "o-source", true).await;
+    drain_workflow_start_outbox_once(state, 10).await.unwrap();
+    let exec = wait_delivered_and_completed(&client, "o-source").await;
+
+    let detail: serde_json::Value = client
+        .get(&format!("/harvest/workflows/{exec}"))
+        .send()
+        .await
+        .json();
+    assert_eq!(detail["execution"]["start_source"], "outbox", "{detail}");
+    assert!(
+        detail["execution"].get("start_source_ref").is_none(),
+        "{detail}"
+    );
+}
+
+/// Twin of `outbox_start_keeps_the_queue_of_its_request`. The relay starts
+/// the run on the queue of its request, as the Postgres dispatcher does.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outbox_start_keeps_the_queue_of_its_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let state = client.state();
+    let mut start = request("o-fast");
+    start.queue_name = "fast".to_owned();
+    enqueue_workflow_start_outbox(&mut *conn(state).await, &start)
+        .await
+        .expect("the SQLite outbox takes a named queue");
+
+    assert_eq!(
+        drain_workflow_start_outbox_once(state, 10).await.unwrap(),
+        1
+    );
+    let row = outbox_row(state, "o-fast").await.unwrap();
+    let exec = row.delivered_execution_id.expect("the relay started a run");
+    let queue: String = rusqlite::Connection::open(dir.path().join("app.harvest.db"))
+        .unwrap()
+        .query_row(
+            "SELECT queue_name FROM harvest_executions WHERE exec_id = ?1",
+            [&exec],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(queue, "fast");
+}
+
 /// AC2, first window: the process dies after the commit and before the
 /// relay starts the run. The next boot runs it once.
 #[tokio::test(flavor = "multi_thread")]

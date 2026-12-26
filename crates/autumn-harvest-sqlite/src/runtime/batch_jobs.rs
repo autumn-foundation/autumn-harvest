@@ -147,9 +147,7 @@ impl SqliteRuntime {
     /// Returns a persistence error, or [`SqliteError::Corrupt`] for an
     /// unreadable row.
     pub fn batch_job(&self, id: Uuid) -> SqliteResult<Option<BatchJobView>> {
-        batch::job(&self.conn, &id.to_string())?
-            .map(JobRow::view)
-            .transpose()
+        job_view(&self.conn, id)
     }
 
     /// The jobs that match `filters`, newest first.
@@ -161,15 +159,7 @@ impl SqliteRuntime {
     /// Returns a persistence error, or [`SqliteError::Corrupt`] for an
     /// unreadable row.
     pub fn list_batch_jobs(&self, filters: &ListFilters) -> SqliteResult<Vec<BatchJobView>> {
-        batch::list_jobs(
-            &self.conn,
-            filters.status.map(BatchJobStatus::as_str),
-            filters.action.map(BatchAction::as_str),
-            filters.limit.clamp(1, 200),
-        )?
-        .into_iter()
-        .map(JobRow::view)
-        .collect()
+        job_views(&self.conn, filters)
     }
 
     /// The number of runs that a job of `action` with `filter` acts on now.
@@ -198,48 +188,62 @@ impl SqliteRuntime {
         filter: &BatchFilter,
         limit: usize,
     ) -> SqliteResult<Vec<BatchTargetSample>> {
-        Ok(job_targets(&self.conn, action, filter, Some(limit))?
-            .into_iter()
-            .map(|target| BatchTargetSample {
-                execution_id: target.exec.to_string(),
-                workflow_name: target.workflow_name,
-                state: target.state,
-            })
-            .collect())
+        target_samples(&self.conn, action, filter, limit)
     }
 
     /// Dispatch one chunk of each open job. Returns `true` when a job
     /// changed.
     pub(super) fn drive_batch_jobs(&mut self) -> SqliteResult<bool> {
         let jobs = batch::open_jobs(&self.conn)?;
-        let progressed = !jobs.is_empty();
+        let mut progressed = false;
         for job in jobs {
-            self.drive_batch_job(&job)?;
+            progressed |= self.drive_batch_job(&job)?;
         }
         Ok(progressed)
     }
 
     /// Claim `job`, dispatch its next chunk and record the progress.
-    fn drive_batch_job(&mut self, job: &JobRow) -> SqliteResult<()> {
+    /// Returns `false` when the job stays as it is.
+    fn drive_batch_job(&mut self, job: &JobRow) -> SqliteResult<bool> {
         let action: BatchAction = match job.action.parse() {
             Ok(action) => action,
-            Err(reason) => return batch::mark_failed(&self.conn, &job.id, &reason, micros(self)),
+            Err(reason) => {
+                return batch::mark_failed(&self.conn, &job.id, &reason, micros(self))
+                    .map(|()| true);
+            }
         };
         let filter: BatchFilter = match serde_json::from_str(&job.filter_json) {
             Ok(filter) => filter,
             Err(error) => {
-                return batch::mark_failed(&self.conn, &job.id, &error.to_string(), micros(self));
+                return batch::mark_failed(&self.conn, &job.id, &error.to_string(), micros(self))
+                    .map(|()| true);
             }
         };
         let payload: Option<Value> = match job
             .signal_payload_json
             .as_deref()
-            .map(serde_json::from_str)
+            .map(serde_json::from_str::<Value>)
         {
-            None => None,
-            Some(Ok(payload)) => Some(payload),
+            // Only a signal job reads the payload, as on Postgres. A payload
+            // that does not decode leaves the job as it is. It runs after an
+            // operator restores the key.
+            Some(Ok(stored)) if action == BatchAction::Signal => {
+                match crate::codec::decode_value(&self.conn, &stored) {
+                    Ok(payload) => Some(payload),
+                    Err(error) => {
+                        tracing::warn!(
+                            job_id = %job.id,
+                            error = %error,
+                            "batch signal payload could not be decoded; the job stays as it is"
+                        );
+                        return Ok(false);
+                    }
+                }
+            }
+            None | Some(Ok(_)) => None,
             Some(Err(error)) => {
-                return batch::mark_failed(&self.conn, &job.id, &error.to_string(), micros(self));
+                return batch::mark_failed(&self.conn, &job.id, &error.to_string(), micros(self))
+                    .map(|()| true);
             }
         };
         let targets = job_targets(&self.conn, action, &filter, None)?;
@@ -280,7 +284,7 @@ impl SqliteRuntime {
             batch::mark_completed(&tx, &job.id, now)?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Apply `action` to `target`. A failure is the reason text, as on
@@ -330,4 +334,95 @@ fn check_signal_payload(payload: &Value) -> SqliteResult<()> {
         });
     }
     Ok(())
+}
+
+/// The job `id` of the file at `conn` in the Postgres management view.
+fn job_view(conn: &Connection, id: Uuid) -> SqliteResult<Option<BatchJobView>> {
+    batch::job(conn, &id.to_string())?
+        .map(JobRow::view)
+        .transpose()
+}
+
+/// The jobs of the file at `conn` that match `filters`, newest first.
+fn job_views(conn: &Connection, filters: &ListFilters) -> SqliteResult<Vec<BatchJobView>> {
+    batch::list_jobs(
+        conn,
+        filters.status.map(BatchJobStatus::as_str),
+        filters.action.map(BatchAction::as_str),
+        filters.limit.clamp(1, 200),
+    )?
+    .into_iter()
+    .map(JobRow::view)
+    .collect()
+}
+
+/// At most `limit` of the runs of the file at `conn` that a job acts on
+/// now, in id order.
+fn target_samples(
+    conn: &Connection,
+    action: BatchAction,
+    filter: &BatchFilter,
+    limit: usize,
+) -> SqliteResult<Vec<BatchTargetSample>> {
+    Ok(job_targets(conn, action, filter, Some(limit))?
+        .into_iter()
+        .map(|target| BatchTargetSample {
+            execution_id: target.exec.to_string(),
+            workflow_name: target.workflow_name,
+            state: target.state,
+        })
+        .collect())
+}
+
+impl crate::SqliteReader {
+    /// The job `id`, as [`SqliteRuntime::batch_job`] reads it. A process
+    /// that does not drive the file reads it here.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or [`SqliteError::Corrupt`] for an
+    /// unreadable row.
+    pub fn batch_job(&self, id: Uuid) -> SqliteResult<Option<BatchJobView>> {
+        job_view(&self.conn, id)
+    }
+
+    /// The jobs that match `filters`, as [`SqliteRuntime::list_batch_jobs`]
+    /// reads them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or [`SqliteError::Corrupt`] for an
+    /// unreadable row.
+    pub fn list_batch_jobs(&self, filters: &ListFilters) -> SqliteResult<Vec<BatchJobView>> {
+        job_views(&self.conn, filters)
+    }
+
+    /// The number of runs that a job of `action` with `filter` acts on now,
+    /// as [`SqliteRuntime::count_batch_targets`] counts them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn count_batch_targets(
+        &self,
+        action: BatchAction,
+        filter: &BatchFilter,
+    ) -> SqliteResult<usize> {
+        Ok(job_targets(&self.conn, action, filter, None)?.len())
+    }
+
+    /// At most `limit` of the runs that a job acts on now, as
+    /// [`SqliteRuntime::sample_batch_targets`] reads them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn sample_batch_targets(
+        &self,
+        action: BatchAction,
+        filter: &BatchFilter,
+        limit: usize,
+    ) -> SqliteResult<Vec<BatchTargetSample>> {
+        target_samples(&self.conn, action, filter, limit)
+    }
 }

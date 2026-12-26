@@ -7,6 +7,13 @@ kind = ["write"]
 tables = ["harvest_rate_limit_buckets"]
 measured = "unmeasured"
 
+["gauge_buckets"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_rate_limit_buckets"]
+measured = "unmeasured"
+
 ["refund_token"]
 driver = "per_task"
 backend = ["sqlite"]
@@ -21,6 +28,13 @@ kind = ["read"]
 tables = ["harvest_tasks"]
 measured = "unmeasured"
 
+["publish_load_of_key"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_tasks", "harvest_executions"]
+measured = "unmeasured"
+
 ["stored_bucket"]
 driver = "per_task"
 backend = ["sqlite"]
@@ -33,4 +47,11 @@ driver = "per_task"
 backend = ["sqlite"]
 kind = ["read", "write"]
 tables = ["harvest_rate_limit_buckets"]
+measured = "unmeasured"
+
+["throttled_activities"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_rate_limit_buckets", "harvest_tasks"]
 measured = "unmeasured"

@@ -92,7 +92,9 @@ impl Driver {
                 RunState::WaitingSignal(_)
                 | RunState::WaitingMutex(_)
                 | RunState::WaitingExternal(_)
-                | RunState::Paused,
+                | RunState::WaitingDelivery
+                | RunState::Paused
+                | RunState::QueueHeld(_),
             ) => {
                 let events = self.rt.load_history(exec).unwrap_or_default();
                 if has_pending_work(&events) {
@@ -358,6 +360,13 @@ pub async fn run(scenario: &Scenario) -> Run {
             role,
             workflow,
             events: d.rt.load_history(id).expect("read a history"),
+            durable_chunks: d
+                .rt
+                .stream_chunks_after(id, None, i64::MAX)
+                .expect("read the durable chunks")
+                .into_iter()
+                .map(|row| (row.stream_offset, row.chunk))
+                .collect(),
         })
         .collect();
     Run {

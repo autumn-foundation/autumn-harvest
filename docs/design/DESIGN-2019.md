@@ -28,7 +28,7 @@ planning method that the work used.
 | #2938 | Pause and resume of a run, an activity type and a queue | 2,700 lines |
 | #2939 | Reset, fork, rerun and batch operations | 4,500 lines |
 | #2940 | The schedule fields and the schedule routes | 5,500 lines |
-| #2941 | The other management routes | open |
+| #2941 | The other management routes | shipped |
 | #2945 | Payload store, codec envelope, erasure and key rotation | open |
 | #2946 | SLA scanner and observability options | open |
 | #2947 | Tenants, audit rows and agent options | open |

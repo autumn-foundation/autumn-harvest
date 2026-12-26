@@ -67,7 +67,7 @@ pub fn dedup_worker_sources_by_freshest(rows: Vec<(i32, WorkerRow)>) -> Vec<(i32
 /// attributed to `source_shard_id`. A non-empty array is the worker's own explicit claim. It is
 /// attributed to every shard it names, regardless of source. A malformed (non-array) value is
 /// corrupt, not legacy, and is attributed to nothing.
-pub(super) fn tally_by_shard(rows: &[(i32, WorkerRow)]) -> std::collections::HashMap<i32, usize> {
+pub fn tally_by_shard(rows: &[(i32, WorkerRow)]) -> std::collections::HashMap<i32, usize> {
     let mut by_shard: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
     for (source_shard_id, row) in rows {
         let Some(shards) = row.worker.shard_assignments.as_array() else {
@@ -84,6 +84,182 @@ pub(super) fn tally_by_shard(rows: &[(i32, WorkerRow)]) -> std::collections::Has
         }
     }
     by_shard
+}
+
+/// The `capable_of` value of a worker list query, if any.
+pub fn capable_of(pairs: &[(String, String)]) -> Option<&str> {
+    pairs
+        .iter()
+        .find(|(k, _)| k == "capable_of")
+        .map(|(_, v)| v.as_str())
+}
+
+/// Keep the rows whose freshest snapshot matches the snapshot filters.
+///
+/// `status` is the status filter. The drain preview passes its own default
+/// there. The caller runs it after the dedup of the shard rows.
+pub fn retain_snapshot_filters(
+    rows: &mut Vec<WorkerRow>,
+    filters: &WorkerFilters,
+    status: Option<&str>,
+) {
+    if let Some(status) = status {
+        rows.retain(|w| w.worker.status == status);
+    }
+    if let Some(health) = filters.health {
+        rows.retain(|w| w.health == health);
+    }
+    if let Some(ref build_id) = filters.build_id {
+        rows.retain(|w| &w.worker.build_id == build_id);
+    }
+    if let Some(ref deployment_name) = filters.deployment_name {
+        rows.retain(|w| w.worker.deployment_name.as_deref() == Some(deployment_name.as_str()));
+    }
+}
+
+/// What `capable_of` reads of an activity: its default queue and its
+/// `requires`.
+#[derive(Debug, Clone, Copy)]
+pub struct Capability<'a> {
+    pub default_queue: Option<&'a str>,
+    pub requires: Option<&'a str>,
+}
+
+impl<'a> Capability<'a> {
+    /// The capability of `activity`.
+    pub const fn of(activity: &'a autumn_harvest::info::ActivityInfo) -> Self {
+        Self {
+            default_queue: activity.default_queue,
+            requires: activity.requires,
+        }
+    }
+}
+
+/// Keep the rows of the workers that can run `activity`.
+///
+/// A worker can run it when it polls the target queue and its labels meet
+/// the `requires` of the activity. An unknown activity keeps no row.
+pub fn retain_capable_of(
+    rows: &mut Vec<WorkerRow>,
+    queue: Option<&str>,
+    activity: Option<Capability<'_>>,
+) {
+    let Some(activity) = activity else {
+        rows.clear();
+        return;
+    };
+    let target_queue = queue.unwrap_or_else(|| activity.default_queue.unwrap_or("default"));
+    let parsed_reqs = activity
+        .requires
+        .and_then(|req_str| autumn_harvest::eligibility::parse_requirements(req_str).ok());
+
+    rows.retain(|w| {
+        let is_subscribed = w
+            .worker
+            .queues
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(target_queue)));
+        if !is_subscribed {
+            return false;
+        }
+
+        if activity.requires.is_some() && parsed_reqs.is_none() {
+            return false;
+        }
+
+        parsed_reqs.as_ref().is_none_or(|reqs| {
+            let worker_labels =
+                autumn_harvest::payload_codec::string_valued_labels(&w.worker.labels);
+            autumn_harvest::eligibility::matches_requirements(reqs, &worker_labels)
+        })
+    });
+}
+
+/// Sort the rows by worker id, then keep the first `limit`.
+pub fn sort_and_limit(rows: &mut Vec<WorkerRow>, limit: i64) {
+    rows.sort_by(|a, b| a.worker.worker_id.cmp(&b.worker.worker_id));
+    rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+}
+
+/// The body of `GET /workers/health` from deduped, source-tagged rows.
+pub fn fleet_health_json(
+    all_workers: &[(i32, WorkerRow)],
+    status: crate::shard_fanout::FanoutStatus,
+    unavailable_shards: &[crate::shard_fanout::UnavailableShard],
+) -> Result<Json<Value>, AutumnError> {
+    let mut combined = FleetHealth {
+        healthy: 0,
+        stale: 0,
+        draining: 0,
+        by_queue: std::collections::HashMap::new(),
+        by_shard: tally_by_shard(all_workers),
+    };
+
+    for (_source_shard_id, row) in all_workers {
+        match row.health {
+            autumn_harvest::workers::WorkerHealth::Healthy => combined.healthy += 1,
+            autumn_harvest::workers::WorkerHealth::Stale => combined.stale += 1,
+        }
+        if row.worker.status == autumn_harvest::workers::WorkerStatus::Draining.as_str() {
+            combined.draining += 1;
+        }
+        if let Some(queues) = row.worker.queues.as_array() {
+            for q in queues {
+                if let Some(name) = q.as_str() {
+                    *combined.by_queue.entry(name.to_string()).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    // `FleetHealth`'s existing fields (`healthy`/`stale`/…) stay at the top level (additive, no
+    // wrapping); `status` + `unavailable_shards` ride alongside. `FleetHealth` has none of those
+    // field names, so there is no collision. Empty/`complete` on the happy path.
+    let mut value =
+        serde_json::to_value(&combined).map_err(|e| map_error(HarvestError::from(e)))?;
+    if let Value::Object(map) = &mut value {
+        map.insert(
+            "status".to_string(),
+            serde_json::to_value(status).map_err(|e| map_error(HarvestError::from(e)))?,
+        );
+        map.insert(
+            "unavailable_shards".to_string(),
+            serde_json::to_value(unavailable_shards)
+                .map_err(|e| map_error(HarvestError::from(e)))?,
+        );
+    }
+    Ok(Json(value))
+}
+
+/// The deadline of a drain request, and whether the operator set it.
+///
+/// With no `deadline_at`, the deadline is the worker shutdown timeout from
+/// now. An operator always gets a finite drain window.
+///
+/// # Errors
+///
+/// `400` when `deadline_at` is not an RFC 3339 time.
+pub fn drain_deadline(
+    request: &DrainWorkerRequest,
+    api_state: &HarvestApiState,
+) -> Result<(Option<jiff::Timestamp>, bool), AutumnError> {
+    if let Some(raw) = &request.deadline_at {
+        let dt = autumn_harvest::time::parse::rfc3339(raw).map_err(|_| {
+            AutumnError::bad_request_msg(format!(
+                "invalid deadline_at '{raw}'; expected RFC 3339 (e.g. 2026-05-09T12:00:00Z)"
+            ))
+        })?;
+        return Ok((Some(dt), true));
+    }
+    let timeout = api_state.worker_shutdown_timeout();
+    // The bound keeps the `chrono` range. A deadline past the jiff range
+    // saturates, where `chrono` reached a far year.
+    let computed = autumn_harvest::time::from_std_bounded(timeout).map(|d| {
+        jiff::Timestamp::now()
+            .checked_add(d)
+            .unwrap_or(jiff::Timestamp::MAX)
+    });
+    Ok((computed, false))
 }
 
 pub(super) async fn list_workers_handler(
@@ -149,66 +325,19 @@ pub(super) async fn list_workers_handler(
     let mut results = dedup_workers_by_freshest(results);
 
     // Now apply the snapshot-dependent filters against the freshest snapshot.
-    if let Some(ref status) = filters.status {
-        results.retain(|w| &w.worker.status == status);
-    }
-    if let Some(health) = filters.health {
-        results.retain(|w| w.health == health);
-    }
-    if let Some(ref build_id) = filters.build_id {
-        results.retain(|w| &w.worker.build_id == build_id);
-    }
-    if let Some(ref deployment_name) = filters.deployment_name {
-        results.retain(|w| w.worker.deployment_name.as_deref() == Some(deployment_name.as_str()));
-    }
-
-    let capable_of = pairs
-        .iter()
-        .find(|(k, _)| k == "capable_of")
-        .map(|(_, v)| v.clone());
-
-    if let Some(ref act_name) = capable_of {
-        if let Ok(runtime) = api_state.runtime() {
-            if let Some(activity) = runtime.registry().activities.get(act_name) {
-                let target_queue = filters
-                    .queue
-                    .as_deref()
-                    .unwrap_or_else(|| activity.default_queue.unwrap_or("default"));
-                let parsed_reqs = activity.requires.and_then(|req_str| {
-                    autumn_harvest::eligibility::parse_requirements(req_str).ok()
-                });
-
-                results.retain(|w| {
-                    let is_subscribed =
-                        w.worker.queues.as_array().is_some_and(|arr| {
-                            arr.iter().any(|v| v.as_str() == Some(target_queue))
-                        });
-                    if !is_subscribed {
-                        return false;
-                    }
-
-                    if activity.requires.is_some() && parsed_reqs.is_none() {
-                        return false;
-                    }
-
-                    parsed_reqs.as_ref().is_none_or(|reqs| {
-                        let worker_labels =
-                            autumn_harvest::payload_codec::string_valued_labels(&w.worker.labels);
-                        autumn_harvest::eligibility::matches_requirements(reqs, &worker_labels)
-                    })
-                });
-            } else {
-                results.clear();
-            }
-        } else {
-            results.clear();
-        }
+    retain_snapshot_filters(&mut results, &filters, filters.status.as_deref());
+    if let Some(act_name) = capable_of(&pairs) {
+        let runtime = api_state.runtime().ok();
+        let activity = runtime
+            .as_ref()
+            .and_then(|runtime| runtime.registry().activities.get(act_name))
+            .map(Capability::of);
+        retain_capable_of(&mut results, filters.queue.as_deref(), activity);
     }
 
     // Sort by worker_id for deterministic output across shards, then apply the
     // real limit globally.
-    results.sort_by(|a, b| a.worker.worker_id.cmp(&b.worker.worker_id));
-    results.truncate(usize::try_from(filters.limit).unwrap_or(usize::MAX));
+    sort_and_limit(&mut results, filters.limit);
     // Bare array on the happy path; degraded envelope naming `unavailable_shards` when a shard was
     // unreachable.
     fanout_list_json("workers", results, status, &unavailable_shards)
@@ -321,64 +450,21 @@ pub(super) async fn workers_health(
     // healthy heartbeat on another.
     let all_workers = dedup_worker_sources_by_freshest(all_workers);
 
-    let mut combined = FleetHealth {
-        healthy: 0,
-        stale: 0,
-        draining: 0,
-        by_queue: std::collections::HashMap::new(),
-        by_shard: tally_by_shard(&all_workers),
-    };
-
-    for (_source_shard_id, row) in &all_workers {
-        match row.health {
-            autumn_harvest::workers::WorkerHealth::Healthy => combined.healthy += 1,
-            autumn_harvest::workers::WorkerHealth::Stale => combined.stale += 1,
-        }
-        if row.worker.status == autumn_harvest::workers::WorkerStatus::Draining.as_str() {
-            combined.draining += 1;
-        }
-        if let Some(queues) = row.worker.queues.as_array() {
-            for q in queues {
-                if let Some(name) = q.as_str() {
-                    *combined.by_queue.entry(name.to_string()).or_default() += 1;
-                }
-            }
-        }
-    }
-
-    // `FleetHealth`'s existing fields (`healthy`/`stale`/…) stay at the top level (additive, no
-    // wrapping); `status` + `unavailable_shards` ride alongside. `FleetHealth` has none of those
-    // field names, so there is no collision. Empty/`complete` on the happy path.
-    let mut value =
-        serde_json::to_value(&combined).map_err(|e| map_error(HarvestError::from(e)))?;
-    if let Value::Object(map) = &mut value {
-        map.insert(
-            "status".to_string(),
-            serde_json::to_value(status).map_err(|e| map_error(HarvestError::from(e)))?,
-        );
-        map.insert(
-            "unavailable_shards".to_string(),
-            serde_json::to_value(unavailable_shards)
-                .map_err(|e| map_error(HarvestError::from(e)))?,
-        );
-    }
-    Ok(Json(value))
+    fleet_health_json(&all_workers, status, &unavailable_shards)
 }
 
 /// Parse worker query-string parameters, mapping errors to `400 Bad Request`.
-pub(super) fn parse_worker_filters_api(
-    pairs: &[(String, String)],
-) -> Result<WorkerFilters, AutumnError> {
+pub fn parse_worker_filters_api(pairs: &[(String, String)]) -> Result<WorkerFilters, AutumnError> {
     parse_worker_filters(pairs).map_err(AutumnError::bad_request_msg)
 }
 
 /// Request body for `POST /workers/{worker_id}/drain`.
 #[derive(Debug, Deserialize)]
-pub(super) struct DrainWorkerRequest {
+pub struct DrainWorkerRequest {
     /// Optional ISO 8601 deadline by which the worker must have drained.
     /// When absent the server uses its configured worker shutdown timeout.
     #[serde(default)]
-    deadline_at: Option<String>,
+    pub deadline_at: Option<String>,
 }
 
 /// Relative significance of a drain outcome when aggregating the per-shard rows
@@ -428,26 +514,7 @@ pub(super) async fn request_drain_handler(
 
     // Track whether the deadline is operator-supplied, to avoid
     // shortening an existing window when re-draining without --deadline.
-    let (deadline_at, deadline_is_explicit) = if let Some(raw) = &request.deadline_at {
-        let dt = autumn_harvest::time::parse::rfc3339(raw).map_err(|_| {
-            AutumnError::bad_request_msg(format!(
-                "invalid deadline_at '{raw}'; expected RFC 3339 (e.g. 2026-05-09T12:00:00Z)"
-            ))
-        })?;
-        (Some(dt), true)
-    } else {
-        // Compute a default deadline from the configured worker shutdown timeout so
-        // operators always get a finite drain window even when they omit the field.
-        let timeout = api_state.worker_shutdown_timeout();
-        // The bound keeps the `chrono` range. A deadline past the jiff range
-        // saturates, where `chrono` reached a far year.
-        let computed = autumn_harvest::time::from_std_bounded(timeout).map(|d| {
-            jiff::Timestamp::now()
-                .checked_add(d)
-                .unwrap_or(jiff::Timestamp::MAX)
-        });
-        (computed, false)
-    };
+    let (deadline_at, deadline_is_explicit) = drain_deadline(&request, &api_state)?;
 
     // A non-explicit re-drain (omitted or default deadline) reuses the earliest
     // deadline stored on any Draining shard row of this worker. A fresh default
@@ -641,19 +708,8 @@ pub(super) async fn drain_preview_handler(
             .as_str()
             .to_string()
     });
-    rows.retain(|w| w.worker.status == status_filter);
-    if let Some(health) = filters.health {
-        rows.retain(|w| w.health == health);
-    }
-    if let Some(ref build_id) = filters.build_id {
-        rows.retain(|w| &w.worker.build_id == build_id);
-    }
-    if let Some(ref deployment_name) = filters.deployment_name {
-        rows.retain(|w| w.worker.deployment_name.as_deref() == Some(deployment_name.as_str()));
-    }
-
-    rows.sort_by(|a, b| a.worker.worker_id.cmp(&b.worker.worker_id));
-    rows.truncate(usize::try_from(filters.limit).unwrap_or(usize::MAX));
+    retain_snapshot_filters(&mut rows, &filters, Some(&status_filter));
+    sort_and_limit(&mut rows, filters.limit);
     let results: Vec<DrainPreviewItem> = rows.iter().map(preview_item_from_row).collect();
     Ok(Json(results))
 }

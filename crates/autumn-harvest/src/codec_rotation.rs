@@ -129,6 +129,22 @@ pub enum CellShape {
     Field(&'static str),
 }
 
+impl CellShape {
+    /// Each value of `cell` that can hold an envelope. A cell of another
+    /// JSON type gives none, as the Postgres value source gives none.
+    #[must_use]
+    pub fn values(self, cell: &Value) -> Vec<&Value> {
+        match self {
+            Self::Cell => vec![cell],
+            Self::Elements => cell
+                .as_array()
+                .map(|items| items.iter().collect())
+                .unwrap_or_default(),
+            Self::Field(key) => cell.get(key).into_iter().collect(),
+        }
+    }
+}
+
 impl CodecColumn {
     /// The table name.
     #[must_use]
@@ -481,7 +497,22 @@ pub fn reencrypt_column_cell_under(
     column: &CodecColumn,
     value: &Value,
 ) -> HarvestResult<Option<Value>> {
-    match column.shape {
+    reencrypt_shaped_cell_under(codecs, target_key_id, column.shape, value)
+}
+
+/// Re-encode one cell of the shape `shape` under `target_key_id`. Each
+/// backend sweep calls it, so the shape rules have one copy.
+///
+/// # Errors
+///
+/// As [`reencrypt_column_value_under`].
+pub fn reencrypt_shaped_cell_under(
+    codecs: &PayloadCodecs,
+    target_key_id: &str,
+    shape: CellShape,
+    value: &Value,
+) -> HarvestResult<Option<Value>> {
+    match shape {
         CellShape::Cell => reencrypt_column_value_under(codecs, target_key_id, value),
         CellShape::Elements => {
             if !codecs.has_keyed_codecs() {
@@ -786,12 +817,13 @@ impl ShardRotationProgress {
     }
 }
 
+pub use crate::codec_key_state::FleetWriteFence;
+
 #[cfg(feature = "db")]
 pub use db::{
-    FleetWriteFence, activate_codec_key, compare_and_swap_column, compare_and_swap_event,
-    count_rows_by_key_id, load_shard_rotation_progress, load_shard_rotation_progress_against,
-    refresh_active_codec_key, retire_codec_key, sweep_codec_reencryption,
-    sweep_codec_reencryption_once, write_cursor,
+    activate_codec_key, compare_and_swap_column, compare_and_swap_event, count_rows_by_key_id,
+    load_shard_rotation_progress, load_shard_rotation_progress_against, refresh_active_codec_key,
+    retire_codec_key, sweep_codec_reencryption, sweep_codec_reencryption_once, write_cursor,
 };
 
 #[cfg(feature = "db")]
@@ -814,6 +846,10 @@ mod db {
     use crate::payload_codec::{ColumnCursor, PayloadCodecs};
     use crate::payload_store::PAYLOAD_FIELD_KEYS;
     use crate::telemetry::MetricsRecorder;
+
+    use crate::codec_key_state::{
+        self, FleetWriteFence, KeyStateRead, ShardKeyState, WorkerCapability,
+    };
 
     use super::{
         CODEC_COLUMNS, CellShape, CodecColumn, CodecRotationCursor, ShardRotationProgress,
@@ -2187,13 +2223,13 @@ mod db {
     }
 
     #[derive(diesel::QueryableByName)]
-    struct BlockingWorkerRow {
+    struct LiveWorkerRow {
         #[diesel(sql_type = Text)]
         worker_id: String,
         #[diesel(sql_type = Text)]
         host: String,
-        #[diesel(sql_type = Text)]
-        reason: String,
+        #[diesel(sql_type = Jsonb)]
+        labels: Value,
     }
 
     #[derive(diesel::QueryableByName)]
@@ -2304,81 +2340,38 @@ mod db {
         Ok(())
     }
 
-    /// Live workers on this connection's shard that cannot safely read or
-    /// write under `key_id` (issue #1244).
-    ///
-    /// Blocks on either of two independent conditions:
-    ///
-    /// 1. The worker does not advertise support for the keyed (version-2)
-    ///    codec envelope, so it cannot even parse a `kid`-bearing payload.
-    /// 2. The worker's binary does support version 2, but its own
-    ///    `PayloadCodecs` does not have `key_id` registered. It cannot
-    ///    decode a payload some other worker encoded under it.
-    ///
-    /// A staggered rollout can deploy the new binary fleet-wide before the
-    /// new key's material reaches every worker's config. So condition 2 is
-    /// not implied by condition 1.
+    /// The live workers on this connection's shard, with their labels (issue
+    /// #1244). [`codec_key_state::worker_blocking_reason`] decides whether
+    /// each one blocks an activation, so the two backends share the rule.
     ///
     /// "Live" mirrors [`crate::worker::worker_stale_secs`]'s convention: a
-    /// heartbeat within `worker_stale_secs`. `labels` is an operator-facing
-    /// JSONB column, so its value is never trusted to parse. Both checks
-    /// treat a malformed or absent label as failing — fail closed, not a
-    /// query error.
+    /// heartbeat within `worker_stale_secs`, and a status other than
+    /// `Stopped`. The `WHERE` clause is the SQL form of
+    /// [`codec_key_state::is_live_worker`], which the SQLite plugin applies.
+    /// Change both together.
     #[allow(clippy::cast_precision_loss)] // a liveness window in seconds never approaches 2^53
-    async fn blocking_workers(
+    async fn live_workers(
         conn: &mut AsyncPgConnection,
         worker_stale_secs: i64,
-        key_id: &str,
-    ) -> HarvestResult<Vec<BlockingWorkerRow>> {
-        diesel::sql_query(
-            "SELECT worker_id, host, \
-                    CASE WHEN COALESCE( \
-                                 CASE WHEN labels ->> $2 ~ '^[0-9]+$' \
-                                      THEN (labels ->> $2)::bigint \
-                                      ELSE NULL END, \
-                                 1 \
-                               ) < $3 \
-                         THEN 'cannot read envelope version 2' \
-                         ELSE 'codec key ' || $4 || ' is not registered on this worker' \
-                    END AS reason \
+    ) -> HarvestResult<Vec<WorkerCapability>> {
+        let rows: Vec<LiveWorkerRow> = diesel::sql_query(
+            "SELECT worker_id, host, labels \
                FROM harvest_workers \
               WHERE status <> 'Stopped' \
-                AND NOW() - last_heartbeat_at <= make_interval(secs => $1::float8) \
-                AND ( \
-                      COALESCE( \
-                        CASE WHEN labels ->> $2 ~ '^[0-9]+$' \
-                             THEN (labels ->> $2)::bigint \
-                             ELSE NULL END, \
-                        1 \
-                      ) < $3 \
-                      OR NOT COALESCE(labels -> $5 ? $4, false) \
-                    )",
+                AND NOW() - last_heartbeat_at <= make_interval(secs => $1::float8)",
         )
         .bind::<Double, _>(worker_stale_secs as f64)
-        .bind::<Text, _>(crate::payload_codec::CODEC_ENVELOPE_CAPABILITY_LABEL)
-        .bind::<BigInt, _>(crate::payload_codec::CODEC_ENVELOPE_VERSION_KEYED)
-        .bind::<Text, _>(key_id)
-        .bind::<Text, _>(crate::payload_codec::CODEC_REGISTERED_KEY_IDS_LABEL)
         .load(conn)
         .await
-        .map_err(database_error)
-    }
-
-    /// Wrap [`blocking_workers`]'s rows as [`CodecKeyActivationBlocker`]s for
-    /// one shard (issue #1244).
-    fn blockers_from_rows(
-        shard_id: i32,
-        rows: Vec<BlockingWorkerRow>,
-    ) -> Vec<CodecKeyActivationBlocker> {
-        rows.into_iter()
-            .map(|r| CodecKeyActivationBlocker {
-                shard_id,
-                worker_id: Some(r.worker_id),
-                host: Some(r.host),
-                reachable: true,
-                reason: Some(r.reason),
+        .map_err(database_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| WorkerCapability {
+                worker_id: r.worker_id,
+                host: r.host,
+                labels: r.labels,
             })
-            .collect()
+            .collect())
     }
 
     /// This connection's shard's current fleet-wide active key, per
@@ -2439,134 +2432,12 @@ mod db {
                     continue;
                 }
             };
-            match count_rows_by_key_id(&mut conn).await {
-                Ok(counts) => {
-                    let rows = counts.get(key_id).copied().unwrap_or(0);
-                    if rows > 0 {
-                        remaining.push(CodecKeyShardRemainder {
-                            shard_id,
-                            rows,
-                            reachable: true,
-                            reason: None,
-                        });
-                    }
-                }
-                Err(e) => remaining.push(CodecKeyShardRemainder {
-                    shard_id,
-                    rows: 0,
-                    reachable: false,
-                    reason: Some(format!("census failed: {e}")),
-                }),
-            }
+            let census = count_rows_by_key_id(&mut conn)
+                .await
+                .map_err(|e| e.to_string());
+            remaining.extend(codec_key_state::census_remainder(shard_id, census, key_id));
         }
         remaining
-    }
-
-    /// Escape hatch for [`retire_codec_key`]'s structural write fence (issue
-    /// #1244; formerly the *only* fence, issue #948).
-    ///
-    /// # Why the census alone cannot establish the fence
-    ///
-    /// [`PayloadCodecs`] is a **per-process** registry: `set_active_key` on one
-    /// worker is invisible to every other worker. The census counts rows that
-    /// are *committed and visible* on the shards this process can reach, at one
-    /// instant. Neither of the two ways a new old-key row can still appear is
-    /// observable to it:
-    ///
-    /// 1. **Another live writer.** A worker that has not yet observed the new
-    ///    active key keeps encoding under the old one. It writes another
-    ///    old-key row a millisecond after the census reads zero.
-    /// 2. **An in-flight append.** A transaction that already encoded its
-    ///    payload under the old key, but has not committed, is invisible to the
-    ///    census and becomes visible immediately afterwards.
-    ///
-    /// The default path (`NotConfirmed`) narrows hazard 1 structurally. It
-    /// requires every expected shard's durable `harvest_codec_key_state` row to
-    /// have named this key `"retiring"` for at least `staleness_window`.
-    /// [`activate_codec_key`] stamps that row the instant a newer key becomes
-    /// active.
-    ///
-    /// Every other process refreshes its own view of the active key.
-    /// Roughly every scanner-tick interval, see
-    /// [`refresh_active_codec_key`], **provided that process's scanner
-    /// loop is actually ticking on schedule.**
-    ///
-    /// That proviso is not free. [`crate::timeout::spawn_timeout_checker_for_shard`]
-    /// bounds its own pool acquisition to one `interval`, so pool contention
-    /// alone cannot stretch a tick unboundedly. It does **not** bound the
-    /// enforcement pass itself: a single slow or wedged query inside that
-    /// pass can still delay the refresh beyond `interval`.
-    ///
-    /// `staleness_window` is an operational margin, set generously past the
-    /// deployment's nominal `interval` for exactly this reason. It is not a
-    /// proof immune to a stuck scanner. A scanner loop that has stopped
-    /// ticking entirely is `crate::scanner_health`'s job to surface, separately from
-    /// this gate.
-    ///
-    /// This path narrows hazard 2 with an immediate recensus before
-    /// finalizing (see `retire_codec_key`'s `recheck_delay`). It cannot close
-    /// hazard 2 completely without tracking individual transaction lifetimes
-    /// — a known, documented limitation, not a silent gap.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum FleetWriteFence {
-        /// Skip the durable staleness-window wait and go straight to the
-        /// census. For single-process embedders and tests where "another live
-        /// writer" cannot exist by construction — the operator is attesting to
-        /// exactly that. The census (and its recheck) still has to come back
-        /// zero on top of this.
-        ConfirmedByOperator,
-        /// Use the structural gate: every expected shard's durable key state
-        /// must show `key_id` `"retiring"` for at least `staleness_window`
-        /// before the census even runs.
-        NotConfirmed,
-    }
-
-    /// The four preconditions decidable *without* touching the database,
-    /// split out of [`retire_codec_key`] so the gate itself reads as
-    /// validate-then-fence-then-census.
-    ///
-    /// Each check refuses one way to report a vacuous success:
-    ///
-    /// - retiring the active key;
-    /// - retiring a key an in-flight sweep batch is still writing onto;
-    /// - proving zero over no shards at all;
-    /// - proving zero for a key this process never registered.
-    ///
-    /// The pin check here is a fast-fail only — it saves the per-shard census
-    /// when the answer is already known. It is not what makes retirement
-    /// race-safe. [`PayloadCodecs::retire_key_local`] repeats the same check
-    /// under its write lock, atomically with removing the key. That repeated
-    /// check is what actually closes issue #1251's race.
-    fn validate_retirement_request(
-        expected_shards: &[crate::types::ShardId],
-        codecs: &PayloadCodecs,
-        key_id: &str,
-    ) -> HarvestResult<()> {
-        if codecs.active_key_id() == key_id {
-            return Err(HarvestError::Config(format!(
-                "codec key id {key_id:?} is the active key and cannot be retired; \
-                 activate a different key first"
-            )));
-        }
-        if codecs.is_pinned_by_sweep(key_id) {
-            return Err(HarvestError::Config(format!(
-                "codec key id {key_id:?} is pinned by an in-flight re-encryption sweep batch \
-                 and cannot be retired yet; retry once the batch completes"
-            )));
-        }
-        if expected_shards.is_empty() {
-            return Err(HarvestError::Config(format!(
-                "cannot retire codec key id {key_id:?}: no shards were supplied to inspect, so \
-                 zero remaining rows cannot be established"
-            )));
-        }
-        if codecs.codec_for_key(key_id).is_none() {
-            return Err(HarvestError::Config(format!(
-                "codec key id {key_id:?} is not registered; retiring it would report success \
-                 without having proved anything about the rows that reference it"
-            )));
-        }
-        Ok(())
     }
 
     /// The structural half of [`FleetWriteFence::NotConfirmed`] (issue #1244).
@@ -2582,104 +2453,22 @@ mod db {
         key_id: &str,
         staleness_window: Duration,
     ) -> HarvestResult<()> {
-        let mut remaining: Vec<CodecKeyShardRemainder> = Vec::new();
-        // The binding constraint is the LEAST-elapsed shard. Every shard's
-        // own window must have elapsed, so the whole gate is only as stale
-        // as its freshest transition. Kept alongside its own
-        // `retiring_since` purely for the error message below.
-        let mut least_elapsed: Option<(f64, Timestamp)> = None;
+        let mut observations = Vec::with_capacity(expected_shards.len());
         for shard in expected_shards {
-            let shard_id = shard.as_i32();
-            let mut conn = match resolve_shard_conn(sharded_pool, *shard).await {
-                Ok(c) => c,
-                Err(reason) => {
-                    remaining.push(CodecKeyShardRemainder {
-                        shard_id,
-                        rows: 0,
-                        reachable: false,
-                        reason: Some(reason),
-                    });
-                    continue;
-                }
+            let observation = match resolve_shard_conn(sharded_pool, *shard).await {
+                Err(reason) => ShardKeyState::Unreachable(reason),
+                Ok(mut conn) => match read_key_state(&mut conn, key_id).await {
+                    Ok(row) => ShardKeyState::Read(row.map(|row| KeyStateRead {
+                        state: row.state,
+                        retiring_since: row.retiring_since,
+                        elapsed_secs: row.elapsed_secs,
+                    })),
+                    Err(e) => ShardKeyState::ReadFailed(e.to_string()),
+                },
             };
-            match read_key_state(&mut conn, key_id).await {
-                Ok(Some(row)) if row.state == "retiring" => {
-                    let since = row.retiring_since.unwrap_or_else(Timestamp::now);
-                    // A `NULL` `elapsed_secs` (retiring_since somehow NULL on a
-                    // "retiring" row) fails closed as zero elapsed, never as
-                    // "already stale enough".
-                    let elapsed_secs = row.elapsed_secs.unwrap_or(0.0);
-                    let is_new_min =
-                        least_elapsed.is_none_or(|(min_secs, _)| elapsed_secs < min_secs);
-                    if is_new_min {
-                        least_elapsed = Some((elapsed_secs, since));
-                    }
-                }
-                Ok(Some(row)) => remaining.push(CodecKeyShardRemainder {
-                    shard_id,
-                    rows: 0,
-                    reachable: true,
-                    reason: Some(format!(
-                        "durable key state on this shard is {:?}, not \"retiring\"; call \
-                         activate_codec_key with a different key first",
-                        row.state
-                    )),
-                }),
-                Ok(None) => remaining.push(CodecKeyShardRemainder {
-                    shard_id,
-                    rows: 0,
-                    reachable: true,
-                    reason: Some(
-                        "no durable key state on this shard yet; call activate_codec_key with a \
-                         different key first so this key transitions to \"retiring\""
-                            .to_string(),
-                    ),
-                }),
-                Err(e) => remaining.push(CodecKeyShardRemainder {
-                    shard_id,
-                    rows: 0,
-                    reachable: false,
-                    reason: Some(format!("key state read failed: {e}")),
-                }),
-            }
+            observations.push((shard.as_i32(), observation));
         }
-        if !remaining.is_empty() {
-            return Err(HarvestError::CodecKeyRetirementBlocked {
-                key_id: key_id.to_string(),
-                remaining,
-            });
-        }
-        // `remaining` is empty, so every expected shard matched the `Ok(Some(_))`
-        // "retiring" arm above and contributed to `least_elapsed`.
-        #[expect(
-            clippy::expect_used,
-            reason = "an empty `remaining` sets `least_elapsed`"
-        )]
-        let (elapsed_secs, since) =
-            least_elapsed.expect("every shard reached the retiring arm when `remaining` is empty");
-        let window_secs = staleness_window.as_secs_f64();
-        if elapsed_secs < window_secs {
-            // A staleness window measured in seconds never remotely
-            // approaches `i64::MAX`.
-            #[allow(clippy::cast_possible_truncation)]
-            let remaining_secs = (window_secs - elapsed_secs).round().max(0.0) as i64;
-            return Err(HarvestError::CodecKeyRetirementBlocked {
-                key_id: key_id.to_string(),
-                remaining: expected_shards
-                    .iter()
-                    .map(|s| CodecKeyShardRemainder {
-                        shard_id: s.as_i32(),
-                        rows: 0,
-                        reachable: true,
-                        reason: Some(format!(
-                            "retirement staleness window not yet elapsed: {remaining_secs}s \
-                             remaining (least-aged shard retiring since {since})"
-                        )),
-                    })
-                    .collect(),
-            });
-        }
-        Ok(())
+        codec_key_state::staleness_verdict(key_id, &observations, staleness_window)
     }
 
     /// Retire a codec key, refusing unless **every** expected shard proves it
@@ -2725,7 +2514,7 @@ mod db {
         staleness_window: Duration,
         recheck_delay: Duration,
     ) -> HarvestResult<()> {
-        validate_retirement_request(expected_shards, codecs, key_id)?;
+        codec_key_state::validate_retirement_request(expected_shards.is_empty(), codecs, key_id)?;
 
         // Fail closed on an INCOMPLETE list, not just an unreachable shard.
         // Otherwise a stale or process-local subset gets a vacuous `Ok` while
@@ -2735,16 +2524,7 @@ mod db {
             .iter_shards()
             .map(|(shard, _)| shard)
             .filter(|shard| !expected_shards.contains(shard))
-            .map(|shard| CodecKeyShardRemainder {
-                shard_id: shard.as_i32(),
-                rows: 0,
-                reachable: false,
-                reason: Some(
-                    "this process has a pool for this shard but it was omitted from the \
-                     supplied shard list"
-                        .to_string(),
-                ),
-            })
+            .map(|shard| codec_key_state::omitted_retirement_shard(shard.as_i32()))
             .collect();
         if !missing.is_empty() {
             return Err(HarvestError::CodecKeyRetirementBlocked {
@@ -2887,34 +2667,17 @@ mod db {
         key_id: &str,
         worker_stale_secs: i64,
     ) -> HarvestResult<()> {
-        if codecs.codec_for_key(key_id).is_none() {
-            return Err(HarvestError::Config(format!(
-                "cannot activate unregistered codec key id {key_id:?}; register it with \
-                 PayloadCodecs::register_key first"
-            )));
-        }
-        if expected_shards.is_empty() {
-            return Err(HarvestError::Config(
-                "cannot activate a codec key: no shards were supplied to inspect for live \
-                 workers"
-                    .to_string(),
-            ));
-        }
+        codec_key_state::validate_activation_request(expected_shards.is_empty(), codecs, key_id)?;
 
         let mut blockers: Vec<CodecKeyActivationBlocker> = sharded_pool
             .iter_shards()
             .map(|(shard, _)| shard)
             .filter(|shard| !expected_shards.contains(shard))
-            .map(|shard| CodecKeyActivationBlocker {
-                shard_id: shard.as_i32(),
-                worker_id: None,
-                host: None,
-                reachable: false,
-                reason: Some(
-                    "this process has a pool for this shard but it was omitted from the \
-                     supplied shard list"
-                        .to_string(),
-                ),
+            .map(|shard| {
+                codec_key_state::unreachable_activation_shard(
+                    shard.as_i32(),
+                    codec_key_state::OMITTED_SHARD_REASON.to_string(),
+                )
             })
             .collect();
 
@@ -2923,25 +2686,20 @@ mod db {
             let mut conn = match resolve_shard_conn(sharded_pool, *shard).await {
                 Ok(c) => c,
                 Err(reason) => {
-                    blockers.push(CodecKeyActivationBlocker {
-                        shard_id,
-                        worker_id: None,
-                        host: None,
-                        reachable: false,
-                        reason: Some(reason),
-                    });
+                    blockers.push(codec_key_state::unreachable_activation_shard(
+                        shard_id, reason,
+                    ));
                     continue;
                 }
             };
-            match blocking_workers(&mut conn, worker_stale_secs, key_id).await {
-                Ok(rows) => blockers.extend(blockers_from_rows(shard_id, rows)),
-                Err(e) => blockers.push(CodecKeyActivationBlocker {
+            match live_workers(&mut conn, worker_stale_secs).await {
+                Ok(rows) => {
+                    blockers.extend(codec_key_state::activation_blockers(shard_id, rows, key_id));
+                }
+                Err(e) => blockers.push(codec_key_state::unreachable_activation_shard(
                     shard_id,
-                    worker_id: None,
-                    host: None,
-                    reachable: false,
-                    reason: Some(format!("capability query failed: {e}")),
-                }),
+                    format!("capability query failed: {e}"),
+                )),
             }
         }
 
@@ -2984,7 +2742,7 @@ mod db {
                         shard.as_i32()
                     ))
                 })?;
-            let recheck = blocking_workers(&mut conn, worker_stale_secs, key_id)
+            let live = live_workers(&mut conn, worker_stale_secs)
                 .await
                 .map_err(|e| {
                     HarvestError::Database(format!(
@@ -2992,10 +2750,11 @@ mod db {
                          failed: {e}"
                     ))
                 })?;
+            let recheck = codec_key_state::activation_blockers(shard_id, live, key_id);
             if !recheck.is_empty() {
                 return Err(HarvestError::CodecKeyActivationBlocked {
                     key_id: key_id.to_string(),
-                    blockers: blockers_from_rows(shard_id, recheck),
+                    blockers: recheck,
                 });
             }
             write_key_state_activation(&mut conn, key_id, &outgoing_key_id).await?;
@@ -3041,27 +2800,11 @@ mod db {
         conn: &mut AsyncPgConnection,
         codecs: &PayloadCodecs,
     ) -> HarvestResult<bool> {
-        let Some(key_id) = active_key_row(conn).await? else {
-            return Ok(false);
-        };
-        if key_id == codecs.active_key_id() {
-            return Ok(false);
-        }
-        if codecs.codec_for_key(&key_id).is_none() {
-            tracing::warn!(
-                key_id,
-                "codec key state refresh: fleet-wide active key is not registered on this \
-                 process; new writes here still use the previous key until it is"
-            );
-            return Ok(false);
-        }
-        match codecs.set_active_key(&key_id) {
-            Ok(()) => Ok(true),
-            Err(e) => {
-                tracing::warn!(error = %e, key_id, "codec key state refresh: local flip failed");
-                Ok(false)
-            }
-        }
+        let durable = active_key_row(conn).await?;
+        Ok(codec_key_state::adopt_active_key(
+            codecs,
+            durable.as_deref(),
+        ))
     }
 
     #[cfg(test)]

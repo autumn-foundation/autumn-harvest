@@ -50,6 +50,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use super::stream_hub::{HubSink, StreamHub};
 use super::wake::WakeReport;
 
 /// The most commands the driver runs before each drive pass.
@@ -147,6 +148,11 @@ pub async fn scope_as_driver<F: Future>(future: F) -> F::Output {
 /// A query replay, ready to run off the driver task.
 pub type QueryFuture = Pin<Box<dyn Future<Output = SqliteResult<Value>> + Send>>;
 
+/// The one circuit breaker registry of a process. The first runtime that
+/// opens puts its own registry here, and each later runtime takes it.
+pub type SharedBreakers =
+    std::sync::OnceLock<Arc<autumn_harvest::circuit_breaker::CircuitBreakerRegistry>>;
+
 /// What the driver registers before it opens the file.
 ///
 /// The control driver and each tenant driver register from one registry.
@@ -188,10 +194,20 @@ pub struct Registry {
     /// `WorkerConfig::max_workflow_pause_duration`. A pause past it resumes
     /// itself, as on Postgres.
     pub max_workflow_pause_duration: Duration,
+    /// `WorkerConfig::workflow_task_timeout`. Each runtime bounds each
+    /// decision with it, as the Postgres worker does. `Duration::ZERO`
+    /// turns the budget off.
+    pub workflow_task_timeout: Duration,
+    /// `WorkerConfig::poison_pill_threshold`. The cut decisions in a row
+    /// that fail a run, as on Postgres.
+    pub poison_pill_threshold: i32,
     /// `HarvestBuilder::max_workflow_execution_timeout` and
     /// `max_workflow_chain_timeout`. Each runtime applies them to its
     /// starts, as the Postgres registry does.
     pub run_ceilings: autumn_harvest_sqlite::RunCeilings,
+    /// `HarvestBuilder::start_idempotency_window`. Each runtime keeps a
+    /// start key for it, as the Postgres registry does.
+    pub start_idempotency_window: Duration,
     /// The run-default overrides of an operator. Each runtime applies them
     /// at each start. The control driver reloads them from the control file,
     /// so one change reaches each tenant within one TTL.
@@ -209,8 +225,10 @@ pub struct Registry {
     /// The payload codecs of the builder. Each runtime encodes with them on
     /// append, and each reader decodes with them on replay, as on Postgres.
     pub codecs: autumn_harvest::payload_codec::PayloadCodecs,
-    /// The payload store of the builder, behind its offloader. The fan-out
-    /// result writer stores each result in it, as on Postgres.
+    /// The payload store of the builder, behind its offloader. Each runtime
+    /// moves a payload over the threshold to it, and each reader reads the
+    /// payload back. The fan-out result writer stores each result in it, as
+    /// on Postgres.
     pub payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
     /// `HarvestBuilder::history_archiver`. Retention ships each run to it
     /// before the run goes, as on Postgres.
@@ -218,6 +236,26 @@ pub struct Registry {
     /// The Harvest files that share the payload store. A fleet app sets it,
     /// because each file of the fleet gets the same store.
     pub payload_ref_scope: Option<Arc<dyn autumn_harvest_sqlite::PayloadRefScope>>,
+    /// The one gate store of a fleet app. Each tenant or slot file reads it
+    /// beside its own gates, as each Postgres shard reads the one gate
+    /// store. It is `fleet_gates` with a control database, else the gates
+    /// of the control file.
+    pub gate_store: Option<Arc<dyn autumn_harvest_sqlite::GateStore>>,
+    /// The gates of a fleet app on its control database, which every host
+    /// shares. The control runtime reads them too, and moves the gates of
+    /// its own file to them at its open. `None` without a fleet or without
+    /// a control database file.
+    pub fleet_gates: Option<Arc<autumn_harvest_sqlite::FleetGateStore>>,
+    /// The one circuit breaker registry of this process in slot mode. The
+    /// control runtime and each slot runtime share it, as the shards of a
+    /// Postgres worker process share one registry. So a force or a trip
+    /// holds the activity in each file that this process drives. `None`
+    /// keeps one registry for each file.
+    pub circuit_breakers: Option<Arc<SharedBreakers>>,
+    /// The rate-limit gauge board of this process. Each runtime of the
+    /// process posts its buckets to it. So a gauge sums the tokens of a key
+    /// over the files, as the Postgres sampler sums the shards.
+    pub rate_gauges: Arc<autumn_harvest_sqlite::RateGaugeBoard>,
     /// `WorkerConfig::codec_rotation_batch_size`. Each driver sweeps its own
     /// file with it. `0` or less turns the sweep off, as on Postgres.
     pub codec_rotation_batch_size: i64,
@@ -225,6 +263,24 @@ pub struct Registry {
     /// `HarvestPlugin::with_metrics_scrape`, or else one that drops every
     /// sample. Each driver records its runs, schedules and retention in it.
     pub metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+    /// The completion triggers in code. Each open syncs them into its file
+    /// as static rows, as the Postgres runner syncs each shard.
+    pub completion_triggers: Vec<autumn_harvest::completion_trigger::CompletionTrigger>,
+    /// The completion-callback config of the builder. Each runtime writes
+    /// its delivery rows with it. Postgres keeps the same config in one
+    /// process global, which this backend does not use.
+    pub completion_callbacks:
+        Option<Arc<autumn_harvest::completion_callback::CallbackRuntimeConfig>>,
+    /// The relay of the external requests between the files of slot mode.
+    /// `None` outside slot mode, where one file resolves each request.
+    pub relay: Option<Arc<super::relay::Relay>>,
+    /// The queues that `[harvest.worker] queues` names, when it names them.
+    /// A driver with no task market decides and claims only these, as a
+    /// Postgres worker polls only its queues. `None` serves each queue.
+    pub served_queues: Option<Vec<String>>,
+    /// The `[harvest.worker] build_id` of this process. A driver claims and
+    /// decides only the runs that this build may run. Empty by default.
+    pub worker_build: String,
 }
 
 impl Registry {
@@ -248,7 +304,13 @@ impl Registry {
             cost_hold: None,
             max_workflow_pause_duration:
                 autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
+            workflow_task_timeout:
+                autumn_harvest::workflow_task_timeout::DEFAULT_WORKFLOW_TASK_TIMEOUT,
+            poison_pill_threshold:
+                autumn_harvest::workflow_task_timeout::DEFAULT_POISON_PILL_THRESHOLD,
             run_ceilings: autumn_harvest_sqlite::RunCeilings::default(),
+            start_idempotency_window:
+                autumn_harvest::start_idempotency::DEFAULT_START_IDEMPOTENCY_WINDOW,
             run_defaults: Arc::default(),
             worker_id: uuid::Uuid::new_v4().to_string(),
             retention: RetentionConfig::default(),
@@ -257,8 +319,17 @@ impl Registry {
             payload_offloader: None,
             history_archiver: None,
             payload_ref_scope: None,
+            gate_store: None,
+            fleet_gates: None,
+            circuit_breakers: None,
+            rate_gauges: Arc::default(),
             codec_rotation_batch_size: autumn_harvest::codec_rotation::CODEC_ROTATION_DEFAULT_BATCH,
             metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+            completion_triggers: Vec::new(),
+            completion_callbacks: None,
+            relay: None,
+            served_queues: None,
+            worker_build: String::new(),
         }
     }
 }
@@ -283,8 +354,8 @@ pub struct Retention {
     policy: Option<PurgePolicy>,
     every: Duration,
     status: Mutex<RetentionStatus>,
-    /// The pass in progress, if any.
-    pass: Mutex<Option<(Instant, RetentionTickResult)>>,
+    /// The pass in progress, if any, with the candidate runs that it read.
+    pass: Mutex<Option<(Instant, RetentionTickResult, u64)>>,
     /// Where the next purge step starts, as the Postgres scan cursor of a
     /// shard. A pass that reaches its end clears it.
     cursor: Mutex<Option<PurgeCursor>>,
@@ -446,19 +517,27 @@ impl Retention {
         self.config.summary_gc_active() && !self.config.dry_run
     }
 
-    /// Remove the summaries past the summary age, as the Postgres loop does
-    /// once per tick. A failure is logged and changes no tick count, as on
+    /// Remove the summaries and the completion trigger fires past the summary
+    /// age, as the Postgres loop does once per tick. A failure is logged and changes no tick count, as on
     /// Postgres. The runtime records the deletion counter.
     fn collect_summaries(&self, runtime: &mut SqliteRuntime) {
         let Some(policy) = self.config.summary.filter(|_| self.collects_summaries()) else {
             return;
         };
-        if let Err(error) = runtime.purge_expired_summaries(&policy, false) {
-            tracing::warn!(%error, "harvest-sqlite execution-summary GC failed");
+        if let Err(error) =
+            runtime.purge_expired_summaries_in_batches(&policy, false, self.config.batch_size)
+        {
+            tracing::warn!(
+                %error,
+                "harvest-sqlite execution-summary or completion-trigger fire GC failed"
+            );
         }
     }
 
     /// Run one step of the pass. Returns [`Step::More`] while more remains.
+    ///
+    /// A pass reads at most `batch_size` candidate runs, as a Postgres tick
+    /// does on each shard. The next pass starts where it stopped.
     ///
     /// The counts add up over the steps of one pass. A dry run counts the
     /// would-be deletes in `deleted_count`, as on Postgres. A dry run takes one
@@ -477,29 +556,40 @@ impl Retention {
     /// With a history archiver, a step either sends a batch to the archive
     /// and returns [`Step::Archiving`], or commits the batch whose archive
     /// ended. A dry run archives nothing, as on Postgres.
+    ///
+    /// A real pass reclaims each orphaned `DELIVERED` delivery, as each
+    /// Postgres tick does. The count stays out of `deleted_count`, which
+    /// counts runs.
     pub async fn step(&self, runtime: &mut SqliteRuntime, stop: &CancellationToken) -> Step {
-        let (started, mut tick) = self
+        let resumed = self
             .pass
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .unwrap_or_else(|| {
-                (
-                    Instant::now(),
-                    RetentionTickResult {
-                        ran_at: Some(jiff::Timestamp::now()),
-                        ..RetentionTickResult::default()
-                    },
-                )
-            });
+            .take();
+        let fresh = resumed.is_none();
+        let (started, mut tick, mut read) = resumed.unwrap_or_else(|| {
+            (
+                Instant::now(),
+                RetentionTickResult {
+                    ran_at: Some(jiff::Timestamp::now()),
+                    ..RetentionTickResult::default()
+                },
+                0,
+            )
+        });
         let left = match (&self.policy, &self.archive) {
             (None, _) => Step::Done,
             (Some(policy), Some(archive)) if !policy.dry_run => {
-                self.archive_step(archive, runtime, policy, &mut tick).await
+                if fresh && !reclaim_orphaned_deliveries(runtime, &mut tick) {
+                    Step::Done
+                } else {
+                    self.archive_step(archive, runtime, policy, &mut tick, &mut read)
+                        .await
+                }
             }
             (Some(policy), _) => {
-                let report = runtime.purge_with(&self.resumed(policy));
-                self.apply(runtime, report, &mut tick).await
+                let report = runtime.purge_with(&self.resumed(policy, read));
+                self.apply(runtime, report, &mut tick, &mut read).await
             }
         };
         if left == Step::Done {
@@ -513,17 +603,22 @@ impl Retention {
                 per_shard: vec![tick],
             };
         } else {
-            *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = Some((started, tick));
+            *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = Some((started, tick, read));
         }
         left
     }
 
-    /// Add the report of one purge step to `tick`, and move the cursor.
+    /// Add the report of one purge step to `tick` and to the runs `read`,
+    /// and move the cursor.
+    ///
+    /// A pass that has read its budget of candidate runs ends. It keeps its
+    /// cursor, so the next pass starts there, as the next Postgres tick does.
     async fn apply(
         &self,
         runtime: &mut SqliteRuntime,
         report: SqliteResult<PurgeReport>,
         tick: &mut RetentionTickResult,
+        read: &mut u64,
     ) -> Step {
         match report {
             Ok(mut report) => {
@@ -540,9 +635,14 @@ impl Retention {
                 for (workflow, count) in report.by_workflow {
                     *tick.deleted_by_workflow.entry(workflow).or_default() += count;
                 }
+                *read = read.saturating_add(report.scanned);
                 // A failed archive ends the pass, as it ends the Postgres
                 // tick. The next pass tries the run again.
-                if !report.complete && !report.dry_run && !report.archive_failed {
+                if !report.complete
+                    && !report.dry_run
+                    && !report.archive_failed
+                    && !self.budget_spent(*read)
+                {
                     Step::More
                 } else {
                     Step::Done
@@ -568,6 +668,7 @@ impl Retention {
         runtime: &mut SqliteRuntime,
         policy: &PurgePolicy,
         tick: &mut RetentionTickResult,
+        read: &mut u64,
     ) -> Step {
         let finished = {
             let mut in_flight = archive
@@ -591,9 +692,9 @@ impl Retention {
                 }
             };
             // A commit never sets `complete`, so the next read decides.
-            return self.apply(runtime, report, tick).await;
+            return self.apply(runtime, report, tick, read).await;
         }
-        match runtime.select_archive_batch(&self.resumed(policy)) {
+        match runtime.select_archive_batch(&self.resumed(policy, *read)) {
             Ok(None) => {
                 *self.cursor.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 Step::Done
@@ -649,14 +750,26 @@ impl Retention {
 }
 
 impl Retention {
-    /// `policy` from the cursor of the step before.
-    fn resumed(&self, policy: &PurgePolicy) -> PurgePolicy {
+    /// `policy` from the cursor of the step before, with the budget of
+    /// candidate runs that the pass has not yet `read`.
+    fn resumed(&self, policy: &PurgePolicy, read: u64) -> PurgePolicy {
         let cursor = self
             .cursor
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        policy.clone().resume_from(cursor)
+        let mut policy = policy.clone().resume_from(cursor);
+        policy.max_runs = policy.max_runs.map(|budget| budget.saturating_sub(read));
+        policy
+    }
+
+    /// Whether a pass that has read `read` candidate runs has spent its
+    /// budget, the Postgres `RetentionConfig::batch_size` of one tick.
+    fn budget_spent(&self, read: u64) -> bool {
+        self.policy
+            .as_ref()
+            .and_then(|policy| policy.max_runs)
+            .is_some_and(|budget| read >= budget)
     }
 
     /// Record the last finished pass as the Postgres retention loop does.
@@ -703,6 +816,26 @@ impl Retention {
     }
 }
 
+/// Reclaim each orphaned `DELIVERED` delivery at the start of a pass with
+/// a history archiver. A pass with none reclaims them in its purge.
+///
+/// The Postgres tick runs the reclaim before its candidates, and a failed
+/// reclaim fails the tick. So a failure here records the error and ends the
+/// pass. Returns `false` then.
+fn reclaim_orphaned_deliveries(
+    runtime: &mut SqliteRuntime,
+    tick: &mut RetentionTickResult,
+) -> bool {
+    match runtime.reclaim_orphaned_deliveries() {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite retention pass failed");
+            tick.last_error = Some(error.to_string());
+            false
+        }
+    }
+}
+
 /// Delete the blobs that a purge step released from the store.
 ///
 /// A failed read only leaks storage, as a failed delete does. The orphan
@@ -722,6 +855,10 @@ async fn release(runtime: &mut SqliteRuntime, blobs: &[String]) {
 /// and the per-tenant `tenant_overrides`. A tenant age alone turns the purge
 /// on, as on Postgres. A summary policy demotes each purged run into a
 /// summary row.
+///
+/// `batch_size` bounds the candidate runs of one pass, as it bounds one
+/// Postgres tick on each shard. It does not set the size of a purge
+/// transaction, so a large size never makes a long write.
 pub fn purge_policy(config: &RetentionConfig) -> Option<PurgePolicy> {
     if config.max_age_secs.is_none()
         && config.overrides.is_empty()
@@ -729,7 +866,9 @@ pub fn purge_policy(config: &RetentionConfig) -> Option<PurgePolicy> {
     {
         return None;
     }
-    let mut policy = PurgePolicy::new().dry_run(config.dry_run);
+    let mut policy = PurgePolicy::new()
+        .dry_run(config.dry_run)
+        .run_limit(u64::try_from(config.batch_size).unwrap_or(u64::MAX));
     if let Some(summary) = config.summary {
         policy = policy.summary(summary);
     }
@@ -746,7 +885,11 @@ pub fn purge_policy(config: &RetentionConfig) -> Option<PurgePolicy> {
 }
 
 /// An owned signal-with-start request. See [`SignalWithStart`].
-#[derive(Debug, Clone)]
+///
+/// A front process sends it to the driver of the file in its JSON form.
+/// A field that a newer build adds needs `#[serde(default)]`, so the row
+/// of an older front still parses.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SignalWithStartParams {
     /// The registered workflow type.
     pub workflow_name: String,
@@ -762,10 +905,22 @@ pub struct SignalWithStartParams {
     pub signal_payload: Value,
     /// An optional idempotency key. An empty key is no key.
     pub idempotency_key: Option<String>,
+    /// The task queue of a new run. `None` runs on `default`.
+    pub queue: Option<String>,
+    /// The start source of a new run. `None` records
+    /// `signal_with_start`. A webhook or a broker trigger sets its own
+    /// source, as on Postgres.
+    pub start_source: Option<autumn_harvest::StartSource>,
+    /// The start source reference of a new run. `None` records the
+    /// idempotency key, else the workflow id, as on Postgres.
+    pub start_source_ref: Option<String>,
 }
 
 /// An owned update-with-start request. See [`UpdateWithStart`].
-#[derive(Debug, Clone)]
+///
+/// A front process sends it to the driver of the file in its JSON form,
+/// as [`SignalWithStartParams`] does.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UpdateWithStartParams {
     /// The registered workflow type.
     pub workflow_name: String,
@@ -783,6 +938,8 @@ pub struct UpdateWithStartParams {
     pub update_id: autumn_harvest::UpdateId,
     /// An optional idempotency key. An empty key is no key.
     pub idempotency_key: Option<String>,
+    /// The task queue of a new run. `None` runs on `default`.
+    pub queue: Option<String>,
 }
 
 /// The most continue-as-new hops that a `/result` walk follows, as on
@@ -799,7 +956,7 @@ pub const MAX_RETRY_HOPS: usize = autumn_harvest::RETRY_CHAIN_MAX_DEPTH;
 /// The driver reads the state in the same command, so no drive runs between
 /// the write and the read. The response then reports the state that the
 /// write left, as on Postgres.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Started<T> {
     /// The outcome of the write.
     pub outcome: T,
@@ -970,6 +1127,17 @@ pub enum Command {
     },
     /// Run a [`Job`] on the runtime (issue #2471).
     Run(Job),
+    /// Apply the result of a remote attempt from the task market.
+    ApplyRemote {
+        result: autumn_harvest_sqlite::RemoteResult,
+        reply: oneshot::Sender<SqliteResult<bool>>,
+    },
+    /// Apply the verdict of a remote decision from the task market. The
+    /// reply says whether the row of the verdict may go.
+    ApplyRemoteDecision {
+        verdict: autumn_harvest_sqlite::RemoteVerdict,
+        reply: oneshot::Sender<SqliteResult<bool>>,
+    },
     /// Answer at the next idle point: after a pass that made no progress.
     /// A wake sweep sends it to run a woken tenant until it blocks.
     Settle { reply: oneshot::Sender<()> },
@@ -982,6 +1150,9 @@ pub enum Command {
 pub struct Driver {
     pub sender: mpsc::Sender<Command>,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// The stream hub of the file. The runtime gives it each live chunk and
+    /// each durable wake, and the hub closes when the runtime drops.
+    pub hub: Arc<StreamHub>,
 }
 
 impl Driver {
@@ -1037,7 +1208,10 @@ impl Driver {
         } else {
             SqliteRuntime::open_fenced(path, fence)
         };
-        if let Err(error @ SqliteError::Fenced { .. }) = opened {
+        // A held lock keeps its type, so the fleet can name the sibling.
+        if let Err(error @ (SqliteError::Fenced { .. } | SqliteError::DatabaseLocked { .. })) =
+            opened
+        {
             return Err(super::HarvestSqliteError::Sqlite(error));
         }
         Self::prepare(path, registry, opened).map_err(super::HarvestSqliteError::Tenant)
@@ -1062,8 +1236,36 @@ impl Driver {
             register(&mut runtime, registry);
         }))
         .map_err(autumn_harvest::error::panic_message)?;
+        // A file that cannot share the registry would miss each force and
+        // each trip of the process. So the open fails, and the file reads as
+        // unavailable, never as held.
+        if let Some(shared) = &registry.circuit_breakers
+            && !runtime.share_circuit_breakers(shared)
+        {
+            return Err(format!(
+                "the circuit breaker policies of {} differ from the shared registry",
+                path.display()
+            ));
+        }
+        runtime.share_rate_gauges(&registry.rate_gauges);
         runtime.set_schedules_enabled(registry.scheduler_enabled);
         runtime.set_max_concurrent_sessions(registry.max_sessions);
+        // With a task market, the driver claims and decides only the served
+        // queues. The market takes each other task and decision.
+        let market = registry.relay.as_ref().and_then(|relay| relay.market());
+        runtime.set_served_queues(
+            market
+                .map(|market| market.served().to_vec())
+                .or_else(|| registry.served_queues.clone()),
+        );
+        runtime.set_decision_market(market.is_some());
+        // The first market sync adopts the claimed decisions of the file.
+        // Until then a keyed run of this driver waits. So does an inline
+        // cycle of a run with an open local activity.
+        if market.is_some() {
+            runtime.expect_decision_adoption();
+        }
+        runtime.set_worker_build(registry.worker_build.clone());
         runtime
             .set_worker_labels(registry.worker_labels.clone())
             .map_err(|error| format!("cannot set the worker labels: {error}"))?;
@@ -1071,14 +1273,42 @@ impl Driver {
         runtime.set_worker_id(registry.worker_id.clone());
         runtime.set_write_ledger(registry.write_ledger.clone());
         runtime.set_max_workflow_pause_duration(registry.max_workflow_pause_duration);
+        runtime.set_workflow_task_timeout(registry.workflow_task_timeout);
+        runtime.set_poison_pill_threshold(registry.poison_pill_threshold);
         runtime.set_run_ceilings(registry.run_ceilings);
+        runtime.set_start_idempotency_window(registry.start_idempotency_window);
         runtime.set_run_defaults(Arc::clone(&registry.run_defaults));
         runtime
             .set_payload_codecs(registry.codecs.clone())
             .map_err(|error| format!("cannot install the payload codecs: {error}"))?;
-        runtime.set_payload_offloader(registry.payload_offloader.clone());
+        runtime
+            .set_payload_offloader(registry.payload_offloader.clone())
+            .map_err(|error| format!("cannot install the payload store: {error}"))?;
         runtime.set_payload_ref_scope(registry.payload_ref_scope.clone());
         runtime.set_codec_rotation_batch_size(registry.codec_rotation_batch_size);
+        runtime
+            .sync_completion_triggers(&registry.completion_triggers)
+            .map_err(|error| format!("cannot sync the completion triggers: {error}"))?;
+        runtime.set_completion_callback_config(registry.completion_callbacks.clone());
+        Ok(runtime)
+    }
+
+    /// A runtime in memory that decides the claimed decisions of the task
+    /// market, with each definition of `registry`. It drives no run.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of a definition, as a driver open does.
+    pub(crate) fn decider(registry: &Registry) -> Result<SqliteRuntime, String> {
+        let mut runtime = Self::prepare(
+            Path::new(":memory:"),
+            registry,
+            SqliteRuntime::open_in_memory(),
+        )?;
+        runtime.set_served_queues(None);
+        runtime.set_decision_market(false);
+        // The market already matched the build of the claim.
+        runtime.set_worker_build(String::new());
         Ok(runtime)
     }
 
@@ -1117,14 +1347,34 @@ impl Driver {
     /// This loop reloads the shared run-default cache from its file. A
     /// tenant loop never does, so each tenant reads the overrides of the
     /// control file.
-    pub(crate) fn start(runtime: SqliteRuntime, tick: Duration, retention: Arc<Retention>) -> Self {
+    ///
+    /// In slot mode, `relay` gets the pending external requests of the
+    /// control file after each pass.
+    pub(crate) fn start(
+        mut runtime: SqliteRuntime,
+        tick: Duration,
+        retention: Arc<Retention>,
+        relay: Option<Arc<super::relay::Relay>>,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel(COMMAND_BACKLOG);
+        let relay = relay.map(|relay| (relay, sender.downgrade()));
+        let hub = feed_hub(&mut runtime);
+        let notes_hub = Arc::clone(&hub);
         let stop = CancellationToken::new();
         let task = tokio::spawn(async move {
             let reply = DRIVER_TASK
                 .scope(
                     (),
-                    drive(runtime, receiver, tick, &stop, &retention, Role::Control),
+                    drive(
+                        runtime,
+                        receiver,
+                        tick,
+                        &stop,
+                        &retention,
+                        Role::Control,
+                        notes_hub,
+                        relay,
+                    ),
                 )
                 .await;
             // `drive` owned the runtime, so the lock is released by now.
@@ -1135,6 +1385,7 @@ impl Driver {
         Self {
             sender,
             task: Some(task),
+            hub,
         }
     }
 
@@ -1147,16 +1398,25 @@ impl Driver {
     /// next wake time of the file at each idle point and at the stop.
     ///
     /// [`HarvestTenant::current`]: super::HarvestTenant::current
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_tenant(
-        runtime: SqliteRuntime,
+        mut runtime: SqliteRuntime,
         tick: Duration,
         retention: Arc<Retention>,
         key: FleetDbKey,
         stop: CancellationToken,
         on_exit: Box<dyn FnOnce() + Send>,
         wake: Option<WakeReport>,
-    ) -> (mpsc::Sender<Command>, tokio::task::JoinHandle<()>) {
+        relay: Option<Arc<super::relay::Relay>>,
+    ) -> (
+        mpsc::Sender<Command>,
+        tokio::task::JoinHandle<()>,
+        Arc<StreamHub>,
+    ) {
         let (sender, receiver) = mpsc::channel(COMMAND_BACKLOG);
+        let relay = relay.map(|relay| (relay, sender.downgrade()));
+        let hub = feed_hub(&mut runtime);
+        let notes_hub = Arc::clone(&hub);
         let task = tokio::spawn(super::fleet::scoped(key, async move {
             // Declared first, so it runs last: after the runtime drops, on a
             // return and on an abort alike.
@@ -1171,6 +1431,8 @@ impl Driver {
                         &stop,
                         &retention,
                         Role::Tenant(wake),
+                        notes_hub,
+                        relay,
                     ),
                 )
                 .await;
@@ -1178,7 +1440,7 @@ impl Driver {
                 let _ = reply.send(());
             }
         }));
-        (sender, task)
+        (sender, task, hub)
     }
 
     /// Stop the drive loop and wait for it.
@@ -1192,6 +1454,38 @@ impl Driver {
             && task.await.is_err()
         {
             tracing::warn!("the harvest-sqlite driver did not stop cleanly");
+        }
+    }
+}
+
+/// Give the runtime a new stream hub as its progress sink, and return the
+/// hub.
+///
+/// The runtime holds the only sink. So the hub closes when the runtime
+/// drops, which is when its driver stops.
+///
+/// The runtime also records the change notes of its writes. The drive loop
+/// gives them to the hub. A runtime that cannot record them still drives
+/// its runs, and the event stream then wakes on its idle tick only.
+fn feed_hub(runtime: &mut SqliteRuntime) -> Arc<StreamHub> {
+    let hub = Arc::new(StreamHub::default());
+    runtime.set_progress_sink(Some(Arc::new(HubSink(Arc::clone(&hub)))));
+    if let Err(error) = runtime.record_change_notes(true) {
+        tracing::warn!(error = %error, "harvest-sqlite cannot record its change notes");
+    }
+    hub
+}
+
+/// Give the change notes of the last writes to the hub.
+///
+/// A failed drain logs a warning. The event stream then catches the change
+/// on its idle tick, as a Postgres reader does after a lost `NOTIFY`.
+fn publish_notes(runtime: &SqliteRuntime, hub: &StreamHub) {
+    match runtime.take_change_notes() {
+        Ok(notes) if notes.is_empty() => {}
+        Ok(notes) => hub.changed(&notes),
+        Err(error) => {
+            tracing::warn!(error = %error, "harvest-sqlite cannot drain its change notes");
         }
     }
 }
@@ -1274,13 +1568,18 @@ fn refresh_run_defaults(runtime: &SqliteRuntime, errors: &mut ChangeLog) {
     });
 }
 
+/// The relay of slot mode and a weak sender to the loop that feeds it.
+type Relayed = (Arc<super::relay::Relay>, mpsc::WeakSender<Command>);
+
 /// The drive loop. It returns on [`Command::Shutdown`], with its reply, when
 /// every sender is gone, or when `stop` fires. It drops the runtime as it
 /// returns.
 ///
 /// A periodic retention runs its first pass at once, then on its interval.
 /// `wake` reports the next wake time at each idle point, and once at the
-/// return, before the runtime drops.
+/// return, before the runtime drops. `relay` gets the pending external
+/// requests after each pass, with a weak sender back to this loop.
+#[allow(clippy::too_many_arguments)]
 async fn drive(
     mut runtime: SqliteRuntime,
     receiver: mpsc::Receiver<Command>,
@@ -1288,6 +1587,8 @@ async fn drive(
     stop: &CancellationToken,
     retention: &Retention,
     role: Role,
+    hub: Arc<StreamHub>,
+    relay: Option<Relayed>,
 ) -> Option<oneshot::Sender<()>> {
     let control = matches!(role, Role::Control);
     let mut wake = match role {
@@ -1302,16 +1603,39 @@ async fn drive(
         retention,
         wake.as_mut(),
         control,
+        &hub,
+        relay.as_ref(),
     )
     .await;
-    if let Some(wake) = &wake {
+    if let Some(wake) = &mut wake {
         wake.exit(&runtime);
     }
     drop(runtime);
     reply
 }
 
-/// The body of [`drive`]. `control` reloads the run-default cache.
+/// Publish the change notes of a pass, then hand the outbox of the file to
+/// the relay, and its remote tasks to the task market. Returns `true` when
+/// the file is fenced, so the loop stops.
+fn after_pass(runtime: &mut SqliteRuntime, hub: &StreamHub, relay: Option<&Relayed>) -> bool {
+    publish_notes(runtime, hub);
+    if runtime.is_fenced() {
+        return true;
+    }
+    if let Some((relay, own)) = relay {
+        relay.pass(runtime, own);
+        relay.children(runtime, own);
+        if let Some(market) = relay.market() {
+            market.pass(runtime, own);
+        }
+    }
+    false
+}
+
+/// The body of [`drive`]. `control` reloads the run-default cache. `hub`
+/// gets the change notes after each command, each pass and each retention
+/// step.
+#[allow(clippy::too_many_arguments)]
 async fn drive_loop(
     runtime: &mut SqliteRuntime,
     mut receiver: mpsc::Receiver<Command>,
@@ -1320,6 +1644,8 @@ async fn drive_loop(
     retention: &Retention,
     mut wake: Option<&mut WakeReport>,
     control: bool,
+    hub: &StreamHub,
+    relay: Option<&Relayed>,
 ) -> Option<oneshot::Sender<()>> {
     let mut settles: Vec<oneshot::Sender<()>> = Vec::new();
     let mut pass_errors = ChangeLog::default();
@@ -1339,6 +1665,7 @@ async fn drive_loop(
             || retention.take_request()
         {
             let left = retention.step(runtime, stop).await;
+            publish_notes(runtime, hub);
             purging = left == Step::More;
             archiving = left == Step::Archiving;
             if archiving {
@@ -1362,7 +1689,7 @@ async fn drive_loop(
                 Ok(Command::Settle { reply }) => settles.push(reply),
                 Ok(command) => {
                     touch(wake.as_deref_mut());
-                    handle(runtime, command).await;
+                    run_command(runtime, command, hub).await;
                     if runtime.is_fenced() {
                         return fenced_stop();
                     }
@@ -1372,6 +1699,7 @@ async fn drive_loop(
         }
         if Instant::now() >= next_rotation {
             rotate_codec_keys(runtime);
+            sweep_start_keys(runtime);
             next_rotation = Instant::now() + tick;
         }
         let pass_started = jiff::Timestamp::now().as_millisecond();
@@ -1382,7 +1710,7 @@ async fn drive_loop(
             Ok(pass) => (pass.progressed, pass.error),
             Err(error) => (false, Some(error)),
         };
-        if runtime.is_fenced() {
+        if after_pass(runtime, hub, relay) {
             return fenced_stop();
         }
         let failed = error.is_some();
@@ -1421,7 +1749,7 @@ async fn drive_loop(
                 Some(Command::Settle { reply }) => settles.push(reply),
                 Some(command) => {
                     touch(wake.as_deref_mut());
-                    handle(runtime, command).await;
+                    run_command(runtime, command, hub).await;
                     if runtime.is_fenced() {
                         return fenced_stop();
                     }
@@ -1444,15 +1772,32 @@ fn fenced_stop() -> Option<oneshot::Sender<()>> {
     None
 }
 
-/// Run one batch of the codec re-encryption sweep, as the Postgres timeout
-/// scanner does on each of its ticks.
+/// Read the active codec key of the file, then run one batch of the codec
+/// re-encryption sweep. The Postgres timeout scanner does both on each tick.
+///
+/// The read comes first and runs on each tick. So an activation reaches
+/// this process within one tick, which the staleness window of a
+/// retirement counts on. A failed read logs a warning and the sweep still
+/// runs.
 ///
 /// The batch runs on its own cadence, so a busy file still converges. With
 /// no keyed codec, the batch sends no statement. A failed batch logs a
 /// warning, and the next tick tries again from the stored cursor.
 fn rotate_codec_keys(runtime: &mut SqliteRuntime) {
+    if let Err(error) = runtime.refresh_active_codec_key() {
+        tracing::warn!(error = %error, "harvest-sqlite codec key state refresh failed");
+    }
     if let Err(error) = runtime.sweep_codec_reencryption() {
         tracing::warn!(error = %error, "harvest-sqlite codec re-encryption batch failed");
+    }
+}
+
+/// Delete one batch of the start idempotency claims past their window. The
+/// Postgres timeout scanner sweeps its shards the same way. A failure only
+/// warns: an expired claim never dedups, so the next start writes over it.
+fn sweep_start_keys(runtime: &mut SqliteRuntime) {
+    if let Err(error) = runtime.sweep_expired_start_idempotency() {
+        tracing::warn!(error = %error, "harvest-sqlite start idempotency sweep failed");
     }
 }
 
@@ -1461,6 +1806,12 @@ fn touch(wake: Option<&mut WakeReport>) {
     if let Some(wake) = wake {
         wake.touch();
     }
+}
+
+/// Run one command, then give its change notes to the hub.
+async fn run_command(runtime: &mut SqliteRuntime, command: Command, hub: &StreamHub) {
+    handle(runtime, command).await;
+    publish_notes(runtime, hub);
 }
 
 /// Run one command. A dropped reply means the caller left; the write stays.
@@ -1556,14 +1907,14 @@ async fn handle(runtime: &mut SqliteRuntime, command: Command) {
                     update_id: request.update_id,
                     idempotency_key: request.idempotency_key.as_deref(),
                     tenant: None,
+                    queue: request.queue.as_deref(),
                 })
                 .await;
             let _ = reply.send(outcome);
         }
-        Command::Run(job) => run_job(runtime, job),
         // `drive_loop` takes a shutdown and a settle before it calls
-        // `handle`.
-        Command::Shutdown { .. } | Command::Settle { .. } => {}
+        // `handle`. `job` ignores both.
+        command => job(runtime, command).await,
     }
 }
 
@@ -1606,6 +1957,45 @@ fn handle_start(runtime: &mut SqliteRuntime, command: Command) {
 
 /// Run one job. A panic in it must not end the driver. The job's reply
 /// drops, so its caller gets `Stopped` for that call only.
+/// Handle a job: a closure, or the apply of a remote result.
+async fn job(runtime: &mut SqliteRuntime, command: Command) {
+    match command {
+        Command::Run(job) => run_job(runtime, job),
+        Command::ApplyRemote { result, reply } => {
+            let _ = reply.send(runtime.apply_remote_result(&result).await);
+        }
+        Command::ApplyRemoteDecision { verdict, reply } => {
+            let _ = reply.send(apply_decision(runtime, verdict).await);
+        }
+        _ => {}
+    }
+}
+
+/// Apply the remote `verdict`, and answer whether its market row may go.
+///
+/// The row stays while its decision waits: the settle of a body that ran
+/// failed, or the run is paused. The market then gives the same verdict
+/// again. A failed settle of a verdict that ran no body drops its decision.
+/// Its row then goes too, so no later sync adopts the row again.
+pub(super) async fn apply_decision(
+    runtime: &mut SqliteRuntime,
+    verdict: autumn_harvest_sqlite::RemoteVerdict,
+) -> SqliteResult<bool> {
+    let decision_id = verdict.decision_id.clone();
+    let applied = runtime.apply_remote_decision(verdict).await;
+    let waits = runtime.remote_decision_waits(&decision_id);
+    match applied {
+        // A cut that counted its strike answers with this error.
+        Err(error @ autumn_harvest_sqlite::SqliteError::WorkflowTaskTimedOut { .. }) => Err(error),
+        Err(error) if waits => Err(error),
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite drops a remote verdict whose settle failed");
+            Ok(true)
+        }
+        Ok(_) => Ok(!waits),
+    }
+}
+
 fn run_job(runtime: &mut SqliteRuntime, job: Job) {
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(runtime))) {
         tracing::error!(
@@ -1708,6 +2098,7 @@ fn start_once(
         return Ok(StartOutcome {
             exec_id,
             created: false,
+            deduplicated: false,
         });
     }
     runtime.start_workflow_undeferred(workflow_name, input, options)
@@ -1718,16 +2109,23 @@ fn signal_with_start(
     runtime: &mut SqliteRuntime,
     request: SignalWithStartParams,
 ) -> SqliteResult<Started<SignalWithStartOutcome>> {
-    let outcome = runtime.signal_with_start(SignalWithStart {
-        workflow_name: &request.workflow_name,
-        workflow_id: &request.workflow_id,
-        input: request.input,
-        reuse_policy: request.reuse_policy,
-        signal_name: &request.signal_name,
-        signal_payload: request.signal_payload,
-        idempotency_key: request.idempotency_key.as_deref(),
-        tenant: None,
-    })?;
+    let outcome = runtime.signal_with_start_sourced(
+        SignalWithStart {
+            workflow_name: &request.workflow_name,
+            workflow_id: &request.workflow_id,
+            input: request.input,
+            reuse_policy: request.reuse_policy,
+            signal_name: &request.signal_name,
+            signal_payload: request.signal_payload,
+            idempotency_key: request.idempotency_key.as_deref(),
+            tenant: None,
+            queue: request.queue.as_deref(),
+        },
+        request
+            .start_source
+            .unwrap_or(autumn_harvest::StartSource::SignalWithStart),
+        request.start_source_ref.as_deref(),
+    )?;
     Ok(Started::read(runtime, outcome.exec_id, outcome))
 }
 
@@ -1921,7 +2319,7 @@ mod tests {
     #[test]
     fn start_once_returns_any_run_of_the_key() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let mut runtime = SqliteRuntime::open(&dir.path().join("h.db")).expect("open");
+        let mut runtime = SqliteRuntime::open(dir.path().join("h.db")).expect("open");
         runtime.register_workflow(&parked_info());
         let key = |id: &str| StartOptions::new().workflow_id(id);
 
@@ -1970,7 +2368,7 @@ mod tests {
                 };
                 let runtime = Driver::open(&path, &registry).expect("open");
                 let retention = Arc::new(Retention::new(&registry.retention));
-                let driver = Driver::start(runtime, Duration::from_millis(250), retention);
+                let driver = Driver::start(runtime, Duration::from_millis(250), retention, None);
                 let (reply, started) = oneshot::channel();
                 driver
                     .sender
@@ -2065,6 +2463,72 @@ mod tests {
         );
     }
 
+    /// The open passes the workflow task timeout and the strike threshold
+    /// of the registry to the runtime. A decider in memory gets them too.
+    #[test]
+    fn the_open_sets_the_workflow_task_budget() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            workflow_task_timeout: Duration::from_secs(95),
+            poison_pill_threshold: 7,
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert_eq!(runtime.workflow_task_timeout(), Duration::from_secs(95));
+        assert_eq!(runtime.poison_pill_threshold(), 7);
+        drop(runtime);
+        let decider = Driver::decider(&registry).expect("decider");
+        assert_eq!(decider.workflow_task_timeout(), Duration::from_secs(95));
+        assert_eq!(decider.poison_pill_threshold(), 7);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        let config = autumn_harvest::builder::WorkerConfig::default();
+        assert_eq!(
+            runtime.workflow_task_timeout(),
+            config.workflow_task_timeout,
+            "the default is the Postgres default"
+        );
+        assert_eq!(
+            runtime.poison_pill_threshold(),
+            config.poison_pill_threshold
+        );
+    }
+
+    /// A zero timeout and a zero threshold reach the runtime as they are.
+    /// They turn the budget and the strike rule off, as on Postgres.
+    #[test]
+    fn the_open_keeps_a_zero_workflow_task_budget() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let registry = Registry {
+            workflow_task_timeout: Duration::ZERO,
+            poison_pill_threshold: 0,
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&dir.path().join("h.db"), &registry).expect("open");
+        assert_eq!(runtime.workflow_task_timeout(), Duration::ZERO);
+        assert_eq!(runtime.poison_pill_threshold(), 0);
+    }
+
+    /// The open passes the start key window of the registry to the runtime.
+    #[test]
+    fn the_open_sets_the_start_idempotency_window() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let runtime = Driver::open(&path, &Registry::empty()).expect("open");
+        assert_eq!(
+            runtime.start_idempotency_window(),
+            autumn_harvest::start_idempotency::DEFAULT_START_IDEMPOTENCY_WINDOW,
+            "the default is the Postgres default"
+        );
+        drop(runtime);
+        let registry = Registry {
+            start_idempotency_window: Duration::from_secs(60),
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("reopen");
+        assert_eq!(runtime.start_idempotency_window(), Duration::from_secs(60));
+    }
+
     /// The open passes the run ceilings of the registry to the runtime.
     #[test]
     fn the_open_sets_the_run_ceilings() {
@@ -2088,6 +2552,57 @@ mod tests {
             autumn_harvest_sqlite::RunCeilings::default(),
             "the default sets no ceiling"
         );
+    }
+
+    /// The open stores each code trigger as a static row. A later open
+    /// with no trigger in code drops the row.
+    #[test]
+    fn the_open_syncs_the_completion_triggers() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let trigger = autumn_harvest::completion_trigger::CompletionTrigger::new("a", "b");
+        let registry = Registry {
+            completion_triggers: vec![trigger.clone()],
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        let rows = runtime.completion_triggers().expect("list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, trigger.id);
+        assert!(rows[0].is_static);
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert_eq!(
+            runtime.completion_triggers().expect("list"),
+            [] as [autumn_harvest::completion_trigger::CompletionTriggerView; 0]
+        );
+    }
+
+    /// Mirrors `test_runner_startup_fails_on_sync_failure`: a failed sync
+    /// fails the open.
+    #[test]
+    fn a_failed_trigger_sync_fails_the_open() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        drop(Driver::open(&path, &Registry::empty()).expect("open"));
+        rusqlite::Connection::open(&path)
+            .expect("raw")
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON harvest_completion_triggers \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("install the refusal");
+        let registry = Registry {
+            completion_triggers: vec![autumn_harvest::completion_trigger::CompletionTrigger::new(
+                "a", "b",
+            )],
+            ..Registry::empty()
+        };
+        let error = Driver::open(&path, &registry)
+            .err()
+            .expect("the open fails");
+        assert!(error.contains("completion triggers"), "{error}");
+        assert!(error.contains("refused"), "{error}");
     }
 
     /// A store that lists, with blobs of a fixed age.
@@ -2267,8 +2782,10 @@ mod tests {
         };
         let mut runtime = Driver::open(&path, &registry).expect("open");
         let mut retention = Retention::new(&registry.retention);
-        retention.policy = retention.policy.map(|policy| policy.batch_limit(1));
-        let total = i64::from(autumn_harvest_sqlite::PURGE_BATCH) + 1;
+        retention.policy = retention
+            .policy
+            .map(|policy| policy.batch_size(4).batch_limit(1));
+        let total = 5;
         for n in 0..total {
             pinned_run(&mut runtime, n).await;
         }
@@ -2289,6 +2806,109 @@ mod tests {
         assert_eq!(retention.status().per_shard[0].deleted_count, 0);
     }
 
+    /// A pass reads at most `batch_size` candidate runs, as a Postgres tick
+    /// does on each shard. The next pass starts where the pass before
+    /// stopped.
+    #[tokio::test]
+    async fn a_retention_pass_reads_at_most_the_batch_size() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            workflows: vec![done_info()],
+            retention: RetentionConfig {
+                max_age_secs: Some(0),
+                batch_size: 3,
+                ..RetentionConfig::default()
+            },
+            ..Registry::empty()
+        };
+        let mut runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Retention::new(&registry.retention);
+        for n in 0..5 {
+            let run = runtime
+                .start_workflow("done", serde_json::json!(n))
+                .unwrap();
+            runtime.run_until_blocked(run).await.unwrap();
+        }
+
+        steps_of_one_pass(&retention, &mut runtime).await;
+        assert_eq!(retention.status().per_shard[0].deleted_count, 3);
+        steps_of_one_pass(&retention, &mut runtime).await;
+        assert_eq!(retention.status().per_shard[0].deleted_count, 2);
+    }
+
+    /// A large batch size bounds the pass, not the purge transaction. Each
+    /// transaction and each step of the driver stay as short as with the
+    /// default size.
+    #[test]
+    fn a_large_batch_size_keeps_each_purge_transaction_short() {
+        let config = RetentionConfig {
+            max_age_secs: Some(60),
+            batch_size: 50_000,
+            ..RetentionConfig::default()
+        };
+        let retention = Retention::new(&config);
+        let policy = retention.policy.as_ref().expect("an age is set");
+        assert_eq!(policy.rows_per_batch(), autumn_harvest_sqlite::PURGE_BATCH);
+        assert_eq!(policy.max_batches, Some(RETENTION_STEP_BATCHES));
+    }
+
+    /// The summary GC of the driver deletes at most the configured batch
+    /// size in one write transaction, as the Postgres loop does.
+    #[tokio::test]
+    async fn the_summary_gc_takes_the_configured_batch_size() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            retention: RetentionConfig {
+                summary: Some(autumn_harvest::retention::SummaryPolicy::for_days(1)),
+                batch_size: 2,
+                ..RetentionConfig::default()
+            },
+            ..Registry::empty()
+        };
+        let mut runtime = Driver::open(&path, &registry).expect("open");
+        let old = jiff::Timestamp::now().as_microsecond() - 3 * 86_400_000_000;
+        let raw = rusqlite::Connection::open(&path).expect("raw");
+        for n in 0..5_i64 {
+            raw.execute(
+                "INSERT INTO harvest_execution_summaries (exec_id, workflow_name, \
+                 workflow_id, state, started_at, completed_at, duration_ms, summarized_at) \
+                 VALUES (?1, 'w', ?1, 'COMPLETED', ?2, ?2, 0, ?2)",
+                rusqlite::params![format!("s{n}"), old - n],
+            )
+            .expect("insert");
+        }
+        let deletes = Arc::new(Mutex::new(0_u32));
+        let sink = Arc::clone(&deletes);
+        runtime
+            .observe_statements(move |trace| {
+                if trace
+                    .sql
+                    .contains("DELETE FROM harvest_execution_summaries")
+                {
+                    *sink.lock().expect("lock") += 1;
+                }
+            })
+            .expect("observe");
+        Retention::new(&registry.retention).collect_summaries(&mut runtime);
+        runtime.stop_observing_statements().expect("stop");
+        let left: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM harvest_execution_summaries",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(left, 0, "each expired summary goes");
+        assert_eq!(
+            *deletes.lock().expect("lock"),
+            3,
+            "five rows in batches of two take three deletes"
+        );
+    }
+
     /// A tenant file of a fleet app runs no orphan sweep. The control file
     /// sweeps the shared store for every file, so an orphan grace alone does
     /// not make a tenant pass periodic.
@@ -2306,11 +2926,11 @@ mod tests {
         let mut runtime = Driver::open(&path, &registry).expect("open");
         let retention = Retention::for_tenant(&registry.retention);
         assert!(!retention.periodic(), "a grace alone starts no tenant pass");
-        assert!(
+        assert_eq!(
             retention
                 .step(&mut runtime, &CancellationToken::new())
-                .await
-                == Step::Done
+                .await,
+            Step::Done
         );
         assert_eq!(store.keys(), ["old"], "the tenant swept nothing");
     }
@@ -2412,7 +3032,7 @@ mod tests {
             async move { book.due_names(at).await.expect("due") }
         };
         assert_eq!(due(first).await, vec![key.name()], "a start records now");
-        let (sender, task) = Driver::spawn_tenant(
+        let (sender, task, _hub) = Driver::spawn_tenant(
             runtime,
             Duration::from_millis(250),
             retention,
@@ -2420,6 +3040,7 @@ mod tests {
             stop.clone(),
             Box::new(|| {}),
             Some(report),
+            None,
         );
         let before = jiff::Timestamp::now().as_millisecond();
         let (reply, started) = oneshot::channel();
@@ -2476,7 +3097,7 @@ mod tests {
         };
         let runtime = Driver::open(&path, &registry).expect("open");
         let retention = Arc::new(Retention::new(&registry.retention));
-        let driver = Driver::start(runtime, Duration::from_secs(60), retention);
+        let driver = Driver::start(runtime, Duration::from_secs(60), retention, None);
         let (reply, started) = oneshot::channel();
         driver
             .sender
@@ -2583,7 +3204,7 @@ mod tests {
         };
         let runtime = Driver::open(&path, &registry).expect("open");
         let retention = Arc::new(Retention::new(&registry.retention));
-        let driver = Driver::start(runtime, Duration::from_millis(20), retention);
+        let driver = Driver::start(runtime, Duration::from_millis(20), retention, None);
         let exec = start_parked(&driver).await;
         assert_eq!(stored_input_key_id(&path, exec), "k1");
 
@@ -2610,7 +3231,7 @@ mod tests {
         };
         let runtime = Driver::open(&path, &registry).expect("open");
         let retention = Arc::new(Retention::new(&registry.retention));
-        let driver = Driver::start(runtime, Duration::from_millis(20), retention);
+        let driver = Driver::start(runtime, Duration::from_millis(20), retention, None);
         let exec = start_parked(&driver).await;
 
         codecs.set_active_key("k2").expect("flip");

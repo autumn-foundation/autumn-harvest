@@ -8,20 +8,29 @@ mod batch_jobs;
 mod batch_reset;
 mod batch_start;
 mod block;
+mod build_routing;
 mod calendars;
+mod callback_delivery;
+mod callbacks;
 mod cancel;
 mod cancel_seal;
 mod checks;
 mod codec_rotation;
 mod commands;
+mod completion;
+mod completion_outbox;
+mod cross_slot_children;
 mod cycle;
 mod dags;
 mod dead_letters;
+mod decision_slots;
 mod dispatch_pause;
 mod drive;
 mod engine_metrics;
 mod erase;
 mod external;
+mod external_outbox;
+mod fairness;
 mod features;
 mod fork;
 mod ledger_export;
@@ -32,11 +41,16 @@ mod open;
 mod outcome;
 mod pause;
 mod payloads;
+mod progress;
 mod purge;
 mod queries;
+mod rate_gauges;
 mod rate_limits;
 mod read;
 mod register;
+mod remote_budget;
+mod remote_decisions;
+mod remote_tasks;
 mod rerun;
 mod reset;
 mod run_default_cache;
@@ -45,6 +59,7 @@ mod schedule_activity;
 mod schedule_backfill;
 mod schedule_fire;
 mod schedules;
+mod sealed_close;
 mod sealed_runs;
 mod sessions;
 mod signal;
@@ -52,7 +67,9 @@ mod spec;
 mod start;
 mod start_tx;
 mod successor;
+mod superseded_runs;
 mod support;
+mod task_timeout;
 mod terminal;
 mod triage;
 mod updates;
@@ -74,10 +91,16 @@ pub use admission::{
     ConcurrencyUsage, HeldBatch, HeldDebounce, MAX_THROTTLE_OVERRIDE_TTL, QuotaUsage,
     ThrottleBacklog, ThrottleBucket, ThrottleOverride,
 };
-pub use admission::{admit_child, llm_budget};
+pub use admission::{
+    FLEET_GATES_DDL, FileGateStore, FleetGateStore, GateStore, UNREAD_GATE_REASON,
+};
+pub use admission::{admit_child, llm_budget, refuse_child_quota_key};
 pub use batch_reset::{BATCH_RESET_MAX_COHORT, BatchResetReport, BatchResetRequest};
 pub use batch_start::{BatchStartReport, BatchStartRequest};
-pub use engine_metrics::QUEUE as METRICS_QUEUE;
+pub use callback_delivery::{COMPLETION_DELIVERY_BATCH, DeliveryClaim, DeliveryReport};
+pub use completion::TerminalEffects;
+pub use completion::{Fire, fire_closed};
+pub use erase::{ChildElsewhere, EraseElsewhere, TriggerTargetElsewhere};
 pub use ledger_export::deliver_write_ledger_claim;
 pub use outcome::{
     AdmittedUpdate, ExecutionOutcome, PassReport, RunState, SignalDelivery, SignalWithStart,
@@ -87,7 +110,10 @@ pub use outcome::{
 pub use pause::{
     AUTO_RESUME_ACTOR, MAX_PAUSE_REASON_LEN, PausedWorkflowExecution, ResumedWorkflowExecution,
 };
+pub use progress::ProgressSink;
+pub use rate_gauges::RateGaugeBoard;
 pub use rerun::SqliteRerunRequest;
+pub use spec::chain_deadline_at;
 pub use spec::child_run_config;
 pub use spec::{
     ActivityBody, ActivityRunner, ActivitySpec, ContextActivityBody, ContextFn, LedgerActivityBody,
@@ -146,6 +172,25 @@ pub struct SqliteRuntime {
     /// Any non-panic outcome clears it, so only *consecutive* panics count
     /// against [`WORKFLOW_PANIC_MAX_ATTEMPTS`](outcome::WORKFLOW_PANIC_MAX_ATTEMPTS).
     workflow_panic_strikes: HashMap<ExecutionId, u32>,
+    /// The workflow task timeout, as `WorkerConfig::workflow_task_timeout`
+    /// sets it on Postgres. `ZERO` turns the budget off. See
+    /// [`task_timeout`].
+    workflow_task_timeout: std::time::Duration,
+    /// The strikes that fail a run, as `WorkerConfig::poison_pill_threshold`
+    /// sets them on Postgres. `0` or less never fails a run.
+    poison_pill_threshold: i32,
+    /// Consecutive cut decisions, by run. It is in-process and resets on
+    /// restart, like the strike map of the Postgres worker. A decision
+    /// within the budget clears the strikes of its run.
+    workflow_task_timeout_strikes: HashMap<ExecutionId, i32>,
+    /// The run that the cycle that runs now failed for its cut decisions.
+    /// That end records a terminal and no duration, as a Postgres quarantine
+    /// does.
+    quarantined_run: Option<ExecutionId>,
+    /// The deliveries of the decision cycle that runs now. The drive
+    /// records their metrics once the cycle ends. See
+    /// [`engine_metrics::CycleWatch`].
+    cycle_watch: Option<engine_metrics::CycleWatch>,
     /// Wall-clock source for the public drivers (issue #1069).
     /// [`run_until_blocked`](Self::run_until_blocked) and
     /// [`poll_once`](Self::poll_once) read it **once per decision cycle**. A
@@ -230,6 +275,9 @@ pub struct SqliteRuntime {
     max_workflow_pause_duration: std::time::Duration,
     /// The fleet ceilings of the run timeouts. The default sets none.
     run_ceilings: RunCeilings,
+    /// The window of a start idempotency key, in milliseconds. A second
+    /// start of the key inside it returns the run of the first.
+    start_idempotency_window_ms: i64,
     /// The payload store of the fan-out result writer.
     /// `None` has no store, as a Postgres worker without one.
     payload_offloader: Option<std::sync::Arc<autumn_harvest::payload_store::PayloadOffloader>>,
@@ -248,6 +296,13 @@ pub struct SqliteRuntime {
     /// The rows of one batch of the re-encryption sweep. `0` or less turns
     /// the sweep off.
     codec_rotation_batch_size: i64,
+    /// The last row of the last page of the external outbox that
+    /// [`next_external_requests`](Self::next_external_requests) read. It
+    /// lives in memory. A new open starts at the oldest row.
+    relay_cursor: std::cell::Cell<Option<crate::outbox::PendingRow>>,
+    /// The last child id of the last page of cross-slot children that the
+    /// relay read. The next page starts after it.
+    cross_slot_cursor: std::cell::RefCell<Option<String>>,
     /// The slot identity of the file. The open reads it, and
     /// [`claim_shard`](Self::claim_shard) sets it. `None` mints `UNENCODED`
     /// ids. See [`shard_identity`](crate::shard_identity).
@@ -258,6 +313,41 @@ pub struct SqliteRuntime {
     /// Reads the other files of a slot fleet for a cross-type
     /// continue-as-new. See [`fleet_occupancy`](crate::fleet_occupancy).
     fleet_occupancy: Option<std::sync::Arc<dyn crate::fleet_occupancy::FleetOccupancy>>,
+    /// The gate store of the fleet of this file. `None` reads the gates of
+    /// this file only. See [`GateStore`](admission::gate::GateStore).
+    gate_store: Option<std::sync::Arc<dyn admission::gate::GateStore>>,
+    /// The runtime clock, in epoch milliseconds, of the last pass that
+    /// recorded `harvest.admission.gates_active`. `None` before the first.
+    gates_gauge_at: Option<i64>,
+    /// The runtime clock, in epoch milliseconds, of the last pass that
+    /// recorded `harvest.dlq.entries`. `None` before the first.
+    dlq_gauge_at: Option<i64>,
+    /// The runtime clock, in epoch milliseconds, of the last pass that
+    /// recorded the rate-limit gauges. `None` before the first.
+    rate_gauge_at: Option<i64>,
+    /// The seat of this file on the rate-limit gauge board of its process.
+    /// See [`share_rate_gauges`](Self::share_rate_gauges).
+    rate_gauge_seat: rate_gauges::GaugeSeat,
+    /// Where the live progress chunks go. `None` drops them. See
+    /// [`set_progress_sink`](Self::set_progress_sink).
+    progress_sink: Option<std::sync::Arc<dyn ProgressSink>>,
+    /// Whether the connection records the run changes. See
+    /// [`record_change_notes`](Self::record_change_notes).
+    change_notes: crate::change_notes::Recording,
+    /// The completion-callback config of this runtime. `None` writes no
+    /// delivery row. See
+    /// [`set_completion_callback_config`](Self::set_completion_callback_config).
+    callback_config:
+        Option<std::sync::Arc<autumn_harvest::completion_callback::CallbackRuntimeConfig>>,
+    /// The served queue list as a JSON array. `None`, the default, serves
+    /// each queue. See [`set_served_queues`](Self::set_served_queues).
+    served_queues: Option<String>,
+    /// The build id of the worker of this runtime. Empty by default. See
+    /// [`set_worker_build`](Self::set_worker_build).
+    worker_build: String,
+    /// The decision cycles of the runs of unserved queues. See
+    /// [`set_decision_market`](Self::set_decision_market).
+    remote_decisions: remote_decisions::Decisions,
 }
 
 impl Drop for SqliteRuntime {
@@ -284,3 +374,15 @@ enum Checkpointer {
 /// and usable across the async drivers. The closure runs synchronously and is
 /// never held across an `.await`.
 type NowFn = std::sync::Arc<dyn Fn() -> Timestamp + Send + Sync>;
+
+/// Where the external requests of a run of this file go. A file with a
+/// fleet occupancy probe sits in slot mode, beside other files.
+pub fn delivery_of(
+    identity: Option<&crate::shard_identity::ShardIdentity>,
+    multi_file: bool,
+) -> crate::composition::Delivery {
+    crate::composition::Delivery {
+        caller_slot: identity.map_or(autumn_harvest::types::ShardId::UNENCODED, |id| id.slot),
+        multi_file,
+    }
+}

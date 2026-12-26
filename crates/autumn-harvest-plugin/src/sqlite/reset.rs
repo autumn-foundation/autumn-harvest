@@ -29,10 +29,12 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::api::{ApiState, map_error, parse_exec};
+use super::forwarded::{Refused, on_driver};
+use super::front::Forward;
 use super::ops::{Audit, AuditOutcome, audit_outcome};
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::{
@@ -58,17 +60,6 @@ fn failure_summary(error: &HarvestSqliteError) -> String {
         HarvestSqliteError::Sqlite(SqliteError::Reset(refusal)) => format!("{refusal:?}"),
         other => other.to_string(),
     }
-}
-
-/// Run a reset call on the driver. A storage error and a refusal are both
-/// the error.
-async fn on_driver<T: Send + 'static>(
-    handle: &HarvestSqlite,
-    job: impl FnOnce(&mut autumn_harvest_sqlite::SqliteRuntime) -> Result<T, SqliteError>
-    + Send
-    + 'static,
-) -> Result<T, HarvestSqliteError> {
-    Ok(handle.run(job).await??)
 }
 
 /// One audit row of a reset or a retry.
@@ -129,15 +120,18 @@ async fn reset_workflow(
         Err(error) => return error.into_response(),
     };
     if query.dry_run {
-        return match on_driver(&handle, move |rt| rt.preview_reset(exec, request)).await {
-            Ok(plan) => (StatusCode::OK, Json(plan)).into_response(),
-            Err(error) => reset_failure(error),
+        let write = ResetRun::plan(exec, request, ResetForm::Workflow);
+        return match settle(&handle, write, ResetForm::Workflow).await {
+            Ok(ResetAnswer::Plan(plan)) => (StatusCode::OK, Json(plan)).into_response(),
+            Ok(ResetAnswer::Reset(result)) => (StatusCode::OK, Json(result)).into_response(),
+            Err(refused) => refused.1,
         };
     }
     let target = exec.to_string();
     let row = reset_row(&target);
-    match on_driver(&handle, move |rt| rt.reset(exec, request)).await {
-        Ok(result) => {
+    let write = ResetRun::reset(exec, request, ResetForm::Workflow);
+    match settle(&handle, write, ResetForm::Workflow).await {
+        Ok(ResetAnswer::Reset(result)) => {
             audit_reset(&state, &headers, &row, succeeded()).await;
             (
                 StatusCode::CREATED,
@@ -145,11 +139,29 @@ async fn reset_workflow(
             )
                 .into_response()
         }
-        Err(error) => {
-            let summary = failure_summary(&error);
+        Ok(ResetAnswer::Plan(plan)) => (StatusCode::OK, Json(plan)).into_response(),
+        Err(refused) => {
+            let (summary, response) = *refused;
             audit_reset(&state, &headers, &row, failed(Some(&summary))).await;
-            reset_failure(error)
+            response
         }
+    }
+}
+
+/// Reset `exec` for the reset form of the run page. Return the new run, or
+/// the refusal as its audit summary and its JSON answer.
+pub(super) async fn reset_from_form(
+    handle: &HarvestSqlite,
+    exec: ExecutionId,
+    request: WorkflowResetRequest,
+) -> Result<ExecutionId, Box<(String, Response)>> {
+    let write = ResetRun::reset(exec, request, ResetForm::Workflow);
+    match settle(handle, write, ResetForm::Workflow).await? {
+        ResetAnswer::Reset(result) => Ok(result.new_exec_id),
+        ResetAnswer::Plan(_) => Err(Box::new((
+            "the reset returned a plan".to_owned(),
+            StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        ))),
     }
 }
 
@@ -199,7 +211,11 @@ pub(super) async fn retry_dag_run(
     headers: HeaderMap,
     Json(request): Json<DagRetryRequest>,
 ) -> Response {
-    match retry_inner(&state, &dag_name, &run_exec_id, &headers, request).await {
+    let surface = RetrySurface {
+        route: DAG_RETRY_ROUTE,
+        source: None,
+    };
+    match retry_inner(&state, &dag_name, &run_exec_id, &headers, request, surface).await {
         Ok(response) => {
             let status = if response.dry_run {
                 StatusCode::OK
@@ -208,7 +224,45 @@ pub(super) async fn retry_dag_run(
             };
             (status, Json(response)).into_response()
         }
-        Err(failure) => failure.into_http_response(),
+        Err(failure) => match *failure {
+            RetryFailure::Failure(failure) => failure.into_http_response(),
+            RetryFailure::Answer(_, response) => response,
+        },
+    }
+}
+
+/// A failed DAG run retry: a refusal of the route, or the audit summary and
+/// the answer that the driver of the file rendered.
+pub(super) enum RetryFailure {
+    Failure(DagRetryFailure),
+    Answer(String, Response),
+}
+
+impl RetryFailure {
+    /// The failure in the shape that the Vantage retry page reads.
+    ///
+    /// A rendered answer keeps its status and its summary.
+    pub(super) fn into_failure(self) -> DagRetryFailure {
+        match self {
+            Self::Failure(failure) => failure,
+            Self::Answer(summary, response) => DagRetryFailure::Other(
+                AutumnError::bad_request_msg(summary).with_status(response.status()),
+            ),
+        }
+    }
+}
+
+/// The audit route and source of one retry caller. The Vantage page names
+/// its own route and the source `ui`, as on Postgres.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RetrySurface<'a> {
+    pub(super) route: &'a str,
+    pub(super) source: Option<&'a str>,
+}
+
+impl From<DagRetryFailure> for Box<RetryFailure> {
+    fn from(failure: DagRetryFailure) -> Self {
+        Self::new(RetryFailure::Failure(failure))
     }
 }
 
@@ -265,13 +319,14 @@ fn check_retry_source(
 
 /// The flow of a DAG run retry. Only the reset call writes an audit row, as
 /// on Postgres.
-async fn retry_inner(
+pub(super) async fn retry_inner(
     state: &ApiState,
     dag_name: &str,
     run_exec_id: &str,
     headers: &HeaderMap,
     request: DagRetryRequest,
-) -> Result<DagRetryResponse, DagRetryFailure> {
+    surface: RetrySurface<'_>,
+) -> Result<DagRetryResponse, Box<RetryFailure>> {
     let DagRetryRequest {
         from_nodes,
         reason,
@@ -281,7 +336,8 @@ async fn retry_inner(
     if reason.trim().is_empty() || operator_id.trim().is_empty() {
         return Err(DagRetryFailure::BadRequest(
             "`reason` and `operator_id` are required".to_string(),
-        ));
+        )
+        .into());
     }
     let handle = state.handle().map_err(DagRetryFailure::Other)?;
     let Some(dag) = handle
@@ -291,9 +347,9 @@ async fn retry_inner(
         .find(|dag| dag.name == dag_name)
         .cloned()
     else {
-        return Err(DagRetryFailure::NotFound(format!(
-            "DAG '{dag_name}' is not registered"
-        )));
+        return Err(
+            DagRetryFailure::NotFound(format!("DAG '{dag_name}' is not registered")).into(),
+        );
     };
     let definition = dag.build_definition().map_err(|error| {
         DagRetryFailure::Other(AutumnError::internal_server_error_msg(error.to_string()))
@@ -318,9 +374,13 @@ async fn retry_inner(
         allow_terminal_source: true,
     };
     if dry_run {
-        on_driver(&handle, move |rt| rt.preview_reset(exec, reset))
+        let write = ResetRun::plan(exec, reset, ResetForm::DagRetry);
+        settle(&handle, write, ResetForm::DagRetry)
             .await
-            .map_err(retry_failure)?;
+            .map_err(|refused| {
+                let (summary, response) = *refused;
+                Box::new(RetryFailure::Answer(summary, response))
+            })?;
         return Ok(retry_response(dag_name, exec, plan, None));
     }
     // `operator_id` names the actor of an anonymous call, as on Postgres.
@@ -330,30 +390,37 @@ async fn retry_inner(
         operation: OP_DAG_RETRY,
         target_type: TARGET_DAG,
         target_id: Some(dag_name),
-        route: DAG_RETRY_ROUTE,
+        route: surface.route,
     };
     // One file is one shard, so the row names shard `0`, as each hold row
     // of this backend does.
     let shard_id = Some(0);
-    match on_driver(&handle, move |rt| rt.reset(exec, reset)).await {
-        Ok(result) => {
+    let write = ResetRun::reset(exec, reset, ResetForm::DagRetry);
+    match settle(&handle, write, ResetForm::DagRetry).await {
+        Ok(ResetAnswer::Plan(_)) => Err(DagRetryFailure::Other(
+            AutumnError::internal_server_error_msg("the driver answered a plan to a reset"),
+        )
+        .into()),
+        Ok(ResetAnswer::Reset(result)) => {
             let outcome = AuditOutcome {
                 shard_id,
                 actor: actor.as_deref(),
+                source: surface.source,
                 ..succeeded()
             };
             audit_reset(state, headers, &row, outcome).await;
             Ok(retry_response(dag_name, exec, plan, Some(&result)))
         }
-        Err(error) => {
-            let summary = failure_summary(&error);
+        Err(refused) => {
+            let (summary, response) = *refused;
             let outcome = AuditOutcome {
                 shard_id,
                 actor: actor.as_deref(),
+                source: surface.source,
                 ..failed(Some(&summary))
             };
             audit_reset(state, headers, &row, outcome).await;
-            Err(retry_failure(error))
+            Err(Box::new(RetryFailure::Answer(summary, response)))
         }
     }
 }
@@ -383,5 +450,133 @@ fn retry_response(
         nodes_carried_over: plan.nodes_carried_over,
         new_run_exec_id: result.map(|r| r.new_exec_id.to_string()),
         events_carried_over: result.map(|r| r.events_carried_over),
+    }
+}
+
+// ── Forwarded writes ─────────────────────────────────────────────────────────
+
+/// The route that renders a refused reset.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum ResetForm {
+    /// `POST /workflows/{id}/reset`.
+    Workflow,
+    /// `POST /dags/{dag_name}/runs/{run_exec_id}/retry`.
+    DagRetry,
+}
+
+impl ResetForm {
+    /// The audit summary and the answer of the failed reset call `error`.
+    fn refusal(self, error: HarvestSqliteError) -> (String, Response) {
+        let summary = failure_summary(&error);
+        let response = match self {
+            Self::Workflow => reset_failure(error),
+            Self::DagRetry => retry_failure(error).into_http_response(),
+        };
+        (summary, response)
+    }
+}
+
+/// What a reset call gave.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ResetAnswer {
+    /// The plan of a dry run, in its JSON form.
+    Plan(serde_json::Value),
+    /// The new run of a reset.
+    Reset(ResetResult),
+}
+
+/// A reset of a run, or its plan. A plan seals an overdue run, so it
+/// writes too. The driver of the file renders a refusal for `form`.
+///
+/// The request keeps `allow_terminal_source` off the wire, so a body can
+/// never set it. Only a DAG retry sets it, and the op carries it apart.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResetRun {
+    pub exec: ExecutionId,
+    pub request: WorkflowResetRequest,
+    pub allow_terminal_source: bool,
+    pub plan_only: bool,
+    pub form: ResetForm,
+}
+
+impl ResetRun {
+    const fn plan(exec: ExecutionId, request: WorkflowResetRequest, form: ResetForm) -> Self {
+        Self {
+            exec,
+            allow_terminal_source: request.allow_terminal_source,
+            request,
+            plan_only: true,
+            form,
+        }
+    }
+
+    const fn reset(exec: ExecutionId, request: WorkflowResetRequest, form: ResetForm) -> Self {
+        Self {
+            exec,
+            allow_terminal_source: request.allow_terminal_source,
+            request,
+            plan_only: false,
+            form,
+        }
+    }
+}
+
+impl Forward for ResetRun {
+    type Output = Result<ResetAnswer, Refused>;
+
+    fn exec(&self) -> Option<ExecutionId> {
+        Some(self.exec)
+    }
+
+    fn output_exec(output: &Self::Output) -> Option<ExecutionId> {
+        match output {
+            Ok(ResetAnswer::Reset(result)) => Some(result.new_exec_id),
+            _ => None,
+        }
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self {
+            exec,
+            mut request,
+            allow_terminal_source,
+            plan_only,
+            form,
+        } = self;
+        request.allow_terminal_source = allow_terminal_source;
+        let answer = if plan_only {
+            on_driver(file, move |rt| rt.preview_reset(exec, request))
+                .await
+                .and_then(|plan| {
+                    serde_json::to_value(plan).map_err(|error| HarvestSqliteError::Remote {
+                        status: 500,
+                        message: format!("a reset plan has no JSON form: {error}"),
+                    })
+                })
+                .map(ResetAnswer::Plan)
+        } else {
+            on_driver(file, move |rt| rt.reset(exec, request))
+                .await
+                .map(ResetAnswer::Reset)
+        };
+        Ok(match answer {
+            Ok(answer) => Ok(answer),
+            Err(error) => Err(Refused::render(form.refusal(error)).await),
+        })
+    }
+}
+
+/// Run the reset call `write` on the driver of the file of `handle`. A
+/// refusal is its audit summary and its answer. A front renders a refusal
+/// of the inbox for `form`.
+async fn settle(
+    handle: &HarvestSqlite,
+    write: ResetRun,
+    form: ResetForm,
+) -> Result<ResetAnswer, Box<(String, Response)>> {
+    match handle.forward(write).await {
+        Ok(Ok(answer)) => Ok(answer),
+        Ok(Err(refused)) => Err(Box::new(refused.into_parts())),
+        Err(error) => Err(Box::new(form.refusal(error))),
     }
 }

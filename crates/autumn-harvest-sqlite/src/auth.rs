@@ -344,11 +344,9 @@ impl SqliteAuthStore {
     fn prepare(conn: Connection) -> SqliteResult<Self> {
         // As in `SqliteRuntime::open`: wait for the other writer, and keep a
         // commit across a crash.
-        conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;\n\
-             PRAGMA journal_mode = WAL;\n\
-             PRAGMA synchronous = FULL;",
-        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        crate::wal_mode::enter(&conn)?;
+        conn.execute_batch("PRAGMA synchronous = FULL;")?;
         // The column upgrade checks for a column, then adds it. One writer
         // turn holds the write lock over both steps. So two opens of one new
         // file never add the same column twice.

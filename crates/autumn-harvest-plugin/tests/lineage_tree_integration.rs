@@ -219,6 +219,15 @@ impl<'a> Spec<'a> {
 
 async fn insert(conn: &mut AsyncPgConnection, spec: Spec<'_>) -> ExecutionId {
     let exec_id = ExecutionId::new_for_shard(ShardId::new(spec.shard));
+    insert_as(conn, exec_id, spec).await
+}
+
+/// Insert the run of `spec` under the id `exec_id`.
+async fn insert_as(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+    spec: Spec<'_>,
+) -> ExecutionId {
     let row = NewWorkflowExecution {
         quota_key: None,
         continued_from_exec_id: None,
@@ -634,6 +643,409 @@ async fn an_unreachable_shard_degrades_to_partial_instead_of_failing_the_whole_c
         .expect("summary names the down shard too");
     assert_eq!(summary_unavailable.len(), 1);
     assert_eq!(summary_unavailable[0]["shard_id"], 1);
+}
+
+/// The item of `exec` in a children answer.
+fn item(body: &Value, exec: ExecutionId) -> &Value {
+    body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["exec_id"] == exec.to_string())
+        .unwrap_or_else(|| panic!("{exec} is not an item: {body}"))
+}
+
+/// A child on a second shard and a grandchild on a third shard are in the
+/// children read and in the tree read. Each row carries its own shard. Twin of the
+/// SQLite `children_and_tree_gather_a_lineage_over_three_slot_files`.
+#[tokio::test]
+async fn children_and_tree_read_a_lineage_over_three_shards() {
+    let (admin, _guard) = setup_server().await;
+    let urls = [
+        create_shard_db(&admin, &unique("lineage_t0")).await,
+        create_shard_db(&admin, &unique("lineage_t1")).await,
+        create_shard_db(&admin, &unique("lineage_t2")).await,
+    ];
+    let mut conn0 = AsyncPgConnection::establish(&urls[0])
+        .await
+        .expect("shard 0");
+    let mut conn1 = AsyncPgConnection::establish(&urls[1])
+        .await
+        .expect("shard 1");
+    let mut conn2 = AsyncPgConnection::establish(&urls[2])
+        .await
+        .expect("shard 2");
+
+    let root = insert(&mut conn0, Spec::root("root")).await;
+    let child = insert(&mut conn1, Spec::child(root, "child", 1).on_shard(1)).await;
+    let grand = insert(&mut conn2, Spec::child(child, "grandchild", 2).on_shard(2)).await;
+
+    let mut pools = BTreeMap::new();
+    for (shard, url) in urls.iter().enumerate() {
+        pools.insert(ShardId::new(i32::try_from(shard).unwrap()), build_pool(url));
+    }
+    let app = build_app(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0, 1, 2]),
+    );
+
+    let (status, deep) = get_json(&app, &format!("/workflows/{root}/children?depth=1")).await;
+    assert_eq!(status, StatusCode::OK, "{deep}");
+    wire_contract::children_shape(&deep);
+    assert_eq!(deep["items"].as_array().map(Vec::len), Some(2), "{deep}");
+    assert_eq!(item(&deep, child)["shard_id"], 1, "{deep}");
+    assert_eq!(item(&deep, child)["depth"], 0, "{deep}");
+    assert_eq!(item(&deep, grand)["shard_id"], 2, "{deep}");
+    assert_eq!(item(&deep, grand)["depth"], 1, "{deep}");
+
+    let (status, direct) = get_json(&app, &format!("/workflows/{root}/children")).await;
+    assert_eq!(status, StatusCode::OK, "{direct}");
+    wire_contract::children_shape(&direct);
+    assert_eq!(
+        direct["items"].as_array().map(Vec::len),
+        Some(1),
+        "{direct}"
+    );
+
+    let (status, tree) = get_json(&app, &format!("/workflows/{root}/tree")).await;
+    assert_eq!(status, StatusCode::OK, "{tree}");
+    wire_contract::tree_shape(&tree);
+    assert_eq!(tree["node_count"], 3, "{tree}");
+    let middle = children_of(&tree["root"]);
+    assert_eq!(middle.len(), 1, "{tree}");
+    assert_eq!(middle[0]["execution_id"], child.to_string(), "{tree}");
+    assert_eq!(middle[0]["shard_id"], 1, "{tree}");
+    let leaves = children_of(&middle[0]);
+    assert_eq!(leaves.len(), 1, "{tree}");
+    assert_eq!(leaves[0]["execution_id"], grand.to_string(), "{tree}");
+    assert_eq!(leaves[0]["shard_id"], 2, "{tree}");
+}
+
+/// A cross-shard child whose start the relay has not run yet is only a
+/// relay row on the shard of its parent. The children read and the tree
+/// read show it as a pending start on its target shard. Once the target
+/// shard holds the child, each read shows that row once. Twin of the SQLite
+/// `an_undelivered_cross_slot_start_shows_as_a_pending_start`.
+#[tokio::test]
+async fn a_pending_cross_shard_start_shows_in_children_and_tree() {
+    let (admin, _guard) = setup_server().await;
+    let url0 = create_shard_db(&admin, &unique("lineage_r0")).await;
+    let url1 = create_shard_db(&admin, &unique("lineage_r1")).await;
+    let mut conn0 = AsyncPgConnection::establish(&url0).await.expect("shard 0");
+    let mut conn1 = AsyncPgConnection::establish(&url1).await.expect("shard 1");
+
+    let root = insert(&mut conn0, Spec::root("root")).await;
+    let child = ExecutionId::new_for_shard(ShardId::new(1));
+    diesel::insert_into(autumn_harvest::schema::harvest_cross_shard_children::table)
+        .values(&autumn_harvest::models::NewCrossShardChildRow {
+            child_exec_id: child.as_uuid(),
+            parent_exec_id: root.as_uuid(),
+            target_shard: 1,
+            status: "PENDING_START".to_owned(),
+            parent_close_policy: None,
+            workflow_name: "child_wf".to_owned(),
+            child_spec: json!({}),
+        })
+        .execute(&mut conn0)
+        .await
+        .expect("insert the relay row");
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url0));
+    pools.insert(ShardId::new(1), build_pool(&url1));
+    let app = build_app(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0, 1]),
+    );
+
+    let (status, children) = get_json(&app, &format!("/workflows/{root}/children")).await;
+    assert_eq!(status, StatusCode::OK, "{children}");
+    wire_contract::children_shape(&children);
+    assert_eq!(
+        children["items"].as_array().map(Vec::len),
+        Some(1),
+        "{children}"
+    );
+    let pending = item(&children, child);
+    assert_eq!(pending["status"], "PendingStart", "{children}");
+    assert_eq!(pending["shard_id"], 1, "{children}");
+    assert_eq!(pending["depth"], 0, "{children}");
+    assert_eq!(pending["workflow_name"], "child_wf", "{children}");
+
+    let (status, deep) = get_json(&app, &format!("/workflows/{root}/children?depth=1")).await;
+    assert_eq!(status, StatusCode::OK, "{deep}");
+    assert_eq!(item(&deep, child)["status"], "PendingStart", "{deep}");
+
+    let (status, tree) = get_json(&app, &format!("/workflows/{root}/tree")).await;
+    assert_eq!(status, StatusCode::OK, "{tree}");
+    wire_contract::tree_shape(&tree);
+    let below = children_of(&tree["root"]);
+    assert_eq!(below.len(), 1, "{tree}");
+    assert_eq!(below[0]["execution_id"], child.to_string(), "{tree}");
+    assert_eq!(below[0]["state"], "PENDING_START", "{tree}");
+    assert_eq!(below[0]["shard_id"], 1, "{tree}");
+    assert_eq!(below[0]["workflow_id"], child.to_string(), "{tree}");
+    assert_eq!(below[0]["parent_id"], root.to_string(), "{tree}");
+
+    // The relay created the child but has not marked its row yet. Each read
+    // shows the row of the child, once.
+    insert_as(&mut conn1, child, Spec::child(root, "child", 1).on_shard(1)).await;
+    let (_, children) = get_json(&app, &format!("/workflows/{root}/children")).await;
+    assert_eq!(
+        children["items"].as_array().map(Vec::len),
+        Some(1),
+        "{children}"
+    );
+    assert_eq!(item(&children, child)["status"], "Running", "{children}");
+    let (_, tree) = get_json(&app, &format!("/workflows/{root}/tree")).await;
+    assert_eq!(tree["node_count"], 2, "{tree}");
+    assert_eq!(children_of(&tree["root"])[0]["state"], "RUNNING", "{tree}");
+}
+
+/// The child ids of a children answer, sorted.
+fn item_ids(body: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|item| item["exec_id"].as_str().map(str::to_owned))
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The ids `ids` as strings, sorted.
+fn sorted_ids(ids: &[ExecutionId]) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    ids.sort();
+    ids
+}
+
+/// The children filter `?status=PendingStart` selects the pending starts
+/// only. Each other status leaves them out. A direct read and a deep read
+/// filter in the same way. Twin of the SQLite
+/// `a_status_filter_selects_the_pending_cross_slot_starts`.
+#[tokio::test]
+async fn a_status_filter_selects_the_pending_cross_shard_starts() {
+    let (admin, _guard) = setup_server().await;
+    let url0 = create_shard_db(&admin, &unique("lineage_f0")).await;
+    let url1 = create_shard_db(&admin, &unique("lineage_f1")).await;
+    let mut conn0 = AsyncPgConnection::establish(&url0).await.expect("shard 0");
+    let mut conn1 = AsyncPgConnection::establish(&url1).await.expect("shard 1");
+
+    let root = insert(&mut conn0, Spec::root("root")).await;
+    let done = insert(
+        &mut conn0,
+        Spec::child(root, "done", 1).in_state("COMPLETED"),
+    )
+    .await;
+    let pending = ExecutionId::new_for_shard(ShardId::new(1));
+    diesel::insert_into(autumn_harvest::schema::harvest_cross_shard_children::table)
+        .values(&autumn_harvest::models::NewCrossShardChildRow {
+            child_exec_id: pending.as_uuid(),
+            parent_exec_id: root.as_uuid(),
+            target_shard: 1,
+            status: "PENDING_START".to_owned(),
+            parent_close_policy: None,
+            workflow_name: "child_wf".to_owned(),
+            child_spec: json!({}),
+        })
+        .execute(&mut conn0)
+        .await
+        .expect("insert the relay row");
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url0));
+    pools.insert(ShardId::new(1), build_pool(&url1));
+    let app = build_app(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0, 1]),
+    );
+    let base = format!("/workflows/{root}/children");
+
+    let (status, all) = get_json(&app, &base).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    wire_contract::children_shape(&all);
+    assert_eq!(item_ids(&all), sorted_ids(&[done, pending]), "{all}");
+    assert_eq!(item(&all, done)["status"], "Completed", "{all}");
+    assert_eq!(item(&all, pending)["status"], "PendingStart", "{all}");
+
+    for query in ["status=PendingStart", "status=PendingStart&depth=1"] {
+        let (status, only) = get_json(&app, &format!("{base}?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {only}");
+        wire_contract::children_shape(&only);
+        assert_eq!(item_ids(&only), sorted_ids(&[pending]), "{query}: {only}");
+        assert_eq!(only["status"], "complete", "{query}: {only}");
+    }
+    for query in ["status=Completed", "status=Completed&depth=1"] {
+        let (status, done_only) = get_json(&app, &format!("{base}?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {done_only}");
+        assert_eq!(
+            item_ids(&done_only),
+            sorted_ids(&[done]),
+            "{query}: {done_only}"
+        );
+    }
+    for query in ["status=Running", "status=Running&depth=1"] {
+        let (status, none) = get_json(&app, &format!("{base}?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {none}");
+        assert_eq!(item_ids(&none), [] as [String; 0], "{query}: {none}");
+    }
+    let (status, both) = get_json(&app, &format!("{base}?status=Completed,PendingStart")).await;
+    assert_eq!(status, StatusCode::OK, "{both}");
+    assert_eq!(item_ids(&both), sorted_ids(&[done, pending]), "{both}");
+
+    // The target shard holds the child, and its relay row still waits. The
+    // relay creates a child before it marks the row. No read lists that
+    // child as a pending start, with or without a filter.
+    insert_as(
+        &mut conn1,
+        pending,
+        Spec::child(root, "child", 2).on_shard(1),
+    )
+    .await;
+    for query in ["status=PendingStart", "status=PendingStart&depth=1"] {
+        let (status, after) = get_json(&app, &format!("{base}?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {after}");
+        assert_eq!(item_ids(&after), [] as [String; 0], "{query}: {after}");
+        assert_eq!(after["status"], "complete", "{query}: {after}");
+    }
+    for query in ["status=Running", "status=Running&depth=1"] {
+        let (_, running) = get_json(&app, &format!("{base}?{query}")).await;
+        assert_eq!(
+            item_ids(&running),
+            sorted_ids(&[pending]),
+            "{query}: {running}"
+        );
+    }
+    for query in ["", "?depth=1"] {
+        let (_, all) = get_json(&app, &format!("{base}{query}")).await;
+        assert_eq!(
+            item_ids(&all),
+            sorted_ids(&[done, pending]),
+            "{query}: {all}"
+        );
+        assert_eq!(item(&all, pending)["status"], "Running", "{query}: {all}");
+    }
+    // A page that does not list the child still drops its relay row.
+    assert_eq!(
+        paged_ids(&app, &base).await,
+        sorted_ids(&[done, pending]),
+        "each child shows once over the pages"
+    );
+}
+
+/// The child ids of every page of the children read `base`, one child a
+/// page, sorted.
+async fn paged_ids(app: &HarvestApiApp, base: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..10 {
+        let page = cursor.as_ref().map_or_else(
+            || format!("{base}?limit=1"),
+            |cursor| format!("{base}?limit=1&cursor={cursor}"),
+        );
+        let (status, body) = get_json(app, &page).await;
+        assert_eq!(status, StatusCode::OK, "{page}: {body}");
+        ids.extend(item_ids(&body));
+        match body["next_cursor"].as_str() {
+            Some(next) => cursor = Some(next.replace('|', "%7C")),
+            None => break,
+        }
+    }
+    ids.sort();
+    ids
+}
+
+/// The leaf probe of a tree read counts a relay row that waits for its
+/// start as a child. A tree cut at the child names that child as truncated,
+/// though its own child is only a relay row. Twin of the SQLite
+/// `the_leaf_probe_counts_a_pending_cross_slot_start`.
+#[tokio::test]
+async fn the_leaf_probe_counts_a_pending_cross_shard_start() {
+    let (admin, _guard) = setup_server().await;
+    let url0 = create_shard_db(&admin, &unique("lineage_p0")).await;
+    let url1 = create_shard_db(&admin, &unique("lineage_p1")).await;
+    let mut conn0 = AsyncPgConnection::establish(&url0).await.expect("shard 0");
+
+    let root = insert(&mut conn0, Spec::root("root")).await;
+    let child = insert(&mut conn0, Spec::child(root, "child", 1)).await;
+    diesel::insert_into(autumn_harvest::schema::harvest_cross_shard_children::table)
+        .values(&autumn_harvest::models::NewCrossShardChildRow {
+            child_exec_id: ExecutionId::new_for_shard(ShardId::new(1)).as_uuid(),
+            parent_exec_id: child.as_uuid(),
+            target_shard: 1,
+            status: "PENDING_START".to_owned(),
+            parent_close_policy: None,
+            workflow_name: "grandchild_wf".to_owned(),
+            child_spec: json!({}),
+        })
+        .execute(&mut conn0)
+        .await
+        .expect("insert the relay row");
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url0));
+    pools.insert(ShardId::new(1), build_pool(&url1));
+    let app = build_app(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0, 1]),
+    );
+
+    let (status, tree) = get_json(&app, &format!("/workflows/{root}/tree?max_depth=1")).await;
+    assert_eq!(status, StatusCode::OK, "{tree}");
+    wire_contract::tree_shape(&tree);
+    assert_eq!(tree["node_count"], 2, "{tree}");
+    assert_eq!(tree["status"], "complete", "{tree}");
+    assert_eq!(tree["truncated"], true, "{tree}");
+    assert_eq!(tree["truncation_reason"], "max_depth", "{tree}");
+    assert_eq!(
+        tree["truncated_parent_ids"],
+        json!([child.to_string()]),
+        "{tree}"
+    );
+}
+
+/// A shard that the children read cannot reach makes it partial. The answer
+/// names the shard and keeps the rows of each other shard. Twin of the
+/// SQLite `an_unreadable_slot_file_gives_a_partial_lineage`.
+#[tokio::test]
+async fn an_unreachable_shard_degrades_children_and_tree_to_partial() {
+    let (admin, _guard) = setup_server().await;
+    let url0 = create_shard_db(&admin, &unique("lineage_q0")).await;
+    let mut conn0 = AsyncPgConnection::establish(&url0).await.expect("shard 0");
+    let root = insert(&mut conn0, Spec::root("root")).await;
+    let child = insert(&mut conn0, Spec::child(root, "reachable", 1)).await;
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url0));
+    pools.insert(
+        ShardId::new(1),
+        build_pool("postgres://postgres:postgres@127.0.0.1:1/nonexistent"),
+    );
+    let app = build_app(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0, 1]),
+    );
+
+    for path in [
+        format!("/workflows/{root}/children"),
+        format!("/workflows/{root}/children?depth=1"),
+        format!("/workflows/{root}/tree"),
+    ] {
+        let (status, body) = get_json(&app, &path).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(body["status"], "partial", "{path}: {body}");
+        let unavailable = body["unavailable_shards"]
+            .as_array()
+            .expect("unavailable_shards");
+        assert_eq!(unavailable.len(), 1, "{path}: {body}");
+        assert_eq!(unavailable[0]["shard_id"], 1, "{path}: {body}");
+        assert!(
+            body.to_string().contains(&child.to_string()),
+            "{path}: {body}"
+        );
+    }
 }
 
 // ── Bounds (AC: no silent cap) ───────────────────────────────────────────

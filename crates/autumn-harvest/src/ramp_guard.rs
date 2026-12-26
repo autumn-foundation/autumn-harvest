@@ -372,6 +372,84 @@ pub struct RampAbort {
     pub incomplete: bool,
 }
 
+/// One ramp generation to judge: its builds, its percent and its step counts.
+///
+/// Each backend reads and merges the counts of its own files or pools. The
+/// verdict and the abort come from [`judge`], so both backends abort on the
+/// same rule.
+#[derive(Debug, Clone, Copy)]
+pub struct RampSample<'a> {
+    /// The queue of the ramp.
+    pub queue: &'a str,
+    /// The base build of the ramp.
+    pub base_build_id: &'a str,
+    /// The target build of the ramp.
+    pub target_build_id: &'a str,
+    /// The ramp percentage.
+    pub ramp_percent: i32,
+    /// The outcome counts of the base build.
+    pub base: BuildOutcomeStats,
+    /// The outcome counts of the target build.
+    pub target: BuildOutcomeStats,
+}
+
+/// The abort of `sample`, or `None` when [`evaluate`] keeps the ramp.
+#[must_use]
+pub fn judge(sample: &RampSample<'_>, config: &RampGuardConfig) -> Option<RampAbort> {
+    let RampVerdict::Abort {
+        reason,
+        base_rate,
+        target_rate,
+        target_lower_bound,
+    } = evaluate(&sample.base, &sample.target, config)
+    else {
+        return None;
+    };
+    Some(RampAbort {
+        queue: sample.queue.to_owned(),
+        base_build_id: sample.base_build_id.to_owned(),
+        target_build_id: sample.target_build_id.to_owned(),
+        ramp_percent: sample.ramp_percent,
+        reason,
+        base_rate,
+        target_rate,
+        target_lower_bound,
+        base: sample.base,
+        target: sample.target,
+        incomplete: false,
+    })
+}
+
+/// The audit summary of `abort`.
+///
+/// `failed` names each pool or file that did not clear, by its index or its
+/// shard. The summary names it by that number only, so no database error
+/// text reaches the audit log.
+#[must_use]
+pub fn abort_summary<T: std::fmt::Display>(abort: &RampAbort, failed: &[T]) -> String {
+    let mut summary = format!(
+        "reason={} {}ramp_percent={} \
+         target_rate={:.4} target_lower_bound={:.4} base_rate={:.4} \
+         target_started={} target_settled={} base_started={} base_settled={}",
+        abort.reason.as_str(),
+        abort_summary_tag(&abort.target_build_id, &abort.base_build_id),
+        abort.ramp_percent,
+        abort.target_rate,
+        abort.target_lower_bound,
+        abort.base_rate,
+        abort.target.started,
+        abort.target.settled(),
+        abort.base.started,
+        abort.base.settled(),
+    );
+    if !failed.is_empty() {
+        let pools: Vec<String> = failed.iter().map(ToString::to_string).collect();
+        summary.push_str("; clear pending on pools ");
+        summary.push_str(&pools.join(","));
+    }
+    summary
+}
+
 // ── Database pass ─────────────────────────────────────────────────────────────
 
 /// The longest time that the reads of one pass may take.
@@ -1833,7 +1911,6 @@ async fn claim_on_pool(
 }
 
 /// The part of an abort's audit summary that names its two builds.
-#[cfg(feature = "db")]
 fn abort_summary_tag(target: &str, base: &str) -> String {
     format!("target_build={target} base_build={base} ")
 }
@@ -1869,26 +1946,7 @@ async fn record_abort(
     failed_pools: &[usize],
     bound: Duration,
 ) -> ReportOutcome {
-    let mut summary = format!(
-        "reason={} {}ramp_percent={} \
-         target_rate={:.4} target_lower_bound={:.4} base_rate={:.4} \
-         target_started={} target_settled={} base_started={} base_settled={}",
-        abort.reason.as_str(),
-        abort_summary_tag(&abort.target_build_id, &abort.base_build_id),
-        abort.ramp_percent,
-        abort.target_rate,
-        abort.target_lower_bound,
-        abort.base_rate,
-        abort.target.started,
-        abort.target.settled(),
-        abort.base.started,
-        abort.base.settled(),
-    );
-    if !failed_pools.is_empty() {
-        let pools: Vec<String> = failed_pools.iter().map(ToString::to_string).collect();
-        summary.push_str("; clear pending on pools ");
-        summary.push_str(&pools.join(","));
-    }
+    let summary = abort_summary(abort, failed_pools);
     let status = if failed_pools.is_empty() {
         crate::audit::STATUS_SUCCEEDED
     } else {
@@ -2167,28 +2225,17 @@ impl RampGuard {
                     .await;
                 continue;
             }
-            let RampVerdict::Abort {
-                reason,
-                base_rate,
-                target_rate,
-                target_lower_bound,
-            } = evaluate(&ramp.base, &ramp.target, &self.config)
-            else {
-                continue;
-            };
-            let (queue, base_build_id, target_build_id) = key.clone();
-            let abort = RampAbort {
+            let (queue, base_build_id, target_build_id) = key;
+            let sample = RampSample {
                 queue,
                 base_build_id,
                 target_build_id,
                 ramp_percent: ramp.ramp_percent,
-                reason,
-                base_rate,
-                target_rate,
-                target_lower_bound,
                 base: ramp.base,
                 target: ramp.target,
-                incomplete: false,
+            };
+            let Some(abort) = judge(&sample, &self.config) else {
+                continue;
             };
             let callers: Vec<uuid::Uuid> = ramp.callers.iter().copied().collect();
             if let Some(abort) = self
@@ -3183,13 +3230,56 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "db")]
     #[test]
     fn abort_summary_tag_names_both_builds() {
         assert_eq!(
             abort_summary_tag("b2", "b1"),
             "target_build=b2 base_build=b1 "
         );
+    }
+
+    #[test]
+    fn judge_builds_the_abort_and_its_summary() {
+        let config = RampGuardConfig::new().with_min_samples(10);
+        let base = BuildOutcomeStats {
+            started: 40,
+            completed: 40,
+            failed: 0,
+            nd_blocked: 0,
+        };
+        let target = BuildOutcomeStats {
+            started: 40,
+            completed: 10,
+            failed: 30,
+            nd_blocked: 0,
+        };
+        let sample = RampSample {
+            queue: "q",
+            base_build_id: "b1",
+            target_build_id: "b2",
+            ramp_percent: 25,
+            base,
+            target,
+        };
+        let abort = judge(&sample, &config).expect("the target fails too many runs");
+        assert_eq!(abort.reason, RampAbortReason::FailureRate);
+        assert_eq!((abort.queue.as_str(), abort.ramp_percent), ("q", 25));
+        assert!(!abort.incomplete);
+        let summary = abort_summary(&abort, &[] as &[usize]);
+        assert!(
+            summary
+                .starts_with("reason=failure_rate target_build=b2 base_build=b1 ramp_percent=25 "),
+            "{summary}"
+        );
+        assert!(
+            abort_summary(&abort, &[2, 5]).ends_with("; clear pending on pools 2,5"),
+            "the summary names each pool that did not clear"
+        );
+        let healthy = RampSample {
+            target: base,
+            ..sample
+        };
+        assert_eq!(judge(&healthy, &config), None);
     }
 
     #[test]

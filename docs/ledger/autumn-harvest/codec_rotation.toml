@@ -8,14 +8,6 @@ tables = ["harvest_codec_key_state"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/codec_rotation.md"
 
-["db::blocking_workers"]
-driver = "per_tick"
-backend = ["postgres"]
-kind = ["read"]
-tables = ["harvest_workers"]
-measured = "unmeasured"
-plan = "docs/ledger/plans/autumn-harvest/codec_rotation.md"
-
 ["db::claim_completed_cursor_revalidation_statement"]
 driver = "per_tick"
 backend = ["postgres"]
@@ -52,6 +44,14 @@ driver = "per_tick"
 backend = ["postgres"]
 kind = ["read"]
 tables = ["harvest_codec_rotation_cursor"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/codec_rotation.md"
+
+["db::live_workers"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workers"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/codec_rotation.md"
 

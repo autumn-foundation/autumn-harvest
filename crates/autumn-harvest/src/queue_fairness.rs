@@ -145,6 +145,49 @@ pub const MAX_FAIRNESS_OVERRIDES_PER_QUEUE: usize = 1000;
 /// It equals the quota key cap, so a valid quota key fits as a fairness key.
 pub const MAX_FAIRNESS_KEY_LEN: usize = 256;
 
+/// One weight override.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FairnessWeight {
+    /// The queue of the key.
+    pub queue_name: String,
+    /// The fairness key.
+    pub fairness_key: String,
+    /// The weight. A key with weight `w` gets `w` claims for each claim of a
+    /// key with weight `1`, while both have work.
+    pub weight: f64,
+    /// Who set the override.
+    pub updated_by: String,
+    /// When the override was set.
+    pub updated_at: jiff::Timestamp,
+}
+
+/// The claim state of one key, for operators.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FairnessKeyState {
+    /// The queue of the key.
+    pub queue_name: String,
+    /// The fairness key. The empty key holds rows with no key.
+    pub fairness_key: String,
+    /// The virtual time at which the key may start next.
+    pub pass: f64,
+    /// The start tag of the last claim of the key.
+    pub last_start: f64,
+    /// `max(pass, V) - V`. The claim serves keys with a smaller lag first.
+    pub lag: f64,
+    /// When a claim or prune last wrote the row.
+    pub updated_at: jiff::Timestamp,
+}
+
+/// The refusal of a new override on a queue at
+/// [`MAX_FAIRNESS_OVERRIDES_PER_QUEUE`]. Both backends answer it.
+#[must_use]
+pub fn cap_reached_message(queue_name: &str) -> String {
+    format!(
+        "queue {queue_name:?} already holds {MAX_FAIRNESS_OVERRIDES_PER_QUEUE} \
+         fairness weight overrides; clear one first"
+    )
+}
+
 /// Check a queue name for fair claims.
 ///
 /// The weight routes carry the queue in a URL path segment, and URL parsing

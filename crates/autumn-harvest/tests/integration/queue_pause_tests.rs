@@ -122,6 +122,30 @@ async fn enqueue_activity(
     queue::enqueue(conn, &params).await.expect("enqueue")
 }
 
+/// Enqueue the workflow task of a new run on `queue`.
+async fn enqueue_workflow_task(conn: &mut AsyncPgConnection, queue: &str) -> Uuid {
+    let exec_id = insert_execution(conn).await;
+    let mut params = EnqueueParams::new(queue, TaskType::Workflow, serde_json::json!({}));
+    params.workflow_exec_id = Some(exec_id);
+    queue::enqueue(conn, &params).await.expect("enqueue")
+}
+
+/// The run of the task `id`.
+async fn execution_of(conn: &mut AsyncPgConnection, id: Uuid) -> Uuid {
+    use diesel_async::RunQueryDsl;
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::Uuid)]
+        workflow_exec_id: Uuid,
+    }
+    diesel::sql_query("SELECT workflow_exec_id FROM harvest_task_queue WHERE id = $1")
+        .bind::<diesel::sql_types::Uuid, _>(id)
+        .get_result::<Row>(conn)
+        .await
+        .expect("task run")
+        .workflow_exec_id
+}
+
 async fn task_state(conn: &mut AsyncPgConnection, id: Uuid) -> String {
     use diesel_async::RunQueryDsl;
     #[derive(diesel::QueryableByName)]
@@ -418,6 +442,80 @@ async fn pause_holds_dispatch_and_resume_releases_it() {
     );
 }
 
+/// A queue hold holds the workflow tasks of the queue too. The claim gate has
+/// no task-type guard, so no worker takes the next decision of a run on a
+/// held queue. A workflow task on another queue is still claimed. The `SQLite`
+/// twin is `a_queue_pause_holds_the_decision_cycles_of_its_runs`.
+#[tokio::test]
+async fn a_queue_pause_holds_the_workflow_tasks_of_the_queue() {
+    let (mut conn, _c) = setup_db().await;
+    let held_q = unique_queue("wf-held");
+    let live_q = unique_queue("wf-live");
+    let held = enqueue_workflow_task(&mut conn, &held_q).await;
+    let live = enqueue_workflow_task(&mut conn, &live_q).await;
+
+    let outcome = queue_pause::pause_queue(&mut conn, &held_q, "decider outage", "alice", None)
+        .await
+        .expect("pause");
+    assert_eq!(
+        outcome.held_task_count, 1,
+        "the workflow task counts as held"
+    );
+
+    assert_eq!(
+        claim_one(&mut conn, &held_q).await,
+        None,
+        "no worker takes a workflow task of a held queue"
+    );
+    assert_eq!(task_state(&mut conn, held).await, "PENDING");
+    assert_eq!(
+        claim_one(&mut conn, &live_q).await,
+        Some(live),
+        "a workflow task of another queue is not held"
+    );
+
+    let resumed = queue_pause::resume_queue(&mut conn, &held_q, "alice")
+        .await
+        .expect("resume");
+    assert_eq!(
+        resumed.released_task_count, 1,
+        "the resume counts the released workflow task"
+    );
+    assert_eq!(
+        claim_one(&mut conn, &held_q).await,
+        Some(held),
+        "the resume releases the workflow task"
+    );
+}
+
+/// A hold of the workflow queue of a run holds only the rows of that queue.
+/// An activity task of the run on another queue is still claimed. The
+/// `SQLite` twin is `a_queue_hold_runs_the_activity_tasks_of_another_queue`.
+#[tokio::test]
+async fn a_queue_pause_does_not_hold_the_activity_tasks_of_another_queue() {
+    let (mut conn, _c) = setup_db().await;
+    let workflow_q = unique_queue("wf-held");
+    let activity_q = unique_queue("act-live");
+    let decision = enqueue_workflow_task(&mut conn, &workflow_q).await;
+    let exec_id = execution_of(&mut conn, decision).await;
+    let mut params = EnqueueParams::new(&activity_q, TaskType::Activity, serde_json::json!({}));
+    params.workflow_exec_id = Some(exec_id);
+    params.activity_name = Some("noop".to_string());
+    params.activity_id = Some(Uuid::new_v4());
+    params.schedule_to_start = Some(jiff::SignedDuration::from_secs(3));
+    let activity = queue::enqueue(&mut conn, &params).await.expect("enqueue");
+
+    queue_pause::pause_queue(&mut conn, &workflow_q, "decider outage", "alice", None)
+        .await
+        .expect("pause");
+    assert_eq!(claim_one(&mut conn, &workflow_q).await, None);
+    assert_eq!(
+        claim_one(&mut conn, &activity_q).await,
+        Some(activity),
+        "an activity task of another queue is not held"
+    );
+}
+
 /// Ledger perf pass (issue #619 follow-up). `claim_task`'s `$2` array can name
 /// several queues in one call, since a worker usually polls more than one. The
 /// pre-filtered `paused_queues` CTE derives its exclusion set from that array.
@@ -568,6 +666,44 @@ async fn schedule_to_start_is_suspended_while_paused_and_after_resume() {
         claim_one(&mut conn, &q).await,
         Some(task),
         "AC5: and the thawed task is immediately claimable"
+    );
+}
+
+/// A queue pause suspends the start budget only. A held task past its start
+/// and total deadlines times out with `ScheduleToClose`, never with
+/// `ScheduleToStart`. The SQLite publish and inline claim record the same type.
+#[tokio::test]
+async fn a_held_task_past_both_deadlines_times_out_with_schedule_to_close() {
+    use diesel_async::RunQueryDsl;
+    let (mut conn, _c) = setup_db().await;
+    let q = unique_queue("both");
+    let task = enqueue_activity(&mut conn, &q, Some(jiff::SignedDuration::from_secs(1))).await;
+
+    queue_pause::pause_queue(&mut conn, &q, "warehouse down", "alice", None)
+        .await
+        .expect("pause");
+    backdate_scheduled_at(&mut conn, task, 600).await;
+    backdate_paused_at(&mut conn, &q, 600).await;
+    diesel::sql_query(
+        "UPDATE harvest_task_queue \
+         SET schedule_to_close_at = NOW() - INTERVAL '1 second' WHERE id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(task)
+    .execute(&mut conn)
+    .await
+    .expect("backdate the total deadline");
+
+    let reasons: Vec<TimeoutReason> = timeout::find_timed_out_tasks(&mut conn)
+        .await
+        .expect("scan")
+        .into_iter()
+        .filter(|(t, _)| t.id == task)
+        .map(|(_, reason)| reason)
+        .collect();
+    assert_eq!(
+        reasons,
+        [TimeoutReason::ScheduleToClose],
+        "a held task times out on its total deadline only"
     );
 }
 

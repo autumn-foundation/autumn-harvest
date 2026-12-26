@@ -2,11 +2,11 @@
 
 use super::list_filters::WorkflowFilters;
 use super::list_query::{
-    apply_canary_list_exclusion, apply_min_history_events_filter, apply_search_attr_filters,
-    observe_shards,
+    apply_canary_list_exclusion, apply_failure_cause_filter, apply_min_history_events_filter,
+    apply_search_attr_filters, observe_shards,
 };
 use super::state::HarvestApiState;
-use super::workflow_detail::{StallReason, StalledWorkflowRow};
+use super::workflow_detail::StalledWorkflowRow;
 use crate::shard_fanout::{FanoutRows, ShardObservation, collect_fanout_rows};
 use autumn_harvest::erase;
 use autumn_harvest::error::{HarvestResult, database_error};
@@ -15,6 +15,7 @@ use autumn_harvest::schema::{
     harvest_events, harvest_signals, harvest_task_queue, harvest_timers,
     harvest_workflow_executions, harvest_workflow_executions_ext,
 };
+use autumn_harvest::stall_diagnosis::StallFacts;
 use autumn_harvest::time::sql::SqlTimestamp;
 use autumn_web::error::AutumnError;
 use diesel::{BoolExpressionMethods, ExpressionMethods, QueryDsl, SelectableHelper};
@@ -169,6 +170,9 @@ pub async fn load_stalled_workflows(
         &filters.search_attr_predicates,
         &filters.filter,
     );
+    // The list accepts `failure_cause` on this path too, so the key must filter. Without the
+    // predicate, `?no_progress_minutes=N&failure_cause=X` returns every stalled row.
+    query = apply_failure_cause_filter(query, filters.failure_cause.as_deref());
 
     if !filters.include_sleeping {
         // Include an execution if it has any non-timer pending work. Also
@@ -306,21 +310,27 @@ pub async fn load_stalled_workflows(
     // ensure temporal consistency across both.
     let now = jiff::Timestamp::now();
 
-    // ── Step 6: any unfired timer (future-dated OR overdue) ─────────────────
+    // ── Step 6: each unfired timer (future-dated OR overdue) ────────────────
     // The sleeping-filter SQL restricts "correctly sleeping" to fires_at > NOW().
-    // So overdue timers are never excluded from candidates. Checking
-    // fired = false without a fires_at bound classifies those executions as
-    // SleepingTimer rather than letting them fall through to NoPendingWork.
-    let has_unfired_timer: HashSet<uuid::Uuid> = harvest_timers::table
+    // So overdue timers are never excluded from candidates. An overdue timer
+    // still classifies its execution as SleepingTimer rather than letting it
+    // fall through to NoPendingWork.
+    let mut future_timer: HashSet<uuid::Uuid> = HashSet::new();
+    let mut overdue_timer: HashSet<uuid::Uuid> = HashSet::new();
+    for (id, fires_at) in harvest_timers::table
         .filter(harvest_timers::workflow_exec_id.eq_any(&exec_ids))
         .filter(harvest_timers::fired.eq(false))
-        .select(harvest_timers::workflow_exec_id)
-        .distinct()
-        .load::<uuid::Uuid>(conn)
+        .select((harvest_timers::workflow_exec_id, harvest_timers::fires_at))
+        .load::<(uuid::Uuid, SqlTimestamp)>(conn)
         .await
         .map_err(database_error)?
-        .into_iter()
-        .collect();
+    {
+        if fires_at.to_jiff() > now {
+            future_timer.insert(id);
+        } else {
+            overdue_timer.insert(id);
+        }
+    }
 
     Ok(candidates
         .into_iter()
@@ -329,22 +339,19 @@ pub async fn load_stalled_workflows(
             let last_event_at = last_event_ats.get(&id).copied();
             let last_event_age_seconds = last_event_at
                 .map(|ts| std::time::Duration::try_from(now - ts).map_or(0.0, |d| d.as_secs_f64()));
-            let stall_reason = Some(if has_activity.contains(&id) {
-                StallReason::PendingActivity
-            } else if has_child.contains(&id) {
-                StallReason::PendingChild
-            } else if has_signal.contains(&id) {
-                StallReason::AwaitingSignal
-            } else if has_unfired_timer.contains(&id) {
-                StallReason::SleepingTimer
-            } else {
-                StallReason::NoPendingWork
-            });
+            // The rule that names the reason is shared with the SQLite read.
+            let facts = StallFacts {
+                pending_task: has_activity.contains(&id),
+                open_child: has_child.contains(&id),
+                buffered_signal: has_signal.contains(&id),
+                future_timer: future_timer.contains(&id),
+                overdue_timer: overdue_timer.contains(&id),
+            };
             StalledWorkflowRow {
                 execution,
                 last_event_at,
                 last_event_age_seconds,
-                stall_reason,
+                stall_reason: Some(facts.reason()),
                 // Never populated on this (`no_progress_minutes`) path. See the note above.
                 history_event_count: None,
             }
@@ -389,7 +396,7 @@ pub async fn load_history_bloat_workflows(
     filters: &WorkflowFilters,
 ) -> HarvestResult<Vec<StalledWorkflowRow>> {
     use diesel::dsl::sql;
-    use diesel::sql_types::{BigInt, Bool, Jsonb, Text};
+    use diesel::sql_types::{BigInt, Bool, Text};
 
     // Correlated subquery computing each candidate's EXACT current recorded event count, for the
     // `SELECT`/`ORDER BY` pair below. Ranking and reporting need the real number, so this instance
@@ -473,10 +480,7 @@ pub async fn load_history_bloat_workflows(
     // Mirror `load_workflows`'s `failure_cause` handling. Omitting it would broaden the result to
     // unrelated bloated executions when the two filters are combined. It must narrow to the ones
     // blocked by the named cause (e.g. non-determinism).
-    if let Some(cause) = &filters.failure_cause {
-        let predicate = serde_json::json!({ "failure_cause": cause });
-        query = query.filter(sql::<Bool>("search_attrs @> ").bind::<Jsonb, _>(predicate));
-    }
+    query = apply_failure_cause_filter(query, filters.failure_cause.as_deref());
     if filters.sla_breached {
         query = query.filter(harvest_workflow_executions_ext::sla_breached.eq(true));
     }

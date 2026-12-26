@@ -682,6 +682,48 @@ async fn progress_stream_unknown_execution_returns_404() {
     );
 }
 
+/// A dropped `LISTEN` connection ends each open stream with the `error`
+/// frame. The SQLite twin stops the driver, which closes its hub.
+#[tokio::test]
+async fn a_dropped_listen_connection_ends_each_stream_with_the_error_frame() {
+    let (url, _guard) = setup_database().await;
+    let pool = build_pool(&url);
+    let app = build_app(&pool, &url);
+    let mut conn = pool.get().await.unwrap();
+
+    let exec_id = ExecutionId::new_for_shard(ShardId::new(0));
+    start_or_load_workflow_execution(
+        &mut conn,
+        start_params_named(exec_id, "durable_stream_wf", "listen-closed"),
+        None,
+    )
+    .await
+    .unwrap();
+    let progress = sse_response(&app, &format!("/workflows/{exec_id}/stream")).await;
+    let durable = durable_response(&app, exec_id, "", None).await;
+    assert_eq!(progress.status(), StatusCode::OK);
+    assert_eq!(durable.status(), StatusCode::OK);
+    let progress = tokio::spawn(read_sse(progress, Duration::from_secs(20)));
+    let durable = tokio::spawn(read_sse(durable, Duration::from_secs(20)));
+
+    // No worker runs, so the run stays live. End both `LISTEN` sessions.
+    diesel::sql_query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+          WHERE datname = current_database()
+            AND pid <> pg_backend_pid()
+            AND query ILIKE 'LISTEN%'",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("terminate the listeners");
+    for reader in [progress, durable] {
+        let (frames, _) = reader.await.expect("reader task");
+        let last = frames.last().expect("a frame");
+        assert_eq!(last.event.as_deref(), Some("error"), "{frames:#?}");
+        wire_contract::listen_closed_frame_shape(&contract(last));
+    }
+}
+
 // ── Durable mode (issue #1974) ────────────────────────────────────────────────
 
 /// Open the durable stream, with an optional `Last-Event-ID` header.
@@ -1096,7 +1138,12 @@ async fn durable_stream_rejects_a_bad_offset_and_an_unknown_execution() {
     .await
     .unwrap();
 
-    for (query, header) in [("?after=-1", None), ("?after=x", None), ("", Some("abc"))] {
+    for (query, header) in [
+        ("?after=-1", None),
+        ("?after=x", None),
+        ("", Some("abc")),
+        ("", Some("-1")),
+    ] {
         let resp = durable_response(&app, exec_id, query, header).await;
         assert_eq!(
             resp.status(),

@@ -99,7 +99,7 @@ pub struct TaskEligibilityResponse {
 /// re-sort. A plain `sort()` puts `concurrency_saturated` ahead of `queue_paused`, so the
 /// documented priority never reached the response. Both merge sites call *this* function, so they
 /// cannot drift.
-pub(super) fn sort_reason_codes(reason_codes: &mut [String]) {
+pub fn sort_reason_codes(reason_codes: &mut [String]) {
     reason_codes.sort_by(|a, b| {
         let rank = |code: &str| u8::from(!is_operator_pause_reason(code));
         rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
@@ -145,7 +145,7 @@ fn is_operator_pause_reason(code: &str) -> bool {
 ///   and neither the claim gate nor the anti-join reads it. The row on *this
 ///   shard's database* is the hold. `evaluate_eligibility_for_shard` already
 ///   runs per shard on the connection of that shard.
-pub(super) fn task_is_activity_paused(
+pub fn task_is_activity_paused(
     task_type: &str,
     activity_name: Option<&str>,
     paused_activities: &std::collections::HashSet<String>,
@@ -161,11 +161,11 @@ pub(super) fn task_is_activity_paused(
 /// check catches. The struct also keeps the argument count at the clippy `too_many_arguments`
 /// threshold, with no `allow`.
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct OperatorPauseHolds {
+pub struct OperatorPauseHolds {
     /// The task's queue is held by an operator queue pause.
-    pub(super) queue: bool,
+    pub queue: bool,
     /// The task's activity type is held by an operator activity pause.
-    pub(super) activity: bool,
+    pub activity: bool,
 }
 
 /// Whether a worker's only *worker-level* impediment is that it is draining.
@@ -205,7 +205,7 @@ fn is_worker_draining_only(reason_codes: &[String]) -> bool {
 /// `activity_paused`. They come first, because they are the *operator's own deliberate action*. A
 /// triaging operator should see them first. Both are reported when both apply. A pause reorders the
 /// array and never suppresses a co-occurring impediment.
-pub(super) fn task_intrinsic_impediment_reasons(
+pub fn task_intrinsic_impediment_reasons(
     activity_name: Option<&str>,
     rate_limit_key: Option<&str>,
     has_cb: bool,

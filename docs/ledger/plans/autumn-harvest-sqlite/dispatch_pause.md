@@ -23,7 +23,7 @@ Statements: 2. Backend: SQLite. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT COUNT(*) FROM harvest_tasks WHERE name = ?1 AND state = 'PENDING'` | `harvest_tasks`: Search on `idx_harvest_tasks_pending_name` |
-| 2 | `SELECT COUNT(*) FROM harvest_tasks WHERE queue = ?1 AND state = 'PENDING'` | `harvest_tasks`: Search on `idx_harvest_tasks_pending_queue` |
+| 2 | `SELECT (SELECT COUNT(*) FROM harvest_tasks WHERE queue = ?1 AND state = 'PENDING') + (SELECT COUNT(*...` | `harvest_tasks`: Search on `idx_harvest_tasks_pending_queue`<br>`harvest_executions`: Search on `idx_harvest_executions_ramp_guard`<br>`harvest_signals`: Search on `idx_harvest_signals_exec_arrival` |
 
 ## `list`
 
@@ -32,7 +32,7 @@ Statements: 2. Backend: SQLite. Tables with no usable index: `harvest_activity_p
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT p.activity_name, p.reason, p.paused_by, p.paused_at, (SELECT COUNT(*) FROM harvest_tasks t WH...` | `harvest_activity_pauses`: no usable index<br>`harvest_tasks`: Search on `idx_harvest_tasks_pending_name` |
-| 2 | `SELECT p.queue_name, p.reason, p.paused_by, p.paused_at, (SELECT COUNT(*) FROM harvest_tasks t WHERE...` | `harvest_queue_pauses`: no usable index<br>`harvest_tasks`: Search on `idx_harvest_tasks_pending_queue` |
+| 2 | `SELECT p.queue_name, p.reason, p.paused_by, p.paused_at, (SELECT COUNT(*) FROM harvest_tasks t WHERE...` | `harvest_queue_pauses`: no usable index<br>`harvest_tasks`: Search on `idx_harvest_tasks_pending_queue`<br>`harvest_executions`: Search on `idx_harvest_executions_ramp_guard`<br>`harvest_signals`: Search on `idx_harvest_signals_exec_arrival` |
 
 ## `place`
 
@@ -45,9 +45,17 @@ Statements: 4. Backend: SQLite. Tables with no usable index: none.
 | 3 | `INSERT OR IGNORE INTO harvest_queue_pauses (queue_name, reason, paused_by, paused_at) VALUES (?1, ?2...` | no table |
 | 4 | `SELECT queue_name, reason, paused_by, paused_at FROM harvest_queue_pauses WHERE queue_name = ?1` | `harvest_queue_pauses`: Search on `sqlite_autoindex_harvest_queue_pauses_1` |
 
+## `queue_held`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT EXISTS (SELECT 1 FROM harvest_queue_pauses WHERE queue_name = ?1)` | `harvest_queue_pauses`: Search on `sqlite_autoindex_harvest_queue_pauses_1` |
+
 ## `release`
 
-Statements: 4. Backend: SQLite. Tables with no usable index: none.
+Statements: 5. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
@@ -55,3 +63,4 @@ Statements: 4. Backend: SQLite. Tables with no usable index: none.
 | 2 | `UPDATE harvest_tasks SET schedule_to_start_at = schedule_to_start_at + MAX(0, ?3 - CASE WHEN schedul...` | `harvest_tasks`: Search on `idx_harvest_tasks_pending_name` |
 | 3 | `DELETE FROM harvest_queue_pauses WHERE queue_name = ?1 RETURNING queue_name, reason, paused_by, paus...` | `harvest_queue_pauses`: Search on `sqlite_autoindex_harvest_queue_pauses_1` |
 | 4 | `UPDATE harvest_tasks SET schedule_to_start_at = schedule_to_start_at + MAX(0, ?3 - CASE WHEN schedul...` | `harvest_tasks`: Search on `idx_harvest_tasks_pending_queue` |
+| 5 | `SELECT (SELECT COUNT(*) FROM harvest_executions e WHERE e.queue_name = ?1 AND e.state = 'RUNNING' AN...` | `harvest_executions`: Search on `idx_harvest_executions_ramp_guard`<br>`harvest_signals`: Search on `idx_harvest_signals_exec_arrival` |

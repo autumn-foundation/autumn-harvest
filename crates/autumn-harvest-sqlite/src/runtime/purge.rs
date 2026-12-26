@@ -44,6 +44,19 @@ impl SqliteRuntime {
         retention::purge_with(&mut self.conn, now.as_microsecond(), policy)
     }
 
+    /// Delete each `DELIVERED` completion delivery whose run is gone, as
+    /// each Postgres retention tick does. Returns the rows deleted.
+    ///
+    /// [`purge_with`](Self::purge_with) runs it on each real call. A pass
+    /// with a history archiver calls it once, before its first batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if a read or a delete fails.
+    pub fn reclaim_orphaned_deliveries(&mut self) -> SqliteResult<u64> {
+        retention::reclaim_orphaned_deliveries(&mut self.conn)
+    }
+
     /// Read the next batch of archive candidates under `policy`.
     ///
     /// The batch holds the stored history of each run. Pass it to
@@ -98,10 +111,11 @@ impl SqliteRuntime {
     /// #2031). Returns the number of runs removed.
     ///
     /// The purge removes the run's events, tasks, timers, signals, activity
-    /// attempts and row. It works in batches of 256 runs, one short
-    /// transaction each. A `RUNNING` run is never removed. A run closed
-    /// before issue #2027 has no close time, so it stays. A run under an
-    /// active legal hold stays too.
+    /// attempts and row. It works in batches of
+    /// [`PURGE_BATCH`](crate::PURGE_BATCH) runs, one short transaction each.
+    /// A `RUNNING` run is never removed. A run closed before issue #2027 has
+    /// no close time, so it stays. A run under an active legal hold stays
+    /// too.
     ///
     /// The rule is the Postgres one: only the close time counts. So the
     /// purge also removes an old run of a chain whose newest run still runs.
@@ -152,6 +166,12 @@ impl SqliteRuntime {
     /// removes none. A real pass records
     /// `harvest.retention.summary_deleted` for each type, as on Postgres.
     ///
+    /// A real pass then deletes each completion trigger fire past the same
+    /// age, as the Postgres summary GC pass does. A fire stays while its
+    /// outbox row or its source run row exists. The count goes to the log
+    /// only, as on Postgres. A failed summary GC still runs the fire GC, and
+    /// the call returns the first error.
+    ///
     /// # Errors
     ///
     /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if a read or a delete fails.
@@ -161,6 +181,23 @@ impl SqliteRuntime {
         dry_run: bool,
     ) -> SqliteResult<BTreeMap<String, u64>> {
         self.purge_expired_summaries_as_of(Timestamp::now(), policy, dry_run)
+    }
+
+    /// Like [`purge_expired_summaries`](Self::purge_expired_summaries), with
+    /// at most `batch_size` rows in each write transaction of both GC
+    /// passes. It is the Postgres `RetentionConfig::batch_size`. A size of
+    /// zero counts as one, as on Postgres.
+    ///
+    /// # Errors
+    ///
+    /// See [`purge_expired_summaries`](Self::purge_expired_summaries).
+    pub fn purge_expired_summaries_in_batches(
+        &mut self,
+        policy: &autumn_harvest::retention::SummaryPolicy,
+        dry_run: bool,
+        batch_size: usize,
+    ) -> SqliteResult<BTreeMap<String, u64>> {
+        self.purge_expired_summaries_in_batches_as_of(Timestamp::now(), policy, dry_run, batch_size)
     }
 
     /// Like [`purge_expired_summaries`](Self::purge_expired_summaries), with
@@ -177,15 +214,46 @@ impl SqliteRuntime {
         policy: &autumn_harvest::retention::SummaryPolicy,
         dry_run: bool,
     ) -> SqliteResult<BTreeMap<String, u64>> {
+        let batch = usize::try_from(crate::summaries::GC_BATCH).unwrap_or(usize::MAX);
+        self.purge_expired_summaries_in_batches_as_of(now, policy, dry_run, batch)
+    }
+
+    /// Like [`purge_expired_summaries_in_batches`](Self::purge_expired_summaries_in_batches),
+    /// with the age counted back from `now`. A test seam that ages rows
+    /// without a sleep.
+    ///
+    /// # Errors
+    ///
+    /// See [`purge_expired_summaries`](Self::purge_expired_summaries).
+    #[doc(hidden)]
+    pub fn purge_expired_summaries_in_batches_as_of(
+        &mut self,
+        now: Timestamp,
+        policy: &autumn_harvest::retention::SummaryPolicy,
+        dry_run: bool,
+        batch_size: usize,
+    ) -> SqliteResult<BTreeMap<String, u64>> {
         let Some(age) = policy.retention_age() else {
             return Ok(BTreeMap::new());
         };
-        let counts =
-            crate::summaries::purge_expired(&mut self.conn, now.as_microsecond(), age, dry_run)?;
-        if !dry_run {
-            for (workflow, count) in &counts {
+        let batch = i64::try_from(batch_size).unwrap_or(i64::MAX).max(1);
+        let now = now.as_microsecond();
+        let counts = crate::summaries::purge_expired(&mut self.conn, now, age, dry_run, batch);
+        if dry_run {
+            return counts;
+        }
+        if let Ok(counts) = &counts {
+            for (workflow, count) in counts {
                 self.metrics.record_summary_deleted(workflow, *count);
             }
+        }
+        let fires = crate::summaries::cutoff(now, age).map_or(Ok(0), |cutoff| {
+            crate::completion_trigger::purge_expired_fires(&mut self.conn, cutoff, batch)
+        });
+        let counts = counts?;
+        let deleted = fires?;
+        if deleted > 0 {
+            tracing::debug!(deleted, "harvest-sqlite completion-trigger fire GC");
         }
         Ok(counts)
     }

@@ -95,6 +95,7 @@ fn stage_to(rt: &mut SqliteRuntime, workflow_name: &str, message: EntityMessage<
         signal_payload: serde_json::to_value(message).unwrap(),
         idempotency_key: None,
         tenant: None,
+        queue: None,
     })
     .unwrap();
 }

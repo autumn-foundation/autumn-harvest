@@ -138,6 +138,7 @@ fn main() {
             signal_payload: serde_json::to_value(EntityMessage::op(add)).expect("op json"),
             idempotency_key: None,
             tenant: None,
+            queue: None,
         })
         .expect("signal_with_start");
         let exec = live_run(&rt);

@@ -129,7 +129,8 @@ pub fn parse_worker_filters(pairs: &[(String, String)]) -> Result<WorkerFilters,
 /// The limit applies **after** the in-process `retain` passes. A SQL-level page
 /// size could otherwise exclude matching rows beyond the first N rows of the
 /// unfiltered table.
-pub(super) fn apply_worker_filters(
+#[must_use]
+pub fn apply_worker_filters(
     mut results: Vec<WorkerRow>,
     filters: &WorkerFilters,
 ) -> Vec<WorkerRow> {

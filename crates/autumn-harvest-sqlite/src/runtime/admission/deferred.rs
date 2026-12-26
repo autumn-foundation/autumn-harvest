@@ -42,6 +42,92 @@ pub(super) struct StoredOptions {
     /// The slot of a held slot start, in epoch microseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) scheduled_for: Option<i64>,
+    /// The per-run completion-callback targets. A debounce and a batch
+    /// keep the targets of each admission. See [`merge_callbacks`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) completion_callbacks: Option<Value>,
+    /// The ambient context headers of the start. A debounce keeps those of
+    /// the last admission, and a batch those of the first, as on Postgres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) context_headers: Option<std::collections::HashMap<String, String>>,
+    /// The task queue of the start. A row held before this field runs on
+    /// `default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) queue: Option<String>,
+    /// The start source of the admission. The fire records it. A row held
+    /// before this field records none, or the `batch` source of a batch
+    /// start item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) start_source: Option<autumn_harvest::types::StartSource>,
+    /// The start source reference of the admission. The fire records it.
+    /// A row held before this field records none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) start_source_ref: Option<String>,
+}
+
+/// The callback targets of two admissions of one held start: the targets
+/// of `held`, then the targets of `new`.
+///
+/// Postgres concatenates the two arrays in the same order, for a debounce
+/// and for a batch. Each other option of a held start keeps one value. So
+/// a caller that asked for a callback gets it, whichever admission fires.
+/// The start dedups a repeated `(url, filter)` pair.
+pub(super) fn merge_callbacks(held: Option<Value>, new: Option<Value>) -> Option<Value> {
+    fn items(value: Value) -> Vec<Value> {
+        match value {
+            Value::Array(items) => items,
+            other => vec![other],
+        }
+    }
+    match (held, new) {
+        (None, new) => new,
+        (held, None) => held,
+        (Some(held), Some(new)) => {
+            let mut merged = items(held);
+            merged.extend(items(new));
+            Some(Value::Array(merged))
+        }
+    }
+}
+
+/// The stored text of `options`. The memo and the headers take the column
+/// form, as the Postgres buffered starts store them.
+pub(super) fn seal_options(conn: &Connection, options: &StoredOptions) -> SqliteResult<String> {
+    crate::codec::encode_start_options(conn, serde_json::to_value(options)?)
+}
+
+/// The options that [`seal_options`] stored as `text`, decoded.
+pub(super) fn open_options(conn: &Connection, text: &str) -> SqliteResult<StoredOptions> {
+    Ok(serde_json::from_value(crate::codec::decode_start_options(
+        conn, text,
+    )?)?)
+}
+
+/// The callback targets of the stored options `text`. They hold no payload,
+/// so the read needs no key.
+pub(super) fn stored_callbacks(text: &str) -> SqliteResult<Option<Value>> {
+    let mut stored: Value = serde_json::from_str(text)?;
+    Ok(stored
+        .get_mut("completion_callbacks")
+        .map(Value::take)
+        .filter(|callbacks| !callbacks.is_null()))
+}
+
+/// The stored options `text` with the callback targets `callbacks`. Each
+/// other key keeps its stored form.
+pub(super) fn with_callbacks(text: &str, callbacks: Option<Value>) -> SqliteResult<String> {
+    let mut stored: Value = serde_json::from_str(text)?;
+    if let Some(map) = stored.as_object_mut() {
+        match callbacks {
+            Some(callbacks) => {
+                map.insert("completion_callbacks".to_owned(), callbacks);
+            }
+            None => {
+                map.remove("completion_callbacks");
+            }
+        }
+    }
+    Ok(stored.to_string())
 }
 
 /// The timestamp of `ms` epoch milliseconds, clamped to the `jiff` range.
@@ -67,19 +153,28 @@ pub(super) fn debounce(
     now: i64,
     (window_ms, max_wait_ms): (i64, i64),
 ) -> SqliteResult<DebounceAdmission> {
-    let held: Option<(String, i64, i64)> = conn
+    let held: Option<(String, i64, i64, String)> = conn
         .prepare_cached(
-            "SELECT workflow_id, max_fire_at, pending_count FROM harvest_debounce \
+            "SELECT workflow_id, max_fire_at, pending_count, start_options FROM harvest_debounce \
               WHERE workflow_name = ?1 AND debounce_key = ?2",
         )?
         .query_row(params![workflow_name, key], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })
         .optional()?;
-    let input_json = serde_json::to_string(input)?;
-    let options_json = serde_json::to_string(options)?;
+    // The row stores the input and the payload options in the column form,
+    // as on Postgres. The fire decodes them.
+    let input_json = crate::codec::encode_value(conn, input)?.to_string();
     let trailing = now.saturating_add(window_ms);
-    let (workflow_id, fire_at, pending_count) = if let Some((id, max_fire_at, count)) = held {
+    let (workflow_id, fire_at, pending_count) = if let Some((id, max_fire_at, count, stored)) = held
+    {
+        // The last admission wins each option but the callback targets.
+        let mut options = options.clone();
+        options.completion_callbacks = merge_callbacks(
+            stored_callbacks(&stored)?,
+            options.completion_callbacks.take(),
+        );
+        let options_json = seal_options(conn, &options)?;
         let fire_at = trailing.min(max_fire_at);
         let count = count.saturating_add(1);
         conn.prepare_cached(
@@ -98,6 +193,7 @@ pub(super) fn debounce(
         ])?;
         (id, fire_at, count)
     } else {
+        let options_json = seal_options(conn, options)?;
         let max_fire_at = now.saturating_add(max_wait_ms);
         let fire_at = trailing.min(max_fire_at);
         conn.prepare_cached(
@@ -127,7 +223,8 @@ pub(super) fn debounce(
 }
 
 /// The open batch of `(workflow_name, key)`: its workflow id, payloads,
-/// options and fire time.
+/// options and fire time. The payloads and the options keep their stored
+/// form.
 pub(super) struct OpenBatch {
     pub(super) workflow_id: String,
     pub(super) payloads: Vec<Value>,
@@ -175,7 +272,8 @@ pub(super) fn put_batch(
            buffered_payloads, start_options, fire_at, max_size, created_at, updated_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8) \
          ON CONFLICT (workflow_name, batch_key) DO UPDATE SET \
-           buffered_payloads = excluded.buffered_payloads, updated_at = excluded.updated_at",
+           buffered_payloads = excluded.buffered_payloads, \
+           start_options = excluded.start_options, updated_at = excluded.updated_at",
     )?
     .execute(params![
         workflow_name,
@@ -187,6 +285,23 @@ pub(super) fn put_batch(
         i64::try_from(max_size).unwrap_or(i64::MAX),
         now
     ])?;
+    Ok(())
+}
+
+/// Move the fire of the open batch of `(workflow_name, key)` in to
+/// `latest`, and never out. A full batch that does not decode stays
+/// buffered, and this gives the fire pass a short deadline to try it again.
+pub(super) fn pull_in_batch(
+    conn: &Connection,
+    workflow_name: &str,
+    key: &str,
+    latest: i64,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_event_batches SET fire_at = MIN(fire_at, ?3) \
+         WHERE workflow_name = ?1 AND batch_key = ?2",
+    )?
+    .execute(params![workflow_name, key, latest])?;
     Ok(())
 }
 

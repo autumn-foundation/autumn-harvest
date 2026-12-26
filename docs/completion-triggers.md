@@ -89,6 +89,98 @@ CREATE TABLE harvest_completion_trigger_outbox (
 );
 ```
 
+### An erasure of the source drops a waiting start
+
+An outbox row holds the target input, and that input can copy the source
+output. So `POST /workflows/{id}/erase-payloads` deletes each outbox row of
+the erased run, in the erase transaction. Postgres and SQLite apply the same
+rule.
+
+* The row is deleted, not tombstoned. A tombstone would start the target with
+  `{"_harvest_erased": true}` as its input. The target never starts. Rerun,
+  reset, fork and redrive refuse an erased input for the same reason.
+* The fires row of each deleted pair records the outcome `source_erased`. A
+  re-evaluation then dedupes and starts nothing. On Postgres, the backup
+  verify scan excludes a resolved fire, so it reports no lost relay. SQLite
+  has no backup verify scan.
+* Every outbox row of the source goes, whatever its input mapping. The row
+  does not record its mapping. So a `Static` start that waits on a full quota
+  when its source is erased never starts.
+* `EraseOutcome.trigger_outbox_rows_deleted` counts the deleted rows. No
+  metric counts them. The fire counted `started` when the start was deferred.
+* On Postgres, the erasure waits for a relay that holds the claim of a row.
+  A claim after the erasure finds no row and starts nothing.
+
+### An erasure of the source reaches each started target
+
+An inline target and a relayed target each hold the mapped input in their
+own run. So `POST /workflows/{id}/erase-payloads` also erases each target
+that the source started. Postgres and SQLite apply the same rules.
+
+* A fires row with a `NULL` outcome is a started fire. It records the
+  target type and the target shard.
+* A fire with the outcome `source_erased` can have a started target too. On
+  Postgres, a relay commits the target first and deletes the outbox row in
+  another transaction. A failure between the two leaves a stale row, and the
+  erasure marks its fire. So the erasure probes the key of each `NULL` and
+  each `source_erased` fire. A key with no run erases nothing. Every other
+  outcome started nothing.
+* A fires row from before the target columns has no target type. The erasure
+  takes the type of the trigger row. With no trigger row, a failure names the
+  source and the target key.
+* The target key is `completion-trigger-{trigger}-{source}`.
+* Each run of the key in the tenant of the source is erased. A run of the
+  key in another tenant is never erased, and the answer never names it.
+* A target takes the gates of a child. A target that is not terminal, or
+  under an active legal hold, is listed in `skipped_trigger_targets`, with
+  its trigger. The source erasure still succeeds. Erase the target when it
+  ends, or after the hold is released.
+* Each erased target is listed in `trigger_targets`, as
+  `{"trigger_id": ..., "outcome": {...}}`. The `outcome` has the shape of the
+  whole answer, so it lists the children and the targets of that target.
+* Each target runs in its own savepoint. A target whose erasure fails rolls
+  back alone. Its failure joins `failures`, and the source erasure still
+  succeeds. On Postgres, an erasure hook error on a target node fails only
+  that target.
+* A target that fired a trigger of its own is a source too. So the cascade
+  follows a chain. Each run is erased once per call, so a cycle stops.
+* A repeat erasure is idempotent. It lists the same targets and tombstones
+  no new field.
+
+The reach of the cascade:
+
+* On Postgres, a target on the source shard is erased in the erase
+  transaction. A fires row that names another shard sends the erasure to that
+  shard through the sharded pool, in a transaction of its own. That target
+  commits first, and a retry repairs a later source failure. A call with no
+  pool, or a shard that does not answer, lists a failure that names the source
+  and the target key.
+* On SQLite, a target starts in the file of its source. So the erasure finds
+  it in the same transaction, in a slot file and in a tenant file. A fires
+  row that names another slot file is erased in that file after the source
+  file commits. The plugin opens that file. A runtime with no fleet lists a
+  failure that names the source and the target key.
+
+The cascade has these limits:
+
+* A summary keeps no tenant, so a summary-only target matches by its key
+  alone. The key holds the source id, and another tenant never sees it.
+* A summary-only source keeps no tenant either. A run of the key that names
+  the source as its start then gives the tenant. With no such run, no run of
+  the key is erased, and a failure names the source and the target key. A
+  continue-as-new successor names its predecessor, so it gives no tenant.
+  Erase each run of that key on its own.
+* A fires row from before the target columns also has no target shard. So
+  the erasure reaches that target only on the source shard.
+* The cascade reads the fires rows of the source. Retention deletes them
+  after the source run is gone. So a source that was purged long ago no
+  longer reaches its targets. Erase each such target on its own.
+* On Postgres, a target that a rebalance moved later is erased only on the
+  shard that the fires row names and on the source shard.
+* The cascade erases every run of the key in the tenant scope, not only the
+  run that the fire started. That includes a continue-as-new successor, a
+  reset and a rerun.
+
 ---
 
 ## Builder API
@@ -279,7 +371,8 @@ A condition-skip is **resolved-skipped**, not silently dropped:
 * The `(source_exec_id, trigger_id)` row is inserted into
   `harvest_completion_trigger_fires` through the same `ON CONFLICT DO NOTHING` PK path a real
   fire uses, with the skip reason recorded in the additive `outcome` column
-  (`NULL` = fired, `condition_unmet` = skipped). A re-delivered terminal (e.g. the
+  (`NULL` = fired, `condition_unmet` = skipped). An erasure of the source
+  records `source_erased` over a start that waits in the outbox. A re-delivered terminal (e.g. the
   parent-close cascade re-entering evaluation) dedupes against that row exactly like a real
   fire — a skipped terminal can never late-fire, even if the condition is later loosened.
   Note the row's `fired_at` column records the **resolution** time — the moment the pair was
@@ -328,6 +421,16 @@ Operational guidance:
 A durable re-evaluation queue for `condition_invalid` pairs is a named follow-up (see the
 PR #972 review thread); it is deliberately not built here to keep the guard slice
 self-contained ahead of issue #748.
+
+### Fail-closed on invalid stored terminal states
+
+A stored `terminal_states` value can name a state that this binary does not know, or it
+can be damaged. The list then does not decode, so no state can match. The trigger skips
+with the reason `terminal_states_invalid`, and a warning names the `trigger_id` and the
+`source_exec_id`. No fires row is written, so a later re-entry can still fire the pair.
+The recovery contract above applies: alert on the reason and start the target by hand.
+Repair the row with a `POST` of the trigger, or with the builder sync for a static
+trigger. Both backends follow this rule.
 
 ### Rollout ordering — guards are enforced by workers, not at registration
 
@@ -384,6 +487,14 @@ semantics: re-POSTing an existing trigger `id` overwrites every field — **omit
 unconditional. Always include the current `condition` when updating any other field of a
 guarded trigger.
 
+### A static trigger belongs to the builder
+
+A trigger that the builder declares is static (`is_static: true`). The builder sync writes
+it at each boot, and it deletes a static row that the builder no longer declares. So
+`POST /admin/completion-triggers` refuses the id of a static trigger with `409` and
+changes nothing. Change a static trigger in the builder, or create a new trigger with
+another id. Both backends follow this rule.
+
 ---
 
 ## Axum Admin APIs
@@ -439,6 +550,16 @@ The optional `condition` output guard is validated at registration (`400` on an 
 operator, over-cap tree, or malformed path — see Conditional Triggers above). Upserts are
 full-replacement: omitting `condition` on a re-POST clears any previously stored guard.
 
+The checks run in this order:
+
+* a reserved target workflow type is a `403` with the error code `reserved_workflow_type`;
+* an unregistered source, then an unregistered target, is a `404`;
+* a guard that does not decode or keep its bounds is a `400`;
+* the id of a static trigger is a `409`, and the stored row stays.
+
+The route needs harvest admin. The list route has no admin layer. Neither route writes an
+audit row. The SQLite plugin serves both routes with the same status codes and body.
+
 **Response (201 Created)**:
 ```json
 {
@@ -468,7 +589,7 @@ Completion triggers emit the `harvest.completion_trigger.fires` metric counter t
 | Metric | Instrument | Labels | Description |
 |--------|------------|--------|-------------|
 | `harvest.completion_trigger.fires` | Counter | `trigger`, `outcome` | Emitted on every completion-trigger evaluation. See the `outcome` values below. |
-| `harvest.completion_trigger.skipped` | Counter | `trigger`, `reason` | Emitted on output-guard skips (issue #810). `reason` is `condition_unmet` (guard evaluated false; emitted once per fresh skip — a redelivered, already-resolved skip records `deduped` on the fires counter instead) or `condition_invalid` (stored condition unparseable/over-cap — fail-closed, no fires row; the fire is lost for that terminal unless evaluation re-enters, so treat each occurrence as an alert to re-trigger the target by hand — see "Fail-closed on invalid stored conditions"). |
+| `harvest.completion_trigger.skipped` | Counter | `trigger`, `reason` | Emitted on output-guard skips (issue #810). `reason` is `condition_unmet` (guard evaluated false; emitted once per fresh skip — a redelivered, already-resolved skip records `deduped` on the fires counter instead) or `condition_invalid` (stored condition unparseable/over-cap — fail-closed, no fires row; the fire is lost for that terminal unless evaluation re-enters, so treat each occurrence as an alert to re-trigger the target by hand — see "Fail-closed on invalid stored conditions"), or `terminal_states_invalid` (stored terminal states unparseable — fail-closed, no fires row; see "Fail-closed on invalid stored terminal states"). |
 
 The `outcome` label takes one of:
 

@@ -48,6 +48,7 @@ mod history_export;
 mod history_export_load;
 mod lifecycle;
 mod list_filters;
+pub(crate) mod list_keys;
 mod list_query;
 mod metrics;
 mod parsing;
@@ -85,12 +86,16 @@ mod tokens;
 mod triage;
 mod update_with_start;
 mod updates;
-mod workers;
+pub(crate) mod workers;
 mod workflow_bodies;
 mod workflow_detail;
 mod workflow_list;
 mod workflow_read;
 
+#[cfg(feature = "sqlite")]
+pub(crate) use activity_ops::{
+    REDRIVE_DELIVERY_ROUTE, delivery_rows, redrive_answer, redrive_audit, unknown_delivery,
+};
 #[cfg(feature = "sqlite")]
 pub(crate) use activity_pause::{
     ActivityCatalogEntry, PauseActivityRequest, ResumeActivityRequest, activity_missing_error,
@@ -140,6 +145,8 @@ pub(crate) use batch_ops::{
     SubmitBatchOperationRequest, SubmitBatchOperationResponse, fold_batch_shard_previews,
 };
 pub(crate) use build_routing::derived_ramp_id;
+#[cfg(feature = "sqlite")]
+pub(crate) use build_routing::fan_out_ramp_id;
 pub(crate) use by_id::HEADER_EXECUTION_ID;
 pub(crate) use children::encode_workflow_list_cursor_raw;
 #[cfg(feature = "sqlite")]
@@ -148,6 +155,8 @@ pub(crate) use children::{
     sort_workflow_child_rows, workflow_child_is_after_cursor, workflow_child_matches_filters,
 };
 pub use completion_triggers::CreateCompletionTriggerRequest;
+#[cfg(feature = "sqlite")]
+pub(crate) use completion_triggers::with_unrestored;
 #[cfg(feature = "sqlite")]
 pub(crate) use concurrency::{
     admin_concurrency_limits, concurrency_overrides, effective_admin_on_conflict,
@@ -163,6 +172,10 @@ pub(crate) use db_access::{
 };
 #[cfg(feature = "mcp")]
 pub(crate) use db_access::{db_conn_for_execution_with_shard, resolve_shard_best_effort};
+#[cfg(feature = "sqlite")]
+pub(crate) use decode::{
+    RunPayloadFields, decode_run_payload_fields, decode_workflow_result_fields, sse_frame_data,
+};
 pub(crate) use decode::{
     audit_decoded_read, decode_error_field, decode_graph_history, decode_workflow_execution_fields,
     extension_session, read_path_decoder,
@@ -173,9 +186,15 @@ pub(crate) use dlq::{
     DlqBulkSelector, ParsedBulkDlqRequest, RedriveApiBody, dlq_bulk_empty_filter_response,
     dlq_bulk_flash, dlq_form_redirect, parse_bulk_dlq_request, parse_bulk_replay_request,
 };
+#[cfg(feature = "sqlite")]
+pub(crate) use dlq_bulk::{fan_out_rows, fan_out_spread_secs};
 pub use eligibility::{
     EligibilityShardError, EligibilitySummary, EligibleWorkerInfo, IneligibleWorkerInfo,
     QueueEligibilityResponse, ShardEligibilityResponse, TaskEligibilityResponse,
+};
+pub(crate) use eligibility::{
+    OperatorPauseHolds, sort_reason_codes, task_intrinsic_impediment_reasons,
+    task_is_activity_paused,
 };
 pub(crate) use errors::map_error;
 #[cfg(feature = "sqlite")]
@@ -184,10 +203,12 @@ pub(crate) use errors::quota_exceeded_body;
 pub(crate) use external_activities::parse_external_token;
 #[cfg(feature = "sqlite")]
 pub(crate) use external_handoffs::{
-    one_shard_handoff_detail, one_shard_handoff_list, parse_external_handoff_query,
+    fanout_handoff_detail, fanout_handoff_list, parse_external_handoff_query,
 };
 #[cfg(feature = "sqlite")]
 pub(crate) use fairness::merge_paused_queue_rows;
+#[cfg(feature = "sqlite")]
+pub(crate) use fairness::{SetFairnessWeightRequest, fairness_weight_audit_context};
 #[cfg(feature = "sqlite")]
 pub(crate) use history_export::{
     parse_history_batch_export_query, parse_history_export_query, parse_history_sample_export_query,
@@ -205,6 +226,8 @@ pub(crate) use list_filters::{
     WorkflowSortOrder,
 };
 pub use list_query::explain_workflow_list;
+#[cfg(feature = "sqlite")]
+pub(crate) use list_query::fanout_list_json;
 pub(crate) use list_query::{
     load_workflows, load_workflows_from_shards, resolve_expected_shard_pools,
 };
@@ -229,7 +252,7 @@ pub(crate) use quotas::{
 #[cfg(feature = "sqlite")]
 pub(crate) use rate_limits::{
     PacingOverrideResponse, RateLimitBucketView, RateLimitPacingOverrideRequest,
-    SetRateLimitRequest, pacing_override_expiry,
+    SetRateLimitRequest, pacing_override_expiry, pacing_override_reply,
 };
 pub use reserved_names::{
     AGENT_ANSWER_KEY_PREFIX, AnswerRouteForm, RESERVED_SIGNAL_NAMESPACE, RESERVED_WORKFLOW_TYPE,
@@ -272,6 +295,8 @@ pub(crate) use schedule_preview::SchedulePreview;
 pub(crate) use schedule_preview::{
     CandidateSchedulePreviewRequest, SchedulePreviewQuery, parse_from_param,
 };
+#[cfg(feature = "sqlite")]
+pub(crate) use schedules::build_schedule_fanout;
 #[cfg(any(test, feature = "sqlite"))]
 pub(crate) use schedules::schedule_remaining_runs;
 #[cfg(feature = "sqlite")]
@@ -289,7 +314,10 @@ pub(crate) use signal_with_start::signal_with_start_workflow;
 pub(crate) use start::start_workflow;
 pub(crate) use start_support::clamp_info_default_sla;
 #[cfg(feature = "sqlite")]
-pub(crate) use start_support::{reject_empty_workflow_id, reject_reserved_idempotency_key};
+pub(crate) use start_support::{
+    extract_start_idempotency_header_key, reject_empty_workflow_id,
+    reject_reserved_idempotency_key, validate_start_idempotency_key,
+};
 pub use state::{ActorExtractorFn, HarvestApiRuntime, HarvestApiState, HarvestRetentionRuntime};
 #[cfg(feature = "sqlite")]
 pub(crate) use timeline_logs::{
@@ -324,14 +352,16 @@ pub(crate) use workflow_bodies::StartWorkflowRequest;
 #[cfg(feature = "mcp")]
 pub(crate) use workflow_bodies::{CancelWorkflowRequest, DagTriggerRequest, SignalQuery};
 #[cfg(feature = "sqlite")]
+pub(crate) use workflow_bodies::{CompletionDeliveryResponse, RedriveCompletionDeliveryResponse};
+#[cfg(feature = "sqlite")]
 pub(crate) use workflow_bodies::{DagRetryRequest, ResetWorkflowQuery, ResetWorkflowResponse};
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_bodies::{RerunWorkflowRequest, RerunWorkflowResponse};
 #[cfg(feature = "sqlite")]
 pub(crate) use workflow_detail::{
     BufferedSignal, LastFailure, PendingActivity, PendingChildWorkflow, PendingTimer,
-    WorkflowStackResponse, apply_checkpoint_response_budget, fold_pending_local_activities,
-    latest_failures_by_activity, project_heartbeat_details,
+    WorkflowStackResponse, apply_checkpoint_response_budget, apply_input_response_budget,
+    fold_pending_local_activities, latest_failures_by_activity, project_heartbeat_details,
 };
 pub(crate) use workflow_detail::{
     ExternalHandoffShardCoverage, checkpoint_budget_decisions, heartbeat_details_truncation,

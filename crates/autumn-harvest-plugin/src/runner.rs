@@ -621,37 +621,18 @@ struct PreparedHarvestRuntime {
 /// once, whichever path started the runtime. Core ships no HTTP client. So an
 /// embedder-supplied deliverer is used verbatim, else a `reqwest` default.
 fn install_completion_callback_config(built: &BuiltHarvest) {
-    let callback_config = built.completion_callback_config();
-    let deliverer = callback_config
-        .deliverer
-        .clone()
-        .unwrap_or_else(|| Arc::new(crate::callback_deliverer::ReqwestCallbackDeliverer::new()));
-    let secret = callback_config.secret.clone().unwrap_or_else(|| {
-        // Signing with an empty key is not a silent no-op (issue #605).
-        // HMAC-SHA256 accepts any key length. It produces a valid signature
-        // that anyone can reproduce. So without
-        // `completion_callback_secret(...)`, `X-Harvest-Signature` proves
-        // nothing. Per-execution targets bypass builder config entirely. So
-        // warn unconditionally, not only when default targets are configured.
-        tracing::warn!(
-            "completion-callback HMAC secret was never configured via \
-                 HarvestBuilder::completion_callback_secret(...) -- every \
-                 delivered callback will be signed with an empty key, which \
-                 defeats the X-Harvest-Signature authenticity guarantee for \
-                 any receiver relying on it"
-        );
-        autumn_harvest::completion_callback::CallbackSecret::new(Vec::new())
-    });
+    // The plugin always has a deliverer, so the resolved config is never
+    // `None` here. Core warns when no secret signs the callbacks.
+    let resolved = autumn_harvest::completion_callback::resolve_callback_runtime_config(
+        built.completion_callback_config(),
+        || {
+            Some(Arc::new(
+                crate::callback_deliverer::ReqwestCallbackDeliverer::new(),
+            ))
+        },
+    );
     if let Ok(mut lock) = autumn_harvest::completion_callback::GLOBAL_CALLBACK_CONFIG.write() {
-        *lock = Some(Arc::new(
-            autumn_harvest::completion_callback::CallbackRuntimeConfig {
-                deliverer,
-                secret,
-                ssrf_policy: callback_config.ssrf_policy(),
-                default_targets: callback_config.default_targets.clone(),
-                retry_policy: callback_config.retry_policy.clone(),
-            },
-        ));
+        *lock = resolved.map(Arc::new);
     }
 }
 

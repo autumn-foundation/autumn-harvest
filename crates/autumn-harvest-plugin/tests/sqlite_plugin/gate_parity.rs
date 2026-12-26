@@ -106,11 +106,8 @@ async fn admin_gates_exposes_producer_contract() {
     assert_eq!(status("debounce"), "gated_at_admission");
     assert_eq!(status("event_batch"), "gated_at_admission");
     assert_eq!(status("outbox"), "exempt_by_design");
-    assert_eq!(
-        status("completion_trigger"),
-        Value::Null,
-        "this backend has no completion trigger producer"
-    );
+    assert_eq!(status("completion_trigger"), "gated");
+    assert_eq!(status("completion_trigger_outbox"), "gated_at_relay");
     assert!(
         producers
             .iter()
@@ -352,4 +349,56 @@ async fn a_gate_write_needs_an_admin() {
     assert_eq!(created.status, 401, "{created:?}");
     let lifted = delete(&client, &format!("/admin/gates/{}", uuid::Uuid::new_v4())).await;
     assert_eq!(lifted.status, 401, "{lifted:?}");
+}
+
+/// A queue gate matches the queue of the start, as the Postgres start route
+/// matches its resolved queue. A gate on `billing` refuses a start on
+/// `billing` and admits a start on `default`. A gate on `default` admits a
+/// start on `billing`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queue_gate_matches_the_queue_of_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app_in(dir.path(), "dev");
+    let billing = create(
+        &client,
+        &json!({ "scope_kind": "queue", "scope_value": "billing", "reason": "billing down" }),
+    )
+    .await;
+    let blocked = post(
+        &client,
+        "/workflows/gp_target/start",
+        &json!({ "queue": "billing" }),
+    )
+    .await;
+    assert_eq!(blocked.status, 503, "{blocked:?}");
+    assert_eq!(
+        blocked.body,
+        json!({ "error": "admission blocked", "gate_id": billing, "reason": "billing down" })
+    );
+    let swis = post(
+        &client,
+        "/workflows/gp_target/signal-with-start",
+        &json!({ "workflow_id": "s-billing", "signal_name": "go", "queue": "billing" }),
+    )
+    .await;
+    assert_eq!(swis.status, 503, "{swis:?}");
+    let passed = post(&client, "/workflows/gp_target/start", &json!({})).await;
+    assert_eq!(passed.status, 201, "a default start passes: {passed:?}");
+    let lifted = delete(&client, &format!("/admin/gates/{billing}")).await;
+    assert_eq!(lifted.body, json!({ "lifted": true }));
+
+    create(
+        &client,
+        &json!({ "scope_kind": "queue", "scope_value": "default", "reason": "default down" }),
+    )
+    .await;
+    let billed = post(
+        &client,
+        "/workflows/gp_target/start",
+        &json!({ "queue": "billing" }),
+    )
+    .await;
+    assert_eq!(billed.status, 201, "a billing start passes: {billed:?}");
+    let refused = post(&client, "/workflows/gp_target/start", &json!({})).await;
+    assert_eq!(refused.status, 503, "{refused:?}");
 }

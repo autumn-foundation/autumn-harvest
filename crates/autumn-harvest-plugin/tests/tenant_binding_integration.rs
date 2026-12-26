@@ -14,12 +14,17 @@
 //!   - a start stamps the verified tenant, and a collision answers `409`
 //!   - an embedder `VerifiedTenant` binds the same way as a token tenant
 //!   - the mint route stores, lists and validates the tenant
+//!   - a refused archive read writes one `authz.deny` row
 
 #![allow(clippy::too_many_lines)]
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use autumn_harvest::history_export::{
+    HistoryExportDocument, HistoryExportRequest, HistoryPayloadPolicy, export_history,
+};
+use autumn_harvest::retention::{ArchiveFetchFuture, ArchiverFuture, HistoryArchiver};
 use autumn_harvest::scheduler::{DagCatalog, SchedulerMonitor};
 use autumn_harvest::shard::ShardRouter;
 use autumn_harvest::types::ExecutionId;
@@ -114,10 +119,8 @@ fn plain_info(name: &'static str) -> WorkflowInfo {
     }
 }
 
-fn api_state(pool: &DbPool) -> HarvestApiState {
-    let api_state = HarvestApiState::new();
-    api_state.install_storage_pool(HarvestDbPool::from(pool.clone()));
-    api_state.install(HarvestApiRuntime::new(
+fn runtime() -> HarvestApiRuntime {
+    HarvestApiRuntime::new(
         Arc::new(HandlerRegistry::new(vec![plain_info(WORKFLOW)], vec![])),
         Arc::new(DagCatalog::default()),
         Arc::new(Vec::new()),
@@ -126,7 +129,59 @@ fn api_state(pool: &DbPool) -> HarvestApiState {
         SchedulerMonitor::offline(),
         HarvestRetentionRuntime::disabled(autumn_harvest::RetentionConfig::default()),
         ShardRouter::default(),
-    ));
+    )
+}
+
+fn api_state(pool: &DbPool) -> HarvestApiState {
+    let api_state = HarvestApiState::new();
+    api_state.install_storage_pool(HarvestDbPool::from(pool.clone()));
+    api_state.install(runtime());
+    api_state
+}
+
+/// An archiver that holds one archive.
+struct OneArchive(HistoryExportDocument);
+
+impl HistoryArchiver for OneArchive {
+    fn archive(&self, _doc: &HistoryExportDocument) -> ArchiverFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn fetch(&self, execution_id: &ExecutionId) -> ArchiveFetchFuture<'_> {
+        let found = (self.0.execution_id == *execution_id).then(|| self.0.clone());
+        Box::pin(async move { Ok(found) })
+    }
+}
+
+/// The archive of a run of `tenant` that retention removed.
+fn archive_of(execution_id: ExecutionId, tenant: Option<&str>) -> HistoryExportDocument {
+    let mut doc = export_history(HistoryExportRequest {
+        workflow_name: WORKFLOW.to_string(),
+        workflow_id: Some(unique("archived")),
+        queue_name: Some("default".to_string()),
+        execution_id,
+        shard_id: 0,
+        state: "COMPLETED".to_string(),
+        events: Vec::new(),
+        exported_at: jiff::Timestamp::now(),
+        payload_policy: HistoryPayloadPolicy::Full,
+        max_bytes: Some(usize::MAX),
+        context_headers: None,
+        execution_timeout: None,
+        deadline_at: None,
+        start_provenance: None,
+        parent_execution_id: None,
+    })
+    .unwrap();
+    doc.tenant = tenant.map(ToOwned::to_owned);
+    doc
+}
+
+/// An API state whose archiver holds `doc`.
+fn archive_state(pool: &DbPool, doc: HistoryExportDocument) -> HarvestApiState {
+    let api_state = HarvestApiState::new();
+    api_state.install_storage_pool(HarvestDbPool::from(pool.clone()));
+    api_state.install(runtime().with_history_archiver(Arc::new(OneArchive(doc))));
     api_state
 }
 
@@ -1193,4 +1248,57 @@ async fn a_full_mount_audits_a_refusal_once() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     let summaries = deny_summaries(&mut conn).await;
     assert_eq!(summaries.len(), 2, "{summaries:?}");
+}
+
+/// A refused archive read writes one `authz.deny` row, as a refused live run
+/// does. The answer stays the `404` of a missing archive.
+#[tokio::test]
+async fn a_refused_archive_writes_one_deny_row() {
+    let (url, _c) = setup_database().await;
+    let pool = build_pool(&url);
+    let mut conn = pool.get().await.unwrap();
+    for (tenant, denied) in [(Some("acme"), 0), (Some("globex"), 1), (None, 1)] {
+        scrub(&mut conn).await;
+        let id = ExecutionId::new();
+        let state = archive_state(&pool, archive_of(id, tenant));
+        let app = embedder_app(&state, "acme");
+        let (status, body) = send(
+            &app,
+            Call::new("GET", &format!("/workflows/{id}/archived-history")),
+        )
+        .await;
+        let summaries = deny_summaries(&mut conn).await;
+        assert_eq!(
+            summaries.len(),
+            denied,
+            "archive of {tenant:?}: {summaries:?}"
+        );
+        if denied == 1 {
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
+            assert!(
+                summaries[0].contains("archive belongs to another tenant"),
+                "{summaries:?}"
+            );
+            assert!(!body.to_string().contains("globex"), "{body:?}");
+        }
+    }
+}
+
+/// A missing archive is no refusal. It writes no `authz.deny` row.
+#[tokio::test]
+async fn a_missing_archive_writes_no_deny_row() {
+    let (url, _c) = setup_database().await;
+    let pool = build_pool(&url);
+    let mut conn = pool.get().await.unwrap();
+    scrub(&mut conn).await;
+    let state = archive_state(&pool, archive_of(ExecutionId::new(), Some("acme")));
+    let app = embedder_app(&state, "acme");
+    let missing = ExecutionId::new();
+    let (status, body) = send(
+        &app,
+        Call::new("GET", &format!("/workflows/{missing}/archived-history")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
+    assert_eq!(deny_summaries(&mut conn).await, Vec::<String>::new());
 }

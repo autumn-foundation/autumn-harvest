@@ -42,8 +42,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use autumn_harvest::models::WorkflowExecution;
-use autumn_harvest::store::{AwaitMode, LineageChildRow};
-use autumn_harvest::types::ExecutionId;
+use autumn_harvest::store::{AwaitMode, LineageChildRow, WorkflowChildRow};
+use autumn_harvest::types::{ExecutionId, ParentClosePolicy};
 use jiff::Timestamp;
 use serde::Serialize;
 
@@ -761,6 +761,98 @@ fn collect_states(
     for child in &node.children {
         collect_states(child, counts, total, false);
     }
+}
+
+// ── Pending cross-shard starts ──────────────────────────────────────────────
+
+/// The state of a child whose start is still only a relay row on the shard
+/// of its parent. It is the status of that row.
+pub const PENDING_START: &str = "PENDING_START";
+
+/// A child on another shard whose start the relay has not run yet.
+///
+/// The parent records the child and its relay row in one transaction. The
+/// relay creates the child on its target shard later. Until then, no shard
+/// holds a row of the child. A lineage read shows the relay row instead, on
+/// the target shard, with the state [`PENDING_START`]. So a read never hides
+/// a child that the parent already recorded. Both backends read the same
+/// rows into this form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingStart {
+    /// The id of the child. A child keeps it once the relay starts it.
+    pub child: ExecutionId,
+    /// The parent that recorded the child.
+    pub parent: ExecutionId,
+    /// The workflow type of the child.
+    pub workflow_name: String,
+    /// The shard that the relay creates the child on.
+    pub target_shard: i32,
+    /// The close policy of a detached child. `None` for an awaited child.
+    pub parent_close_policy: Option<ParentClosePolicy>,
+    /// When the parent recorded the child.
+    pub recorded_at: Timestamp,
+}
+
+impl PendingStart {
+    /// The mode of the child: a detached child has a close policy.
+    const fn await_mode(&self) -> AwaitMode {
+        if self.parent_close_policy.is_some() {
+            AwaitMode::Detached
+        } else {
+            AwaitMode::Awaited
+        }
+    }
+
+    /// The row of a children read at `depth`. The record time stands in
+    /// for the start time, which the child does not have yet.
+    #[must_use]
+    pub fn child_row(self, depth: u8) -> WorkflowChildRow {
+        WorkflowChildRow {
+            await_mode: self.await_mode(),
+            exec_id: self.child,
+            workflow_name: self.workflow_name,
+            status: PENDING_START.to_owned(),
+            started_at: self.recorded_at,
+            completed_at: None,
+            error_summary: None,
+            shard_id: self.target_shard,
+            depth,
+            parent_close_policy: self.parent_close_policy,
+        }
+    }
+
+    /// The row of a tree read. The business id of a child is its own
+    /// execution id on both backends.
+    #[must_use]
+    pub fn lineage_row(self) -> LineageChildRow {
+        LineageChildRow {
+            await_mode: self.await_mode(),
+            exec_id: self.child,
+            parent_id: Some(self.parent),
+            workflow_name: self.workflow_name,
+            workflow_id: self.child.to_string(),
+            state: PENDING_START.to_owned(),
+            started_at: self.recorded_at,
+            completed_at: None,
+            shard_id: self.target_shard,
+            parent_close_policy: self.parent_close_policy,
+        }
+    }
+}
+
+/// The starts of `pending` whose child no shard gave yet.
+///
+/// The relay creates a child before it marks its relay row. In that window
+/// both rows exist, and `found` names the child. The read then keeps the
+/// row of the child only, so no child shows twice.
+pub fn unstarted(
+    pending: Vec<PendingStart>,
+    found: impl Fn(ExecutionId) -> bool,
+) -> Vec<PendingStart> {
+    pending
+        .into_iter()
+        .filter(|start| !found(start.child))
+        .collect()
 }
 
 #[cfg(test)]

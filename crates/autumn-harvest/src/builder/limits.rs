@@ -435,6 +435,12 @@ impl HarvestBuilder {
         self
     }
 
+    /// The build ramp guard config. The SQLite plugin reads it at boot.
+    #[must_use]
+    pub const fn ramp_guard_config(&self) -> crate::ramp_guard::RampGuardConfig {
+        self.ramp_guard
+    }
+
     /// Number of registered workflows (used in tests and diagnostics).
     #[must_use]
     pub const fn workflow_count(&self) -> usize {

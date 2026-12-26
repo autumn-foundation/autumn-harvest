@@ -322,7 +322,9 @@ pub struct PendingDebounceRecord {
 /// [`admit_debounced_start_with_codecs`], with the identity registry.
 ///
 /// The row then stores the input in clear. An envelope-shaped input gets an
-/// identity escape. Engine code calls the `_with_codecs` variant.
+/// identity escape. Engine code calls the `_with_codecs` variant. This call
+/// records no metric. [`admit_debounced_start_recorded`] counts the
+/// admission.
 ///
 /// # Errors
 ///
@@ -362,7 +364,9 @@ pub async fn admit_debounced_start(
 /// id instead of staying empty. Only an empty stored id is ever healed. A
 /// valid first-request id is still kept, as documented above.
 ///
-/// Returns the current state of the record after the upsert.
+/// Returns the current state of the record after the upsert. This call
+/// records no metric. [`admit_debounced_start_recorded`] counts the
+/// admission.
 ///
 /// # Errors
 /// Returns `HarvestError` if the database upsert fails.
@@ -558,6 +562,34 @@ pub async fn admit_debounced_start_with_codecs(
     }
 }
 
+/// [`admit_debounced_start_with_codecs`], and record the admission on
+/// `metrics`.
+///
+/// A committed admission records `harvest.workflow.debounced` once, after
+/// its commit. A gated admission rolls back and records nothing. An error
+/// records nothing too. So the start route and an embedder that admits
+/// through this call count the same way. The `SQLite` runtime counts at the
+/// same step, in its `admit_start`.
+///
+/// # Errors
+///
+/// As [`admit_debounced_start_with_codecs`].
+#[cfg(feature = "db")]
+pub async fn admit_debounced_start_recorded(
+    conn: &mut diesel_async::AsyncPgConnection,
+    params: AdmitDebounceParams<'_>,
+    gate_active: bool,
+    codecs: &crate::payload_codec::PayloadCodecs,
+    metrics: &dyn crate::telemetry::MetricsRecorder,
+) -> crate::error::HarvestResult<Option<DebounceAdmitOutcome>> {
+    let workflow_name = params.workflow_name;
+    let outcome = admit_debounced_start_with_codecs(conn, params, gate_active, codecs).await?;
+    if outcome.is_some() {
+        metrics.record_workflow_debounced(workflow_name);
+    }
+    Ok(outcome)
+}
+
 /// Maximum number of debounce rows fired per scanner tick.
 ///
 /// It keeps one shard from being overwhelmed when many keys come due at once.
@@ -659,11 +691,6 @@ async fn decode_due_rows(
     Ok(decodable)
 }
 
-/// The start option keys that hold payload (issue #2043). A buffered start
-/// stores each one in the column form. The rotation list names the same keys.
-#[cfg(feature = "db")]
-const PAYLOAD_START_OPTION_KEYS: [&str; 2] = ["context_headers", "memo"];
-
 /// Replace the plain payload keys of stored start options with the column form
 /// (issue #2043). The headers can carry a tenant and the memo can carry user
 /// data, so a buffered start keeps both as ciphertext until it fires.
@@ -674,16 +701,9 @@ const PAYLOAD_START_OPTION_KEYS: [&str; 2] = ["context_headers", "memo"];
 #[cfg(feature = "db")]
 pub(crate) fn encode_stored_start_options(
     codecs: &crate::payload_codec::PayloadCodecs,
-    mut options: serde_json::Value,
+    options: serde_json::Value,
 ) -> crate::error::HarvestResult<serde_json::Value> {
-    for key in PAYLOAD_START_OPTION_KEYS {
-        if let Some(cell) = options.get_mut(key)
-            && !cell.is_null()
-        {
-            *cell = codecs.encode_column(cell)?;
-        }
-    }
-    Ok(options)
+    crate::payload_codec::map_start_option_payloads(options, |cell| codecs.encode_column(cell))
 }
 
 /// Undo [`encode_stored_start_options`]. A cell in clear passes through
@@ -696,16 +716,9 @@ pub(crate) fn encode_stored_start_options(
 #[cfg(feature = "db")]
 pub(crate) fn decode_stored_start_options(
     codecs: &crate::payload_codec::PayloadCodecs,
-    mut options: serde_json::Value,
+    options: serde_json::Value,
 ) -> crate::error::HarvestResult<serde_json::Value> {
-    for key in PAYLOAD_START_OPTION_KEYS {
-        if let Some(cell) = options.get_mut(key)
-            && !cell.is_null()
-        {
-            *cell = codecs.decode_column(cell)?;
-        }
-    }
-    Ok(options)
+    crate::payload_codec::map_start_option_payloads(options, |cell| codecs.decode_column(cell))
 }
 
 /// Remove the payload keys from start options that a rolled-back write binds,
@@ -713,7 +726,7 @@ pub(crate) fn decode_stored_start_options(
 #[cfg(feature = "db")]
 pub(crate) fn without_payload_start_options(mut options: serde_json::Value) -> serde_json::Value {
     if let Some(map) = options.as_object_mut() {
-        for key in PAYLOAD_START_OPTION_KEYS {
+        for key in crate::payload_codec::START_OPTION_PAYLOAD_KEYS {
             map.remove(key);
         }
     }
@@ -949,13 +962,11 @@ pub(crate) async fn fire_due_debounced_starts_on_conn_shard(
                 .await;
             }
             crate::execution::emit_start_cancel_metrics(metrics, &cancel_metrics);
-            metrics.record_debounce_fired(&workflow_name, &queue_name);
             // Issue #618, F1: the debounce scanner relays a start that the gate
             // already admitted at HTTP time. The deferred fire counts as an
             // exempt bypass, so an operator sees that it never slips a gate
             // silently. See `admission_gate::producer_contract`.
-            metrics
-                .record_admission_bypassed(crate::admission_gate::StartProducer::Debounce.as_str());
+            crate::telemetry::emit_debounce_fired(metrics, &workflow_name, &queue_name);
         }
         count
     }

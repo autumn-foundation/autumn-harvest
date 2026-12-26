@@ -29,7 +29,9 @@
 //!   fails fast with [`SqliteError::DatabaseLocked`], before it changes the file.
 //!   The lock dies with its process, so a crash leaves no stale lock. A read-only
 //!   inspector connection still works. Do not delete the lock file while a
-//!   runtime runs.
+//!   runtime runs. [`held_by_another_process`] probes the lock with no wait.
+//!   A fleet host on a shared volume uses it to refuse a file that a sibling
+//!   process drives (issue #2948).
 //! - **A fleet file fences each commit.** [`SqliteRuntime::open_fenced`] puts
 //!   a commit hook in front of each write, migration included. A closed
 //!   [`fence::WriteFence`] rolls the commit back with [`SqliteError::Fenced`].
@@ -92,14 +94,15 @@
 //!   no policy non-retryable list). It also covers a zero-interval policy like
 //!   `RetryPolicy::fixed(n, 0ms)`. Only a POSITIVE backoff anchors to
 //!   `failure_now`.
-//!   **Retry jitter is an accepted v0.1 simplification.** A `RetryPolicy` with
-//!   `JitterPolicy::Full`/`Equal`/`Decorrelated` retries at the deterministic
-//!   base delay (`compute_retry_delay`), not the seeded jitter helper. Jitter
-//!   exists to de-synchronize a FLEET of concurrent workers. This backend is
-//!   single-writer and single-server, so it has no fleet to de-synchronize.
-//!   Retry timing (`run_at`) is not recorded in `harvest_events`. So the base
-//!   delay is behaviorally equivalent, with ZERO replay or byte-identity impact
-//!   (issue #1069).
+//!   **Retry jitter of a dispatched activity is a gap.** A `RetryPolicy` with
+//!   `JitterPolicy::Full`/`Equal`/`Decorrelated` retries such an activity at
+//!   the deterministic base delay (`compute_retry_delay`). Postgres applies
+//!   the seeded jitter, so many failed tasks do not all retry at one time.
+//!   Several plugin processes can share the work of this backend, so it
+//!   needs the jitter too. A local activity and a workflow retry already take the seeded
+//!   jitter of Postgres. Retry timing (`run_at`) is not recorded in
+//!   `harvest_events`, so the gap has no replay or byte-identity impact
+//!   (issue #1069). Issue #3195 ports the jitter.
 //! - **Activity `start_to_close` timeouts are honored.** The declared or per-call
 //!   `start_to_close` comes from `#[activity(start_to_close = "…")]` or
 //!   `execute_activity_with_opts`. It flows through the scheduling command's
@@ -179,8 +182,10 @@
 //! The only residual crash window is **mid activity body**. A crash while a body
 //! executes leaves the task `RUNNING`. The orphan reclaim on the next
 //! [`open`](SqliteRuntime::open) recovers it and re-runs the body, at-least-once.
-//! A single-process design has no heartbeat-timeout / poison-pill reclaimer for a
-//! *live* peer, by design; multi-writer / multi-server recovery is out of scope.
+//! A runtime has no heartbeat-timeout / poison-pill reclaimer for a *live* peer.
+//! The plugin hands the files of a peer process that exits to a survivor on the
+//! same volume. A fleet host takes over the tenant and slot files of a lapsed
+//! host from their replica. The control file stays on its volume.
 //!
 //! # Usage sketch
 //!
@@ -224,7 +229,8 @@
 //!
 //! A workflow can start a child, await another run, and signal or cancel
 //! another run. Each command takes effect in the caller's decision
-//! transaction. One database holds every run, so the backend needs no outbox.
+//! transaction. One database holds every run, so a single file needs no
+//! relay.
 //!
 //! - **Attached child** — `ctx.spawn_child_workflow(...)`. The parent records
 //!   `ChildWorkflowStarted`. The child gets its own row, with a parent link.
@@ -258,9 +264,35 @@
 //!   success. A run that its own cancel seals, through a cascade, applies no
 //!   more of its batch.
 //!
-//! An unknown target fails at once with `target_unknown`. Postgres waits a
-//! grace window first, because another shard can still create the run. One
-//! file has no other shard, so its answer is final.
+//! With a single file, an unknown target fails at once with
+//! `target_unknown`. Postgres waits a grace window first, because another
+//! shard can still create the run. A single file has no other shard, so its
+//! answer is final.
+//!
+//! Slot mode of the plugin spreads the runs over many files. A request to a
+//! run in another file then records only its request event, as the Postgres
+//! rule of `inline_delivery_allowed` decides. The outbox table
+//! `harvest_external_outbox_pending` keeps it, and the run parks as
+//! [`RunState::WaitingDelivery`]. The plugin relay reads it with
+//! [`SqliteRuntime::next_external_requests`], delivers it in the target file,
+//! and records the outcome with [`SqliteRuntime::resolve_external_request`].
+//! Each read resumes after the page of the read before and wraps to the
+//! oldest row. A fixed oldest-first page lets awaits of live runs hide each
+//! newer request.
+//! `target_unknown` then waits for the grace window, through
+//! [`SqliteRuntime::fail_unknown_target`].
+//!
+//! A `Distributed`, `Shard` or `ResidencyKey` child resolves through the
+//! router of a claimed file, as on a Postgres worker. A child of another
+//! slot gets one row of `harvest_cross_shard_children` in the parent file,
+//! and the parent parks as [`RunState::WaitingDelivery`]. The relay reads
+//! the rows with [`SqliteRuntime::next_cross_slot_children`], and creates
+//! the child in its own file. It pulls the terminal back, and moves a
+//! race-loser cancel and a parent-close cascade over the boundary. A
+//! runtime with no fleet cannot relay. Its cycle fails closed and waits.
+//! An erasure of the parent lists each such child from its row or from
+//! the history of the parent. [`SqliteRuntime::erase_cross_slot_child`]
+//! erases it in its own file.
 //!
 //! A run that waits on a `RUNNING` child or await target parks as
 //! [`RunState::WaitingWorkflow`]. [`SqliteRuntime::run_until_blocked`] then
@@ -326,10 +358,9 @@
 //! This backend has no non-goals. Some features do not run here yet, and
 //! each has an issue:
 //!
-//! - multi-writer workers, push wake-ups and multi-server crash recovery
-//!   (#2948);
-//! - sharding (#2949);
-//! - the rest of the management API (#2941).
+//! - multi-writer workers and the takeover of the control file across hosts (#2948);
+//! - sharding (#2949). Slot mode places runs and code schedules on slot
+//!   files, and an `all_writable_shards` schedule fires on each one.
 //!
 //! Schedules, retention and worker sessions run here. See
 //! [`SqliteRuntime::set_worker_id`]. The audit export runs here too. See
@@ -439,8 +470,8 @@
 //! the pending tasks of one activity type or one queue, with the Postgres
 //! rules and result types. A held task spends no attempt, and its start
 //! budget does not apply while it is held. A resume credits the held time to
-//! that budget. Neither call writes to the history. A run has no queue on
-//! this backend, so a queue hold holds activity tasks only.
+//! that budget. Neither call writes to the history. A queue hold also holds
+//! the decision cycles of each run on the queue, as on Postgres.
 //!
 //! ## Fork a run
 //!
@@ -503,13 +534,18 @@
 //! records the signal. The cross-backend conformance suite (issue #2030)
 //! checks each one against Postgres.
 //!
+//! `PublishProgress` and the activity `publish_progress` are ephemeral, as on
+//! Postgres. SQLite has no `NOTIFY`, so a [`ProgressSink`] takes the place of
+//! `pg_notify`. The runtime gives it the chunks of a cycle after the commit.
+//! Without a sink, each chunk drops.
+//!
 //! **No `ScheduleActivity` field is silently dropped** (issue #1069). Each
 //! author-declared field on the core `ScheduleActivity` command is either
 //! HONORED or REJECTED LOUDLY. So a declared setting never takes silently-wrong
 //! effect.
 //!
-//! - HONORED: `activity_id`/`name`/`input`, and `queue` (persisted, though
-//!   routing is a single-process no-op). Also `retry_policy_override`, which
+//! - HONORED: `activity_id`/`name`/`input`, and `queue` (persisted. An
+//!   empty queue takes the declared default queue, else `default`). Also `retry_policy_override`, which
 //!   carries the WHOLE `RetryPolicy`: `max_attempts`, backoff timing and
 //!   non-retryable classification. Also `start_to_close_override`, above.
 //!   Also `session_id` and `session_worker_id`: a member runs only on a
@@ -520,9 +556,11 @@
 //!   records a reference, as on Postgres. With no store, the core context
 //!   fails the fan-out with the Postgres configuration error.
 //!
-//! The payload store holds writer results only. This backend does not move
-//! an over-threshold payload out of line, so the input caps still apply.
-//! Retention releases the blobs of the runs it purges, and
+//! With a payload store, each append moves each payload field over the
+//! offload threshold to the store, as on Postgres. History keeps a small
+//! reference, each replay load reads the field back, and a cap counts the
+//! reference. A store call runs inside the write, so the file stays locked
+//! until the upload ends. Retention releases the blobs of the runs it purges, and
 //! [`SqliteRuntime::sweep_orphaned_blobs`] deletes a blob that no run
 //! references. A store that several files share needs a
 //! [`PayloadRefScope`] on each runtime. Each delete then checks every file
@@ -532,6 +570,9 @@
 //! the stored payloads, as the Postgres sweep does. It moves each envelope
 //! under another key onto the active key. Only the ciphertext changes, so
 //! each history replays as before. See [`codec_rotation`] for the rules.
+//! [`codec_keys::CodecKeyFiles`] activates and retires a key over each file
+//! with the durable key state, as the Postgres `activate_codec_key` and
+//! `retire_codec_key` do over each shard.
 //!
 //! ## Long-lived runs (issue #2023)
 //!
@@ -598,8 +639,15 @@
 //!   `cancel_running`, a start that creates a run asks the oldest open runs
 //!   of its type and key to cancel, until the limit holds. Each ends
 //!   `CANCELLED` with `SUPERSEDE_CANCEL_REASON` at its next drive. An
-//!   attach, a child and a successor never supersede. This backend runs one
-//!   workflow task at a time, so a `defer` limit always holds.
+//!   attach, a child and a successor never supersede. An inline drive runs
+//!   one workflow task at a time. A remote decision holds a slot of its key
+//!   until it settles, and a full key waits. A pending decision and a
+//!   returned claim hold no slot. A claim takes one only through the
+//!   admission of the driver. A paused run holds its slot
+//!   only while a decider holds its decision. Each run stores the limit of
+//!   its type with its key, also for a child of a type that only the
+//!   decider registers. So a `defer` limit holds across the processes that
+//!   decide the runs of one file.
 //! - **`quota`.** A run that a start or a child start creates counts toward
 //!   its key. A new run that reaches a cap returns
 //!   [`SqliteError::QuotaExceeded`], and its transaction writes nothing.
@@ -693,8 +741,8 @@
 //!     (a per-attempt post-execution `ActivityTimedOut { StartToClose }`). The
 //!     timeout is terminal here. Postgres retries it per the retry policy (issue
 //!     #1809, ADR 0005).
-//!   - `default_queue` — recorded on the task row. Its routing is a gap: one
-//!     writer drains every queue. Issue #2948 ports it.
+//!   - `default_queue` — the queue of a call with an empty queue, as on
+//!     Postgres.
 //!   - `is_local` — the body runs inline as a local activity (issue #2029).
 //!   - The dispatch options, as on Postgres. The claim scan gates each task.
 //!     - `default_heartbeat_timeout`: an attempt with no heartbeat in the
@@ -878,6 +926,12 @@
 //!   `Err(...)` still fails terminally on the first strike, unchanged. Mirrors the
 //!   Postgres worker's issue #782 panic gate.
 //!
+//! - **A decision past the workflow task budget is cut off, not sealed on the
+//!   first strike.** The drive drops the body and writes nothing, so the run
+//!   stays `RUNNING`. It surfaces [`SqliteError::WorkflowTaskTimedOut`]. The cut
+//!   at the strike threshold fails the run with a `WorkflowTaskTimeout` dead
+//!   letter. This mirrors the issue #494 budget of the Postgres worker.
+//!
 //! - **Engine replay non-determinism is NON-TERMINAL.** If a workflow's code
 //!   drifts from its recorded history (a bad deploy), the determinism core
 //!   returns a non-determinism divergence. Sealing the run `FAILED` would poison
@@ -887,8 +941,14 @@
 //!   resumable, and surfaces [`SqliteError::NonDeterministic`]. A fixed or
 //!   rolled-back build then re-drives the UNCHANGED history to completion.
 //!   This mirrors the Postgres engine's issue #603 semantics ("a workflow-task
-//!   failure must never fail the workflow"); the full automatic
-//!   block-with-backoff is a documented follow-up.
+//!   failure must never fail the workflow").
+//!   The run row records the block, as on Postgres. It stamps
+//!   `nd_blocked_at`, stores `nd_block_reason` and adds one to
+//!   `nd_block_count`. The search attributes get the divergence diagnostic.
+//!   The run then waits a jittered backoff of `5s * 2^count`, capped at 300s.
+//!   A drive in the backoff runs no cycle. The next clean cycle clears the
+//!   block, and so does a completed, failed or timed-out end. A cancel and a
+//!   terminate keep the stale marker, as on Postgres.
 //!   A genuine author `Err(...)` still fails terminally, unchanged.
 //! - **An unregistered activity leaves its task re-claimable.** A workflow can
 //!   schedule an activity whose body is not registered. The backend then
@@ -924,8 +984,9 @@
 //!
 //! [`SqliteRuntime::list_executions`] returns one page of runs, newest first.
 //! [`ExecutionFilter`] filters by workflow name, execution id, workflow id
-//! prefix, state, start time and search-attribute equality. A page carries no
-//! payload. [`SqliteRuntime::visit_executions`] passes the same rows with
+//! prefix, state, start time and search-attribute equality. It also keeps
+//! only the live runs that a replay divergence blocks, as on Postgres. A page
+//! carries no payload. [`SqliteRuntime::visit_executions`] passes the same rows with
 //! their payloads, one row at a time. [`SqliteRuntime::describe`] reads one
 //! run.
 //!
@@ -952,7 +1013,7 @@
 //! Postgres tick, and honors each schedule field that Postgres honors.
 //! [`SqliteRuntime::schedule_decisions`] reads its decision log.
 //! [`SqliteRuntime::set_schedule_override`] overrides each schedule field
-//! that a Postgres override can set, except `queue_name`.
+//! that a Postgres override can set, `queue_name` included.
 //!
 //! [`SqliteRuntime::purge_terminal`] removes each terminal run closed before
 //! its window, with all its rows. It keeps every live run, and each run under
@@ -961,6 +1022,12 @@
 //! [`SqliteReader::list_summaries`] lists those rows. [`SqliteRuntime::set_legal_hold`] places a hold, and
 //! [`SqliteRuntime::annotate_workflow`] sets the triage tags of a run. Neither
 //! appends an event.
+//!
+//! [`SqliteReader::diagnose_facts`] reads the facts of a stall diagnosis in
+//! one read transaction, as the Postgres diagnose report reads them. A run has
+//! no workflow task row here, so [`DiagnoseFacts::drive_due_at`] gives the time
+//! at which a drive has work for the run. A missing rate bucket is no refusal,
+//! because a claim builds it again from the declared limit.
 //!
 //! Two triggers keep `harvest_events` append-only, as the Postgres trigger of
 //! issue #1817 does. They refuse each `UPDATE` that no sanctioned writer
@@ -1010,21 +1077,32 @@ pub mod append_only;
 pub mod audit_export;
 mod auth;
 mod batch;
+mod bloat;
+mod build_routing;
 mod calendar;
+pub mod change_notes;
 mod codec;
+pub mod codec_keys;
 pub mod codec_rotation;
+mod completion_callback;
+pub mod completion_trigger;
 mod composition;
+pub mod cross_slot_child;
 mod dead_letter;
+mod diagnose;
 mod dispatch;
 mod dispatch_pause;
 mod entity_state;
 mod erase;
 mod error;
 mod external_task;
+mod fairness;
 pub mod fence;
+mod filter_expr;
 pub mod fleet_epoch;
 pub mod fleet_occupancy;
 mod fork;
+mod frozen;
 mod history_cache;
 mod history_cap;
 mod history_export;
@@ -1033,6 +1111,7 @@ mod llm_ledger;
 mod lock;
 mod mutex;
 mod operator;
+mod outbox;
 mod overlay_log;
 mod pause;
 mod payload_refs;
@@ -1041,6 +1120,9 @@ mod query;
 mod queue;
 mod rate_limit_admin;
 mod refusal;
+pub mod remote_decision;
+pub mod remote_task;
+pub mod remote_wire;
 mod rerun;
 mod reset;
 mod retention;
@@ -1049,14 +1131,18 @@ pub mod run_defaults;
 mod runtime;
 mod schedule;
 mod schedule_backfill;
+mod schedule_handoff;
 mod schedule_runs;
 mod schedule_tick;
 mod schema;
 mod session;
 pub mod shard_identity;
 mod sla;
+mod stalled;
+mod start_idempotency;
 pub mod statement_trace;
 mod store;
+pub mod stream_chunks;
 mod summaries;
 mod swarm_board;
 pub mod tls_policy;
@@ -1065,6 +1151,7 @@ mod update;
 mod version_reads;
 mod visibility;
 mod wake;
+mod wal_mode;
 mod worker;
 mod workflow_log;
 pub mod write_ledger;
@@ -1085,35 +1172,57 @@ pub use crate::auth::{
     AuditFilter, AuditRow, MAX_AUDIT_PAGE, NewAuditRow, NewDeadLetter, NewToken, SqliteAuthStore,
     StoredToken, insert_audit_row,
 };
+pub use crate::bloat::{BloatQuery, BloatRun, sort_bloat_runs};
+pub use crate::build_routing::RampStep;
 pub use crate::calendar::{CalendarDetail, CalendarRow};
 pub use crate::dead_letter::{DeadLetter, DeadLetterSelection};
+pub use crate::diagnose::{DiagnoseFacts, DiagnoseRunRow, DiagnoseTaskRow};
+pub use crate::dispatch::{cost_holds, labels_meet};
 pub use crate::entity_state::EntityStateRow;
 pub use crate::error::{SqliteError, SqliteResult};
 pub use crate::external_task::{
     DEFAULT_HANDOFF_LIMIT, ExternalHandoff, ExternalHandoffFilter, ExternalTaskState,
     MAX_HANDOFF_LIMIT,
 };
-pub use crate::fleet_occupancy::{FleetOccupancy, ProbeScope, SlotFileOccupancy};
+pub use crate::filter_expr::{FilterCmp, FilterColumn, FilterExpr, FilterValue};
+pub use crate::fleet_occupancy::{
+    FleetOccupancy, ProbeScope, RemoteScheduleQueue, SlotFileOccupancy,
+};
 pub use crate::history_cache::DEFAULT_HISTORY_CACHE_BYTES;
-pub use crate::history_cap::HistoryCapReason;
+pub use crate::history_cap::{CapRoom, HistoryCapReason};
 pub use crate::history_export::{
     HistoryExportFilter, HistoryExportRow, HistorySampleFilter, HistorySampleRow,
 };
 pub use crate::history_page::{
     DEFAULT_HISTORY_PAGE, HistoryFilter, HistoryPage, MAX_HISTORY_PAGE, PagedEvent,
+    StreamedEventRow,
 };
 pub use crate::llm_ledger::LlmLedgerRow;
-pub use crate::lock::FileWriterLock;
+pub use crate::lock::{FileWriterLock, held_by_another_process};
 pub use crate::operator::{
-    BufferedSignal, ChildRun, CountFilter, ExecutionCount, PendingTask, PendingTimer, PendingWork,
-    QueueTaskCounts, TimedEvent,
+    BufferedSignal, ChildRun, CountFilter, ExecutionCount, PendingChildStart, PendingTask,
+    PendingTimer, PendingWork, QUEUE_DEMAND_SAMPLE_CAP, QueueDemand, QueueTaskCounts,
+    RemoteTaskRow, TimedEvent,
+};
+pub use crate::outbox::{
+    AwaitAnswer, CancelAnswer, ChildAnswer, ExternalRequest, ExternalRequestKind, InboxOp,
+    InboxOutcome, SignalAnswer, grace_expired, tombstone_fields, tombstone_listed,
+    tombstone_pointer,
 };
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]
 pub use crate::overlay_log::SqliteOverlayLog;
+pub use crate::pause::PauseState;
 pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeFuture};
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
+pub use crate::remote_decision::{
+    AdmittedLocal, DECISION_BEAT_INTERVAL, DecisionAdmit, RemoteDecision, RemoteVerdict,
+};
+pub use crate::remote_task::{
+    REMOTE_PUBLISH_HOLD_MS, RemoteAdmission, RemoteAdmit, RemoteKey, RemoteLlmBudget,
+    RemoteLlmCall, RemoteResult, RemoteRunning, RemoteTask, ServedResultCap,
+};
 pub use crate::retention::{PURGE_BATCH, PurgeCursor, PurgePolicy, PurgeReport};
 pub use crate::retention_archive::{
     ARCHIVE_BATCH, ArchiveBatch, purge_with_archiver, purge_with_archiver_as_of,
@@ -1121,23 +1230,27 @@ pub use crate::retention_archive::{
 pub use crate::runtime::{
     AUTO_RESUME_ACTOR, ActivityBody, ActivitySpec, Admission, AdmittedUpdate,
     BATCH_RESET_MAX_COHORT, BatchAdmission, BatchResetReport, BatchResetRequest, BatchStartReport,
-    BatchStartRequest, ConcurrencyUsage, ContextActivityBody, ContextFn, DebounceAdmission,
-    ExecutionOutcome, ForceFailActivityOutcome, HeldBatch, HeldDebounce, LedgerActivityBody,
+    BatchStartRequest, COMPLETION_DELIVERY_BATCH, ChildElsewhere, ConcurrencyUsage,
+    ContextActivityBody, ContextFn, DebounceAdmission, DeliveryClaim, DeliveryReport,
+    EraseElsewhere, ExecutionOutcome, FLEET_GATES_DDL, FileGateStore, FleetGateStore,
+    ForceFailActivityOutcome, GateStore, HeldBatch, HeldDebounce, LedgerActivityBody,
     MAX_PAUSE_REASON_LEN, MAX_THROTTLE_OVERRIDE_TTL, PassReport, PausedWorkflowExecution,
-    PendingKind, PendingStart, QuotaUsage, ResumedWorkflowExecution, RetryActivityNowOutcome,
-    RunCeilings, RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome,
-    SqliteRerunRequest, SqliteRuntime, StartOptions, StartOutcome, ThrottleAdmission,
-    ThrottleBacklog, ThrottleBucket, ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE,
-    UpdateWithStart, UpdateWithStartOutcome, admission_producer_contract,
-    deliver_write_ledger_claim,
+    PendingKind, PendingStart, ProgressSink, QuotaUsage, RateGaugeBoard, ResumedWorkflowExecution,
+    RetryActivityNowOutcome, RunCeilings, RunState, SignalDelivery, SignalWithStart,
+    SignalWithStartOutcome, SqliteRerunRequest, SqliteRuntime, StartOptions, StartOutcome,
+    ThrottleAdmission, ThrottleBacklog, ThrottleBucket, ThrottleOverride, TriggerTargetElsewhere,
+    UNREAD_GATE_REASON, UNSUPPORTED_FEATURE_ERROR_TYPE, UpdateWithStart, UpdateWithStartOutcome,
+    admission_producer_contract, deliver_write_ledger_claim,
 };
 pub use crate::schedule::{
     DecisionFilter, ScheduleDecision, ScheduleOverride, ScheduleSummary, ScheduleTrigger,
-    schedule_id,
+    schedule_id, schedule_id_on, schedule_key,
 };
 pub use crate::schedule_backfill::{BackfillLog, BackfillReport, BackfillRequest, ORIGIN_BACKFILL};
+pub use crate::schedule_handoff::{HandoffOverride, ScheduleHandoff, ScheduleHandoffState};
 pub use crate::schedule_runs::{ScheduleRun, ScheduleRunCount, ScheduleRunFilter};
 pub use crate::session::{SessionRecord, SessionState};
+pub use crate::stalled::{StalledQuery, StalledRun};
 pub use crate::statement_trace::StatementTrace;
 pub use crate::store::ActivityAttempt;
 pub use crate::summaries::SummaryRow;
@@ -1149,8 +1262,9 @@ pub use crate::version_reads::{
 };
 pub use crate::visibility::{
     DEFAULT_LIST_LIMIT, ExecutionDescription, ExecutionFilter, ExecutionPage, ExecutionSummary,
-    ListCursor, MAX_FILTER_TERMS, MAX_LIST_LIMIT, SqliteReader, Stored,
+    ListCursor, ListOrder, MAX_FILTER_TERMS, MAX_LIST_LIMIT, SqliteReader, Stored,
 };
+pub use crate::worker::{RemoteServe, admitted_task_bound, remote_task_bound, run_remote_task};
 pub use crate::workflow_log::{
     LogFilter, LogLine, WORKFLOW_LOG_TRUNCATION_MESSAGE, WORKFLOW_LOG_TRUNCATION_SEQ,
 };

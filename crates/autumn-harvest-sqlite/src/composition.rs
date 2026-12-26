@@ -1,15 +1,23 @@
 //! Child workflows and commands between runs (issue #2026).
 //!
-//! Every helper here runs inside the caller's transaction. One database
-//! holds every run. So a child start, a result, a cancel or a signal commits
-//! with the event that asked for it. The backend needs no outbox.
+//! Every helper here runs inside the caller's transaction. With one file,
+//! that file holds every run. So a child start, a result, a cancel or a
+//! signal commits with the event that asked for it, and needs no outbox.
 //!
 //! Each event has the shape that the Postgres worker writes, so a history
 //! from this backend replays on the core `WorkflowReplayer`.
 //!
-//! One rule differs from Postgres, because one file is authoritative. An
+//! One rule differs from Postgres when one file is authoritative. An
 //! unknown target fails at once with `target_unknown`. Postgres waits a grace
 //! window first, because another shard can still create the run.
+//!
+//! Slot mode spreads the runs over many files, as Postgres spreads them over
+//! shards. The caller then applies the Postgres rule of
+//! `inline_delivery_allowed`. A request to a run in another file, or to a
+//! run that this file does not hold, records only its request event. The
+//! outbox of `crate::outbox` keeps the request pending, and the plugin
+//! relay delivers it. `target_unknown` then waits for the grace window, as
+//! on Postgres.
 //!
 //! Two smaller differences change no event. A child result reaches only a
 //! live parent, because a closed parent can never consume it. And this
@@ -20,13 +28,13 @@
 use std::collections::HashMap;
 
 use autumn_harvest::types::{
-    ExternalAwaitId, ExternalCancelId, ExternalSignalId, ExternalTarget, ParentClosePolicy,
+    ExternalAwaitId, ExternalCancelId, ExternalSignalId, ExternalTarget, ParentClosePolicy, ShardId,
 };
 use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent, WorkflowHandlerFn};
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
-use crate::runtime::WorkflowPolicies;
+use crate::runtime::{Fire, WorkflowPolicies, refuse_child_quota_key};
 use crate::{queue, store, worker};
 use rusqlite::Connection;
 
@@ -52,6 +60,42 @@ pub struct Registry<'a> {
     /// The fleet ceilings of the run timeouts. The chain ceiling caps the
     /// declared chain cap of an awaited child.
     pub ceilings: crate::RunCeilings,
+    /// How a cancel of another run fires the completion triggers of each
+    /// run that it ends.
+    pub fire: Fire<'a>,
+    /// The recorder of a quota refusal of a child.
+    pub metrics: &'a dyn autumn_harvest::telemetry::MetricsRecorder,
+    /// Where the external requests of the caller go.
+    pub delivery: Delivery,
+    /// The types that a remote verdict froze for the runs that its settle
+    /// starts. A child start reads them first, see `frozen_or`. `None`
+    /// outside a remote settle.
+    pub frozen: Option<&'a crate::frozen::FrozenRuns>,
+}
+
+/// Where the external requests of a caller go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delivery {
+    /// The slot of the caller file. The control file and a single file use
+    /// `UNENCODED`.
+    pub caller_slot: ShardId,
+    /// Whether other files of the deployment can hold a target.
+    pub multi_file: bool,
+}
+
+impl Delivery {
+    /// Whether the caller transaction may resolve a request to `target`.
+    ///
+    /// A single file always may. In slot mode, the Postgres rule decides.
+    #[must_use]
+    pub fn inline(self, target: &ExternalTarget) -> bool {
+        !self.multi_file
+            || autumn_harvest::shard_rules::inline_delivery_allowed(
+                target,
+                self.caller_slot,
+                self.multi_file,
+            )
+    }
 }
 
 /// Apply one composition command of a suspending cycle (issue #2026).
@@ -124,7 +168,7 @@ pub fn apply_command(
                 idempotency_key: idempotency_key.as_deref(),
                 already_requested: *already_requested,
             };
-            signal_external(conn, exec, history, &request, now)
+            signal_external(conn, exec, history, &request, registry.delivery, now)
         }
         WorkflowCommand::RequestCancelExternalWorkflow {
             cancel_id,
@@ -135,9 +179,13 @@ pub fn apply_command(
             conn,
             exec,
             history,
-            *cancel_id,
-            target,
-            *already_requested,
+            &CancelRequest {
+                cancel_id: *cancel_id,
+                target,
+                already_requested: *already_requested,
+            },
+            registry.fire,
+            registry.delivery,
             now,
         ),
         WorkflowCommand::AwaitExternalWorkflow {
@@ -145,7 +193,17 @@ pub fn apply_command(
             target,
             already_requested,
             ..
-        } => await_external(conn, exec, history, *await_id, *target, *already_requested),
+        } => await_external(
+            conn,
+            exec,
+            history,
+            &AwaitRequest {
+                await_id: *await_id,
+                target: *target,
+                already_requested: *already_requested,
+            },
+            registry.delivery,
+        ),
         _ => Ok(false),
     }
 }
@@ -166,6 +224,8 @@ pub fn apply_command(
 ///
 /// Returns [`SqliteError::UnknownWorkflow`] when no handler has the name. The
 /// caller drops its transaction, so the parent stays `RUNNING` and unchanged.
+/// Returns [`SqliteError::QuotaKeyRefused`] for a quota key over its cap. The
+/// cycle then fails the parent.
 #[allow(clippy::too_many_arguments)]
 pub fn start_child(
     conn: &Connection,
@@ -181,10 +241,139 @@ pub fn start_child(
     if child_recorded(history, child_id) || store::execution_exists(conn, child_id)? {
         return Ok(false);
     }
-    if !registry.workflows.contains_key(workflow_name) {
+    // The type that a remote verdict froze wins, see `frozen_or`. Only a
+    // type that no verdict froze needs the registry of this process.
+    let frozen = registry
+        .frozen
+        .and_then(|runs| runs.child(child_id, workflow_name));
+    if frozen.is_none() && !registry.workflows.contains_key(workflow_name) {
         return Err(SqliteError::UnknownWorkflow(workflow_name.to_string()));
     }
-    let parent_event = policy.map_or_else(
+    // A child in another slot file needs the relay of a fleet. A runtime
+    // with no fleet fails closed, as a Postgres worker with no pool for the
+    // target shard does. The cycle then waits and tries again.
+    let cross_slot = child_id.shard() != registry.delivery.caller_slot;
+    if cross_slot && !registry.delivery.multi_file {
+        return Err(SqliteError::ShardUnavailable {
+            shard: child_id.shard().as_i32(),
+            reason: "this runtime has no fleet to relay a child to another slot file".to_string(),
+        });
+    }
+    store::append_event(
+        conn,
+        parent,
+        &child_start_event(child_id, workflow_name, input, policy),
+    )?;
+    // A child keeps the timeout and the retry policy of its type (issue
+    // #2029). An awaited child never retries, as on Postgres, so only a
+    // detached child stores the retry policy. A detached child gets no run
+    // timeout and no chain cap, as the Postgres child path decides.
+    let type_policy = frozen.map_or_else(
+        || registry.policies.get(workflow_name),
+        |run| Some(crate::runtime::WorkflowPolicy::thawed(run)),
+    );
+    // A quota key over its cap fails the parent before the child is written.
+    // A child in another slot file gets the same check here, on the file of
+    // its parent. The Postgres worker checks the key on the parent shard.
+    let frozen_admission = frozen.map(crate::remote_decision::FrozenRun::admission);
+    refuse_child_quota_key(
+        type_policy.as_ref(),
+        frozen_admission.as_ref(),
+        workflow_name,
+        input,
+    )?;
+    let mut config = crate::runtime::child_run_config(
+        type_policy.as_ref(),
+        registry.ceilings,
+        policy.is_some(),
+        now,
+    )?;
+    if policy.is_none() {
+        config.retry_policy_json = None;
+    }
+    // A child belongs to the tenant of its parent (issue #1977). It runs on
+    // the queue and the build of its parent, as on Postgres.
+    let parent_config = store::run_config(conn, parent)?;
+    config.tenant = parent_config.tenant;
+    config.queue_name = parent_config.queue_name;
+    config.build = parent_config.build;
+    if cross_slot {
+        // The parent transaction writes its own file only. The relay
+        // creates the child in its file from this row.
+        let mut spec = crate::cross_slot_child::CrossSlotChildSpec::of(
+            input,
+            &config,
+            store::context_headers(conn, parent)?,
+        );
+        // The file of the parent resolves the keys and the caps, as a
+        // Postgres parent shard resolves them into the spec. So the file of
+        // the child never reads its own policy of the type, and never
+        // refuses a key that this file passed.
+        spec.frozen = match frozen_admission {
+            Some(admission) => Some(admission),
+            None => type_policy
+                .as_ref()
+                .map(|policy| policy.child_admission(child_id, workflow_name, input))
+                .transpose()?,
+        };
+        crate::cross_slot_child::record(conn, parent, child_id, workflow_name, policy, &spec, now)?;
+        return Ok(true);
+    }
+    store::insert_child_execution(
+        conn,
+        child_id,
+        workflow_name,
+        input,
+        (parent, policy.map(ParentClosePolicy::as_str)),
+        &config,
+    )?;
+    // The child names its parent as the run that it started from, as the
+    // Postgres child start does.
+    store::stamp_start_source(
+        conn,
+        child_id,
+        autumn_harvest::types::StartSource::Child.as_str(),
+        Some(&parent.to_string()),
+    )?;
+    // List and describe read the start time from the row (issue #2027). The
+    // deadline counts from it.
+    let started_at = autumn_harvest::time::from_millisecond_clamped(now);
+    store::set_start_fields(
+        conn,
+        child_id,
+        started_at.as_microsecond(),
+        store::StartFields::default(),
+    )?;
+    // A child inherits the context headers of its parent, as on Postgres.
+    store::copy_context_headers(conn, parent, child_id)?;
+    store::append_event(
+        conn,
+        child_id,
+        &WorkflowEvent::workflow_started(input.clone(), started_at),
+    )?;
+    // A child over its quota fails the cycle. The drive of the parent then
+    // waits and tries the cycle again.
+    crate::runtime::admit_child(
+        conn,
+        registry.metrics,
+        type_policy.as_ref(),
+        frozen_admission.as_ref(),
+        child_id,
+        workflow_name,
+        input,
+    )?;
+    Ok(true)
+}
+
+/// The parent event of a child start: `ChildWorkflowStarted` for an awaited
+/// child, or `ChildWorkflowSpawnedDetached` for a detached child.
+fn child_start_event(
+    child_id: ExecutionId,
+    workflow_name: &str,
+    input: &Value,
+    policy: Option<ParentClosePolicy>,
+) -> WorkflowEvent {
+    policy.map_or_else(
         || WorkflowEvent::ChildWorkflowStarted {
             child_id,
             workflow_name: workflow_name.to_string(),
@@ -196,45 +385,7 @@ pub fn start_child(
             input: input.clone(),
             parent_close_policy,
         },
-    );
-    store::append_event(conn, parent, &parent_event)?;
-    // A child keeps the timeout and the retry policy of its type (issue
-    // #2029). An awaited child never retries, as on Postgres, so only a
-    // detached child stores the retry policy. A detached child gets no run
-    // timeout and no chain cap, as the Postgres child path decides.
-    let type_policy = registry.policies.get(workflow_name);
-    let mut config = crate::runtime::child_run_config(
-        type_policy.as_ref(),
-        registry.ceilings,
-        policy.is_some(),
-        now,
-    )?;
-    if policy.is_none() {
-        config.retry_policy_json = None;
-    }
-    // A child belongs to the tenant of its parent (issue #1977).
-    config.tenant = store::run_tenant(conn, parent)?;
-    store::insert_child_execution(
-        conn,
-        child_id,
-        workflow_name,
-        input,
-        (parent, policy.map(ParentClosePolicy::as_str)),
-        &config,
-    )?;
-    // List and describe read the start time from the row (issue #2027). The
-    // deadline counts from it.
-    let started_at = autumn_harvest::time::from_millisecond_clamped(now);
-    store::set_start_fields(conn, child_id, started_at.as_microsecond(), None, None)?;
-    store::append_event(
-        conn,
-        child_id,
-        &WorkflowEvent::workflow_started(input.clone(), started_at),
-    )?;
-    // A child over its quota fails the cycle. The drive of the parent then
-    // waits and tries the cycle again.
-    crate::runtime::admit_child(conn, type_policy.as_ref(), child_id, workflow_name, input)?;
-    Ok(true)
+    )
 }
 
 /// Record a child dispatch that a failing cycle dropped (issue #952).
@@ -290,42 +441,42 @@ fn child_recorded(history: &[WorkflowEvent], child_id: ExecutionId) -> bool {
 /// Settle what a closed run owes other runs.
 ///
 /// Call it in the transaction that closes `exec`, after the caller appends
-/// `terminal` and sets the row state. It does two things:
+/// `terminal` and sets the row state. It does three things:
 ///
 /// 1. An awaited child writes its result to its live parent.
 /// 2. Each live detached child gets its parent-close policy. The parent
 ///    then records `ChildWorkflowCascadeApplied` for that child.
+/// 3. Each running remote task of `exec` fails, as Postgres fails the open
+///    tasks of a closed run. So a late result of the market changes nothing.
 ///
 /// Every terminal path calls it. A path that skips it leaves a parent parked
 /// permanently, or a detached child running after its parent closed.
+///
+/// `fire` says which closed runs fire their completion triggers. Each run
+/// fires after its own close, in this transaction. So a target start
+/// commits with the terminal of its source.
 pub fn close_execution(
     conn: &Connection,
     exec: ExecutionId,
     terminal: &WorkflowEvent,
     now: i64,
+    fire: Fire<'_>,
 ) -> SqliteResult<()> {
     // The close of a scheduled run counts against the failure limit of its
     // schedule, as on Postgres.
     crate::schedule::on_run_closed(conn, exec, now)?;
+    crate::remote_task::close_running(conn, exec)?;
     // A worklist, not recursion: a deep chain of detached children must not
     // overflow the stack. Each entry is a run that just closed.
-    let mut closed = vec![(exec, terminal.clone())];
-    while let Some((exec, terminal)) = closed.pop() {
+    let mut closed = vec![(exec, terminal.clone(), fire.root())];
+    while let Some((exec, terminal, effects)) = closed.pop() {
         notify_parent(conn, exec, &terminal, now)?;
         for (child, policy) in store::running_detached_children(conn, exec)? {
             let policy: ParentClosePolicy = policy
                 .parse()
                 .map_err(|_| SqliteError::corrupt("parent_close_policy"))?;
-            let (action, child_terminal) = match policy {
-                ParentClosePolicy::Abandon => continue,
-                ParentClosePolicy::RequestCancel => (
-                    "request_cancel",
-                    seal_cancelled(conn, child, PARENT_CLOSED_REASON)?,
-                ),
-                ParentClosePolicy::Terminate => (
-                    "terminate",
-                    seal_failed(conn, child, PARENT_CLOSED_TERMINATE)?,
-                ),
+            let Some(child_terminal) = seal_by_parent(conn, child, policy)? else {
+                continue;
             };
             store::append_event(
                 conn,
@@ -333,10 +484,68 @@ pub fn close_execution(
                 &WorkflowEvent::ChildWorkflowCascadeApplied {
                     child_id: child,
                     policy,
-                    action: action.to_string(),
+                    action: cascade_action(policy).to_string(),
                 },
             )?;
-            closed.push((child, child_terminal));
+            closed.push((child, child_terminal, fire.children()));
+        }
+        if let Some(effects) = effects {
+            crate::runtime::fire_closed(conn, effects, exec, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// The `action` text of the `ChildWorkflowCascadeApplied` event of
+/// `policy`, as Postgres writes it.
+pub const fn cascade_action(policy: ParentClosePolicy) -> &'static str {
+    match policy {
+        ParentClosePolicy::Terminate => "terminate",
+        _ => "request_cancel",
+    }
+}
+
+/// Seal the live detached `child` as the parent-close `policy` asks, and
+/// return its terminal event. `Abandon` seals nothing.
+fn seal_by_parent(
+    conn: &Connection,
+    child: ExecutionId,
+    policy: ParentClosePolicy,
+) -> SqliteResult<Option<WorkflowEvent>> {
+    Ok(match policy {
+        ParentClosePolicy::Abandon => None,
+        ParentClosePolicy::RequestCancel => {
+            Some(seal_cancelled(conn, child, PARENT_CLOSED_REASON)?)
+        }
+        ParentClosePolicy::Terminate => Some(seal_failed(conn, child, PARENT_CLOSED_TERMINATE)?),
+    })
+}
+
+/// Apply the parent-close `policy` to the live detached `child`, whose
+/// parent lives in another file, then close the child.
+pub fn close_by_parent(
+    conn: &Connection,
+    child: ExecutionId,
+    policy: ParentClosePolicy,
+    now: i64,
+    fire: Fire<'_>,
+) -> SqliteResult<()> {
+    seal_by_parent(conn, child, policy)?.map_or(Ok(()), |terminal| {
+        close_execution(conn, child, &terminal, now, fire)
+    })
+}
+
+/// Fire each child-timeout deadline of `parent` that is due at `now`. A
+/// child result goes after them, so a deadline wins over a child that
+/// ended too late (issue #779).
+pub fn fire_due_child_timeouts(
+    conn: &Connection,
+    parent: ExecutionId,
+    now: i64,
+) -> SqliteResult<()> {
+    for timer_id in queue::due_timers(conn, parent, now)? {
+        if timer_id.starts_with(CHILD_TIMEOUT_TIMER_PREFIX) {
+            worker::fire_timer_within_tx(conn, parent, &timer_id)?;
         }
     }
     Ok(())
@@ -382,11 +591,7 @@ fn notify_parent(
     {
         return Ok(());
     }
-    for timer_id in queue::due_timers(conn, parent, now)? {
-        if timer_id.starts_with(CHILD_TIMEOUT_TIMER_PREFIX) {
-            worker::fire_timer_within_tx(conn, parent, &timer_id)?;
-        }
-    }
+    fire_due_child_timeouts(conn, parent, now)?;
     // `terminate` writes `WorkflowCancelled` too. Only the state tells it apart.
     let terminated = store::execution_state(conn, exec)? == "TERMINATED";
     let event = match terminal {
@@ -407,7 +612,7 @@ fn notify_parent(
 /// A completion maps to `ChildWorkflowCompleted`. A failure keeps its typed
 /// fields. A cancel or a terminate becomes an untyped `ChildWorkflowFailed`,
 /// as on Postgres. `terminated` selects the terminate text.
-fn child_result_event(
+pub fn child_result_event(
     child_id: ExecutionId,
     terminal: &WorkflowEvent,
     terminated: bool,
@@ -457,9 +662,10 @@ pub fn cancel_execution(
     exec: ExecutionId,
     reason: &str,
     now: i64,
+    fire: Fire<'_>,
 ) -> SqliteResult<()> {
     let event = seal_cancelled(conn, exec, reason)?;
-    close_execution(conn, exec, &event, now)
+    close_execution(conn, exec, &event, now, fire)
 }
 
 /// Seal a live run `CANCELLED`, and return its terminal event. The caller
@@ -498,7 +704,9 @@ fn seal_failed(conn: &Connection, exec: ExecutionId, error: &str) -> SqliteResul
 ///
 /// A dropped drive can leave a task `RUNNING` with no owner (issue #2024).
 /// No drive reclaims it after this seal, so it goes with the pending ones.
+/// A remote task fails, so a late result of the market changes nothing.
 pub fn release_open_work(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> {
+    crate::remote_task::close_running(conn, exec)?;
     queue::reclaim_running_for_execution(conn, exec)?;
     queue::delete_pending_tasks_for_execution(conn, exec)?;
     queue::delete_unfired_timers_for_execution(conn, exec)?;
@@ -529,6 +737,103 @@ pub fn state_of(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<Str
     }
 }
 
+/// Deliver a relayed signal to `target` in this file.
+///
+/// `key` dedups the delivery: a target that holds it already got the
+/// signal. A live target, or a paused one, stages the signal at `now`. A
+/// terminal target refuses it, with the reason code of the target kind, as
+/// [`signal_failure`] does.
+pub fn deliver_signal(
+    conn: &Connection,
+    target: ExecutionId,
+    by_id: bool,
+    signal: (&str, &Value),
+    key: &str,
+    now: i64,
+) -> SqliteResult<crate::outbox::SignalAnswer> {
+    use crate::outbox::SignalAnswer;
+    let Some(state) = state_of(conn, target)? else {
+        return Ok(SignalAnswer::NotFound);
+    };
+    if store::has_signal_key(conn, target, key)? {
+        return Ok(SignalAnswer::Delivered);
+    }
+    if !crate::pause::is_live(&state) {
+        let reason = if by_id {
+            "not_running"
+        } else {
+            "target_terminal"
+        };
+        return Ok(SignalAnswer::Failed(reason.to_owned()));
+    }
+    store::stage_signal(conn, target, signal.0, signal.1, now, Some(key))?;
+    Ok(SignalAnswer::Delivered)
+}
+
+/// Deliver a relayed cancel to `target` in this file.
+///
+/// A live target ends `CANCELLED` with [`EXTERNAL_CANCEL_REASON`], as
+/// [`cancel_external`] ends it. A terminal target is a no-op success.
+pub fn cancel_target(
+    conn: &Connection,
+    target: ExecutionId,
+    now: i64,
+    fire: Fire<'_>,
+) -> SqliteResult<crate::outbox::CancelAnswer> {
+    use crate::outbox::CancelAnswer;
+    let Some(state) = state_of(conn, target)? else {
+        return Ok(CancelAnswer::NotFound);
+    };
+    if !crate::pause::is_live(&state) {
+        return Ok(CancelAnswer::AlreadyTerminal);
+    }
+    cancel_execution(conn, target, EXTERNAL_CANCEL_REASON, now, fire)?;
+    Ok(CancelAnswer::Cancelled)
+}
+
+/// The answer of this file to an await of `target`.
+///
+/// The chain of `target` hands the await to its successor, as
+/// [`current_run`] does. A successor that this file does not hold gives
+/// [`AwaitAnswer::Moved`](crate::outbox::AwaitAnswer::Moved), so the relay
+/// asks its file.
+pub fn await_answer(
+    conn: &Connection,
+    await_id: ExternalAwaitId,
+    target: ExecutionId,
+) -> SqliteResult<crate::outbox::AwaitAnswer> {
+    use crate::outbox::AwaitAnswer;
+    let mut run = target;
+    loop {
+        let Some(state) = state_of(conn, run)? else {
+            return Ok(if run == target {
+                AwaitAnswer::NotFound
+            } else {
+                AwaitAnswer::Moved(run)
+            });
+        };
+        if state != "CONTINUED_AS_NEW" {
+            break;
+        }
+        match store::successor_of(conn, run)? {
+            Some(next) => run = next,
+            None => break,
+        }
+    }
+    Ok(await_outcome(conn, await_id, run)?.map_or(AwaitAnswer::Pending, AwaitAnswer::Outcome))
+}
+
+/// The run whose terminal state answers an await of `target`: the last run
+/// of its continue-as-new chain in this file. `None` when `target` has no
+/// row.
+///
+/// # Errors
+///
+/// Returns a persistence error if a read fails.
+pub fn await_source(conn: &Connection, target: ExecutionId) -> SqliteResult<Option<ExecutionId>> {
+    Ok(current_run(conn, target)?.map(|(run, _)| run))
+}
+
 /// One external signal request, as the core command carries it.
 struct SignalRequest<'a> {
     /// The correlation id of the request.
@@ -549,12 +854,17 @@ struct SignalRequest<'a> {
 /// live target gets a staged signal that arrived at `now`. A key that the
 /// target already holds is a duplicate and reports delivered, as on Postgres.
 ///
+/// In slot mode, a request that `delivery` does not resolve inline records
+/// only its request. A target that this file does not hold does the same.
+/// The outbox keeps the request pending.
+///
 /// Returns `true` when it appended an event.
 fn signal_external(
     conn: &Connection,
     caller: ExecutionId,
     history: &[WorkflowEvent],
     request: &SignalRequest<'_>,
+    delivery: Delivery,
     now: i64,
 ) -> SqliteResult<bool> {
     let signal_id = request.signal_id;
@@ -578,15 +888,19 @@ fn signal_external(
             },
         )?;
     }
+    if !delivery.inline(request.target) {
+        return Ok(!request.already_requested);
+    }
     // Postgres treats an empty key as no key.
     let key = request.idempotency_key.filter(|k| !k.is_empty());
-    let outcome = signal_failure(conn, request, key, now)?.map_or(
-        WorkflowEvent::ExternalSignalDelivered { signal_id },
-        |reason_code| WorkflowEvent::ExternalSignalFailed {
+    let outcome = match signal_failure(conn, request, key, now)? {
+        Some("target_unknown") if delivery.multi_file => return Ok(!request.already_requested),
+        None => WorkflowEvent::ExternalSignalDelivered { signal_id },
+        Some(reason_code) => WorkflowEvent::ExternalSignalFailed {
             signal_id,
             reason_code: reason_code.to_string(),
         },
-    );
+    };
     store::append_event(conn, caller, &outcome)?;
     Ok(true)
 }
@@ -634,16 +948,24 @@ fn signal_failure(
 /// It cancels a live target with [`EXTERNAL_CANCEL_REASON`]. A terminal
 /// target is a no-op success. An unknown target fails with `target_unknown`.
 ///
+/// In slot mode, a request that `delivery` does not resolve inline records
+/// only its request. A target that this file does not hold does the same.
+///
 /// Returns `true` when it appended an event.
 fn cancel_external(
     conn: &Connection,
     caller: ExecutionId,
     history: &[WorkflowEvent],
-    cancel_id: ExternalCancelId,
-    target: &ExternalTarget,
-    already_requested: bool,
+    request: &CancelRequest<'_>,
+    fire: Fire<'_>,
+    delivery: Delivery,
     now: i64,
 ) -> SqliteResult<bool> {
+    let CancelRequest {
+        cancel_id,
+        target,
+        already_requested,
+    } = *request;
     if history.iter().any(|e| {
         matches!(e,
             WorkflowEvent::ExternalCancelDelivered { cancel_id: id }
@@ -661,7 +983,13 @@ fn cancel_external(
             },
         )?;
     }
+    if !delivery.inline(target) {
+        return Ok(!already_requested);
+    }
     let Some((id, state)) = resolve_target(conn, target)? else {
+        if delivery.multi_file {
+            return Ok(!already_requested);
+        }
         let failed = WorkflowEvent::ExternalCancelFailed {
             cancel_id,
             reason_code: "target_unknown".to_string(),
@@ -678,9 +1006,23 @@ fn cancel_external(
     )?;
     // A cancel wins over a pause, as on Postgres.
     if crate::pause::is_live(&state) {
-        cancel_execution(conn, id, EXTERNAL_CANCEL_REASON, now)?;
+        cancel_execution(conn, id, EXTERNAL_CANCEL_REASON, now, fire)?;
     }
     Ok(true)
+}
+
+/// A `RequestCancelExternalWorkflow` command.
+struct CancelRequest<'a> {
+    cancel_id: ExternalCancelId,
+    target: &'a ExternalTarget,
+    already_requested: bool,
+}
+
+/// An `AwaitExternalWorkflow` command.
+struct AwaitRequest {
+    await_id: ExternalAwaitId,
+    target: ExecutionId,
+    already_requested: bool,
 }
 
 /// Resolve an `AwaitExternalWorkflow` command in the caller's transaction.
@@ -689,15 +1031,22 @@ fn cancel_external(
 /// resolves the await at once. A live target leaves it open, and each
 /// later cycle checks the target again, as the Postgres outbox does.
 ///
+/// In slot mode, a target in another file leaves the await to the relay. So
+/// does a target, or a successor of it, that this file does not hold.
+///
 /// Returns `true` when it appended an event.
 fn await_external(
     conn: &Connection,
     caller: ExecutionId,
     history: &[WorkflowEvent],
-    await_id: ExternalAwaitId,
-    target: ExecutionId,
-    already_requested: bool,
+    request: &AwaitRequest,
+    delivery: Delivery,
 ) -> SqliteResult<bool> {
+    let AwaitRequest {
+        await_id,
+        target,
+        already_requested,
+    } = *request;
     if history.iter().any(|e| {
         matches!(e,
             WorkflowEvent::ExternalAwaitResolved { await_id: id, .. }
@@ -711,6 +1060,12 @@ fn await_external(
             caller,
             &WorkflowEvent::ExternalAwaitRequested { await_id, target },
         )?;
+    }
+    if !delivery.inline(&ExternalTarget::ExecutionId(target)) {
+        return Ok(!already_requested);
+    }
+    if delivery.multi_file && current_run(conn, target)?.is_none() {
+        return Ok(!already_requested);
     }
     let outcome = await_outcome(conn, await_id, target)?;
     if let Some(event) = &outcome {
@@ -757,6 +1112,40 @@ fn await_outcome(
         _ => sealed_target(conn, await_id, target)?,
     };
     Ok(Some(event))
+}
+
+/// True when an open await in `history` has a target that ended in this
+/// file.
+///
+/// A target close appends no event to the runs that await it. Each later
+/// cycle of a waiter reads the target again instead. So a parked remote
+/// decision reads this to see that its await can resolve now. A target
+/// that this file does not hold waits for the relay, and the relay appends
+/// the outcome.
+///
+/// # Errors
+///
+/// Returns a persistence error if a read fails.
+pub fn has_ended_await(conn: &Connection, history: &[WorkflowEvent]) -> SqliteResult<bool> {
+    let mut open: Vec<(ExternalAwaitId, ExecutionId)> = Vec::new();
+    for event in history {
+        match event {
+            WorkflowEvent::ExternalAwaitRequested { await_id, target } => {
+                open.push((*await_id, *target));
+            }
+            WorkflowEvent::ExternalAwaitResolved { await_id, .. }
+            | WorkflowEvent::ExternalAwaitFailed { await_id, .. } => {
+                open.retain(|(id, _)| id != await_id);
+            }
+            _ => {}
+        }
+    }
+    for (_, target) in open {
+        if current_run(conn, target)?.is_some_and(|(_, state)| !crate::pause::is_live(&state)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The most recent run in the continue-as-new chain of `target`, and its state.

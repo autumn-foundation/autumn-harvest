@@ -194,7 +194,10 @@ pub(super) fn buffered_drain_gated(
     // issue #618: also count the block in harvest.admission.blocked (see the
     // tick path above). The scheduler's buffered/overlap drain blocks then
     // appear like every other gated producer's.
-    metrics.record_admission_blocked(gate.scope.kind_str(), &gate.reason);
+    metrics.record_admission_blocked(
+        gate.scope.kind_str(),
+        crate::admission_gate::reason_label(&gate.reason),
+    );
     true
 }
 

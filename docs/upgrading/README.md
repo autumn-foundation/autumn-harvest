@@ -22,6 +22,9 @@ Some changes have their own guide:
   version, and post-quantum key exchange on inbound TLS.
 - [`autumn-web` 0.11](autumn-web-0.11.md): the `autumn-web` 0.11 bump, and
   Harvest runtimes as Autumn background tasks.
+- [Code schedules in slot mode](sqlite-slot-schedules.md): the first boot
+  in SQLite slot mode moves each code schedule off the control file, onto
+  its slot file (issue #2949).
 - [Agent answer routes](agent-answer-routes.md): a generic signal route
   refuses an agent answer, which moves to the answer route of its kind
   (issue #2972). It ships in 0.12.0.

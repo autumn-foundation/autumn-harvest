@@ -110,7 +110,7 @@ pub struct JobRow {
     pub filter_json: String,
     /// The signal of a `Signal` job.
     pub signal_name: Option<String>,
-    /// The signal payload of a `Signal` job.
+    /// The signal payload of a `Signal` job, in its stored column form.
     pub signal_payload_json: Option<String>,
     /// `Pending`, `Running`, `Completed` or `Failed`.
     pub status: String,
@@ -205,7 +205,8 @@ pub struct NewJob<'a> {
     pub now: i64,
 }
 
-/// Insert a `Pending` job.
+/// Insert a `Pending` job. The signal payload takes the column form, as on
+/// Postgres.
 ///
 /// # Errors
 ///
@@ -214,7 +215,7 @@ pub fn insert_job(conn: &Connection, job: &NewJob<'_>) -> SqliteResult<()> {
     conn.prepare_cached(
         "INSERT INTO harvest_batch_jobs (id, action, filter_json, signal_name, \
            signal_payload_json, status, idempotency_key, created_by, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, 'Pending', ?6, ?7, ?8, ?8)",
+         VALUES (?1, ?2, ?3, ?4, harvest_encode_column(?5), 'Pending', ?6, ?7, ?8, ?8)",
     )?
     .execute(params![
         job.id,

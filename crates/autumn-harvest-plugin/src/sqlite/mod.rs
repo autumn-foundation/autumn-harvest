@@ -38,21 +38,38 @@ mod api;
 mod archived_history;
 mod audit_export;
 mod batch;
+#[doc(hidden)]
+pub mod boot_hook;
+mod build_routing;
 mod calendars;
 mod canary;
+mod change_feed;
 mod circuits;
+mod completion_callbacks;
+mod completion_triggers;
+mod control_watch;
 pub(crate) mod dags;
 mod dead_letters;
 mod decode;
+mod diagnose;
 mod driver;
+mod erase_fleet;
+mod fanout;
 mod fence;
 mod fleet;
 mod fork_rerun;
+mod forwarded;
+mod front;
 mod gates;
 mod handle;
 mod handlers;
+mod inbox;
 mod layout;
 mod ledger;
+mod lineage_reads;
+mod list_filter;
+mod live_workers;
+mod market;
 #[cfg(feature = "mcp")]
 pub(crate) mod mcp;
 mod ops;
@@ -61,24 +78,36 @@ mod outbox;
 mod parity;
 mod pause;
 mod payload_scope;
+mod progress_relay;
 mod queue_metrics;
+mod queues;
+mod ramp_guard;
 mod rate_limits;
 mod reads;
+mod registry;
+mod relay;
 mod replica;
 mod reset;
 mod run_tenants;
 mod schedule_backfill;
 mod schedule_forecast;
 mod schedule_history;
+mod shards;
+mod slot_schedules;
 mod slots;
+mod status;
+mod stream_hub;
+mod streams;
 mod tls_policy;
 mod triage;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(crate) mod triggers;
 mod type_defaults;
 mod ui;
+mod ui_pages;
 mod version_reads;
 mod wake;
+mod workers;
 mod write_audit;
 
 use std::path::{Path, PathBuf};
@@ -92,22 +121,29 @@ use autumn_web::app::AppBuilder;
 use autumn_web::error::AutumnError;
 use tokio_util::sync::CancellationToken;
 
+pub use control_watch::{ControlWake, ControlWatch};
 pub use driver::{RoutedSignal, RoutedUpdate, SignalWithStartParams, StopAck};
 pub use fleet::{HarvestFleet, HarvestTenant, tenant_harvest_file};
 pub use handle::{HarvestSqlite, HarvestSqliteError};
+pub use inbox::SCHEMA_SQL as FLEET_INBOX_SCHEMA_SQL;
 pub use layout::SCHEMA_SQL as FLEET_LAYOUT_SCHEMA_SQL;
+pub use live_workers::RegistryLiveWorkers;
 pub use outbox::{SCHEMA_SQL as OUTBOX_SCHEMA_SQL, enqueue_workflow_start_outbox};
 pub(crate) use outbox::{SqliteOutbox, warn_if_stranded};
 pub use replica::{REPLICA_ENGINE, TenantReplica, tenant_harvest_replica_root};
 pub(crate) use run_tenants::RunTenants;
 pub use slots::{SLOT_FLEET_NAME, SlotCell, StartFiles};
+pub use stream_hub::{
+    DurableSubscription, EventSubscription, PROGRESS_HUB_CAPACITY, ProgressRecv,
+    ProgressSubscription,
+};
 pub use wake::SCHEMA_SQL as TENANT_WAKES_SCHEMA_SQL;
 
 /// The `autumn-harvest-sqlite` types that [`HarvestSqlite`] takes and returns.
 pub use autumn_harvest_sqlite::{
     Admission, AdmittedUpdate, BatchAdmission, DebounceAdmission, ExecutionDescription,
     ExecutionFilter, ExecutionPage, ExecutionSummary, HistoryFilter, HistoryPage, ListCursor,
-    PagedEvent, PausedWorkflowExecution, ResumedWorkflowExecution, SignalDelivery,
+    ListOrder, PagedEvent, PausedWorkflowExecution, ResumedWorkflowExecution, SignalDelivery,
     SignalWithStartOutcome, SqliteError, StartOptions, StartOutcome, Stored, ThrottleAdmission,
 };
 
@@ -172,6 +208,9 @@ pub(crate) struct SqliteParts {
     /// `HarvestPlugin::synthetic_canary`. The build registers the probe,
     /// and `GET /admin/canary` reads it, as on Postgres.
     pub canary: Option<crate::canary::CanaryConfig>,
+    /// `HarvestPlugin::with_status_thresholds`. `GET /admin/status` reads
+    /// them, as on Postgres.
+    pub status_thresholds: crate::status_summary::StatusThresholds,
     /// Each option that was set but has no SQLite port: its name and issue.
     pub refused: Vec<(&'static str, u32)>,
 }
@@ -223,12 +262,29 @@ struct Slot {
     relay: Option<Relay>,
     /// The sweep that wakes closed tenants, and its stop token.
     wake_sweep: Option<Relay>,
+    /// The sweep that applies the inbox rows of the owned slots, and its
+    /// stop token.
+    inbox_sweep: Option<Relay>,
+    /// The drain of the inbox rows of the control file, while this process
+    /// drives it, and its stop token.
+    control_inbox: Option<Relay>,
     /// The write ledger pump of the control file (issue #3074).
     ledger_pump: Option<Relay>,
+    /// The completion-callback delivery pump of the control file.
+    callback_pump: Option<Relay>,
     /// The audit exporter of the control file (issue #953).
     audit_pump: Option<Relay>,
     /// The refresh of the stored TLS key exchange policy (issue #2920).
     tls_refresh: Option<Relay>,
+    /// The standby loop, while a sibling process drives the control file
+    /// (issue #2948). It takes the control file over when the lock frees.
+    standby: Option<Relay>,
+    /// The worker heartbeat. Its stop marks the worker row `Stopped`.
+    heartbeat: Option<Relay>,
+    /// The claims and the sweep of the task market.
+    market: Option<Relay>,
+    /// The build ramp guard, when `HarvestPlugin::ramp_guard` turns it on.
+    ramp_guard: Option<Relay>,
     /// The broker connectors. The startup hook starts them after the
     /// driver. The shutdown hook stops them before it (issue #2471).
     #[cfg(feature = "connectors")]
@@ -268,6 +324,8 @@ struct StartParts {
     schedules: Vec<autumn_harvest::policy::WorkflowSchedule>,
     /// The `#[dag]` definitions (issue #2934).
     dags: Vec<autumn_harvest::DagInfo>,
+    /// The code completion triggers. Each open syncs them as static rows.
+    completion_triggers: Vec<autumn_harvest::completion_trigger::CompletionTrigger>,
     /// `HarvestPlugin::retention` (issue #2471).
     retention: autumn_harvest::retention::RetentionConfig,
     /// The worker-session cap of the worker configuration.
@@ -281,6 +339,8 @@ struct StartParts {
     max_workflow_pause_duration: Duration,
     /// The run timeout ceilings of the builder.
     run_ceilings: autumn_harvest_sqlite::RunCeilings,
+    /// The window of a start idempotency key, from the builder.
+    start_idempotency_window: Duration,
     /// The `HarvestPlugin::state` values. The startup hook adds `AppState`.
     state: autumn_harvest::context::SharedStateMap,
     /// The worker configuration, for `GET /admin/config`.
@@ -302,6 +362,11 @@ struct StartParts {
     /// The `audit_export_*` options, resolved as on Postgres. `None` runs
     /// no exporter (issue #953).
     audit_export: Option<Arc<autumn_harvest::audit_export::AuditExportRuntimeConfig>>,
+    /// The completion-callback config, resolved as on Postgres. With no
+    /// deliverer from the builder, the HTTP deliverer sends each callback.
+    completion_callbacks: Option<Arc<autumn_harvest::completion_callback::CallbackRuntimeConfig>>,
+    /// `HarvestPlugin::ramp_guard`. The default config runs no guard.
+    ramp_guard: autumn_harvest::ramp_guard::RampGuardConfig,
 }
 
 impl StartParts {
@@ -327,6 +392,7 @@ impl StartParts {
             audit_retention_days: audit_retention_days(builder.retention_config()),
             schedules: builder.workflow_schedules().to_vec(),
             dags: builder.dag_infos().to_vec(),
+            completion_triggers: builder.registered_completion_triggers().to_vec(),
             retention: builder.retention_config().clone(),
             max_sessions: session_cap(builder.worker_config().max_concurrent_sessions),
             worker_labels: builder.worker_config().labels.clone(),
@@ -336,6 +402,9 @@ impl StartParts {
                 max_workflow_chain_timeout: builder.max_workflow_chain_timeout_config(),
                 max_workflow_attempts: builder.max_workflow_attempts_config(),
             },
+            start_idempotency_window: builder
+                .start_idempotency_window_config()
+                .unwrap_or(autumn_harvest::start_idempotency::DEFAULT_START_IDEMPOTENCY_WINDOW),
             worker_config: builder.worker_config().clone(),
             payload_caps: builder.payload_caps_view(),
             codecs: builder.payload_codecs().clone(),
@@ -345,6 +414,8 @@ impl StartParts {
             write_ledger: builder.write_ledger_config(),
             cost_deferral,
             audit_export: crate::audit_sink::runtime_config(builder.audit_export_config()),
+            completion_callbacks: completion_callback_config(builder),
+            ramp_guard: builder.ramp_guard_config(),
         }
     }
 
@@ -363,13 +434,48 @@ impl StartParts {
     }
 
     /// The configuration that `GET /admin/config` reports, for a driver
-    /// that ticks every `tick`.
+    /// that ticks every `tick`, with the slot setup of slot mode.
     fn effective_config(
         &self,
         tick: Duration,
+        slots: Option<&slots::SlotSetup>,
     ) -> autumn_harvest::effective_config::EffectiveConfigView {
-        admin_reads::capture_config(&self.worker_config, self.payload_caps.clone(), tick)
+        let shard_ids = slots.map_or_else(
+            || vec![fanout::FILE_SHARD],
+            |setup| {
+                autumn_harvest::shard_rules::fleet_slot_shards(setup.shard_count)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|slot| slot.as_i32())
+                    .chain([fanout::CONTROL_SHARD])
+                    .collect()
+            },
+        );
+        admin_reads::capture_config(
+            &self.worker_config,
+            self.payload_caps.clone(),
+            tick,
+            shard_ids,
+        )
     }
+}
+
+/// The completion-callback config of `builder`, as the Postgres runner
+/// resolves it. A deliverer from the builder wins. Else the HTTP deliverer
+/// sends each callback, as on Postgres.
+fn completion_callback_config(
+    builder: &HarvestBuilder,
+) -> Option<Arc<autumn_harvest::completion_callback::CallbackRuntimeConfig>> {
+    autumn_harvest::completion_callback::resolve_callback_runtime_config(
+        builder.completion_callback_config(),
+        || {
+            let deliverer: Arc<
+                dyn autumn_harvest::completion_callback::CompletionCallbackDeliverer,
+            > = Arc::new(crate::callback_deliverer::ReqwestCallbackDeliverer::new());
+            Some(deliverer)
+        },
+    )
+    .map(Arc::new)
 }
 
 /// The SQLite session cap for a worker-config cap.
@@ -414,6 +520,25 @@ fn refuse_build(
     if let Err(error) = builder.validate_workflow_durations() {
         panic!("{error}");
     }
+    // `try_build` refuses a trigger with an unknown workflow.
+    if let Err(error) = builder.validate_completion_triggers() {
+        panic!("{error}");
+    }
+    // `try_build` refuses a plain workflow schedule on every writable shard.
+    if let Err(error) = builder.validate_all_writable_shards() {
+        panic!("{error}");
+    }
+    // `try_build` refuses a default callback target that the allowlist
+    // refuses, with the same error.
+    if let Err((url, rejection)) = builder
+        .completion_callback_config()
+        .validate_default_targets()
+    {
+        panic!(
+            "{}",
+            autumn_harvest::HarvestBuilderError::CallbackTargetRejected { url, rejection }
+        );
+    }
     validate_config();
 }
 
@@ -449,6 +574,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         cost_deferral,
         agent_overlay_store,
         canary,
+        status_thresholds,
         refused,
     } = parts;
 
@@ -470,22 +596,16 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     #[cfg(not(feature = "oidc"))]
     let boundary = api_middleware.is_some();
     let api_state = sqlite_api_state(allow_unauthenticated_mutations, boundary);
-    // The read routes decode with the codecs of the runtime, as on Postgres.
-    // Both are in place before the server binds.
-    api_state.set_payload_codecs(builder.payload_codecs().clone());
-    api_state.set_decode_payloads_on_read(decode_payloads_on_read);
-    api_state.set_agent_overlay_store(agent_overlay_store);
-    // `GET /admin/canary` reads the probe queues and the staleness window.
-    api_state.set_canary_config(canary);
-    // The roles of a login replace those of `with_roles`, as on Postgres.
+    api_state.set_status_thresholds(status_thresholds);
+    api_settings(
+        &api_state,
+        &builder,
+        decode_payloads_on_read,
+        agent_overlay_store,
+        canary,
+    );
     #[cfg(feature = "oidc")]
-    let auth = crate::api::AdminAuthLayers {
-        roles: oidc
-            .as_ref()
-            .map(|login| login.roles().clone())
-            .or(auth.roles),
-        ..auth
-    };
+    let auth = with_login_roles(auth, oidc.as_ref());
     let handles = Handles::installed(&api_state);
 
     // The trigger routes are app-level routes, as on Postgres. Each one
@@ -556,7 +676,8 @@ pub(crate) fn open_reader(
 ) -> Result<autumn_harvest_sqlite::SqliteReader, String> {
     autumn_harvest_sqlite::SqliteReader::open(path)
         .and_then(|reader| {
-            reader.set_payload_codecs(registry.codecs.clone())?;
+            reader
+                .set_payload_store(registry.codecs.clone(), registry.payload_offloader.clone())?;
             Ok(reader)
         })
         .map_err(|error| format!("cannot open a reader on {}: {error}", path.display()))
@@ -566,7 +687,7 @@ pub(crate) fn open_reader(
 ///
 /// The canary registers its probe workflows, its activity, its schedules
 /// and a retention override, as on Postgres. Each schedule has the single
-/// writer shape that the file stores.
+/// writer shape, so the probe starts on the `default` queue of the file.
 fn with_canary(
     builder: HarvestBuilder,
     cfg: Option<&crate::canary::CanaryConfig>,
@@ -579,6 +700,39 @@ fn with_canary(
         ),
         None => builder,
     }
+}
+
+/// The roles of a login replace those of `with_roles`, as on Postgres.
+#[cfg(feature = "oidc")]
+fn with_login_roles(
+    auth: crate::api::AdminAuthLayers,
+    oidc: Option<&crate::oidc::OidcLogin>,
+) -> crate::api::AdminAuthLayers {
+    crate::api::AdminAuthLayers {
+        roles: oidc.map(|login| login.roles().clone()).or(auth.roles),
+        ..auth
+    }
+}
+
+/// Give `api_state` the settings that its routes read from the builder.
+/// Each one is in place before the server binds.
+fn api_settings(
+    api_state: &HarvestApiState,
+    builder: &HarvestBuilder,
+    decode_payloads_on_read: bool,
+    agent_overlay_store: Option<Arc<dyn autumn_harvest_agent::ProfileOverlayStore>>,
+    canary: Option<crate::canary::CanaryConfig>,
+) {
+    // The read routes decode with the codecs of the runtime, as on Postgres.
+    api_state.set_payload_codecs(builder.payload_codecs().clone());
+    api_state.set_decode_payloads_on_read(decode_payloads_on_read);
+    api_state.set_agent_overlay_store(agent_overlay_store);
+    // `GET /admin/canary` reads the probe queues and the staleness window.
+    api_state.set_canary_config(canary);
+    // The start route checks each per-run callback target against the
+    // allowlist of the builder, as on Postgres.
+    api_state
+        .set_completion_callback_ssrf_policy(builder.completion_callback_config().ssrf_policy());
 }
 
 fn sqlite_api_state(allow_unauthenticated_mutations: bool, boundary: bool) -> HarvestApiState {
@@ -612,12 +766,47 @@ fn lifecycle_hooks(
     })
 }
 
+/// Take the loop that `pick` names out of `slot`.
+fn take_loop(slot: &Mutex<Slot>, pick: impl FnOnce(&mut Slot) -> Option<Relay>) -> Option<Relay> {
+    pick(&mut slot.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Stop the loop `task` of the plugin, and wait for it. A loop that
+/// panicked logs a warning that names `what`.
+async fn stop_loop(task: Option<Relay>, what: &str) {
+    if let Some((stop, task)) = task {
+        stop.cancel();
+        if task.await.is_err() {
+            tracing::warn!("the harvest-sqlite {what} did not stop cleanly");
+        }
+    }
+}
+
 /// Stop the connectors and the outbox relay, then release the fleet, then
 /// stop the driver.
 ///
 /// The connectors and the relay stop first. Neither may send a start to a
 /// driver that is stopping.
 async fn stop(slot: &Mutex<Slot>) {
+    // The ramp guard clears through the drivers, so it stops before them.
+    stop_loop(take_loop(slot, |slot| slot.ramp_guard.take()), "ramp guard").await;
+    // The market claims stop first, so no claim starts on a stopping worker.
+    stop_loop(take_loop(slot, |slot| slot.market.take()), "task market").await;
+    // The row goes `Stopped` first, so no reader counts a stopping worker.
+    let heartbeat = take_loop(slot, |slot| slot.heartbeat.take());
+    stop_loop(heartbeat, "worker heartbeat").await;
+    // A takeover in flight ends first. Its driver and loops then stop below.
+    let standby = slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .standby
+        .take();
+    if let Some((stop, task)) = standby {
+        stop.cancel();
+        if task.await.is_err() {
+            tracing::warn!("the harvest-sqlite control standby did not stop cleanly");
+        }
+    }
     #[cfg(feature = "connectors")]
     {
         let loops = std::mem::take(
@@ -628,17 +817,18 @@ async fn stop(slot: &Mutex<Slot>) {
         );
         crate::plugin::stop_connectors(loops).await;
     }
-    let tls_refresh = slot
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .tls_refresh
-        .take();
-    if let Some((stop, task)) = tls_refresh {
-        stop.cancel();
-        if task.await.is_err() {
-            tracing::warn!("the harvest-sqlite TLS policy refresh did not stop cleanly");
-        }
-    }
+    let (tls_refresh, inbox_sweep, control_inbox) = {
+        let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        (
+            slot.tls_refresh.take(),
+            slot.inbox_sweep.take(),
+            slot.control_inbox.take(),
+        )
+    };
+    stop_loop(tls_refresh, "TLS policy refresh").await;
+    // The inbox sweeps apply through the drivers, so they stop first.
+    stop_loop(inbox_sweep, "inbox sweep").await;
+    stop_loop(control_inbox, "control inbox").await;
     let (driver, fleet, relay, wake_sweep, ledger_pump, audit_pump, fleet_loops) = {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         (
@@ -651,6 +841,19 @@ async fn stop(slot: &Mutex<Slot>) {
             slot.fleet_loops.take(),
         )
     };
+    let callback_pump = slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .callback_pump
+        .take();
+    // The pump claims and applies through the driver, so it stops first. A
+    // claim that it drops is sent again when its lease ends.
+    if let Some((stop, task)) = callback_pump {
+        stop.cancel();
+        if task.await.is_err() {
+            tracing::warn!("the harvest-sqlite completion-callback pump did not stop cleanly");
+        }
+    }
     // The exporter releases its claim, so the next start sends it at once.
     if let Some((stop, task)) = audit_pump {
         stop.cancel();
@@ -728,6 +931,10 @@ fn api_router(
         api::ApiState {
             handle: handles.control,
             fleet: handles.fleet,
+            workers: handles.workers,
+            inbox: handles.inbox,
+            gates: handles.gates,
+            serving_breakers: handles.serving_breakers,
             flags: api_state.clone(),
         },
         &stack,
@@ -756,10 +963,6 @@ pub(crate) struct OptionCheck {
 }
 
 impl OptionCheck {
-    pub(crate) const fn new(option: &'static str, issue: u32, set: bool) -> Self {
-        Self { option, issue, set }
-    }
-
     /// The name of the option, without its reason. The allow list uses it,
     /// so a new wording of the reason does not read as a new gap.
     #[cfg(test)]
@@ -901,6 +1104,21 @@ pub(crate) fn slots_refusal(per_tenant: bool, slots: Option<u32>) -> Option<Stri
     })
 }
 
+/// The path of the control file of a boot, as [`resolve_path`] picks it.
+/// A boot with no path answers `503`.
+fn start_path(
+    state: &AppState,
+    configured: Option<&str>,
+    code: Option<&Path>,
+) -> autumn_web::AutumnResult<PathBuf> {
+    resolve_path(
+        configured,
+        code,
+        state.config().database.effective_primary_url(),
+    )
+    .map_err(AutumnError::service_unavailable_msg)
+}
+
 /// Where the Harvest file goes (issue #2467).
 ///
 /// `harvest.sqlite.path` wins, then the path the app set in code with
@@ -978,6 +1196,17 @@ struct Handles {
     /// The slot fleet cell over `fleet`. The start surfaces outside the
     /// HTTP routes read it.
     slots: SlotCell,
+    /// The worker registry on the control database. The `/workers`
+    /// routes read it.
+    workers: Arc<OnceLock<Arc<workers::Workers>>>,
+    /// The inbox of the control database. The erase route reads it.
+    inbox: Arc<OnceLock<Arc<inbox::Inbox>>>,
+    /// The gate store of a fleet on the control database. The gate routes
+    /// read it.
+    gates: Arc<OnceLock<Arc<autumn_harvest_sqlite::FleetGateStore>>>,
+    /// The circuit breakers of the serving loops of this process. The force
+    /// routes force them too.
+    serving_breakers: api::ServingBreakers,
 }
 
 impl Handles {
@@ -991,6 +1220,10 @@ impl Handles {
             control: Arc::default(),
             slots: SlotCell::new(Arc::clone(&fleet)),
             fleet,
+            workers: Arc::default(),
+            inbox: Arc::default(),
+            gates: Arc::default(),
+            serving_breakers: Arc::default(),
         };
         api_state.install_sqlite_run_tenants(RunTenants::new(
             Arc::clone(&handles.control),
@@ -999,23 +1232,29 @@ impl Handles {
         api_state.install_sqlite_slots(handles.slots.clone());
         handles
     }
-}
 
-/// Log the Autumn role pin. The SQLite driver runs each queue anyway.
-fn note_role_pin(role: &autumn_web::config::Role) {
-    if let Some(pin) = crate::worker_queues::role_pin(role) {
-        tracing::info!(
-            pin = ?pin,
-            "the Harvest SQLite driver runs each queue; the Autumn role pin does not narrow it"
-        );
+    /// Keep `inbox`, the inbox of the control database, for the erase
+    /// route. An app with no control database has none.
+    fn keep_inbox(&self, inbox: Option<&Arc<inbox::Inbox>>) {
+        if let Some(inbox) = inbox {
+            let _ = self.inbox.set(Arc::clone(inbox));
+        }
+    }
+
+    /// Keep `gates`, the gate store of a fleet on the control database, for
+    /// the gate routes. One file or no control database has none.
+    fn keep_gates(&self, gates: Option<&Arc<autumn_harvest_sqlite::FleetGateStore>>) {
+        if let Some(gates) = gates {
+            let _ = self.gates.set(Arc::clone(gates));
+        }
     }
 }
 
-/// Refuse a start that this build cannot serve, then note the role pin.
+/// Refuse a start that this build cannot serve.
 fn check_start_config(
     runtime_config: &HarvestRuntimeConfig,
     state: &AppState,
-) -> autumn_web::AutumnResult<()> {
+) -> autumn_web::AutumnResult<bool> {
     if backend_for(runtime_config.mode) != Backend::Sqlite {
         // The build read `embedded`. A mode that changed since then would
         // need the Postgres path, which this build did not mount.
@@ -1024,10 +1263,12 @@ fn check_start_config(
             runtime_config.mode
         )));
     }
-    apply_driver_check(runtime_config.worker_enabled, state.role())?;
-    refuse_worker_queues(&runtime_config.worker.queues)?;
-    note_role_pin(state.role());
-    Ok(())
+    let front = apply_driver_check(
+        runtime_config.worker_enabled,
+        state.role(),
+        state.pool().is_some(),
+    )?;
+    Ok(front)
 }
 
 /// Read the deployment settings into `api_state`, then load and check the
@@ -1076,6 +1317,128 @@ fn take_start_inputs(
     )
 }
 
+/// Start the refresh of the stored TLS key exchange policy, and keep its
+/// task in `slot`. It applies through the fence of the admin routes of the
+/// app. A standby process runs it too, because its admin routes serve the
+/// same policy.
+fn keep_tls_refresh(
+    slot: &Mutex<Slot>,
+    auth_store: &Arc<autumn_harvest_sqlite::SqliteAuthStore>,
+    api_state: &HarvestApiState,
+) {
+    let fence = api_state.tls_policy_fence();
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .tls_refresh = Some(tls_policy::start_refresh(Arc::clone(auth_store), fence));
+}
+
+/// The gate store of a fleet with an in-memory control database: the
+/// admission gates of the control file at `path`. Each tenant file and
+/// slot file reads it, as each Postgres shard reads the one gate store.
+fn control_gates(path: &std::path::Path) -> Arc<dyn autumn_harvest_sqlite::GateStore> {
+    Arc::new(autumn_harvest_sqlite::FileGateStore::new(path))
+}
+
+/// The gate store of a fleet on its control database, or `None` without a
+/// fleet or with an in-memory control database.
+///
+/// Each host of a fleet drives the control file of its own volume. So the
+/// gates of a fleet of many hosts cannot live in a control file. The control
+/// database is shared, as the default shard of Postgres is. So the gates
+/// live there, and every host reads and writes the same rows. A create and
+/// a lift of the store record `harvest.admission.gates_active` on `metrics`.
+///
+/// The store opens the file that the pool of the app opened. SQLite names
+/// that file after it decodes the URL, so each spelling of one control
+/// database gives each host the same table.
+///
+/// An in-memory control database has no file, so its fleet keeps the gates
+/// in the control file. No other process can open that database. So its
+/// fleet has one process, and the control file is its one gate store. A
+/// fleet of many hosts needs `database.fleet`, which takes a file-backed
+/// SQLite control database only.
+///
+/// # Errors
+///
+/// Returns the refusal of the open, such as a control database that cannot
+/// add the gate table or that gives no connection.
+async fn fleet_gate_store(
+    state: &AppState,
+    files: &Files,
+    metrics: Arc<dyn MetricsRecorder>,
+) -> autumn_web::AutumnResult<Option<Arc<autumn_harvest_sqlite::FleetGateStore>>> {
+    let Some(pool) = state.pool().filter(|_| files.fleet().is_some()) else {
+        return Ok(None);
+    };
+    let Some(path) = control_watch::control_file(pool)
+        .await
+        .map_err(AutumnError::service_unavailable_msg)?
+    else {
+        return Ok(None);
+    };
+    let store =
+        tokio::task::spawn_blocking(move || autumn_harvest_sqlite::FleetGateStore::open(&path))
+            .await
+            .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?
+            .map_err(|error| {
+                AutumnError::service_unavailable_msg(format!(
+                    "cannot open the admission gate store on the control database: {error}"
+                ))
+            })?;
+    Ok(Some(Arc::new(store.with_metrics(metrics))))
+}
+
+/// The gate stores of a start: the store that each file reads beside its
+/// own gates, and the fleet store on the control database.
+///
+/// One file has neither store. A fleet with an in-memory control database
+/// reads the gates of its control file. The gate routes keep the fleet
+/// store.
+///
+/// # Errors
+///
+/// Returns the refusal of the open of the fleet store.
+async fn gate_stores(
+    state: &AppState,
+    files: &Files,
+    handles: &Handles,
+    (path, metrics): (&std::path::Path, Arc<dyn MetricsRecorder>),
+) -> autumn_web::AutumnResult<(
+    Option<Arc<dyn autumn_harvest_sqlite::GateStore>>,
+    Option<Arc<autumn_harvest_sqlite::FleetGateStore>>,
+)> {
+    let fleet_gates = fleet_gate_store(state, files, metrics).await?;
+    handles.keep_gates(fleet_gates.as_ref());
+    let gate_store = files.fleet().map(|_| {
+        fleet_gates.clone().map_or_else(
+            || control_gates(path),
+            |store| store as Arc<dyn autumn_harvest_sqlite::GateStore>,
+        )
+    });
+    Ok((gate_store, fleet_gates))
+}
+
+/// Open the token, audit and sampling stores of the control file, install
+/// them in `api_state`, and start the refresh of the TLS policy.
+///
+/// # Errors
+///
+/// Returns the refusal of the open of a store.
+async fn install_control_stores(
+    path: PathBuf,
+    audit: AuditStore,
+    slot: &Mutex<Slot>,
+    api_state: &HarvestApiState,
+) -> autumn_web::AutumnResult<Arc<autumn_harvest_sqlite::SqliteAuthStore>> {
+    let stores = open_control_stores(path, audit).await?;
+    let auth_store = Arc::new(stores.auth);
+    api_state.install_sqlite_auth_store(Arc::clone(&auth_store));
+    api_state.install_sqlite_sampling_store(Arc::new(stores.sampling));
+    keep_tls_refresh(slot, &auth_store, api_state);
+    Ok(auth_store)
+}
+
+#[allow(clippy::too_many_lines)] // the boot steps run in one fixed order
 async fn start(
     state: &AppState,
     slot: &Arc<Mutex<Slot>>,
@@ -1083,31 +1446,28 @@ async fn start(
     api_state: &HarvestApiState,
 ) -> autumn_web::AutumnResult<()> {
     let (runtime_config, sqlite_config) = load_start_config(state, api_state)?;
+    // The check above refused a front with no control database.
+    let front = runtime_config.worker_enabled == Some(false);
     let (parts, code_path, per_tenant, tenant_replica, code_slots) = take_start_inputs(slot);
     let Some(mut parts) = parts else {
         // A second startup in one process keeps the running driver.
         return Ok(());
     };
-    // The plugin hold reads the cost signal of the app state, as on
-    // Postgres. `GET /admin/config` then reports the hold that runs.
-    parts.worker_config.cost_hold = parts
-        .cost_deferral
-        .resolve(parts.worker_config.cost_hold.take(), state);
-    let path = resolve_path(
-        sqlite_config.path.as_deref(),
-        code_path.as_deref(),
-        state.config().database.effective_primary_url(),
-    )
-    .map_err(AutumnError::service_unavailable_msg)?;
-    let choice = FileChoice {
-        per_tenant,
-        replica_set: tenant_replica.is_some(),
-        slots: slots::SlotSetup::resolve(&sqlite_config.slots, code_slots, &path),
-    };
-    let files = choose_files(state, choice, &handles.slots).await?;
+    let queues = start_worker_config(&mut parts, &runtime_config, state, front)?;
+    let path = start_path(state, sqlite_config.path.as_deref(), code_path.as_deref())?;
+    let slot_setup = slots::SlotSetup::resolve(&sqlite_config.slots, code_slots, &path);
+    let choice = FileChoice::of(per_tenant, tenant_replica.is_some(), slot_setup);
     let tick = Duration::from_millis(sqlite_config.tick_ms);
-    let effective_config = Arc::new(parts.effective_config(tick));
+    let effective_config = Arc::new(describe_queues(
+        parts.effective_config(tick, choice.slots.as_ref()),
+        &queues,
+    ));
+    let files = choose_files(state, choice, &handles.slots).await?;
+    let (gate_store, fleet_gates) =
+        gate_stores(state, &files, handles, (&path, Arc::clone(&parts.metrics))).await?;
     let audit = parts.audit_store();
+    // A front drives no file, so it gets no task market.
+    let market_pool = state.pool().filter(|_| !front);
     let registry = Arc::new(Registry {
         workflows: parts.workflows,
         activities: parts.activities,
@@ -1125,7 +1485,10 @@ async fn start(
         write_ledger: parts.write_ledger,
         cost_hold: parts.worker_config.cost_hold.clone(),
         max_workflow_pause_duration: parts.max_workflow_pause_duration,
+        workflow_task_timeout: parts.worker_config.workflow_task_timeout,
+        poison_pill_threshold: parts.worker_config.poison_pill_threshold,
         run_ceilings: parts.run_ceilings,
+        start_idempotency_window: parts.start_idempotency_window,
         run_defaults: Arc::default(),
         worker_id: uuid::Uuid::new_v4().to_string(),
         effective_config: Some(effective_config),
@@ -1134,53 +1497,431 @@ async fn start(
         history_archiver: parts.history_archiver,
         metrics: parts.metrics,
         payload_ref_scope: files.fleet().map(|f| FleetRefScope::shared(&path, f)),
+        gate_store,
+        fleet_gates,
+        circuit_breakers: matches!(files, Files::Slots(..)).then(Arc::default),
+        rate_gauges: Arc::default(),
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
+        completion_triggers: parts.completion_triggers,
+        completion_callbacks: parts.completion_callbacks,
+        relay: relay::Relay::of_slots(&files, handles, &parts.worker_config, market_pool),
+        served_queues: served_without_market(&queues),
+        worker_build: parts.worker_config.build_id.clone(),
     });
-    let catalog = Arc::new(handle::Catalog::of(&registry));
-    let occupancy = files.occupancy();
-    let (runtime, stores) =
-        open_control(path.clone(), Arc::clone(&registry), audit, occupancy).await?;
-    let retention = Arc::new(Retention::new(&registry.retention).with_archiver(&registry));
-    let driver = Driver::start(runtime, tick, Arc::clone(&retention));
-    let reader = match open_reader(&path, &registry) {
-        Ok(reader) => reader,
-        Err(error) => {
-            driver.shutdown().await;
-            return Err(AutumnError::service_unavailable_msg(error));
-        }
+    let spread = ControlSpread::of(&files);
+    let workers = WorkersBoot::of(&parts.worker_config, &registry, &path, front, &queues);
+    let inbox = control_inbox(state).await?;
+    handles.keep_inbox(inbox.as_ref());
+    // A front opens no control runtime: it drives no file.
+    let runtime = if front {
+        None
+    } else {
+        Some(open_control(path.clone(), Arc::clone(&registry), spread.clone()).await?)
     };
-    let auth_store = Arc::new(stores.auth);
-    api_state.install_sqlite_auth_store(Arc::clone(&auth_store));
-    api_state.install_sqlite_sampling_store(Arc::new(stores.sampling));
-    let handle = HarvestSqlite::new(
-        driver.sender.clone(),
-        reader,
-        path.clone(),
-        catalog,
-        retention,
-    );
-    let outbox = runtime_config.outbox;
-    keep_control(state, slot, driver, &handle, handles, outbox, tick).await?;
-    state.insert_extension(handle.clone());
-    api_state.install_sqlite_handle(handle.clone());
-    let fence = api_state.tls_policy_fence();
-    start_control_loops(slot, parts.audit_export, &auth_store, fence, tick);
-    #[cfg(feature = "connectors")]
-    start_connectors(slot, api_state, &registry, auth_store);
-    let _ = handles.control.set(handle);
-    tracing::info!(path = %path.display(), "harvest is running on SQLite");
+    let auth_store = install_control_stores(path.clone(), audit, slot, api_state).await?;
+    let boot = ControlBoot {
+        state: state.clone(),
+        slot: Arc::clone(slot),
+        handles: handles.clone(),
+        api_state: api_state.clone(),
+        path: path.clone(),
+        catalog: Arc::new(handle::Catalog::of(&registry)),
+        registry: Arc::clone(&registry),
+        tick,
+        outbox: runtime_config.outbox,
+        audit_export: parts.audit_export,
+        auth_store,
+        spread,
+        inbox: inbox.clone(),
+    };
+    let handoff = boot.begin(runtime).await?;
 
-    let spread = match files {
-        Files::Single => return Ok(()),
-        Files::Tenant(fleet) => {
-            start_tenants(state, slot, fleet, registry, tick, tenant_replica).await?
-        }
-        Files::Slots(fleet, placement) => {
-            start_slots(state, slot, fleet, placement, registry, tick).await?
-        }
+    let boot = FilesBoot {
+        registry,
+        tick,
+        inbox,
+        front,
+        handoff,
+        control: path,
     };
-    let _ = handles.fleet.set(spread);
-    Ok(())
+    if let Some(spread) = boot.start(state, slot, files, tenant_replica).await? {
+        let _ = handles.fleet.set(spread);
+    }
+    let metrics = Arc::clone(&workers.registry.metrics);
+    serve_ramp_guard(slot, handles, api_state, parts.ramp_guard, metrics);
+    workers.start(state, slot, handles, api_state).await
+}
+
+/// Spawn the build ramp guard into `slot`, when `config` turns it on.
+fn serve_ramp_guard(
+    slot: &Mutex<Slot>,
+    handles: &Handles,
+    api_state: &HarvestApiState,
+    config: autumn_harvest::ramp_guard::RampGuardConfig,
+    metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+) {
+    let guard_state = api::ApiState {
+        handle: Arc::clone(&handles.control),
+        fleet: Arc::clone(&handles.fleet),
+        workers: Arc::clone(&handles.workers),
+        inbox: Arc::clone(&handles.inbox),
+        gates: Arc::clone(&handles.gates),
+        serving_breakers: Arc::clone(&handles.serving_breakers),
+        flags: api_state.clone(),
+    };
+    let guard = ramp_guard::spawn(guard_state, config, metrics);
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ramp_guard = guard;
+}
+
+/// What the boot of the worker registry needs.
+struct WorkersBoot {
+    worker_config: autumn_harvest::builder::WorkerConfig,
+    registry: Arc<Registry>,
+    control_path: PathBuf,
+    /// A front runs no task, so it writes no worker row.
+    front: bool,
+    /// The queues that the code declares. The boot warns about each one
+    /// that no live worker serves.
+    declared_queues: Vec<String>,
+}
+
+impl WorkersBoot {
+    fn of(
+        worker_config: &autumn_harvest::builder::WorkerConfig,
+        registry: &Arc<Registry>,
+        control_path: &Path,
+        front: bool,
+        queues: &crate::worker_queues::WorkerQueues,
+    ) -> Self {
+        Self {
+            worker_config: worker_config.clone(),
+            registry: Arc::clone(registry),
+            control_path: control_path.to_owned(),
+            front,
+            declared_queues: queues.declared().to_vec(),
+        }
+    }
+
+    /// Open the registry and start the heartbeat of this process.
+    ///
+    /// The stale window is twice the heartbeat interval, as on Postgres. A
+    /// drain with no deadline gets the worker shutdown timeout.
+    async fn start(
+        self,
+        state: &AppState,
+        slot: &Mutex<Slot>,
+        handles: &Handles,
+        api_state: &HarvestApiState,
+    ) -> autumn_web::AutumnResult<()> {
+        let config = &self.worker_config;
+        let interval = config.worker_heartbeat_interval;
+        api_state.set_worker_stale_threshold(interval.saturating_mul(2));
+        api_state.set_worker_shutdown_timeout(config.shutdown_timeout);
+        let registry = self.open_registry(state, handles).await?;
+        let registry = Arc::new(registry);
+        let _ = handles.workers.set(Arc::clone(&registry));
+        state.insert_extension(live_workers::RegistryLiveWorkers::new(
+            registry.registry().clone(),
+            autumn_harvest::shard_rules::worker_stale_secs(interval),
+        ));
+        if self.front {
+            return Ok(());
+        }
+        self.warn_unserved(&registry, interval.saturating_mul(2))
+            .await;
+        let host = autumn_harvest::workers::local_hostname();
+        let owner = handles
+            .fleet
+            .get()
+            .and_then(|fleet| fleet.database_fleet().ownership())
+            .map_or_else(|| host.clone(), |ownership| ownership.owner().to_string());
+        let concurrency = config
+            .max_concurrent_workflows
+            .saturating_add(config.max_concurrent_activities);
+        let template = registry::Beat {
+            worker_id: self.registry.worker_id.clone(),
+            started_at: jiff::Timestamp::now().as_millisecond(),
+            now: 0,
+            queues: serde_json::json!(row_queues(
+                &config.queues,
+                registry.own(),
+                &self.registry.activities
+            ))
+            .to_string(),
+            shard_assignments: "[]".to_owned(),
+            max_concurrency: i32::try_from(concurrency).unwrap_or(i32::MAX),
+            in_flight_count: 0,
+            host,
+            version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            build_id: config.build_id.clone(),
+            deployment_name: config.deployment_name.clone(),
+            labels: serde_json::json!(self.registry.worker_labels).to_string(),
+            max_concurrent_sessions: config.max_concurrent_sessions,
+            in_use_sessions: 0,
+            owner,
+            pid: i64::from(std::process::id()),
+            driven_files: "[]".to_owned(),
+            scheduler: self.registry.scheduler_enabled,
+            handlers: serde_json::to_string(&market::claim_state::Handlers {
+                activities: self
+                    .registry
+                    .activities
+                    .iter()
+                    .map(|info| info.name.to_owned())
+                    .collect(),
+                workflows: self
+                    .registry
+                    .workflows
+                    .iter()
+                    .map(|info| info.name.to_owned())
+                    .collect(),
+            })
+            .ok(),
+        };
+        self.serve_market(&registry, slot, handles);
+        let heartbeat = workers::Heartbeat {
+            workers: registry,
+            state: api::ApiState {
+                handle: Arc::clone(&handles.control),
+                fleet: Arc::clone(&handles.fleet),
+                workers: Arc::clone(&handles.workers),
+                inbox: Arc::clone(&handles.inbox),
+                gates: Arc::clone(&handles.gates),
+                serving_breakers: Arc::clone(&handles.serving_breakers),
+                flags: api_state.clone(),
+            },
+            template,
+            interval,
+            shutdown_timeout: config.shutdown_timeout,
+            market: self
+                .registry
+                .relay
+                .as_ref()
+                .and_then(|relay| relay.market())
+                .cloned(),
+        };
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(heartbeat.run(stop.clone()));
+        slot.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .heartbeat = Some((stop, task));
+        Ok(())
+    }
+}
+
+impl WorkersBoot {
+    /// Open the worker registry on the control database, with the queues
+    /// that this process serves.
+    async fn open_registry(
+        &self,
+        state: &AppState,
+        handles: &Handles,
+    ) -> autumn_web::AutumnResult<workers::Workers> {
+        // The worker routes check the lease of each slot and tenant file,
+        // so each fleet app reads the slot owner store.
+        let owners = if handles.fleet.get().is_some() {
+            autumn_web::fleet::ownership_store(state)
+        } else {
+            None
+        };
+        let registry = workers::Workers::open(
+            state.pool().cloned(),
+            self.control_path.clone(),
+            &self.registry.activities,
+            owners,
+            self.registry.worker_id.clone(),
+        )
+        .await
+        .map_err(|error| {
+            autumn_web::AutumnError::internal_server_error_msg(format!(
+                "the Harvest SQLite worker registry did not open: {error}"
+            ))
+        })?
+        .with_declared(self.declared_queues.clone());
+        // A driver serves the queues of its task market, or else the queues
+        // that its config names. With neither, it serves each queue.
+        Ok(if self.front {
+            registry
+        } else {
+            let market = self
+                .registry
+                .relay
+                .as_ref()
+                .and_then(|relay| relay.market());
+            registry.with_own(
+                market
+                    .map(|market| market.served().to_vec())
+                    .or_else(|| self.registry.served_queues.clone()),
+            )
+        })
+    }
+}
+
+impl WorkersBoot {
+    /// Warn once when no live worker serves a declared queue.
+    ///
+    /// The boot goes on, as on Postgres. A run of such a queue waits until
+    /// a process that serves it starts.
+    async fn warn_unserved(&self, workers: &workers::Workers, threshold: Duration) {
+        let unserved = match workers
+            .unserved_queues(&self.declared_queues, &self.worker_config.queues, threshold)
+            .await
+        {
+            Ok(unserved) => unserved,
+            Err(error) => {
+                tracing::warn!(%error, "harvest-sqlite cannot read the worker registry");
+                return;
+            }
+        };
+        if !unserved.is_empty() {
+            tracing::warn!(
+                unserved = ?unserved,
+                "no live Harvest SQLite worker serves these declared queues; their runs wait \
+                 until a process that serves them starts"
+            );
+        }
+    }
+
+    /// Start the claims and the sweep of the task market, if the fleet has
+    /// one. `workers` judges each claimant.
+    fn serve_market(&self, workers: &Arc<workers::Workers>, slot: &Mutex<Slot>, handles: &Handles) {
+        let relay = self.registry.relay.as_ref();
+        let Some(market) = relay.and_then(|relay| relay.market()) else {
+            return;
+        };
+        let breakers = self.serving_breakers();
+        let _ = handles.serving_breakers.set(Arc::clone(&breakers));
+        let serving = market::Serving {
+            market: Arc::clone(market),
+            workers: Arc::clone(workers),
+            handlers: self
+                .registry
+                .activities
+                .iter()
+                .map(|info| (info.name.to_owned(), info.handler))
+                .collect(),
+            state: Arc::clone(&self.registry.state),
+            codecs: self.registry.codecs.clone(),
+            worker_id: self.registry.worker_id.clone(),
+            fleet: Arc::clone(&handles.fleet),
+            decider: Mutex::new(self.decider(handles.fleet.get())),
+            labels: self.registry.worker_labels.clone(),
+            cost_hold: self.registry.cost_hold.clone(),
+            breakers,
+            metrics: Arc::clone(&self.registry.metrics),
+            worker_build: self.registry.worker_build.clone(),
+            write_ledger: self.registry.write_ledger.clone(),
+            result_caps: self
+                .registry
+                .activities
+                .iter()
+                .filter_map(|info| Some((info.name.to_owned(), info.max_result_bytes?)))
+                .collect(),
+        };
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(serving.run(stop.clone()));
+        slot.lock().unwrap_or_else(PoisonError::into_inner).market = Some((stop, task));
+    }
+
+    /// The circuit breakers of the serving loops of this process.
+    ///
+    /// In slot mode, they are the one registry of the process, which each
+    /// driver of the process shares. So a trip on a remote call holds the
+    /// activity inline too. Else the serving loops keep their own registry.
+    /// Each holds the breaker policy of each activity that is not local.
+    fn serving_breakers(&self) -> Arc<autumn_harvest::circuit_breaker::CircuitBreakerRegistry> {
+        let fresh = || {
+            let policies = self
+                .registry
+                .activities
+                .iter()
+                .filter(|info| !info.is_local)
+                .filter_map(|info| Some((info.name.to_owned(), info.circuit_breaker?)))
+                .collect();
+            Arc::new(autumn_harvest::circuit_breaker::CircuitBreakerRegistry::new(policies))
+        };
+        self.registry
+            .circuit_breakers
+            .as_ref()
+            .map_or_else(fresh, |shared| Arc::clone(shared.get_or_init(fresh)))
+    }
+
+    /// The runtime that decides the claimed decisions of this process.
+    /// `None` claims no decision: a decider that does not open logs why.
+    ///
+    /// In slot mode it takes the router and the occupancy probe of `fleet`,
+    /// as each slot driver does. So a child of a remote cycle gets its slot.
+    fn decider(
+        &self,
+        fleet: Option<&HarvestFleet>,
+    ) -> Option<autumn_harvest_sqlite::SqliteRuntime> {
+        match Driver::decider(&self.registry) {
+            Ok(mut runtime) => {
+                if let Some(fleet) = fleet {
+                    fleet.place_decider(&mut runtime);
+                }
+                Some(runtime)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "harvest-sqlite cannot open its decision runtime");
+                None
+            }
+        }
+    }
+}
+
+/// What the boot of the tenant or slot files needs.
+struct FilesBoot {
+    registry: Arc<Registry>,
+    tick: Duration,
+    inbox: Option<Arc<inbox::Inbox>>,
+    /// Whether this process is a front: it drives no file.
+    front: bool,
+    /// The wait for the schedule handoff, on a standby in slot mode.
+    handoff: Option<HandoffGate>,
+    /// The control Harvest file. Each slot file and each tenant file copies
+    /// its route completion triggers at the open.
+    control: PathBuf,
+}
+
+impl FilesBoot {
+    /// Start the fleet of `files`, or a front fleet. `None` for one file.
+    async fn start(
+        self,
+        state: &AppState,
+        slot: &Mutex<Slot>,
+        files: Files,
+        tenant_replica: Option<TenantReplica>,
+    ) -> autumn_web::AutumnResult<Option<HarvestFleet>> {
+        let Self {
+            registry,
+            tick,
+            inbox,
+            front,
+            handoff,
+            control,
+        } = self;
+        Ok(Some(match files {
+            Files::Single => return Ok(None),
+            Files::Tenant(fleet) if front => front_fleet(state, fleet, registry, tick, inbox, None),
+            Files::Slots(fleet, placement) if front => {
+                front_fleet(state, fleet, registry, tick, inbox, Some(placement))
+            }
+            Files::Tenant(fleet) => {
+                let files = (fleet, control);
+                start_tenants(state, slot, files, registry, tick, tenant_replica, inbox).await?
+            }
+            Files::Slots(fleet, placement) => {
+                if let Some(handoff) = handoff {
+                    handoff.wait().await?;
+                }
+                let files = (fleet, placement, control);
+                start_slots(state, slot, files, registry, tick, inbox, tenant_replica).await?
+            }
+        }))
+    }
 }
 
 /// What a boot asks for: one file, a file per tenant or a file per slot.
@@ -1189,6 +1930,18 @@ struct FileChoice {
     /// `HarvestPlugin::sqlite_tenant_replica` is set.
     replica_set: bool,
     slots: Option<slots::SlotSetup>,
+}
+
+impl FileChoice {
+    /// The choice of a boot: a file per tenant when `per_tenant` holds, and
+    /// a file per slot when `slots` holds.
+    const fn of(per_tenant: bool, replica_set: bool, slots: Option<slots::SlotSetup>) -> Self {
+        Self {
+            per_tenant,
+            replica_set,
+            slots,
+        }
+    }
 }
 
 /// The Harvest files of a boot, beside the control file.
@@ -1207,6 +1960,15 @@ impl Files {
         match self {
             Self::Single => None,
             Self::Tenant(fleet) | Self::Slots(fleet, _) => Some(fleet),
+        }
+    }
+
+    /// The code schedules that leave the control file in slot mode, else
+    /// `None`. See [`slot_schedules`].
+    fn carried(&self) -> Option<Arc<slot_schedules::CarriedSchedules>> {
+        match self {
+            Self::Slots(_, fleet::Placement::Slot { carried, .. }) => Some(Arc::clone(carried)),
+            _ => None,
         }
     }
 
@@ -1305,20 +2067,29 @@ async fn check_layout(
 /// in `slot` for the shutdown hook.
 ///
 /// The slot fleet joins the slot ownership of the app first, so a slot of
-/// another host never opens here.
+/// another host never opens here. Its replication goes in before that, so
+/// each slot file opens with its shipper. See [`slot_replicas`].
 ///
 /// # Errors
 ///
-/// Returns the refusal of the ownership join, or the error of the wake
-/// table DDL.
+/// Returns the refusal of the ownership join or of the replication, or the
+/// error of the wake table DDL.
 async fn start_slots(
     state: &AppState,
     slot: &Mutex<Slot>,
-    fleet: autumn_web::db::fleet::DatabaseFleet,
-    placement: fleet::Placement,
+    (fleet, placement, control): (
+        autumn_web::db::fleet::DatabaseFleet,
+        fleet::Placement,
+        PathBuf,
+    ),
     registry: Arc<Registry>,
     tick: Duration,
+    inbox: Option<Arc<inbox::Inbox>>,
+    replica: Option<TenantReplica>,
 ) -> autumn_web::AutumnResult<HarvestFleet> {
+    let replicas = slot_replicas(state, &fleet, replica)
+        .await
+        .map_err(AutumnError::service_unavailable_msg)?;
     let loops = slots::SlotLoops::start(state, &fleet)
         .await
         .map_err(AutumnError::service_unavailable_msg)?;
@@ -1327,11 +2098,29 @@ async fn start_slots(
         .unwrap_or_else(PoisonError::into_inner)
         .fleet_loops = Some(loops);
     let wakes = tenant_wakes(state, &fleet).await?;
-    if let Some(warning) = fleet::ownership_warning(fleet.ownership().is_some(), false) {
-        tracing::warn!("{warning}");
+    // `check_layout` refused slot mode with no control database.
+    let inbox = inbox.ok_or_else(|| {
+        AutumnError::service_unavailable_msg(
+            "harvest.sqlite.slots needs a control database: configure database.url",
+        )
+    })?;
+    if let Some(warning) =
+        fleet::ownership_warning(fleet.ownership().is_some(), replicas.is_some(), true)
+    {
+        tracing::warn!(root = %fleet.root().display(), "{warning}");
     }
-    let harvest = HarvestFleet::new(fleet, registry, tick, None, wakes.clone(), placement);
+    if let Some(relay) = &registry.relay {
+        relay.set_inbox(Arc::clone(&inbox));
+    }
+    let harvest = HarvestFleet::new(fleet, registry, tick, replicas, wakes.clone(), placement);
+    harvest.set_control_file(control);
+    harvest.set_inbox(Arc::clone(&inbox));
+    harvest.reach_default_slot_schedules();
     harvest.install().await;
+    harvest
+        .open_schedule_slots()
+        .await
+        .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?;
     state.insert_extension(harvest.clone());
     tracing::info!("harvest runs one SQLite file per slot of the harvest fleet");
     let wake_sweep = wakes.map(|wakes| {
@@ -1339,12 +2128,153 @@ async fn start_slots(
         let task = wake::WakeSweep::new(harvest.clone(), wakes).spawn(tick, stop.clone());
         (stop, task)
     });
+    let inbox_sweep = {
+        let stop = CancellationToken::new();
+        let task = inbox::InboxSweep::new(harvest.clone(), inbox).spawn(tick, stop.clone());
+        (stop, task)
+    };
     let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
     slot.fleet = Some(harvest.clone());
     slot.wake_sweep = wake_sweep;
+    slot.inbox_sweep = Some(inbox_sweep);
     drop(slot);
     Ok(harvest)
 }
+
+/// The shippers of the slot Harvest files, or `None` when nothing ships.
+///
+/// The slot fleet ships its own files too, under the replica base of the
+/// fleet `harvest`. A request open then restores a missing slot file, and
+/// the Harvest file beside it follows. `[database.fleet] restore_missing`
+/// turns that restore on, as it does for the app fleet.
+///
+/// App code cannot reach the slot fleet. So with
+/// `HarvestPlugin::sqlite_tenant_replica`, the plugin installs the fleet
+/// replication itself. Else `[replication]` gives it, as for the app fleet.
+///
+/// # Errors
+///
+/// Returns the refusal of the fleet replication, or the error of a
+/// replication thread start.
+async fn slot_replicas(
+    state: &AppState,
+    fleet: &autumn_web::db::fleet::DatabaseFleet,
+    explicit: Option<TenantReplica>,
+) -> Result<Option<Arc<replica::Replicas>>, String> {
+    let name = fleet
+        .name()
+        .cloned()
+        .ok_or("the slot fleet has no name, so its replica has no base")?;
+    let app = state.config().database.fleet;
+    let replica = if let Some(explicit) = explicit {
+        let replica = explicit.for_fleet(&name);
+        let restore_missing = app.as_ref().is_some_and(|config| config.restore_missing);
+        let mut replication =
+            replica.fleet_replication(restore_missing, autumn_web::db::DbState::clock(state));
+        if let Some(control) = state.pool() {
+            replication = replication.with_tombstones(Arc::new(
+                autumn_web::db::fleet_tombstones::FleetTombstones::new(
+                    control.clone(),
+                    autumn_web::db::DbState::clock(state),
+                )
+                .for_fleet(Some(name.clone())),
+            ));
+        }
+        let replication = Arc::new(replication);
+        fleet
+            .install_replication(Arc::clone(&replication))
+            .map_err(|_| "the slot fleet already replicates".to_owned())?;
+        replication
+            .spawn_loop()
+            .map_err(|error| format!("cannot start the slot fleet replication thread: {error}"))?;
+        replica
+    } else {
+        let config = slots::replication_config(fleet, app.as_ref())?;
+        match autumn_web::fleet::install_replication(state, fleet, &config) {
+            Ok(autumn_web::fleet::ReplicationInstall::Installed) => {}
+            Ok(_) => return Ok(None),
+            Err(error) => return Err(format!("cannot replicate the slot fleet: {error}")),
+        }
+        let Some(replica) = replica_from_config(state).await else {
+            tracing::warn!(
+                root = %fleet.root().display(),
+                "the slot fleet replicates, but its Harvest files do not ship: no \
+                 [replication] destination reaches the plugin"
+            );
+            return Ok(None);
+        };
+        replica.for_fleet(&name)
+    };
+    let replicas = Arc::new(replica::Replicas::new(
+        replica.clone(),
+        autumn_web::db::DbState::clock(state),
+        fleet.clone(),
+    ));
+    replicas
+        .spawn_loop()
+        .map_err(|error| format!("cannot start the slot Harvest replication thread: {error}"))?;
+    tracing::info!(root = %replica.root(), "slot Harvest files ship with their slot files");
+    Ok(Some(replicas))
+}
+
+/// The inbox on the control database, or `None` with no control database.
+///
+/// Slot mode relays its external requests through it, and a front process
+/// sends its writes through it. A DONE row stays for `rpo_secs +
+/// lease_secs`, so the first open of a takeover can re-apply it. The
+/// defaults of the app config fill a missing section.
+///
+/// # Errors
+///
+/// Returns the error of the inbox table DDL.
+async fn control_inbox(state: &AppState) -> autumn_web::AutumnResult<Option<Arc<inbox::Inbox>>> {
+    let Some(pool) = state.pool() else {
+        return Ok(None);
+    };
+    let config = state.config();
+    let rpo = config
+        .replication
+        .as_ref()
+        .map_or(DEFAULT_RPO_SECS, |replication| replication.rpo_secs);
+    let lease = config
+        .database
+        .fleet
+        .as_ref()
+        .and_then(|fleet| fleet.ownership.as_ref())
+        .map_or(DEFAULT_LEASE_SECS, |ownership| ownership.lease_secs);
+    let keep = Duration::from_secs(rpo.saturating_add(lease));
+    let inbox = inbox::Inbox::open(pool.clone(), keep)
+        .await
+        .map_err(AutumnError::service_unavailable_msg)?;
+    Ok(Some(Arc::new(inbox)))
+}
+
+/// The fleet of a front process. It opens no file, runs no loop and
+/// installs no lifecycle. Each file gets a front handle.
+fn front_fleet(
+    state: &AppState,
+    fleet: autumn_web::db::fleet::DatabaseFleet,
+    registry: Arc<Registry>,
+    tick: Duration,
+    inbox: Option<Arc<inbox::Inbox>>,
+    placement: Option<fleet::Placement>,
+) -> HarvestFleet {
+    let placement = placement.unwrap_or(fleet::Placement::Tenant);
+    let harvest = HarvestFleet::new(fleet, registry, tick, None, None, placement);
+    harvest.set_front();
+    if let Some(inbox) = inbox {
+        harvest.set_inbox(inbox);
+    }
+    state.insert_extension(harvest.clone());
+    tracing::info!("harvest serves its files as a front: their driver processes apply its writes");
+    harvest
+}
+
+/// The `[replication] rpo_secs` of an app with no such section.
+const DEFAULT_RPO_SECS: u64 = 10;
+
+/// The `[database.fleet.ownership] lease_secs` of an app with no ownership.
+const DEFAULT_LEASE_SECS: u64 = 30;
 
 /// The book of tenant wake times on the control database.
 ///
@@ -1381,10 +2311,11 @@ async fn tenant_wakes(
 async fn start_tenants(
     state: &AppState,
     slot: &Mutex<Slot>,
-    fleet: autumn_web::db::fleet::DatabaseFleet,
+    (fleet, control): (autumn_web::db::fleet::DatabaseFleet, PathBuf),
     registry: Arc<Registry>,
     tick: Duration,
     tenant_replica: Option<TenantReplica>,
+    inbox: Option<Arc<inbox::Inbox>>,
 ) -> autumn_web::AutumnResult<HarvestFleet> {
     // The wake table comes first. Its error then starts no replication loop.
     let wakes = tenant_wakes(state, &fleet).await?;
@@ -1399,8 +2330,8 @@ async fn start_tenants(
             .fleet
             .as_ref()
             .is_some_and(|config| config.ownership.is_some());
-    if let Some(warning) = fleet::ownership_warning(owned, replicas.is_some()) {
-        tracing::warn!("{warning}");
+    if let Some(warning) = fleet::ownership_warning(owned, replicas.is_some(), false) {
+        tracing::warn!(root = %fleet.root().display(), "{warning}");
     }
     let tenants = HarvestFleet::new(
         fleet,
@@ -1410,6 +2341,11 @@ async fn start_tenants(
         wakes.clone(),
         fleet::Placement::Tenant,
     );
+    tenants.set_control_file(control);
+    // A front process sends its writes of a tenant file through the inbox.
+    if let Some(inbox) = &inbox {
+        tenants.set_inbox(Arc::clone(inbox));
+    }
     tenants.install().await;
     state.insert_extension(tenants.clone());
     tracing::info!("harvest runs one SQLite file per open fleet tenant");
@@ -1418,9 +2354,15 @@ async fn start_tenants(
         let task = wake::WakeSweep::new(tenants.clone(), wakes).spawn(tick, stop.clone());
         (stop, task)
     });
+    let inbox_sweep = inbox.map(|inbox| {
+        let stop = CancellationToken::new();
+        let task = inbox::InboxSweep::new(tenants.clone(), inbox).spawn(tick, stop.clone());
+        (stop, task)
+    });
     let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
     slot.fleet = Some(tenants.clone());
     slot.wake_sweep = wake_sweep;
+    slot.inbox_sweep = inbox_sweep;
     drop(slot);
     Ok(tenants)
 }
@@ -1441,10 +2383,31 @@ fn tenant_fleet(
     }
     if replica_set {
         tracing::warn!(
-            "HarvestPlugin::sqlite_tenant_replica has no effect without sqlite_per_tenant"
+            "HarvestPlugin::sqlite_tenant_replica has no effect without sqlite_per_tenant \
+             or sqlite_slots"
         );
     }
     Ok(None)
+}
+
+/// What the control file takes from the slot files of slot mode.
+#[derive(Clone)]
+struct ControlSpread {
+    /// The probe over the slot files. A cross-type continue-as-new on the
+    /// control file reads it.
+    occupancy: Option<Arc<dyn autumn_harvest_sqlite::FleetOccupancy>>,
+    /// The code schedules that leave the control file. With `None`, the
+    /// control file registers them.
+    carried: Option<Arc<slot_schedules::CarriedSchedules>>,
+}
+
+impl ControlSpread {
+    fn of(files: &Files) -> Self {
+        Self {
+            occupancy: files.occupancy(),
+            carried: files.carried(),
+        }
+    }
 }
 
 /// The stores that the control file opens beside its runtime.
@@ -1455,24 +2418,152 @@ struct ControlStores {
     sampling: autumn_harvest_agent::sampling::SqliteSamplingPolicyStore,
 }
 
-/// Open the control file on a blocking thread: the runtime with its code
-/// schedules, then the token and audit store and the sampling policy
-/// store.
+/// The answer of an open of the control file.
+enum ControlOpen {
+    /// This process drives the control file.
+    Opened(Box<autumn_harvest_sqlite::SqliteRuntime>),
+    /// A sibling process on this volume drives it (issue #2948).
+    Sibling,
+}
+
+/// Open the control file on a blocking thread, with its code schedules. In
+/// slot mode the code schedules leave the control file instead.
 ///
-/// Tokens and audit rows live in the Harvest file (issue #2469). So does
-/// the sampling policy of each agent kind. The stores open before the
-/// driver starts, so their schema steps never meet a driver write.
+/// A sibling process that drives the control file keeps it. The probe of
+/// its lock never waits. This process then stands by. Its slot files wait
+/// for the handoff of the sibling: see [`HandoffGate`].
 async fn open_control(
     path: PathBuf,
     registry: Arc<Registry>,
-    audit: AuditStore,
-    occupancy: Option<Arc<dyn autumn_harvest_sqlite::FleetOccupancy>>,
-) -> autumn_web::AutumnResult<(autumn_harvest_sqlite::SqliteRuntime, ControlStores)> {
+    spread: ControlSpread,
+) -> autumn_web::AutumnResult<ControlOpen> {
     tokio::task::spawn_blocking(move || {
-        let mut runtime = Driver::open(&path, &registry)?;
+        let sibling = || autumn_harvest_sqlite::held_by_another_process(&path).unwrap_or(false);
+        if sibling() {
+            return Ok(ControlOpen::Sibling);
+        }
+        let mut runtime = match Driver::open(&path, &registry) {
+            Ok(runtime) => runtime,
+            // The sibling took the lock after the probe.
+            Err(_) if sibling() => return Ok(ControlOpen::Sibling),
+            Err(error) => return Err(error),
+        };
         // No router goes in: the control file mints its own ids.
-        runtime.set_fleet_occupancy(occupancy);
-        Driver::upsert_code_schedules(&mut runtime, &registry)?;
+        runtime.set_fleet_occupancy(spread.occupancy);
+        // The gates of a fleet live on the control database. Each gate of
+        // an older build moves there once, with its id.
+        if let Some(store) = &registry.fleet_gates {
+            runtime
+                .move_gates_to(store)
+                .map_err(|error| format!("cannot move the admission gates: {error}"))?;
+            runtime.set_gate_store(Some(Arc::clone(store) as _));
+        }
+        if let Some(carried) = &spread.carried {
+            boot_hook::reach(&path, boot_hook::BootStep::ControlLocked);
+            slot_schedules::sync_control_schedules(&mut runtime, &registry, carried)?;
+            boot_hook::reach(&path, boot_hook::BootStep::ControlHandedOff);
+        } else {
+            Driver::upsert_code_schedules(&mut runtime, &registry)?;
+        }
+        Ok::<_, String>(ControlOpen::Opened(Box::new(runtime)))
+    })
+    .await
+    .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?
+    .map_err(AutumnError::service_unavailable_msg)
+}
+
+/// The wait of a standby process for the handoff of the code schedules.
+///
+/// The sibling that drives the control file moves the code schedules off
+/// it. The standby can see the lock of the sibling before the moves
+/// commit. So its slot files open only after it loads the complete
+/// handoff set. A read error does not end the wait. The takeover of the
+/// control file also ends it, because the takeover moves the rows too.
+///
+/// The wait runs in the startup hook. The app runs its shutdown hooks only
+/// after each startup hook ends. So the wait also ends on the shutdown
+/// signal of the app, which fires during the startup hooks too.
+struct HandoffGate {
+    control: PathBuf,
+    registry: Arc<Registry>,
+    carried: Arc<slot_schedules::CarriedSchedules>,
+    /// The stop of the standby loop. The shutdown hook fires it.
+    stop: CancellationToken,
+    /// The shutdown signal of the app.
+    shutdown: CancellationToken,
+}
+
+impl HandoffGate {
+    /// The first pause between two reads.
+    const FIRST_PAUSE: Duration = Duration::from_millis(20);
+    /// The longest pause between two reads.
+    const MAX_PAUSE: Duration = Duration::from_secs(2);
+    /// How often a long wait logs a warning.
+    const WARN_EVERY: Duration = Duration::from_secs(30);
+
+    /// Wait until the handoff of the control file is complete, and load it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the shutdown of the app or the stop of the
+    /// standby loop comes first. The slot files then do not open.
+    async fn wait(self) -> autumn_web::AutumnResult<()> {
+        let mut pause = Self::FIRST_PAUSE;
+        let mut warned = tokio::time::Instant::now();
+        loop {
+            let (control, registry, carried) = (
+                self.control.clone(),
+                Arc::clone(&self.registry),
+                Arc::clone(&self.carried),
+            );
+            let read = tokio::task::spawn_blocking(move || {
+                let read = slot_schedules::load_when_complete(&carried, &control, &registry);
+                boot_hook::reach(&control, boot_hook::BootStep::StandbyRead);
+                read
+            })
+            .await
+            .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?;
+            let waiting = match read {
+                Ok(true) => return Ok(()),
+                Ok(false) => "the sibling process has not moved the code schedules yet".to_owned(),
+                Err(error) => error,
+            };
+            if warned.elapsed() >= Self::WARN_EVERY {
+                warned = tokio::time::Instant::now();
+                tracing::warn!(
+                    reason = %waiting,
+                    "the slot files of the standby wait for the schedule handoff of the control file"
+                );
+            }
+            tokio::select! {
+                () = self.stop.cancelled() => return Err(Self::shut_down()),
+                () = self.shutdown.cancelled() => return Err(Self::shut_down()),
+                () = tokio::time::sleep(pause) => {}
+            }
+            pause = (pause * 2).min(Self::MAX_PAUSE);
+        }
+    }
+
+    /// The error of a wait that a shutdown ends.
+    fn shut_down() -> AutumnError {
+        AutumnError::service_unavailable_msg(
+            "the shutdown came before the schedule handoff of the control file",
+        )
+    }
+}
+
+/// Open the token and audit store and the sampling policy store of the
+/// control file, on a blocking thread.
+///
+/// Tokens and audit rows live in the Harvest file (issue #2469). So does
+/// the sampling policy of each agent kind. A driving process opens them
+/// before the driver starts, so their schema steps never meet a driver
+/// write. A standby process opens them too, so it checks a token.
+async fn open_control_stores(
+    path: PathBuf,
+    audit: AuditStore,
+) -> autumn_web::AutumnResult<ControlStores> {
+    tokio::task::spawn_blocking(move || {
         // The export gates go first: the retention purges on open.
         let auth_store = autumn_harvest_sqlite::SqliteAuthStore::open(&path)
             .map(|store| {
@@ -1494,17 +2585,247 @@ async fn open_control(
                     path.display()
                 )
             })?;
-        Ok::<_, String>((
-            runtime,
-            ControlStores {
-                auth: auth_store,
-                sampling,
-            },
-        ))
+        Ok::<_, String>(ControlStores {
+            auth: auth_store,
+            sampling,
+        })
     })
     .await
     .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?
     .map_err(AutumnError::service_unavailable_msg)
+}
+
+/// What the control Harvest of this process needs to run: at the boot, or
+/// at a takeover from a sibling process that died (issue #2948).
+#[derive(Clone)]
+struct ControlBoot {
+    state: AppState,
+    slot: Arc<Mutex<Slot>>,
+    handles: Handles,
+    api_state: HarvestApiState,
+    path: PathBuf,
+    registry: Arc<Registry>,
+    catalog: Arc<handle::Catalog>,
+    tick: Duration,
+    outbox: crate::config::HarvestOutboxConfig,
+    audit_export: Option<Arc<autumn_harvest::audit_export::AuditExportRuntimeConfig>>,
+    /// The token and audit store, which the boot installed.
+    auth_store: Arc<autumn_harvest_sqlite::SqliteAuthStore>,
+    spread: ControlSpread,
+    /// The inbox of the control database. The driver of the control file
+    /// applies its rows. A front sends its writes there.
+    inbox: Option<Arc<inbox::Inbox>>,
+}
+
+impl ControlBoot {
+    /// Drive the control file of `runtime`, stand by beside its driver, or
+    /// serve it as a front when `runtime` is `None`.
+    ///
+    /// A standby in slot mode returns the wait of its slot files for the
+    /// schedule handoff of the sibling.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the driver start, or of a front with no
+    /// control database.
+    async fn begin(
+        &self,
+        runtime: Option<ControlOpen>,
+    ) -> autumn_web::AutumnResult<Option<HandoffGate>> {
+        match runtime {
+            Some(ControlOpen::Opened(runtime)) => self.drive(*runtime).await.map(|()| None),
+            Some(ControlOpen::Sibling) => {
+                let stop = self.stand_by();
+                Ok(self
+                    .spread
+                    .carried
+                    .clone()
+                    .filter(|_| self.registry.scheduler_enabled)
+                    .map(|carried| HandoffGate {
+                        control: self.path.clone(),
+                        registry: Arc::clone(&self.registry),
+                        carried,
+                        stop,
+                        shutdown: self.state.shutdown_token(),
+                    }))
+            }
+            None => self.front().map(|()| None),
+        }
+    }
+
+    /// Install a front handle of the control file. Its reads open a reader
+    /// for each call. Its writes go to the driver process of the control
+    /// file through the inbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of a front with no control database.
+    fn front(&self) -> autumn_web::AutumnResult<()> {
+        let Some(handle) = self.front_handle() else {
+            return Err(AutumnError::service_unavailable_msg(
+                "harvest.worker_enabled = false on the SQLite backend needs a control database",
+            ));
+        };
+        self.state.insert_extension(handle.clone());
+        self.api_state.install_sqlite_handle(handle.clone());
+        let _ = self.handles.control.set(handle);
+        tracing::info!(
+            path = %self.path.display(),
+            "harvest serves the control SQLite file as a front"
+        );
+        Ok(())
+    }
+
+    /// Start the driver of the control file, then its outbox, pumps,
+    /// audit exporter and connectors, and install its handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the reader or of the outbox. The driver stops
+    /// first, so the writer lock is free.
+    async fn drive(
+        &self,
+        runtime: autumn_harvest_sqlite::SqliteRuntime,
+    ) -> autumn_web::AutumnResult<()> {
+        let registry = &self.registry;
+        let retention = Arc::new(Retention::new(&registry.retention).with_archiver(registry));
+        let driver = Driver::start(
+            runtime,
+            self.tick,
+            Arc::clone(&retention),
+            registry.relay.clone(),
+        );
+        let reader = match open_reader(&self.path, registry) {
+            Ok(reader) => reader,
+            Err(error) => {
+                driver.shutdown().await;
+                return Err(AutumnError::service_unavailable_msg(error));
+            }
+        };
+        let handle = HarvestSqlite::new(
+            driver.sender.clone(),
+            reader,
+            self.path.clone(),
+            Arc::clone(&self.catalog),
+            retention,
+            Arc::clone(&driver.hub),
+        );
+        let outbox = self.outbox.clone();
+        keep_control(
+            &self.state,
+            &self.slot,
+            driver,
+            &handle,
+            &self.handles,
+            outbox,
+            self.tick,
+        )
+        .await?;
+        self.state.insert_extension(handle.clone());
+        self.api_state.install_sqlite_handle(handle.clone());
+        if let Some(inbox) = &self.inbox {
+            let stop = CancellationToken::new();
+            let task = inbox::ControlInbox::new(handle.clone(), Arc::clone(inbox))
+                .spawn(self.tick, stop.clone());
+            self.slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .control_inbox = Some((stop, task));
+        }
+        start_audit_export(
+            &self.slot,
+            self.audit_export.clone(),
+            &self.auth_store,
+            self.tick,
+        );
+        #[cfg(feature = "connectors")]
+        start_connectors(
+            &self.slot,
+            &self.api_state,
+            registry,
+            Arc::clone(&self.auth_store),
+        );
+        let _ = self.handles.control.set(handle);
+        tracing::info!(path = %self.path.display(), "harvest is running on SQLite");
+        Ok(())
+    }
+
+    /// A front handle of the control file, or `None` with no control
+    /// database. Its reads open a reader for each call. Its writes go
+    /// through the inbox to the driver process of the control file.
+    ///
+    /// Its retention runs no pass. It keeps the archiver of the app, so the
+    /// archived-history read of a front reads the same archive.
+    fn front_handle(&self) -> Option<HarvestSqlite> {
+        let inbox = self.inbox.as_ref()?;
+        let registry = &self.registry;
+        let front = front::Front::new(Arc::clone(inbox), front::CONTROL_KEY.to_owned(), -1);
+        Some(HarvestSqlite::front(
+            self.path.clone(),
+            Arc::clone(&self.catalog),
+            registry.codecs.clone(),
+            registry.payload_offloader.clone(),
+            Arc::new(Retention::new(&registry.retention).with_archiver(registry)),
+            front,
+        ))
+    }
+
+    /// Stand by while a sibling process drives the control file. Each tick
+    /// tries its lock with no wait. The first tick that finds it free takes
+    /// the control file over.
+    ///
+    /// The slot files of this process still relay their requests. So the
+    /// relay gets a front handle of the control file until the takeover.
+    /// Returns the stop of the loop, which the shutdown hook fires.
+    fn stand_by(&self) -> CancellationToken {
+        tracing::info!(
+            path = %self.path.display(),
+            "a sibling process drives the control Harvest file: this process stands by"
+        );
+        if let (Some(relay), Some(front)) = (&self.registry.relay, self.front_handle()) {
+            relay.set_control_front(front);
+        }
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(self.clone().stand_by_until(stop.clone()));
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .standby = Some((stop.clone(), task));
+        stop
+    }
+
+    /// The standby loop. It ends at the takeover, or when `stop` fires.
+    async fn stand_by_until(self, stop: CancellationToken) {
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(self.tick) => {}
+            }
+            let opened = open_control(
+                self.path.clone(),
+                Arc::clone(&self.registry),
+                self.spread.clone(),
+            )
+            .await;
+            let taken = match opened {
+                Ok(ControlOpen::Opened(runtime)) => self.drive(*runtime).await,
+                Ok(ControlOpen::Sibling) => continue,
+                Err(error) => Err(error),
+            };
+            match taken {
+                Ok(()) => {
+                    tracing::info!(
+                        path = %self.path.display(),
+                        "the sibling process is gone: this process drives the control Harvest file"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "the standby cannot take the control Harvest file over yet");
+                }
+            }
+        }
+    }
 }
 
 /// The retention options of the token and audit store of the control file.
@@ -1514,22 +2835,6 @@ struct AuditStore {
     retention_days: i64,
     /// The rows that the purge keeps for the audit export.
     guard: autumn_harvest_sqlite::audit_export::PurgeGuard,
-}
-
-/// Start the loops of the control file: the audit exporter and the refresh
-/// of the stored TLS key exchange policy. The refresh applies through
-/// `fence`, the fence of the admin routes of the app.
-fn start_control_loops(
-    slot: &Mutex<Slot>,
-    config: Option<Arc<autumn_harvest::audit_export::AuditExportRuntimeConfig>>,
-    store: &Arc<autumn_harvest_sqlite::SqliteAuthStore>,
-    fence: Arc<autumn_harvest::pq_tls::stored::RevisionFence>,
-    tick: Duration,
-) {
-    start_audit_export(slot, config, store, tick);
-    slot.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .tls_refresh = Some(tls_policy::start_refresh(Arc::clone(store), fence));
 }
 
 /// Publish the audit export config, and start its exporter (issue #953).
@@ -1600,11 +2905,13 @@ fn start_connectors(
 /// The relay of the outbox and its stop token.
 type Relay = (CancellationToken, tokio::task::JoinHandle<()>);
 
-/// Start the outbox and the write ledger pump, then keep the driver, the
-/// relay and the pump for the shutdown hook.
+/// Start the outbox, the write ledger pump and the completion-callback
+/// pump, then keep the driver, the relay and the pumps for the shutdown
+/// hook.
 ///
-/// The pump runs only when the write ledger switch has an export. It
-/// polls at `tick`, the interval of the driver.
+/// The ledger pump runs only when the write ledger switch has an export.
+/// The callback pump runs only with a completion-callback config. Each
+/// one polls at `tick`, the interval of the driver.
 ///
 /// # Errors
 ///
@@ -1635,6 +2942,10 @@ async fn keep_control(
     slot.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .ledger_pump = ledger_pump;
+    let callback_pump = completion_callbacks::start(handle, tick).await;
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .callback_pump = callback_pump;
     Ok(())
 }
 
@@ -1821,20 +3132,25 @@ enum DriverCheck {
     Run,
     /// Run the driver, and warn that the role does not stop it.
     RunAgainstRole,
-    /// Refuse the boot.
-    Refuse,
+    /// Boot a front: no driver, no task and no worker row.
+    Front,
 }
 
-/// Warn or refuse the boot after [`driver_check`].
+/// Warn or refuse the boot after [`driver_check`]. Returns whether the
+/// process boots as a front.
+///
+/// A front writes through the inbox of the control database. With
+/// `control_db` false, it could not write at all, so the boot refuses it.
 fn apply_driver_check(
     explicit: Option<bool>,
     role: &autumn_web::config::Role,
-) -> autumn_web::AutumnResult<()> {
+    control_db: bool,
+) -> autumn_web::AutumnResult<bool> {
     let check = driver_check(
         explicit,
         role.runs_plugin(crate::process_role::HARVEST_WORKER),
     );
-    if check != DriverCheck::Refuse {
+    if check != DriverCheck::Front {
         let source = if explicit.is_some() {
             "explicit"
         } else {
@@ -1848,48 +3164,153 @@ fn apply_driver_check(
         );
     }
     match check {
-        DriverCheck::Run => Ok(()),
+        DriverCheck::Run => Ok(false),
         DriverCheck::RunAgainstRole => {
             tracing::warn!(
                 "the Autumn process role `{}` does not turn off the Harvest SQLite driver: \
-                 the app process is the only writer, so it always runs the driver. Set \
+                 only harvest.worker_enabled = false makes a front process. Set \
                  harvest.worker_enabled = true to remove this warning",
                 role.name()
             );
-            Ok(())
+            Ok(false)
         }
-        DriverCheck::Refuse => Err(AutumnError::service_unavailable_msg(
-            "harvest.worker_enabled = false is not supported on the SQLite backend: the app \
-             process is the only writer, so it always runs the driver",
+        DriverCheck::Front if control_db => {
+            tracing::info!(
+                role = %role.name(),
+                worker_enabled = false,
+                "harvest SQLite runs as a front: it drives no file, and its writes go to the \
+                 driver process through the inbox of the control database"
+            );
+            Ok(true)
+        }
+        DriverCheck::Front => Err(AutumnError::service_unavailable_msg(
+            "harvest.worker_enabled = false on the SQLite backend needs a control database: \
+             a front process sends its writes through it. Configure database.url",
         )),
     }
 }
 
-/// Refuse `[harvest.worker] queues` on the SQLite backend (issue #2479).
+/// Resolve the queues that the driver of this process decides and claims
+/// (issue #2479).
 ///
-/// The one driver runs each queue. A list would narrow nothing, so it stops
-/// the boot. The role pin does not apply either.
-fn refuse_worker_queues(queues: &[String]) -> autumn_web::AutumnResult<()> {
-    if queues.is_empty() {
-        return Ok(());
-    }
-    Err(AutumnError::service_unavailable_msg(format!(
-        "{} ({}) is not supported on the SQLite backend: its one driver runs each queue. \
-         Unset it",
-        crate::worker_queues::WORKER_QUEUES_KEY,
-        crate::worker_queues::WORKER_QUEUES_ENV,
-    )))
+/// `explicit` is `[harvest.worker] queues`. It reads no file, so an
+/// undeclared queue stops the boot first, as on Postgres.
+///
+/// # Errors
+///
+/// Returns a 503 error that names each undeclared queue.
+fn resolve_worker_queues(
+    worker: &autumn_harvest::builder::WorkerConfig,
+    explicit: &[String],
+    pin: Option<&[String]>,
+) -> autumn_web::AutumnResult<crate::worker_queues::WorkerQueues> {
+    crate::worker_queues::WorkerQueues::resolve(&worker.queues, explicit, pin)
+        .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))
 }
 
-/// The SQLite backend always runs its driver.
+/// Resolve the cost hold and the queues of this process, log the queues,
+/// and narrow the worker config of `parts` to them.
 ///
-/// One process holds the writer lock. A process with no driver could not
-/// write at all, so an API-only replica is not a SQLite topology. An
-/// explicit `false` is refused. `worker_default` is the `harvest.worker`
-/// default of the role. A role default of off does not apply.
+/// # Errors
+///
+/// Returns a 503 error that names each undeclared queue.
+fn start_worker_config(
+    parts: &mut StartParts,
+    runtime_config: &HarvestRuntimeConfig,
+    state: &AppState,
+    front: bool,
+) -> autumn_web::AutumnResult<crate::worker_queues::WorkerQueues> {
+    // The plugin hold reads the cost signal of the app state, as on
+    // Postgres. `GET /admin/config` then reports the hold that runs.
+    parts.worker_config.cost_hold = parts
+        .cost_deferral
+        .resolve(parts.worker_config.cost_hold.take(), state);
+    // Issue #2479: config and the role pin narrow the declared queues, as on
+    // Postgres. An undeclared queue stops the boot before any file opens.
+    let pin = crate::worker_queues::role_pin(state.role());
+    let queues = resolve_worker_queues(
+        &parts.worker_config,
+        &runtime_config.worker.queues,
+        pin.as_deref(),
+    )?;
+    queues.log(!front);
+    narrow_worker_queues(&mut parts.worker_config, &queues);
+    Ok(queues)
+}
+
+/// `view` with the declared queues and the source, as the Postgres view
+/// reports them. The worker config already holds the polled queues.
+fn describe_queues(
+    mut view: autumn_harvest::effective_config::EffectiveConfigView,
+    queues: &crate::worker_queues::WorkerQueues,
+) -> autumn_harvest::effective_config::EffectiveConfigView {
+    queues
+        .declared()
+        .clone_into(&mut view.worker.declared_queues);
+    view.worker.queue_source = queues.source().as_str();
+    view
+}
+
+/// The queues that the worker row of a driver names.
+///
+/// A front reads the queues of the worker rows for its `worker_coverage`
+/// check, and the driver reads `own` for the same check. A driver with no
+/// task market and no queue list serves each queue. So its row names each
+/// queue that the code knows: the configured list and the queue of each
+/// activity. The driver and a front then answer the same check.
+fn row_queues(
+    configured: &[String],
+    own: Option<&[String]>,
+    activities: &[autumn_harvest::info::ActivityInfo],
+) -> Vec<String> {
+    let mut queues = configured.to_vec();
+    if own.is_none() {
+        for info in activities {
+            let queue = info.default_queue.unwrap_or(handle::DEFAULT_QUEUE);
+            if !queues.iter().any(|known| known == queue) {
+                queues.push(queue.to_owned());
+            }
+        }
+    }
+    queues
+}
+
+/// The queues that a driver with no task market serves.
+///
+/// A list from config or the role pin narrows the driver, as it narrows a
+/// Postgres worker. A run of another queue then waits for a process that
+/// serves it. With the declared queues of the code, the driver serves each
+/// queue, as one driver of a file did before the list.
+fn served_without_market(queues: &crate::worker_queues::WorkerQueues) -> Option<Vec<String>> {
+    (queues.source() != crate::worker_queues::QueueSource::Code).then(|| queues.polled().to_vec())
+}
+
+/// Point the worker config of this process at the resolved queues, as the
+/// Postgres runner does.
+///
+/// The task market of slot mode then serves the polled queues. The worker
+/// row and `GET /admin/config` name them. A weight of a queue that the
+/// driver does not serve is dropped.
+fn narrow_worker_queues(
+    worker: &mut autumn_harvest::builder::WorkerConfig,
+    queues: &crate::worker_queues::WorkerQueues,
+) {
+    let polled = queues.polled();
+    worker.queues = polled.to_vec();
+    worker
+        .queue_weights
+        .retain(|queue, _| polled.contains(queue));
+}
+
+/// What the SQLite backend does with the worker switch.
+///
+/// One process holds the writer lock of each file. An explicit `false`
+/// makes a front, which drives no file and sends its writes to the driver
+/// process. `worker_default` is the `harvest.worker` default of the role.
+/// A role default of off does not apply.
 const fn driver_check(explicit: Option<bool>, worker_default: bool) -> DriverCheck {
     match explicit {
-        Some(false) => DriverCheck::Refuse,
+        Some(false) => DriverCheck::Front,
         None if !worker_default => DriverCheck::RunAgainstRole,
         Some(true) | None => DriverCheck::Run,
     }
@@ -1909,6 +3330,47 @@ mod tests {
         ) -> autumn_harvest::ArchiverFuture<'_> {
             Box::pin(async { Ok(()) })
         }
+    }
+
+    /// A fleet takes a file-backed SQLite control database only. The SQLite
+    /// plugin builds autumn-web with SQLite, so the control database of a
+    /// slot fleet is never Postgres. The fleet gate store then always has a
+    /// SQLite control file to hold its table.
+    #[test]
+    fn a_fleet_refuses_a_control_database_that_is_not_a_sqlite_file() {
+        let config = |url: &str| autumn_web::config::DatabaseConfig {
+            url: Some(url.to_owned()),
+            fleet: Some(
+                serde_json::from_value(serde_json::json!({
+                    "mode": "slot",
+                    "root": "/srv/harvest-fleet",
+                    "ownership": { "owner": "host-a" },
+                }))
+                .expect("fleet config"),
+            ),
+            ..autumn_web::config::DatabaseConfig::default()
+        };
+        for url in [
+            "postgres://harvest@db/control",
+            "sqlite::memory:",
+            "file:control?mode=memory&cache=shared",
+        ] {
+            assert!(config(url).validate().is_err(), "{url}");
+        }
+        for url in [
+            "sqlite:///srv/control.db",
+            "file:/srv/control%2Edb",
+            "file://localhost/srv/control.db?mode=rwc",
+        ] {
+            config(url)
+                .validate()
+                .unwrap_or_else(|error| panic!("{url}: {error}"));
+        }
+        let built = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+            url: Some("postgres://harvest@db/control".to_owned()),
+            ..autumn_web::config::DatabaseConfig::default()
+        });
+        assert!(built.is_err(), "a SQLite build opens no Postgres pool");
     }
 
     /// The history archiver of the builder reaches the start parts, so the
@@ -1960,6 +3422,29 @@ mod tests {
         assert_eq!(ledger.root_id().as_str(), "root-1");
     }
 
+    /// The start key window of the builder reaches the start parts, so each
+    /// runtime keeps a key for it, as the Postgres registry does.
+    #[test]
+    fn the_start_idempotency_window_of_the_builder_reaches_the_start_parts() {
+        let take = |mut builder: HarvestBuilder| {
+            StartParts::take(
+                &mut builder,
+                Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+                crate::cost::CostDeferral::default(),
+                false,
+            )
+            .start_idempotency_window
+        };
+        assert_eq!(
+            take(HarvestBuilder::default()),
+            autumn_harvest::start_idempotency::DEFAULT_START_IDEMPOTENCY_WINDOW
+        );
+        assert_eq!(
+            take(HarvestBuilder::default().start_idempotency_window(Duration::from_secs(60))),
+            Duration::from_secs(60)
+        );
+    }
+
     /// The run ceilings of the builder reach the start parts, so each
     /// runtime applies them, as the Postgres registry does.
     #[test]
@@ -2001,13 +3486,16 @@ mod tests {
         assert_eq!(session_cap(4), 4);
     }
 
+    /// An explicit `false` boots a front on either role default. Only an app
+    /// with no control database refuses it: a front writes through the
+    /// inbox there.
     #[test]
     fn the_sqlite_driver_ignores_the_role_default() {
         use autumn_web::config::{ProcessRole, Role};
         for default in [true, false] {
             assert_eq!(
                 driver_check(Some(false), default),
-                DriverCheck::Refuse,
+                DriverCheck::Front,
                 "{default}"
             );
             assert_eq!(
@@ -2019,7 +3507,12 @@ mod tests {
         assert_eq!(driver_check(None, false), DriverCheck::RunAgainstRole);
         assert_eq!(driver_check(None, true), DriverCheck::Run);
         let worker = Role::from(ProcessRole::Worker);
-        assert!(apply_driver_check(Some(false), &worker).is_err());
+        assert!(apply_driver_check(Some(false), &worker, true).is_ok());
+        let refused = apply_driver_check(Some(false), &worker, false).unwrap_err();
+        assert!(
+            refused.to_string().contains("control database"),
+            "{refused}"
+        );
     }
 
     /// A named role that turns off `harvest.worker` gets the warning too.
@@ -2032,7 +3525,7 @@ mod tests {
              capabilities = { \"harvest.worker\" = false }\n",
         );
         let out = capture_logs(tracing::Level::WARN, || {
-            assert!(apply_driver_check(None, &cron).is_ok());
+            assert!(apply_driver_check(None, &cron, true).is_ok());
         });
         assert!(out.contains("role `cron`"), "{out}");
     }
@@ -2048,7 +3541,7 @@ mod tests {
         let run = |explicit, role: ProcessRole| {
             let role = autumn_web::config::Role::from(role);
             capture_logs(tracing::Level::INFO, || {
-                assert!(apply_driver_check(explicit, &role).is_ok());
+                assert!(apply_driver_check(explicit, &role, true).is_ok());
             })
         };
         let out = run(None, ProcessRole::Web);
@@ -2067,15 +3560,30 @@ mod tests {
         assert!(!run(None, ProcessRole::Worker).contains(" WARN "));
     }
 
-    /// Issue #2479: a queue list would narrow nothing, so it stops the boot.
+    /// Issue #2479: a declared queue list narrows the driver of this
+    /// process, as it narrows a Postgres worker. An undeclared name stops
+    /// the boot, and the error names it and the declared queues.
     #[test]
-    fn the_sqlite_backend_refuses_a_worker_queue_list() {
-        assert!(refuse_worker_queues(&[]).is_ok());
-        let error = refuse_worker_queues(&["priority".to_owned()])
-            .expect_err("must refuse")
+    fn the_sqlite_backend_narrows_the_driver_to_a_worker_queue_list() {
+        let declared =
+            autumn_harvest::builder::WorkerConfig::default().with_queues(["default", "priority"]);
+        let mut worker = declared.clone();
+        let queues = resolve_worker_queues(&worker, &["priority".to_owned()], None)
+            .expect("a declared queue");
+        narrow_worker_queues(&mut worker, &queues);
+        assert_eq!(worker.queues, vec!["priority".to_owned()]);
+        assert_eq!(queues.declared(), ["default", "priority"]);
+        assert_eq!(queues.source().as_str(), "explicit");
+
+        let unset = resolve_worker_queues(&declared, &[], None).expect("no list");
+        assert_eq!(unset.polled(), ["default", "priority"]);
+        assert_eq!(unset.source().as_str(), "code");
+
+        let error = resolve_worker_queues(&declared, &["priorty".to_owned()], None)
+            .expect_err("an undeclared queue")
             .to_string();
-        assert!(error.contains("harvest.worker.queues"), "{error}");
-        assert!(error.contains("AUTUMN_HARVEST__WORKER__QUEUES"), "{error}");
+        assert!(error.contains("priorty"), "{error}");
+        assert!(error.contains("default, priority"), "{error}");
     }
 
     #[test]
@@ -2187,7 +3695,10 @@ mod tests {
 
     #[test]
     fn a_plain_builder_has_no_refusal() {
-        assert!(builder_refusals(&HarvestBuilder::default()).is_empty());
+        assert_eq!(
+            builder_refusals(&HarvestBuilder::default()),
+            [] as [(&str, u32); 0]
+        );
     }
 
     /// Each tenant driver scopes the agent stores to its own tenant. So the
@@ -2263,6 +3774,8 @@ mod tests {
     /// build no longer refuses them.
     #[test]
     fn a_declarative_query_is_not_refused() {
+        // The query handler type fixes the return type.
+        #[allow(clippy::unnecessary_wraps)]
         fn answer(
             _ctx: &autumn_harvest::context::WorkflowContext,
             _args: serde_json::Value,
@@ -2281,7 +3794,7 @@ mod tests {
             response_schema: None,
         };
         let builder = HarvestBuilder::default().queries(vec![query]);
-        assert!(builder_refusals(&builder).is_empty());
+        assert_eq!(builder_refusals(&builder), [] as [(&str, u32); 0]);
     }
 
     /// The scheduler follows an explicit value, and is on when unset, on
@@ -2352,7 +3865,7 @@ mod tests {
         assert_eq!(policy.summary, None);
         let summarized = RetentionConfig {
             summary: Some(SummaryPolicy::unbounded()),
-            ..config.clone()
+            ..config
         };
         assert_eq!(
             driver::purge_policy(&summarized).unwrap().summary,
@@ -2374,5 +3887,20 @@ mod tests {
             Some(&Duration::from_secs(45))
         );
         assert_eq!(policy.max_age, None);
+    }
+
+    /// The purge takes the Postgres batch size: the candidate runs of one
+    /// pass. The write transaction keeps its default size.
+    #[test]
+    fn the_purge_policy_takes_the_postgres_batch_size() {
+        use autumn_harvest::retention::RetentionConfig;
+        let config = RetentionConfig {
+            max_age_secs: Some(60),
+            batch_size: 7,
+            ..RetentionConfig::default()
+        };
+        let policy = driver::purge_policy(&config).expect("an age is set");
+        assert_eq!(policy.max_runs, Some(7));
+        assert_eq!(policy.batch_size, None);
     }
 }

@@ -9,6 +9,12 @@
 //! <base>/fleet/tenant/<id>/harvest/generations/..   its Harvest file
 //! ```
 //!
+//! Slot mode ships each slot Harvest file in the same way. The slot fleet
+//! `harvest` installs its own fleet replication, under the base
+//! `<base>/fleets/harvest`. So a slot file ships under the epoch of its
+//! slot, and a host that takes the slot over restores the file. See
+//! [`TenantReplica::for_fleet`].
+//!
 //! The fleet purge lists `<base>/fleet/tenant/<id>/` and the delete marker
 //! sits there. So one tombstone covers both files, and one purge removes
 //! both. The fleet restore reads `generations/` and `epochs/` of the tenant
@@ -43,9 +49,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use autumn_web::db::fleet::DatabaseFleet;
-use autumn_web::db::fleet_replication::replica_root;
+use autumn_web::db::fleet_replication::{FleetReplication, replica_root};
 use autumn_web::db::fleet_tombstones::restore_allowed;
-use autumn_web::fleet_layout::FleetDbKey;
+use autumn_web::fleet_layout::{FleetDbKey, FleetName, replica_base};
 use autumn_web::replication::restore::{self, RestoreError, RestorePlan};
 use autumn_web::replication::{
     ReplicaDestination, ReplicationSettings, ReplicationStatus, Replicator, segment,
@@ -55,6 +61,10 @@ use jiff::Timestamp;
 
 /// The engine name of the Harvest file under the prefix of its tenant.
 pub const REPLICA_ENGINE: &str = "harvest";
+
+/// The sync intervals without a ship after which the health of a fleet
+/// replication that the plugin builds turns down.
+const LAG_ALERT_SYNCS: u32 = 3;
 
 /// Most ticks that a close-time ship takes. One tick ships one segment.
 const FINAL_SHIP_MAX_TICKS: usize = 64;
@@ -148,6 +158,37 @@ impl TenantReplica {
     #[must_use]
     pub fn root_for(&self, key: &FleetDbKey) -> String {
         tenant_harvest_replica_root(&self.settings.root, key)
+    }
+
+    /// This replica under the replica base of the named fleet `name`. Core
+    /// ships a named fleet there, so its keys never meet the keys of the app
+    /// fleet.
+    pub(crate) fn for_fleet(&self, name: &FleetName) -> Self {
+        let mut settings = self.settings.clone();
+        settings.root = replica_base(&settings.root, Some(name));
+        Self {
+            destination: Arc::clone(&self.destination),
+            settings,
+        }
+    }
+
+    /// A fleet replication to this replica.
+    ///
+    /// The plugin builds the slot fleet, so app code cannot install its
+    /// replication. The plugin builds it from this replica. Its health turns
+    /// down after [`LAG_ALERT_SYNCS`] sync intervals without a ship.
+    pub(crate) fn fleet_replication(
+        &self,
+        restore_missing: bool,
+        clock: Arc<dyn ClockSource>,
+    ) -> FleetReplication {
+        FleetReplication::new(
+            Arc::clone(&self.destination),
+            self.settings.clone(),
+            self.settings.sync_interval.saturating_mul(LAG_ALERT_SYNCS),
+            restore_missing,
+            clock,
+        )
     }
 }
 
@@ -1706,8 +1747,8 @@ mod tests {
     }
 
     /// A target that no replica reaches. An open that applies it fails.
-    fn unreachable() -> Option<Timestamp> {
-        Some(Timestamp::UNIX_EPOCH)
+    const fn unreachable() -> Timestamp {
+        Timestamp::UNIX_EPOCH
     }
 
     /// The key and the paths of the tenant `acme`. It writes a database
@@ -1817,7 +1858,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
-        harvest_restore(&replicas, &key, &db, unreachable());
+        harvest_restore(&replicas, &key, &db, Some(unreachable()));
 
         replicas.release(&key);
         replace_database(&db);
@@ -1834,7 +1875,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
-        harvest_restore(&replicas, &key, &db, unreachable());
+        harvest_restore(&replicas, &key, &db, Some(unreachable()));
 
         replicas.release(&key);
         replace_database(&db);
@@ -1936,7 +1977,7 @@ mod tests {
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
         let committed = Entry::Committed {
-            target: Target::of(unreachable()),
+            target: Target::of(Some(unreachable())),
             of: older_identity(&db),
         };
         write_entry(&path, Some(&committed)).unwrap();
@@ -1957,7 +1998,7 @@ mod tests {
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
         let pending = Entry::Pending {
-            target: Target::of(unreachable()),
+            target: Target::of(Some(unreachable())),
             from: older_identity(&db),
             previous: None,
         };
@@ -1984,7 +2025,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
-        harvest_restore(&replicas, &key, &db, unreachable());
+        harvest_restore(&replicas, &key, &db, Some(unreachable()));
 
         replicas.release(&key);
         let refused = replicas.prepare(&key, &path, &db, None).unwrap_err();
@@ -2002,13 +2043,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
-        replicas.request_restore(&key, unreachable());
+        replicas.request_restore(&key, Some(unreachable()));
         replicas.release(&key);
         let restarted = self::replicas(dir.path());
         restarted.prepare(&key, &path, &db, None).unwrap();
         assert_eq!(entry(&path), None, "the restore failed before the restart");
 
-        replicas.request_restore(&key, unreachable());
+        replicas.request_restore(&key, Some(unreachable()));
         replicas.release(&key);
         replace_database(&db);
         let restarted = self::replicas(dir.path());
@@ -2025,14 +2066,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
-        replicas.request_restore(&key, unreachable());
+        replicas.request_restore(&key, Some(unreachable()));
         replicas.release(&key);
         replace_database(&db);
         replicas.restore_returned(&key);
 
         replicas.release(&key);
         let bound = Some(Entry::Committed {
-            target: Target::of(unreachable()),
+            target: Target::of(Some(unreachable())),
             of: database_identity(&db).unwrap(),
         });
         assert_eq!(entry(&path), bound);
@@ -2103,7 +2144,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
-        replicas.request_restore(&key, unreachable());
+        replicas.request_restore(&key, Some(unreachable()));
         // The stale-epoch open releases and replaces the database. Its
         // Harvest open then refuses, so the drain of the restore can start.
         replicas.release(&key);
@@ -2121,7 +2162,7 @@ mod tests {
         assert_eq!(
             entry(&path),
             Some(Entry::Committed {
-                target: Target::of(unreachable()),
+                target: Target::of(Some(unreachable())),
                 of: database_identity(&db).unwrap(),
             })
         );
@@ -2140,13 +2181,13 @@ mod tests {
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
         harvest_restore(&replicas, &key, &db, None);
-        replicas.request_restore(&key, unreachable());
+        replicas.request_restore(&key, Some(unreachable()));
         replicas.release(&key);
 
         replicas.prepare(&key, &path, &db, None).unwrap();
         assert_eq!(autumn_harvest_sqlite::fleet_epoch::read(&path).unwrap(), 6);
         let kept = Some(Entry::Pending {
-            target: Target::of(unreachable()),
+            target: Target::of(Some(unreachable())),
             from: database_identity(&db).unwrap(),
             previous: None,
         });
@@ -2169,7 +2210,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let replicas = replicas(dir.path());
         let (key, path, db) = shipped_acme(dir.path(), &replicas);
-        replicas.request_restore(&key, unreachable());
+        replicas.request_restore(&key, Some(unreachable()));
         replicas.release(&key);
         replace_database(&db);
 
@@ -2239,7 +2280,7 @@ mod tests {
         let pending = Entry::Pending {
             target: Target::Latest,
             from: database_identity(&db).unwrap(),
-            previous: Some(Target::of(unreachable())),
+            previous: Some(Target::of(Some(unreachable()))),
         };
         write_entry(&path, Some(&pending)).unwrap();
         let restarted = self::replicas(dir.path());

@@ -32,7 +32,7 @@ tables = ["harvest_events", "harvest_external_tasks", "harvest_timers"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/external_task.md"
 
-["list"]
+["select"]
 driver = "per_request"
 backend = ["sqlite"]
 kind = ["read"]

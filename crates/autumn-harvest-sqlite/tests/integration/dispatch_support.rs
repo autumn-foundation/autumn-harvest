@@ -22,6 +22,12 @@ impl TestClock {
         clock
     }
 
+    /// Put `rt` on this clock too, so that two runtimes read one time.
+    pub fn share(&self, rt: &mut SqliteRuntime) {
+        let shared = Arc::clone(&self.0);
+        rt.set_clock(move || Timestamp::from_millisecond(shared.load(Ordering::SeqCst)).unwrap());
+    }
+
     /// The current time in epoch milliseconds.
     pub fn now(&self) -> i64 {
         self.0.load(Ordering::SeqCst)

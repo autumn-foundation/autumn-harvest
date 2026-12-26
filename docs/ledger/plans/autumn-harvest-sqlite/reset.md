@@ -108,8 +108,9 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 ## `stamp_fork_row`
 
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
+Statements: 2. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `UPDATE harvest_executions SET (memo, search_attrs, concurrency_key, quota_key) = (SELECT memo, searc...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+| 1 | `SELECT search_attrs FROM harvest_executions WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+| 2 | `UPDATE harvest_executions SET (memo, concurrency_key, quota_key, completion_callbacks, context_heade...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |

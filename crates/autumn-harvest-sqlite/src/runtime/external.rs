@@ -275,6 +275,39 @@ impl SqliteRuntime {
     /// A dispatcher polls [`ExternalHandoffFilter::pending`], narrowed to its
     /// activity name. Rows come by deadline first, then by the newest update,
     /// then by token, as on Postgres. Each row carries the activity input.
+    /// An input that the codecs cannot decode keeps its stored envelope, so
+    /// one row never fails the read. Its token still settles.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or [`SqliteError::Corrupt`] for a row
+    /// that does not parse.
+    pub fn list_external_handoffs(
+        &self,
+        filter: &ExternalHandoffFilter,
+    ) -> SqliteResult<Vec<ExternalHandoff>> {
+        external_task::list(&self.conn, filter)
+    }
+
+    /// The external handoffs that `filter` selects, with each input as
+    /// stored. An operator read uses it, so a cell that does not decode
+    /// never fails the read.
+    ///
+    /// # Errors
+    ///
+    /// As [`list_external_handoffs`](Self::list_external_handoffs).
+    pub fn stored_external_handoffs(
+        &self,
+        filter: &ExternalHandoffFilter,
+    ) -> SqliteResult<Vec<ExternalHandoff>> {
+        external_task::list_stored(&self.conn, filter)
+    }
+}
+
+impl crate::SqliteReader {
+    /// The external handoffs that `filter` selects, as
+    /// [`SqliteRuntime::list_external_handoffs`](super::SqliteRuntime::list_external_handoffs)
+    /// reads them. A process that does not drive the file reads them here.
     ///
     /// # Errors
     ///
@@ -285,5 +318,20 @@ impl SqliteRuntime {
         filter: &ExternalHandoffFilter,
     ) -> SqliteResult<Vec<ExternalHandoff>> {
         external_task::list(&self.conn, filter)
+    }
+
+    /// The external handoffs that `filter` selects, with each input as
+    /// stored, as
+    /// [`SqliteRuntime::stored_external_handoffs`](super::SqliteRuntime::stored_external_handoffs)
+    /// reads them.
+    ///
+    /// # Errors
+    ///
+    /// As [`list_external_handoffs`](Self::list_external_handoffs).
+    pub fn stored_external_handoffs(
+        &self,
+        filter: &ExternalHandoffFilter,
+    ) -> SqliteResult<Vec<ExternalHandoff>> {
+        external_task::list_stored(&self.conn, filter)
     }
 }

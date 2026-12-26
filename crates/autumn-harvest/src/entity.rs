@@ -617,7 +617,9 @@ where
         // not fit and runs in this run first.
         let mut requested = false;
 
-        let outcome: HarvestResult<()> = async {
+        // On the heap, the loop adds only a pointer to this frame in a debug
+        // build.
+        let outcome: HarvestResult<()> = boxed(|| async {
             loop {
                 let step = next_step(ctx, &mut waiting, wake(&checkpoint.state));
                 let message = match publish_on_wait(step, &mut view, &mut checkpoint).await? {
@@ -687,7 +689,7 @@ where
                     unreachable!("continue_as_new never resolves while the run is active");
                 }
             }
-        }
+        })
         .await;
         // Each other exit leaves the checkpoint as it was at the last op.
         view.flush(&checkpoint);

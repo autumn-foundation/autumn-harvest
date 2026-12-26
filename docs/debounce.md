@@ -183,7 +183,9 @@ run. A start that a burst absorbs writes no event at all.
 
 - `harvest.workflow.debounced` counts the starts that a pending row absorbs.
   Its label is `workflow`. The key is not a label, because it comes from
-  user input and has no bound.
+  user input and has no bound. The engine admission counts it after its
+  commit: `debounce::admit_debounced_start_recorded` on Postgres and
+  `admit_start` on SQLite. A gated admission counts nothing.
 - `harvest.workflow.debounce_fired` counts the rows that fire a run. Its
   labels are `workflow` and `queue`.
 - `GET /admin/debounce` lists each pending row on each shard: the workflow,

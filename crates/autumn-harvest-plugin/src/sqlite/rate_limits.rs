@@ -33,11 +33,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::api::{ApiState, map_error};
+use super::fanout::{Applied, write_every_file};
+use super::forwarded::{ClearRateLimitOverride, SetRateLimit, SetRateLimitOverride};
 use super::handle::DeclaredRateLimit;
 use super::ops::{Audit, audit};
 use crate::api::{
     HarvestApiState, PacingOverrideResponse, RateLimitBucketView, RateLimitPacingOverrideRequest,
-    SetRateLimitRequest, pacing_override_expiry,
+    SetRateLimitRequest, pacing_override_expiry, pacing_override_reply,
 };
 
 /// The route of the permanent set, for its audit row.
@@ -112,7 +114,10 @@ async fn list(
 }
 
 /// `POST /admin/rate-limits/{key}`. It checks the body before it audits, as
-/// on Postgres. A failed write adds a failed audit row and answers `503`.
+/// on Postgres. The baseline reaches every file, as the Postgres route
+/// writes every shard. It creates a missing slot file, so a task that lands
+/// there later reads the baseline. A write that misses a file adds a failed
+/// audit row and answers `503` with the first error, as on Postgres.
 async fn set_baseline(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -127,13 +132,17 @@ async fn set_baseline(
     if request.burst < 1.0 {
         return Err(AutumnError::bad_request_msg("burst must be at least 1.0"));
     }
-    let target = key.clone();
-    let written = state
-        .handle()?
-        .run(move |runtime| runtime.set_rate_limit(&target, request.refill_rate, request.burst))
-        .await
-        .map_err(map_error)?;
-    let error = written.err().map(|error| error.to_string());
+    let write = SetRateLimit {
+        key: key.clone(),
+        refill_rate: request.refill_rate,
+        burst: request.burst,
+    };
+    let applied = write_every_file(&state, true, |_, handle| {
+        let write = write.clone();
+        async move { handle.forward(write).await }
+    })
+    .await;
+    let error = first_baseline_error(&applied);
     let row = Audit {
         operation: "rate_limit_override",
         target_type: "rate_limit",
@@ -147,6 +156,56 @@ async fn set_baseline(
         )));
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+/// The first error of a baseline write, in shard order: a file that did not
+/// open, or a file that refused the write.
+fn first_baseline_error(applied: &Applied<Result<(), String>>) -> Option<String> {
+    let failed = applied
+        .failed
+        .iter()
+        .map(|(shard_id, error)| (*shard_id, error.to_string()));
+    let refused = applied
+        .per_shard
+        .iter()
+        .filter_map(|(shard_id, written)| written.as_ref().err().map(|e| (*shard_id, e.clone())));
+    failed
+        .chain(refused)
+        .min_by_key(|(shard_id, _)| *shard_id)
+        .map(|(_, error)| error)
+}
+
+/// The answer of a pacing-override write on each file.
+pub(super) struct PacingReply {
+    /// The answer, or `None` when no file took the write.
+    response: Option<PacingOverrideResponse>,
+    /// One line for each file that missed the write.
+    errors: Vec<String>,
+}
+
+impl PacingReply {
+    /// The reply of `applied`. `build` makes the answer from the answers of
+    /// the files that took the write, in shard order.
+    pub(super) fn of<T>(
+        applied: &Applied<T>,
+        build: impl FnOnce(&[(i32, T)]) -> PacingOverrideResponse,
+    ) -> Self {
+        let errors = applied.failures();
+        let response =
+            (!applied.per_shard.is_empty() || errors.is_empty()).then(|| build(&applied.per_shard));
+        Self { response, errors }
+    }
+
+    /// The error summary of the audit row, when some file missed the write.
+    pub(super) fn summary(&self) -> Option<String> {
+        (!self.errors.is_empty()).then(|| self.errors.join("; "))
+    }
+
+    /// The Postgres answer: `200`, a `207` that names each missed file, or
+    /// a `503` when no file took the write.
+    pub(super) fn into_response(self) -> Response {
+        pacing_override_reply(self.response, &self.errors)
+    }
 }
 
 /// The declared static rate limit of `activity_name`, or the Postgres error.
@@ -229,24 +288,10 @@ fn check_override(
     })
 }
 
-/// The Postgres `503` of a failed write, with its failed audit row.
-async fn write_failed(
-    state: &ApiState,
-    headers: &HeaderMap,
-    row: &Audit<'_>,
-    error: String,
-) -> Response {
-    audit(state, headers, row, Some(error.clone())).await;
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({ "errors": [error] })),
-    )
-        .into_response()
-}
-
 /// `POST /admin/rate-limits/{activity_name}/override`. Each call replaces
-/// the whole override. A refusal adds a failed audit row on the activity
-/// name. A success adds one row on the bucket key.
+/// the whole override in every file, as the Postgres route writes every
+/// shard. A refusal adds a failed audit row on the activity name. A write
+/// adds one row on the bucket key, failed when it missed a file.
 async fn set_override(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -274,34 +319,41 @@ async fn set_override(
         target_id: Some(&key),
         route: SET_ROUTE,
     };
-    let target = key.clone();
-    let seed = (declared.refill_rate, declared.burst);
-    let written = match state.handle() {
-        Ok(handle) => handle
-            .run(move |runtime| runtime.set_rate_limit_override(&target, seed, pacing))
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|outcome| outcome.map_err(|error| error.to_string())),
-        Err(error) => return error.into_response(),
+    let write = SetRateLimitOverride {
+        key: key.clone(),
+        declared: (declared.refill_rate, declared.burst),
+        refill_rate: pacing.refill_rate,
+        burst: pacing.burst,
+        expires_at: pacing.expires_at,
     };
-    let (refill_rate, burst) = match written {
-        Ok(baseline) => baseline,
-        Err(error) => return write_failed(&state, &headers, &row, error).await,
-    };
-    audit(&state, &headers, &row, None).await;
-    Json(PacingOverrideResponse::build(
-        key.clone(),
-        refill_rate,
-        burst,
-        pacing.refill_rate,
-        pacing.burst,
-        Some(pacing.expires_at),
-    ))
-    .into_response()
+    let applied = write_every_file(&state, true, |_, handle| {
+        let write = write.clone();
+        async move { handle.forward(write).await }
+    })
+    .await;
+    let reply = PacingReply::of(&applied, |answers| {
+        let (refill_rate, burst) = answers
+            .first()
+            .map_or((declared.refill_rate, declared.burst), |(_, baseline)| {
+                *baseline
+            });
+        PacingOverrideResponse::build(
+            key.clone(),
+            refill_rate,
+            burst,
+            pacing.refill_rate,
+            pacing.burst,
+            Some(pacing.expires_at),
+        )
+    });
+    audit(&state, &headers, &row, reply.summary()).await;
+    reply.into_response()
 }
 
 /// `DELETE /admin/rate-limits/{activity_name}/override`. It is idempotent:
-/// a bucket with no override reports its baseline.
+/// a bucket with no override reports its baseline. The clear reaches every
+/// file, as the Postgres route clears every shard. A slot with no file
+/// holds no override, so the clear opens none.
 async fn clear_override(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -327,28 +379,19 @@ async fn clear_override(
         target_id: Some(&key),
         route: CLEAR_ROUTE,
     };
-    let target = key.clone();
-    let written = match state.handle() {
-        Ok(handle) => handle
-            .run(move |runtime| runtime.clear_rate_limit_override(&target))
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|outcome| outcome.map_err(|error| error.to_string())),
-        Err(error) => return error.into_response(),
-    };
-    let baseline = match written {
-        Ok(baseline) => baseline,
-        Err(error) => return write_failed(&state, &headers, &row, error).await,
-    };
-    audit(&state, &headers, &row, None).await;
-    let (refill_rate, burst) = baseline.unwrap_or((declared.refill_rate, declared.burst));
-    Json(PacingOverrideResponse::build(
-        key.clone(),
-        refill_rate,
-        burst,
-        None,
-        None,
-        None,
-    ))
-    .into_response()
+    let write = ClearRateLimitOverride { key: key.clone() };
+    let applied = write_every_file(&state, false, |_, handle| {
+        let write = write.clone();
+        async move { handle.forward(write).await }
+    })
+    .await;
+    let reply = PacingReply::of(&applied, |answers| {
+        let (refill_rate, burst) = answers
+            .iter()
+            .find_map(|(_, baseline)| *baseline)
+            .unwrap_or((declared.refill_rate, declared.burst));
+        PacingOverrideResponse::build(key.clone(), refill_rate, burst, None, None, None)
+    });
+    audit(&state, &headers, &row, reply.summary()).await;
+    reply.into_response()
 }

@@ -107,6 +107,17 @@ impl<'a> IdMint<'a> {
             .map_or_else(ExecutionId::new, ExecutionId::new_for_shard)
     }
 
+    /// The slot of the schedule key of a fire. See
+    /// [`schedule_key`](crate::schedule::schedule_key).
+    ///
+    /// It is `None` on the default slot of the router and on a file with no
+    /// slot or no router. A tenant file has no router, so its key is the
+    /// workflow name.
+    pub(crate) fn schedule_slot(self) -> Option<ShardId> {
+        let router = self.router?;
+        self.slot.filter(|slot| *slot != router.default_shard())
+    }
+
     /// The shard that a drive reports to the workflow context.
     ///
     /// A `ParentShard` child mints its id on it. An unclaimed file reports

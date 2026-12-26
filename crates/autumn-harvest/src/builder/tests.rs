@@ -60,6 +60,25 @@ fn the_history_archiver_is_readable_before_the_build() {
 /// A straggler delete removes orphan rows that no export holds, so the
 /// build refuses both together (issue #2009).
 #[test]
+fn the_completion_settings_are_readable_before_the_build() {
+    let trigger = crate::completion_trigger::CompletionTrigger::new("a", "b");
+    let builder = HarvestBuilder::new()
+        .completion_trigger(trigger.clone())
+        .completion_callback_secret(b"key".to_vec())
+        .completion_callback_allow_http(true);
+    assert_eq!(builder.registered_completion_triggers(), [trigger]);
+    let config = builder.completion_callback_config();
+    assert!(config.allow_http);
+    assert_eq!(
+        config
+            .secret
+            .as_ref()
+            .map(crate::completion_callback::CallbackSecret::as_bytes),
+        Some(b"key".as_slice())
+    );
+}
+
+#[test]
 fn a_partition_archiver_with_straggler_deletes_fails_the_build() {
     let mut retention = RetentionConfig::with_max_age(std::time::Duration::from_secs(3600));
     retention.partitions.straggler_grace_secs = Some(3600);

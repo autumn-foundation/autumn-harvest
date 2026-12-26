@@ -293,7 +293,12 @@ impl Drop for AttemptMetrics<'_> {
         if self.counted_by_enforcer {
             return;
         }
-        self.metrics.record_activity_completed_for_build(
+        // AC1 (issue #528): the attempt counter fires for both outcomes. So
+        // `completed / (completed + failed)` is one metric family, the
+        // activity-level mirror of harvest.workflow.terminal. The SQLite
+        // worker records each attempt through the same function.
+        crate::telemetry::emit_activity_attempt(
+            self.metrics,
             self.activity_name,
             self.queue,
             self.build,
@@ -301,26 +306,8 @@ impl Drop for AttemptMetrics<'_> {
             self.status,
             self.failure
                 .as_ref()
-                .map(|(error_type, _)| error_type.as_str()),
+                .map(|(error_type, non_retryable)| (error_type.as_str(), *non_retryable)),
         );
-        // AC1 (issue #528): single-family attempt counter for success-rate
-        // SLOs. Fires for both outcomes so `completed / (completed + failed)`
-        // is one metric family, the activity-level mirror of
-        // harvest.workflow.terminal.
-        self.metrics.record_activity_attempt_for_build(
-            self.activity_name,
-            self.queue,
-            self.build,
-            self.status,
-        );
-        if let Some((error_type, non_retryable)) = self.failure.as_ref() {
-            // `workflow.type` is empty here: looking it up costs an extra
-            // `harvest_workflow_executions` query per failure. The
-            // `MetricsRecorder` trait docs allow an empty string when the
-            // workflow type is unknown at the call site.
-            self.metrics
-                .record_activity_failed(self.activity_name, "", error_type, *non_retryable);
-        }
     }
 }
 

@@ -72,8 +72,22 @@ async fn archive_parent_wf(ctx: &WorkflowContext, input: Value) -> Result<Value,
         .map_err(|e| e.to_string())
 }
 
+/// Starts a child only when the `tier` header is `gold`. A replay with no
+/// headers takes the other branch and diverges.
+#[workflow]
+async fn archive_header_wf(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    if ctx.header("tier") == Some("gold") {
+        return ctx
+            .spawn_child_workflow_raw("archive_child_wf", input)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    Ok(input)
+}
+
 fn infos() -> Vec<WorkflowInfo> {
     vec![
+        archive_header_wf_info(),
         archive_wf_info(),
         archive_other_wf_info(),
         archive_deadline_wf_info(),
@@ -411,9 +425,8 @@ async fn retention_archive_keeps_codec_ciphertext() {
 
 /// Mirrors `retention_archive_inflates_offloaded_ciphertext`.
 ///
-/// The drive of this backend never offloads a history payload. So the test
-/// puts an offload reference into the stored start event, as a Postgres
-/// writer stores it.
+/// The drive moves the start input to the store, because it passes the
+/// offload threshold. The archive inflates it and keeps the ciphertext.
 #[tokio::test]
 async fn retention_archive_inflates_offloaded_ciphertext() {
     let (_dir, path) = temp_db();
@@ -425,14 +438,17 @@ async fn retention_archive_inflates_offloaded_ciphertext() {
         16,
         Arc::new(NoOpMetrics),
     ));
+    rt.set_payload_offloader(Some(offloader)).unwrap();
     let exec = finish(
         &mut rt,
         "archive_wf",
         json!({ "secret": MARKER, "blob": "Q".repeat(1024) }),
     )
     .await;
-    offload_start_input(&path, exec, &offloader).await;
-    rt.set_payload_offloader(Some(offloader));
+    assert!(
+        is_offload_envelope(&stored_start_input(&path, exec)),
+        "the drive moves the start input to the store"
+    );
     let archiver = TestArchiver::default();
 
     let report = pass(&mut rt, &archiver).await;
@@ -442,33 +458,18 @@ async fn retention_archive_inflates_offloaded_ciphertext() {
     assert_archive_is_ciphertext(&docs[0]);
 }
 
-/// Replace the input of the stored start event of `exec` with an offload
-/// reference to its stored bytes.
-async fn offload_start_input(
-    path: &std::path::Path,
-    exec: ExecutionId,
-    offloader: &PayloadOffloader,
-) {
-    let mut raw = rusqlite::Connection::open(path).unwrap();
-    let (seq, stored): (i64, String) = raw
+/// The stored input of the start event of `exec`.
+fn stored_start_input(path: &std::path::Path, exec: ExecutionId) -> Value {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    let stored: String = raw
         .query_row(
-            "SELECT seq, event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq LIMIT 1",
+            "SELECT event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq LIMIT 1",
             [exec.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .unwrap();
-    let mut event: Value = serde_json::from_str(&stored).unwrap();
-    assert!(is_codec_envelope(&event["data"]["input"]));
-    let refs = offloader.offload_event_value(&mut event).await.unwrap();
-    assert_eq!(refs.len(), 1, "the input is offloaded");
-    assert!(is_offload_envelope(&event["data"]["input"]));
-    autumn_harvest_sqlite::append_only::with_guard_off(&mut raw, |tx| {
-        tx.execute(
-            "UPDATE harvest_events SET event_json = ?1 WHERE exec_id = ?2 AND seq = ?3",
-            rusqlite::params![event.to_string(), exec.to_string(), seq],
-        )
-    })
-    .unwrap();
+    let event: Value = serde_json::from_str(&stored).unwrap();
+    event["data"]["input"].clone()
 }
 
 // ── Legal holds ──────────────────────────────────────────────────────────────
@@ -575,6 +576,41 @@ async fn retention_archive_carries_parent_execution_id() {
     }
 }
 
+/// Mirrors the `context_headers` field of the Postgres archive document.
+/// A run that branches on a header replays from its archive only with the
+/// headers of the run.
+#[tokio::test]
+async fn retention_archive_carries_the_context_headers() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    let headers = HashMap::from([("tier".to_owned(), "gold".to_owned())]);
+    let options = autumn_harvest_sqlite::StartOptions::new().context_headers(headers);
+    let exec = rt
+        .start_workflow_with_options("archive_header_wf", json!({}), options)
+        .unwrap()
+        .exec_id;
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    let archiver = TestArchiver::default();
+
+    let report = pass(&mut rt, &archiver).await;
+    assert_eq!(report.removed, 2, "{report:?}");
+    let docs = archiver.docs();
+    let doc = docs
+        .iter()
+        .find(|doc| doc.execution_id == exec)
+        .expect("the run is archived");
+    assert_eq!(
+        doc.context_headers
+            .as_ref()
+            .and_then(|headers| headers.get("tier"))
+            .map(String::as_str),
+        Some("gold"),
+        "the archive carries the headers of the run"
+    );
+    assert_doc_replays(doc).await;
+}
+
 // ── Tenancy ──────────────────────────────────────────────────────────────────
 
 /// Start `archive_wf` for `tenant` and drive it to its end.
@@ -642,4 +678,60 @@ async fn a_file_tenant_stamps_each_run_with_no_tenant() {
     };
     assert_eq!(tenant_of(own).as_deref(), Some("bee"));
     assert_eq!(tenant_of(plain).as_deref(), Some("acme"));
+}
+
+// ── Completion deliveries ────────────────────────────────────────────────────
+
+/// Insert the delivery row `index` in `state` for the run `exec`, which may
+/// not exist. Returns the row id.
+fn insert_delivery(path: &std::path::Path, exec: &str, index: i64, state: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_completion_deliveries \
+               (id, exec_id, callback_index, workflow_name, workflow_id, target_url, \
+                event_filter, terminal_state, payload, state, attempt, max_attempts, \
+                retry_policy, next_attempt_at, created_at_us, updated_at_us) \
+             VALUES (?1, ?2, ?3, 'archive_wf', 'a', 'https://receiver.example.com/hook', \
+                     '{\"type\":\"AnyTerminal\"}', 'COMPLETED', '{}', ?4, 1, 5, '{}', \
+                     0, 0, 0)",
+            rusqlite::params![id, exec, index, state],
+        )
+        .unwrap();
+    id
+}
+
+/// The ids of the delivery rows of the file, in order.
+fn delivery_ids(path: &std::path::Path) -> Vec<String> {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = raw
+        .prepare("SELECT id FROM harvest_completion_deliveries ORDER BY id")
+        .unwrap();
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// A pass with an archiver keeps the callback rules of a pass with none. A
+/// `DELIVERED` row goes with its run, and a `FAILED` row stays. The pass
+/// also reclaims an orphaned `DELIVERED` row, as each Postgres tick does.
+#[tokio::test]
+async fn an_archive_pass_keeps_the_completion_delivery_rules() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    let exec = finish(&mut rt, "archive_wf", json!({ "n": 1 })).await;
+    let run = exec.to_string();
+    insert_delivery(&path, &run, 0, "DELIVERED");
+    let failed = insert_delivery(&path, &run, 1, "FAILED");
+    insert_delivery(&path, &uuid::Uuid::new_v4().to_string(), 0, "DELIVERED");
+    let archiver = TestArchiver::default();
+
+    let report = pass(&mut rt, &archiver).await;
+
+    assert_eq!(report.removed, 1, "{report:?}");
+    assert_eq!(report.reclaimed_deliveries, 1, "{report:?}");
+    assert_eq!(delivery_ids(&path), vec![failed]);
+    assert_doc_replays(&archiver.docs()[0]).await;
 }

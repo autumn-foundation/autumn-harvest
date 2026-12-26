@@ -474,6 +474,15 @@ Statements: 2. Tables with no usable index: none.
 | 1 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_ex...` | `harvest_schedules`: Index Scan on `harvest_schedules_pkey` |
 | 2 | `SELECT $1` | no table |
 
+## `restore_shard`
+
+Statements: 2. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE "harvest_completion_triggers" SET "source_workflow_name" = $1, "terminal_states" = $2, "t...` | `harvest_completion_triggers`: Index Scan on `harvest_completion_triggers_pkey` |
+| 2 | `DELETE FROM "harvest_completion_triggers" WHERE ("harvest_completion_triggers"."id" = $1)` | `harvest_completion_triggers`: Index Scan on `harvest_completion_triggers_pkey` |
+
 ## `rollback_manual_trigger_budget`
 
 Statements: 2. Tables with no usable index: none.

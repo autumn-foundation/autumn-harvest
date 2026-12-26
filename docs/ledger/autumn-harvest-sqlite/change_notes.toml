@@ -1,0 +1,36 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/change_notes.rs`. See `docs/ledger/README.md`.
+
+["drain"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_change_notes"]
+measured = "unmeasured"
+
+["install"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl", "write"]
+tables = ["harvest_change_notes", "harvest_events", "harvest_executions"]
+measured = "unmeasured"
+
+["uninstall"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_change_notes"]
+measured = "unmeasured"
+
+["event_cursor"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+
+["runs_changed_after"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"

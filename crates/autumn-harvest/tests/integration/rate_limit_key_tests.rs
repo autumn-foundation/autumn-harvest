@@ -912,3 +912,43 @@ fn worker_startup_rejects_reserved_static_prefix() {
         "startup error must name the offending reserved-prefix static key and activity, got: {msg}"
     );
 }
+
+/// An idle poll counts each activity with a due task of a served queue
+/// whose bucket holds no token, once. A task of another queue counts
+/// nothing. The bucket key differs from the activity name, so the scan must
+/// name the activity, not the bucket. SQLite twin:
+/// `control_metrics::an_idle_pass_records_a_throttle_for_each_due_task_with_no_token`.
+#[tokio::test]
+async fn throttled_keys_name_each_due_activity_with_no_token_once() {
+    let (mut conn, _g) = setup_db().await;
+    ensure_rate_limit_bucket(&mut conn, "tk_send_bucket", 1.0, 1.0)
+        .await
+        .unwrap();
+    ensure_rate_limit_bucket(&mut conn, "tk_other", 1.0, 1.0)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        enqueue_activity(
+            &mut conn,
+            "tk",
+            "tk_send",
+            Some("tk_send_bucket".into()),
+            None,
+        )
+        .await;
+    }
+    enqueue_activity(&mut conn, "far", "tk_far", Some("tk_other".into()), None).await;
+    set_bucket_tokens(&mut conn, "tk_send_bucket", 0.0).await;
+    set_bucket_tokens(&mut conn, "tk_other", 0.0).await;
+
+    let throttled = queue::check_throttled_keys(&mut conn, &["tk".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(throttled, ["tk_send"]);
+
+    set_bucket_tokens(&mut conn, "tk_send_bucket", 1.0).await;
+    let throttled = queue::check_throttled_keys(&mut conn, &["tk".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(throttled, [] as [&str; 0], "a token ends the throttle");
+}

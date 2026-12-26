@@ -2662,6 +2662,96 @@ pub async fn load_parents_with_summary_children(
         .map(|rows| rows.into_iter().flatten().collect())
 }
 
+/// One cross-shard child of a parent on this shard whose start the relay has
+/// not run yet.
+///
+/// The parent writes the relay row with its `ChildWorkflowStarted` event.
+/// No shard holds a row of the child until the relay creates it on its
+/// target shard. A lineage read shows the relay row in the meantime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCrossShardStart {
+    /// The id of the child. The relay creates the child under it.
+    pub child_exec_id: uuid::Uuid,
+    /// The parent, on this shard.
+    pub parent_exec_id: uuid::Uuid,
+    /// The workflow type of the child.
+    pub workflow_name: String,
+    /// The shard that the relay creates the child on.
+    pub target_shard: i32,
+    /// The close policy of a detached child. An awaited child has none.
+    pub parent_close_policy: Option<String>,
+    /// When the parent recorded the child.
+    pub created_at: jiff::Timestamp,
+}
+
+/// Load the cross-shard children of `parent_ids` on this shard whose start
+/// the relay has not run yet, oldest record first.
+///
+/// The index `idx_harvest_cross_shard_children_parent` serves the parent
+/// filter, so the read visits the relay rows of `parent_ids` only. The
+/// SQLite schema has the same index.
+///
+/// Returns an empty vector without a query when `parent_ids` is empty.
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] on query failure.
+pub async fn load_pending_cross_shard_starts(
+    conn: &mut AsyncPgConnection,
+    parent_ids: &[uuid::Uuid],
+) -> HarvestResult<Vec<PendingCrossShardStart>> {
+    use crate::schema::harvest_cross_shard_children as relay;
+
+    if parent_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let parents: Vec<uuid::Uuid> = parent_ids.to_vec();
+    relay::table
+        .filter(relay::status.eq(crate::shard::CrossShardChildStatus::PendingStart.as_db_str()))
+        .filter(relay::parent_exec_id.eq_any(parents))
+        .order((relay::created_at.asc(), relay::child_exec_id.asc()))
+        .select((
+            relay::child_exec_id,
+            relay::parent_exec_id,
+            relay::workflow_name,
+            relay::target_shard,
+            relay::parent_close_policy,
+            relay::created_at,
+        ))
+        .load::<(
+            uuid::Uuid,
+            uuid::Uuid,
+            String,
+            i32,
+            Option<String>,
+            crate::time::sql::SqlTimestamp,
+        )>(conn)
+        .await
+        .map_err(crate::error::database_error)
+        .map(|rows| {
+            rows.into_iter()
+                .map(
+                    |(
+                        child_exec_id,
+                        parent_exec_id,
+                        workflow_name,
+                        target_shard,
+                        parent_close_policy,
+                        created_at,
+                    )| PendingCrossShardStart {
+                        child_exec_id,
+                        parent_exec_id,
+                        workflow_name,
+                        target_shard,
+                        parent_close_policy,
+                        created_at: created_at.to_jiff(),
+                    },
+                )
+                .collect()
+        })
+}
+
 /// Merge-patch the `search_attrs` JSONB column for a workflow execution.
 ///
 /// `Some(value)` entries in `patch` overwrite the stored key; `None` entries

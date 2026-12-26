@@ -1,0 +1,3647 @@
+//! The task market of slot mode, on the control database.
+//!
+//! A Postgres worker polls only its own queues. Each process of a SQLite
+//! fleet serves the queues of its `WorkerConfig::queues` the same way. The
+//! driver of a file claims inline only the tasks of those queues, and the
+//! session tasks. It hands each other ready activity task to this market:
+//!
+//! ```text
+//! driver pass ──► publish_remote_tasks: the task goes RUNNING (remote)
+//!             ──► upsert the market row: PENDING
+//! serving process (its queues) ──► claim: RUNNING, claimant = its worker id
+//!   run the body ──► heartbeat the row ──► post: DONE with the result
+//! driver pass ──► DONE: apply the result, fenced by attempt and reclaims
+//!             ──► delete the row
+//! ```
+//!
+//! - Each process with a driver serves the market and sweeps it. A front
+//!   process does neither.
+//! - A row is keyed by its file and its task. `attempt` and `reclaims` fence
+//!   each write. A post, a heartbeat and each sweep write compare them, the
+//!   claimant and the state. So a late post of a returned claim changes
+//!   nothing, and the new claim wins.
+//! - The sweep reads the claimant of each `RUNNING` row in the worker
+//!   registry, with the witness of [`super::workers`]. A row whose claimant
+//!   is dead gets one crash strike. Under the poison-pill threshold, the row
+//!   goes `RETURNED` at once. At the threshold, the row goes `QUARANTINED`
+//!   only when two sweeps in a row saw the same dead claim, as on Postgres.
+//! - The driver puts a `RETURNED` task back to `PENDING` in its file, with
+//!   one more reclaim and the last heartbeat of the dead claimant. The next
+//!   publish then upserts the row as `PENDING`. The upsert keeps the crash
+//!   strikes of the same attempt.
+//! - The driver fails a `QUARANTINED` task as a poison pill, with a dead
+//!   letter.
+//! - A remote task with no row after the grace returns to `PENDING` too. A
+//!   crash between the publish and the upsert leaves such a task.
+//! - The file admits a start before its row takes the admission. A put
+//!   back or a sweep can unclaim the row between the two writes. No
+//!   claimant then reads the admission, so no body runs. The next sync sees
+//!   the admitted task on a `PENDING` row, and the file takes the admission
+//!   back. The task goes back to `PENDING` with its slot and its rate token.
+//! - A session task never comes here. Its session lives on the driver.
+//! - A run of a queue that the driver does not serve sends its decisions
+//!   here too, as rows of kind `decision`. A row holds the history, the
+//!   planned signals and the tail seq. A serving process that registers the
+//!   workflow type runs the cycle with the core executor and posts the
+//!   command batch. The driver applies the batch only while the run shows
+//!   the same tail seq and the same planned signals. Otherwise it publishes
+//!   a fresh decision.
+//! - A verdict row goes only once its decision no longer waits. A settle
+//!   that fails, or a verdict of a paused run, keeps the decision. The row
+//!   then stays `DONE`, and the next sync gives the same verdict again. A
+//!   claimed or posted decision row of a restarted driver is adopted, so
+//!   the driver publishes no fresh decision of that tail. So a local body
+//!   that a claimant ran never runs again.
+//! - A claim of a decision of a run with a concurrency key waits for its
+//!   driver, as a claimed activity row does. The driver admits the claim
+//!   while the key has a free slot. At a full key, it drops the decision,
+//!   and the row goes. A pending row holds no slot, as a Postgres `PENDING`
+//!   task does. A claim of a decision that carries an admitted local body
+//!   waits for its driver too. Any other decision with no key gets its
+//!   admission at the publish.
+//! - A Postgres claim takes no workflow task of a held queue. The sync
+//!   withdraws each pending decision row of a held queue, and its driver
+//!   drops the decision. The driver refuses the admission of each claim of
+//!   a held queue. So no body runs in the hold. After the release, the next
+//!   drive of the run publishes again. A claim that waits for a body
+//!   admission only keeps its row and its decision. A decider of an older
+//!   build reads no body admission, and its verdict then waits for the
+//!   release. A claim that waits goes back to `PENDING` at the grace, and
+//!   the next sync withdraws it.
+//! - Each commit on the control database wakes the drivers with remote
+//!   tasks, and each serving process. The poll interval stays the floor.
+//! - The sync times out a remote task past a deadline, as the Postgres
+//!   timeout scanner does. A `PENDING` row goes first, by a fenced delete,
+//!   so no claim can start the task. Then the start and the total deadline
+//!   apply. A claimed row keeps its task until the total deadline. A
+//!   serving process reads the deadlines before the body, so a late claim
+//!   runs no body. It gives the claim back, and the publish times it out.
+//! - A post that fails keeps its result. The serving process retries it,
+//!   with a backoff, until the row takes it or the claim is gone.
+//! - A drain stops the claims of the process. At the drain deadline, each
+//!   claim in flight goes back with no crash strike, and its body stops.
+//!   The worker row goes `Stopped` only after that, so the sweep never
+//!   returns a claim whose body still runs. A stop gives back each claim
+//!   in flight the same way.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use autumn_harvest::activity_progress::ActivityProgressSink;
+use autumn_harvest::dlq_model::DeadLetterReason;
+use autumn_harvest::info::ActivityHandlerFn;
+use autumn_harvest::payload_codec::PayloadCodecs;
+use autumn_harvest::poison_pill::{OrphanClaim, OrphanWitness, ReclaimAction, quarantine_decision};
+use autumn_harvest_sqlite::remote_wire;
+use autumn_harvest_sqlite::{
+    ContextFn, DecisionAdmit, RemoteAdmission, RemoteAdmit, RemoteDecision, RemoteKey,
+    RemoteResult, RemoteRunning, RemoteTask, RemoteVerdict, SqliteError, SqliteRuntime,
+};
+use autumn_web::db::RuntimeConnection;
+use diesel::sql_types::{BigInt, Integer, Nullable, Text};
+use diesel_async::pooled_connection::deadpool::Pool;
+use diesel_async::{RunQueryDsl as _, SimpleAsyncConnection as _};
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use super::control_watch::ControlWake;
+use super::driver::Command;
+use super::fleet::{HarvestFleet, HarvestTenant};
+use super::front::CONTROL_KEY;
+use super::inbox::Inbox;
+use super::progress_relay::ProgressRelay;
+use super::workers::{Sighting, Workers};
+
+/// DDL of the market table on the control database.
+///
+/// Times are epoch milliseconds. `target_key` names the file of the task,
+/// as an inbox row does. `task` holds the published task as JSON, and
+/// `result` the posted result. Each payload in them is sealed, as
+/// `autumn_harvest_sqlite::remote_wire` describes. `claimed_at` is the time
+/// of the claim, so each claim of one task has its own witness key.
+/// `builds` holds the worker builds that may claim the row as a JSON array.
+/// `NULL` lets each build claim it. `exec_id` names the run, so an erasure
+/// deletes the rows of its runs. A row of an older build has none.
+/// `requires` holds the frozen `requires` expression of an activity. A
+/// serving process claims the row only when its labels meet it.
+/// `claimant_build` is the build of the claimant. `admission` holds the
+/// start that the file of the task admitted, as JSON. A claimed activity
+/// row with no admission runs no body yet.
+pub const SCHEMA_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
+    target_key    TEXT    NOT NULL,
+    task_id       TEXT    NOT NULL,
+    attempt       BIGINT  NOT NULL,
+    reclaims      BIGINT  NOT NULL,
+    name          TEXT    NOT NULL,
+    queue         TEXT    NOT NULL,
+    task          TEXT    NOT NULL,
+    state         TEXT    NOT NULL
+                  CHECK (state IN ('PENDING', 'RUNNING', 'DONE', 'RETURNED', 'QUARANTINED')),
+    claimant      TEXT,
+    claimed_at    BIGINT,
+    kind          TEXT    NOT NULL DEFAULT 'activity'
+                  CHECK (kind IN ('activity', 'decision')),
+    crash_strikes INTEGER NOT NULL DEFAULT 0,
+    heartbeat     TEXT,
+    result        TEXT,
+    error         TEXT,
+    posted_at     BIGINT  NOT NULL,
+    updated_at    BIGINT  NOT NULL,
+    builds        TEXT,
+    exec_id       TEXT,
+    requires      TEXT,
+    claimant_build TEXT,
+    admission     TEXT,
+    progress      TEXT,
+    PRIMARY KEY (target_key, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks_state
+    ON harvest_fleet_tasks (state, kind, queue, posted_at);";
+
+/// Whether the market table has the column `?`. A table of an older build
+/// lacks the later columns.
+const HAS_COLUMN_SQL: &str = "SELECT COUNT(*) AS n FROM pragma_table_info('harvest_fleet_tasks') \
+     WHERE name = ?";
+
+/// The columns that a later build added, with the DDL of each add.
+const ADDED_COLUMNS: [(&str, &str); 6] = [
+    (
+        "builds",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN builds TEXT",
+    ),
+    (
+        "exec_id",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN exec_id TEXT",
+    ),
+    (
+        "requires",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN requires TEXT",
+    ),
+    (
+        "claimant_build",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN claimant_build TEXT",
+    ),
+    (
+        "admission",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN admission TEXT",
+    ),
+    (
+        "progress",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN progress TEXT",
+    ),
+];
+
+/// The index of the erasure delete. It names `exec_id`, so it follows the
+/// adds of an older table.
+const EXEC_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks_exec \
+     ON harvest_fleet_tasks (exec_id)";
+
+/// Upsert a published task as `PENDING`. A row of the same attempt keeps
+/// its crash strikes. A new attempt starts at none.
+const PUBLISH_SQL: &str = "INSERT INTO harvest_fleet_tasks \
+     (target_key, task_id, attempt, reclaims, name, queue, kind, task, builds, exec_id, requires, \
+      admission, state, posted_at, updated_at) \
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
+     ON CONFLICT (target_key, task_id) DO UPDATE SET \
+      crash_strikes = CASE WHEN harvest_fleet_tasks.attempt = excluded.attempt \
+                      THEN harvest_fleet_tasks.crash_strikes ELSE 0 END, \
+      attempt = excluded.attempt, reclaims = excluded.reclaims, name = excluded.name, \
+      queue = excluded.queue, kind = excluded.kind, task = excluded.task, state = 'PENDING', \
+      builds = excluded.builds, exec_id = excluded.exec_id, requires = excluded.requires, \
+      claimant = NULL, claimed_at = NULL, claimant_build = NULL, admission = excluded.admission, \
+      heartbeat = NULL, result = NULL, error = NULL, progress = NULL, \
+      posted_at = excluded.posted_at, updated_at = excluded.updated_at";
+
+/// The rows of one file.
+const ROWS_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, state, claimant, \
+     claimed_at, crash_strikes, heartbeat, result, error, updated_at, builds, claimant_build, \
+     admission, progress FROM harvest_fleet_tasks WHERE target_key = ?";
+
+/// The claimed rows, for the sweep.
+const RUNNING_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, state, claimant, \
+     claimed_at, crash_strikes, heartbeat, result, error, updated_at, builds, claimant_build, \
+     admission, progress FROM harvest_fleet_tasks WHERE state = 'RUNNING'";
+
+/// The decision rows of one file that a driver can adopt: pending, claimed
+/// or posted. A claim can take a pending row at any time.
+const CLAIMED_DECISIONS_SQL: &str = "SELECT task_id, state, admission FROM harvest_fleet_tasks \
+     WHERE target_key = ? AND kind = 'decision' AND state IN ('PENDING', 'RUNNING', 'DONE')";
+
+/// The published task of one decision row.
+const DECISION_TASK_SQL: &str = "SELECT task FROM harvest_fleet_tasks \
+     WHERE target_key = ? AND task_id = ? AND kind = 'decision'";
+
+/// The files whose rows wait for their driver: a settled row, or a claimed
+/// row that waits for its admission.
+const SETTLED_KEYS_SQL: &str = "SELECT DISTINCT target_key FROM harvest_fleet_tasks \
+     WHERE state IN ('DONE', 'RETURNED', 'QUARANTINED') \
+     OR (state = 'RUNNING' AND admission IS NULL)";
+
+/// The admission of a decision that holds a slot of its key, or that needs
+/// none. A decider reads only whether the row has one.
+const DECISION_ADMITTED: &str = "true";
+
+/// The fence of a claim: file, task, attempt, reclaims, claimant, `RUNNING`.
+const FENCE: &str = "target_key = ? AND task_id = ? AND attempt = ? AND reclaims = ? \
+     AND claimant = ? AND state = 'RUNNING'";
+
+/// The most tasks that one pass of a driver publishes.
+const PUBLISH_BATCH: usize = 64;
+
+/// The most `PENDING` rows that one page of a claim reads. The claim
+/// filters them by the labels and the cost hold of the process, then takes
+/// the first fit. A page with no fit makes the claim read the next page.
+const CLAIM_PAGE: i64 = 32;
+
+/// The build rule of a claim: a row with builds needs the build of the
+/// claimant among them.
+const ELIGIBLE: &str =
+    "(builds IS NULL OR EXISTS (SELECT 1 FROM json_each(builds) WHERE value = ?))";
+
+/// The poll interval of a serving process, when no commit wakes it.
+const POLL: Duration = Duration::from_secs(1);
+
+/// The first wait before a failed post runs again.
+const POST_RETRY_FIRST: Duration = Duration::from_millis(100);
+
+/// The longest wait before a failed post runs again.
+const POST_RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// The longest wait of a drain for the release of its claims in flight.
+const RELEASE_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a `RETURNED` row stays when its task is not running. The row
+/// keeps the crash strikes until the next publish of its task.
+const RETURNED_KEEP: Duration = Duration::from_secs(600);
+
+/// The shortest grace before a remote task with no row returns.
+const MIN_GRACE: Duration = Duration::from_secs(10);
+
+/// One row of the market.
+#[derive(Debug, Clone, diesel::QueryableByName)]
+struct Row {
+    #[diesel(sql_type = Text)]
+    target_key: String,
+    #[diesel(sql_type = Text)]
+    task_id: String,
+    #[diesel(sql_type = BigInt)]
+    attempt: i64,
+    #[diesel(sql_type = BigInt)]
+    reclaims: i64,
+    /// `activity` or `decision`.
+    #[diesel(sql_type = Text)]
+    kind: String,
+    #[diesel(sql_type = Text)]
+    state: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    claimant: Option<String>,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    claimed_at: Option<i64>,
+    #[diesel(sql_type = Integer)]
+    crash_strikes: i32,
+    #[diesel(sql_type = Nullable<Text>)]
+    heartbeat: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    result: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    error: Option<String>,
+    #[diesel(sql_type = BigInt)]
+    updated_at: i64,
+    #[diesel(sql_type = Nullable<Text>)]
+    builds: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    claimant_build: Option<String>,
+    /// The admitted start of a claimed activity row, as JSON. `None` while
+    /// the row waits for its admission.
+    #[diesel(sql_type = Nullable<Text>)]
+    admission: Option<String>,
+    /// The sealed live chunks of the body, as JSON. The driver of the file
+    /// hands each new one to its stream hub. See
+    /// [`progress_relay`](super::progress_relay).
+    #[diesel(sql_type = Nullable<Text>)]
+    progress: Option<String>,
+}
+
+impl Row {
+    /// Whether this row is a claimed activity whose file did not admit its
+    /// start yet. No body runs before the admission.
+    fn waits_for_admission(&self) -> bool {
+        self.kind == ACTIVITY && self.state == "RUNNING" && self.admission.is_none()
+    }
+
+    /// Whether this row is a claimed decision with no admission. Its
+    /// claimant decides nothing before the admission, if the decision asks
+    /// for one, see `RemoteDecision::needs_admission`. A decision of an
+    /// older driver asks for none, see [`Market::awaits_slot`].
+    fn waits_for_slot(&self) -> bool {
+        self.kind == DECISION && self.state == "RUNNING" && self.admission.is_none()
+    }
+
+    /// The fence of this row in its file.
+    fn key(&self) -> RemoteKey {
+        RemoteKey {
+            task_id: self.task_id.clone(),
+            attempt: u32::try_from(self.attempt).unwrap_or(u32::MAX),
+            reclaims: u32::try_from(self.reclaims).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// The claimed task of a row.
+#[derive(diesel::QueryableByName)]
+struct ClaimedRow {
+    #[diesel(sql_type = Text)]
+    target_key: String,
+    #[diesel(sql_type = Text)]
+    task: String,
+}
+
+/// One `PENDING` row that a claim may take.
+#[derive(diesel::QueryableByName)]
+struct Candidate {
+    #[diesel(sql_type = Text)]
+    target_key: String,
+    #[diesel(sql_type = Text)]
+    task_id: String,
+    #[diesel(sql_type = Text)]
+    name: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    requires: Option<String>,
+    /// The publish time of the row, the first key of the claim order.
+    #[diesel(sql_type = BigInt)]
+    posted_at: i64,
+}
+
+/// The admission column of a claim.
+#[derive(diesel::QueryableByName)]
+struct AdmissionRow {
+    #[diesel(sql_type = Nullable<Text>)]
+    admission: Option<String>,
+}
+
+/// What the claim of a serving process holds the claimed rows to.
+pub struct ClaimFilter<'a> {
+    /// The labels of the process. A row whose `requires` they do not meet
+    /// stays for another process.
+    pub labels: &'a HashMap<String, String>,
+    /// The cost hold of the process. A held activity stays for another
+    /// process.
+    pub cost_hold: Option<&'a autumn_harvest::cost_hold::CostHold>,
+}
+
+impl ClaimFilter<'_> {
+    /// Whether this process may take `candidate`, with the rules of the
+    /// inline claim.
+    fn fits(&self, candidate: &Candidate) -> bool {
+        autumn_harvest_sqlite::labels_meet(candidate.requires.as_deref(), self.labels)
+            && !autumn_harvest_sqlite::cost_holds(self.cost_hold, &candidate.name)
+    }
+}
+
+/// The file key of a row.
+#[derive(diesel::QueryableByName)]
+struct KeyRow {
+    #[diesel(sql_type = Text)]
+    target_key: String,
+}
+
+/// One decision row that a driver can adopt.
+#[derive(diesel::QueryableByName)]
+struct ClaimedDecisionRow {
+    #[diesel(sql_type = Text)]
+    task_id: String,
+    #[diesel(sql_type = Text)]
+    state: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    admission: Option<String>,
+}
+
+impl ClaimedDecisionRow {
+    /// Whether the decision of this row holds a slot of its key: its claim
+    /// was admitted, or its verdict is posted. The driver keeps the slot
+    /// of a decision with no slot admission in any state.
+    fn holds_slot(&self) -> bool {
+        self.state == "DONE" || (self.state == "RUNNING" && self.admission.is_some())
+    }
+}
+
+/// The published task of a row.
+#[derive(diesel::QueryableByName)]
+struct TaskRow {
+    #[diesel(sql_type = Text)]
+    task: String,
+}
+
+/// The decision rows that one sync handed to the driver to adopt.
+#[derive(Default)]
+struct Adopted<'f> {
+    /// The task ids of the adopted rows. They are live work of the file.
+    rows: Vec<String>,
+    /// The ids of the fresh decisions that an adopted row replaced. The
+    /// sync publishes none of them.
+    replaced: HashSet<&'f str>,
+}
+
+/// One activity claim that this process holds.
+pub struct Claim {
+    target_key: String,
+    task: RemoteTask,
+    claimant: String,
+}
+
+impl Claim {
+    /// The fence of this claim.
+    fn fence(&self) -> ClaimFence<'_> {
+        ClaimFence {
+            target_key: &self.target_key,
+            key: self.task.key(),
+            claimant: &self.claimant,
+        }
+    }
+}
+
+/// One decision claim that this process holds.
+struct DecisionClaim {
+    target_key: String,
+    decision: RemoteDecision,
+    claimant: String,
+}
+
+impl DecisionClaim {
+    /// The fence of this claim.
+    fn fence(&self) -> ClaimFence<'_> {
+        ClaimFence {
+            target_key: &self.target_key,
+            key: self.decision.key(),
+            claimant: &self.claimant,
+        }
+    }
+}
+
+/// The fence of a claim: its file, its row key and its claimant.
+struct ClaimFence<'a> {
+    target_key: &'a str,
+    key: RemoteKey,
+    claimant: &'a str,
+}
+
+/// The work that one driver pass hands to the market.
+#[derive(Clone, Copy)]
+struct Fresh<'a> {
+    /// The published activity tasks.
+    tasks: &'a [RemoteTask],
+    /// The published decisions.
+    decisions: &'a [RemoteDecision],
+}
+
+/// One row to upsert as `PENDING`.
+struct Published<'a> {
+    /// The file of the row.
+    key: &'a str,
+    /// The row key and its fence.
+    fence: &'a RemoteKey,
+    /// The activity name or the workflow type.
+    name: &'a str,
+    queue: &'a str,
+    /// [`ACTIVITY`] or [`DECISION`].
+    kind: &'static str,
+    /// The published work as JSON.
+    text: String,
+    /// The worker builds that may claim the row, as a JSON array. `None`
+    /// lets each build claim it.
+    builds: Option<String>,
+    /// The run of the work.
+    exec: String,
+    /// The frozen `requires` expression of an activity, if any.
+    requires: Option<String>,
+    /// The admission at the publish. Only a decision with no concurrency
+    /// key has one.
+    admission: Option<&'static str>,
+}
+
+/// The builds of a published row as a JSON array. `None` lets each build
+/// claim it.
+fn builds_json(builds: Option<&[String]>) -> Result<Option<String>, String> {
+    builds
+        .map(|builds| serde_json::to_string(builds).map_err(|error| error.to_string()))
+        .transpose()
+}
+
+/// Make the market table, and add each column that a table of an older
+/// build lacks.
+async fn make_table(conn: &mut RuntimeConnection) -> Result<(), String> {
+    conn.batch_execute(SCHEMA_SQL)
+        .await
+        .map_err(|error| format!("task market table: {error}"))?;
+    for (name, ddl) in ADDED_COLUMNS {
+        add_column(conn, name, ddl).await?;
+    }
+    conn.batch_execute(EXEC_INDEX_SQL)
+        .await
+        .map_err(|error| format!("task market table: {error}"))
+}
+
+/// Add the column `name` with `ddl` when the table lacks it.
+///
+/// Each process of a fleet opens the shared control database. Another
+/// process can add the column between the check and the add. So a failed
+/// add is a success when the column is then in place.
+async fn add_column(conn: &mut RuntimeConnection, name: &str, ddl: &str) -> Result<(), String> {
+    if has_column(conn, name).await? {
+        return Ok(());
+    }
+    let Err(error) = conn.batch_execute(ddl).await else {
+        return Ok(());
+    };
+    if has_column(conn, name).await? {
+        Ok(())
+    } else {
+        Err(format!("task market table: {error}"))
+    }
+}
+
+/// Whether the market table has the column `name`.
+async fn has_column(conn: &mut RuntimeConnection, name: &str) -> Result<bool, String> {
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = BigInt)]
+        n: i64,
+    }
+    let found: Vec<Count> = diesel::sql_query(HAS_COLUMN_SQL)
+        .into_boxed::<autumn_web::db::RuntimeBackend>()
+        .bind::<Text, _>(name.to_owned())
+        .load(conn)
+        .await
+        .map_err(|error| format!("task market table: {error}"))?;
+    Ok(found.first().is_some_and(|count| count.n > 0))
+}
+
+/// Delete each market row of the runs `runs`, and return the count.
+///
+/// The erase route calls it after the erasure commits. A row holds the
+/// sealed input, history and result of its run, so the rows go at once.
+/// A row of an older build names no run, and the next sync of its driver
+/// deletes it.
+pub(super) async fn forget_runs(
+    pool: &Pool<RuntimeConnection>,
+    runs: &[String],
+) -> Result<usize, String> {
+    if runs.is_empty() {
+        return Ok(0);
+    }
+    let mut conn = pool
+        .get()
+        .await
+        .map_err(|error| format!("task market: no connection: {error}"))?;
+    make_table(&mut conn).await?;
+    let sql = format!(
+        "DELETE FROM harvest_fleet_tasks WHERE exec_id IN ({})",
+        placeholders(runs.len())
+    );
+    let mut query = diesel::sql_query(sql).into_boxed::<autumn_web::db::RuntimeBackend>();
+    for run in runs {
+        query = query.bind::<Text, _>(run.clone());
+    }
+    query
+        .execute(&mut conn)
+        .await
+        .map_err(|error| format!("task market erase: {error}"))
+}
+
+/// The kind of a row of an activity task.
+const ACTIVITY: &str = "activity";
+
+/// The kind of a row of a decision cycle.
+const DECISION: &str = "decision";
+
+/// The task market of one process.
+pub struct Market {
+    pool: Pool<RuntimeConnection>,
+    /// The table exists. The first call makes it.
+    ready: tokio::sync::OnceCell<()>,
+    /// `WorkerConfig::queues`: the queues that this process serves.
+    served: Vec<String>,
+    /// `WorkerConfig::build_id`. A claim takes only a row that this build
+    /// may run.
+    build: String,
+    /// `WorkerConfig::poison_pill_threshold`.
+    poison_threshold: i32,
+    /// The stale window of a worker: twice the heartbeat interval.
+    stale: Duration,
+    /// The wait before a remote task with no row returns.
+    grace: Duration,
+    /// The interval of the heartbeat writes of a claim.
+    flush: Duration,
+    /// The interval of the sign of life of a decision claim.
+    decision_beat: Duration,
+    /// The claims that the sweeps saw dead, as the Postgres reclaimer keeps
+    /// them.
+    witness: Mutex<OrphanWitness>,
+    /// The drivers of this process with remote tasks, by file key.
+    drivers: Mutex<HashMap<String, mpsc::WeakSender<Command>>>,
+    /// The files whose sync is in flight. The flag asks for one more pass.
+    syncing: Mutex<HashMap<String, bool>>,
+    /// The driver of each file that synced once since its open. A new
+    /// driver syncs at its first pass, so the rows that no live work names
+    /// go after a restart.
+    synced: Mutex<HashMap<String, mpsc::WeakSender<Command>>>,
+    /// The files whose settled rows the nudge saw. Their next pass syncs,
+    /// though no remote work runs.
+    dirty: Mutex<HashSet<String>>,
+    /// The inbox, for its wake. The boot fills it.
+    inbox: OnceLock<Arc<Inbox>>,
+    /// Cancelled when an operator drains this process. It then claims no
+    /// new row.
+    draining: CancellationToken,
+    /// Cancelled at the drain deadline. Each claim in flight then stops its
+    /// body and goes back.
+    releasing: CancellationToken,
+    /// The claims of this process whose work is in flight.
+    in_flight: std::sync::atomic::AtomicUsize,
+    /// The index of the last live chunk that a driver of this process
+    /// relayed, for each claim. A write repeats the chunks of the write
+    /// before it, so the relay skips each chunk at or below it.
+    relayed: Mutex<HashMap<RelayKey, u64>>,
+}
+
+/// The claim of one relayed attempt: file, task, attempt, reclaims,
+/// claimant and claim time. A give back returns a row with the same attempt,
+/// and the next claim runs the body again from chunk 0. So the claimant and
+/// the claim time are part of the key.
+type RelayKey = (String, String, i64, i64, Option<String>, Option<i64>);
+
+/// The relay cursor key of the claim that `row` holds.
+fn relay_key(row: &Row) -> RelayKey {
+    (
+        row.target_key.clone(),
+        row.task_id.clone(),
+        row.attempt,
+        row.reclaims,
+        row.claimant.clone(),
+        row.claimed_at,
+    )
+}
+
+/// One claim in flight. The count drops when the claim settles.
+struct InFlight<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> InFlight<'a> {
+    /// Count one more claim in flight on `count`.
+    fn hold(count: &'a std::sync::atomic::AtomicUsize) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl std::fmt::Debug for Market {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Market")
+            .field("served", &self.served)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Market {
+    /// The market of a process on the control database `pool`, with the
+    /// worker settings of `config`.
+    pub(crate) fn new(
+        pool: Pool<RuntimeConnection>,
+        config: &autumn_harvest::builder::WorkerConfig,
+    ) -> Self {
+        let served = if config.queues.is_empty() {
+            vec!["default".to_owned()]
+        } else {
+            config.queues.clone()
+        };
+        let stale = config.worker_heartbeat_interval.saturating_mul(2);
+        Self {
+            pool,
+            ready: tokio::sync::OnceCell::new(),
+            served,
+            build: config.build_id.clone(),
+            poison_threshold: config.poison_pill_threshold,
+            stale,
+            grace: stale.saturating_mul(2).max(MIN_GRACE),
+            flush: config.worker_heartbeat_interval.min(Duration::from_secs(1)),
+            decision_beat: autumn_harvest_sqlite::DECISION_BEAT_INTERVAL,
+            witness: Mutex::new(OrphanWitness::default()),
+            drivers: Mutex::new(HashMap::new()),
+            syncing: Mutex::new(HashMap::new()),
+            synced: Mutex::new(HashMap::new()),
+            dirty: Mutex::new(HashSet::new()),
+            inbox: OnceLock::new(),
+            draining: CancellationToken::new(),
+            releasing: CancellationToken::new(),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            relayed: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Drain this process: it claims no new row from now on. A claim in
+    /// flight runs on until [`release_in_flight`](Self::release_in_flight).
+    pub(crate) fn drain(&self) {
+        self.draining.cancel();
+    }
+
+    /// Whether an operator drains this process.
+    fn is_draining(&self) -> bool {
+        self.draining.is_cancelled()
+    }
+
+    /// The claims of this process whose work is in flight.
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stop each claim in flight, and wait for its release.
+    ///
+    /// The drain calls it at its deadline, before the worker row goes
+    /// `Stopped`. Each body stops, and its claim goes back with no crash
+    /// strike. A sibling then claims the task at once. The wait ends after
+    /// [`RELEASE_WAIT`] at most. A claim that a failed write could not
+    /// give back then waits for the sweep, as after a crash.
+    pub(crate) async fn release_in_flight(&self) {
+        self.drain();
+        self.releasing.cancel();
+        let start = Instant::now();
+        while self.in_flight() > 0 && start.elapsed() < RELEASE_WAIT {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The queues that this process serves.
+    pub(crate) fn served(&self) -> &[String] {
+        &self.served
+    }
+
+    /// Give the market the inbox of the control database, for its wake.
+    ///
+    /// A task then pokes each driver with remote tasks at each commit on
+    /// the control database. It ends when the market or the watcher is
+    /// gone.
+    pub(crate) fn set_inbox(self: &Arc<Self>, inbox: Arc<Inbox>) {
+        let mut wake = inbox.wake();
+        if self.inbox.set(inbox).is_err() {
+            return;
+        }
+        let market = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while wake.next().await {
+                let Some(market) = market.upgrade() else {
+                    return;
+                };
+                market.poke_drivers();
+            }
+        });
+    }
+
+    /// A wake at each commit on the control database. With no inbox yet, it
+    /// never fires.
+    fn wake(&self) -> ControlWake {
+        self.inbox
+            .get()
+            .map_or_else(ControlWake::never, |inbox| inbox.wake())
+    }
+
+    /// Make the table once.
+    async fn ready(&self) -> Result<(), String> {
+        self.ready
+            .get_or_try_init(|| async {
+                let mut conn = self.conn().await?;
+                make_table(&mut conn).await
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// A connection of the pool.
+    async fn conn(
+        &self,
+    ) -> Result<diesel_async::pooled_connection::deadpool::Object<RuntimeConnection>, String> {
+        self.pool
+            .get()
+            .await
+            .map_err(|error| format!("task market: no connection: {error}"))
+    }
+
+    // ── The driver side ──────────────────────────────────────────────────
+
+    /// Publish the ready tasks of the unserved queues of the file of
+    /// `runtime`, and settle the remote tasks of the file.
+    ///
+    /// The publish runs on the driver. The writes to the control database
+    /// run on their own task, so a slow control database never holds back
+    /// the driver. One sync of a file runs at a time. A pass during a sync
+    /// asks for one more pass at its end.
+    pub(crate) fn pass(
+        self: &Arc<Self>,
+        runtime: &mut SqliteRuntime,
+        own: &mpsc::WeakSender<Command>,
+    ) {
+        let key = file_key();
+        {
+            let mut syncing = self.syncing.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(again) = syncing.get_mut(&key) {
+                *again = true;
+                return;
+            }
+        }
+        let published = runtime
+            .publish_remote_tasks(PUBLISH_BATCH)
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "harvest-sqlite cannot publish its remote tasks");
+                Vec::new()
+            });
+        let decisions = runtime.take_remote_decisions();
+        let mut running = match runtime.remote_running_tasks() {
+            Ok(running) => running,
+            Err(error) => {
+                tracing::warn!(%error, "harvest-sqlite cannot read its remote tasks");
+                return;
+            }
+        };
+        match runtime.remote_decisions_running() {
+            Ok(decisions) => running.extend(decisions),
+            Err(error) => {
+                tracing::warn!(%error, "harvest-sqlite cannot read its remote decisions");
+                return;
+            }
+        }
+        let was_active = {
+            let mut drivers = self.drivers.lock().unwrap_or_else(PoisonError::into_inner);
+            let was = drivers.contains_key(&key);
+            if running.is_empty() {
+                drivers.remove(&key);
+            } else {
+                drivers.insert(key.clone(), own.clone());
+            }
+            was
+        };
+        let fresh_driver = self.first_pass_of(&key, own);
+        let dirty = self
+            .dirty
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        let idle = published.is_empty() && decisions.is_empty() && running.is_empty();
+        // A driver that waits for its first adoption syncs until one ends.
+        let adopting = runtime.awaits_decision_adoption();
+        if idle && !was_active && !fresh_driver && !dirty && !adopting {
+            return;
+        }
+        self.syncing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), false);
+        let market = Arc::clone(self);
+        let own = own.clone();
+        tokio::spawn(async move {
+            let fresh = Fresh {
+                tasks: &published,
+                decisions: &decisions,
+            };
+            if let Err(error) = market.sync(&key, fresh, &running, &own).await {
+                tracing::warn!(%error, file = %key, "harvest-sqlite task market sync failed");
+            }
+            let again = market
+                .syncing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key)
+                .unwrap_or(false);
+            if again {
+                poke(&own);
+            }
+        });
+    }
+
+    /// Whether `own` is a driver of the file `key` that did not sync yet.
+    /// It records `own`, so each driver open syncs once.
+    fn first_pass_of(&self, key: &str, own: &mpsc::WeakSender<Command>) -> bool {
+        let mut synced = self.synced.lock().unwrap_or_else(PoisonError::into_inner);
+        let same = synced
+            .get(key)
+            .and_then(mpsc::WeakSender::upgrade)
+            .zip(own.upgrade())
+            .is_some_and(|(seen, current)| seen.same_channel(&current));
+        if !same {
+            synced.insert(key.to_owned(), own.clone());
+        }
+        !same
+    }
+
+    /// Mark the file `key` for one sync at its next pass.
+    fn mark_dirty(&self, key: &str) {
+        self.dirty
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.to_owned());
+    }
+
+    /// Upsert the tasks and the decisions of `fresh`, then settle each row
+    /// of the file `key` against the remote work of `running`. Each row
+    /// that no live remote work names goes, with its payloads.
+    async fn sync(
+        &self,
+        key: &str,
+        fresh: Fresh<'_>,
+        running: &[RemoteRunning],
+        own: &mpsc::WeakSender<Command>,
+    ) -> Result<(), String> {
+        self.ready().await?;
+        let adopted = self.adopt_decisions(key, fresh, running, own).await?;
+        for task in fresh.tasks {
+            self.publish(key, task).await?;
+        }
+        for decision in fresh.decisions {
+            if !adopted.replaced.contains(decision.decision_id.as_str()) {
+                self.publish_decision(key, decision).await?;
+            }
+        }
+        let rows = self.rows_of(key).await?;
+        // The adoption ended, and each pending decision row gives back the
+        // slot of its decision. A run that can move then gets a pass.
+        let pending: Vec<RemoteKey> = rows
+            .iter()
+            .filter(|row| row.kind == DECISION && row.state == "PENDING")
+            .map(Row::key)
+            .collect();
+        let synced = ask_on(own, move |runtime| {
+            Ok(runtime.decision_market_synced(&pending))
+        })
+        .await;
+        if synced == Some(true) {
+            poke(own);
+        }
+        let now = now_ms();
+        let by_task: HashMap<&str, &Row> =
+            rows.iter().map(|row| (row.task_id.as_str(), row)).collect();
+        let grace = millis(self.grace);
+        for remote in running {
+            let row = by_task
+                .get(remote.key.task_id.as_str())
+                .filter(|row| row.key() == remote.key);
+            // The live chunks go first, so a reader gets them before the
+            // result that ends the attempt.
+            if let Some(row) = row {
+                self.relay(row, own).await;
+            }
+            match row {
+                Some(row) if row.waits_for_admission() => self.admit(row, own).await?,
+                Some(row) if row.kind == ACTIVITY && row.state == "PENDING" && remote.admitted => {
+                    self.revoke(row, own).await;
+                }
+                Some(row)
+                    if row.kind == ACTIVITY
+                        && remote.past_deadline(now, row.state != "PENDING") =>
+                {
+                    self.expire(row, own).await?;
+                }
+                Some(row) if row.kind == DECISION && row.state == "PENDING" && remote.held => {
+                    self.withdraw_held(row, own).await?;
+                }
+                Some(row) if row.state == "PENDING" => self.refresh_builds(row, remote).await?,
+                Some(row) if row.waits_for_slot() => self.admit_decision(row, own).await?,
+                Some(row) if row.kind == DECISION && row.state == "RUNNING" => {
+                    self.watch_decision(row, own).await?;
+                }
+                Some(row) => self.settle(row, own).await?,
+                None if now.saturating_sub(remote.published_at) > grace => {
+                    let key = remote.key.clone();
+                    if RemoteDecision::is_decision_id(&key.task_id) {
+                        run_on(own, move |runtime| Ok(runtime.return_remote_decision(&key))).await;
+                    } else {
+                        run_on(own, move |runtime| runtime.return_remote_task(&key)).await;
+                    }
+                }
+                None => {}
+            }
+        }
+        let live: HashSet<&str> = running
+            .iter()
+            .map(|remote| remote.key.task_id.as_str())
+            .chain(adopted.rows.iter().map(String::as_str))
+            .collect();
+        let keep = millis(RETURNED_KEEP);
+        for row in &rows {
+            let kept = row.state == "RETURNED" && now.saturating_sub(row.updated_at) <= keep;
+            if !live.contains(row.task_id.as_str()) && !kept {
+                self.delete(row).await?;
+            }
+        }
+        self.forget_relays(key, &rows);
+        Ok(())
+    }
+
+    /// Hand the new live chunks of the activity `row` to its driver `own`.
+    ///
+    /// A chunk is best-effort, as on Postgres. A batch that does not parse,
+    /// or a driver that is gone, hands over nothing and keeps the cursor.
+    async fn relay(&self, row: &Row, own: &mpsc::WeakSender<Command>) {
+        // A row that waits for a claim holds no live attempt.
+        if row.kind != ACTIVITY || !matches!(row.state.as_str(), "RUNNING" | "DONE") {
+            return;
+        }
+        let Some(sealed) = row
+            .progress
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        else {
+            return;
+        };
+        let key = relay_key(row);
+        let after = self
+            .relayed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .copied();
+        let last = ask_on(own, move |runtime| {
+            Ok(runtime.relay_remote_progress(&sealed, after))
+        })
+        .await
+        .flatten();
+        if let Some(last) = last {
+            self.relayed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key, last);
+        }
+    }
+
+    /// Drop the relay cursor of each claim of the file `key` that `rows` no
+    /// longer holds as a live claim.
+    fn forget_relays(&self, key: &str, rows: &[Row]) {
+        let live: HashSet<RelayKey> = rows
+            .iter()
+            .filter(|row| matches!(row.state.as_str(), "RUNNING" | "DONE"))
+            .map(relay_key)
+            .collect();
+        self.relayed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|relay, _| relay.0 != key || live.contains(relay));
+    }
+
+    /// Hand each pending, claimed or posted decision row of the file `key`
+    /// that the driver `own` does not hold to it, to adopt.
+    ///
+    /// A restarted driver holds no decision. Its claimant can have run a
+    /// local activity, and a fresh decision would run that body again. A
+    /// claim can also take a pending row during the sync. So the driver
+    /// adopts the decision of the row. A fresh decision of the same run in
+    /// `fresh` is then not published: the driver adopts in its place.
+    ///
+    /// A run publishes its next decision only after the last one settled or
+    /// went. So of the rows of one run, only the last published one can
+    /// wait. The older rows are not adopted. Each row that the driver does
+    /// not adopt goes at the end of the sync.
+    ///
+    /// An adopted decision holds a slot of its key when its claim was
+    /// admitted or its verdict is posted. Any other claim of it waits for a
+    /// new admission.
+    async fn adopt_decisions<'f>(
+        &self,
+        key: &str,
+        fresh: Fresh<'f>,
+        running: &[RemoteRunning],
+        own: &mpsc::WeakSender<Command>,
+    ) -> Result<Adopted<'f>, String> {
+        let mut adopted = Adopted::default();
+        let held: HashSet<&str> = running
+            .iter()
+            .map(|remote| remote.key.task_id.as_str())
+            .collect();
+        let mut last: HashMap<autumn_harvest::ExecutionId, (String, RemoteDecision, bool)> =
+            HashMap::new();
+        for row in self.claimed_decisions(key).await? {
+            if held.contains(row.task_id.as_str()) {
+                continue;
+            }
+            let Some(decision) = self.decision_of(key, &row.task_id).await? else {
+                continue;
+            };
+            let newer = last
+                .get(&decision.exec_id)
+                .is_none_or(|(_, seen, _)| decision.published_at > seen.published_at);
+            if newer {
+                let holds = row.holds_slot();
+                last.insert(decision.exec_id, (row.task_id, decision, holds));
+            }
+        }
+        for (task_id, decision, holds) in last.into_values() {
+            let unpublished = fresh
+                .decisions
+                .iter()
+                .find(|other| other.exec_id == decision.exec_id)
+                .map(|other| other.decision_id.as_str());
+            let replaced = unpublished.map(ToOwned::to_owned);
+            let taken = run_on(own, move |runtime| {
+                runtime.adopt_remote_decision_with_slot(decision, replaced.as_deref(), holds)
+            })
+            .await;
+            if taken == Some(true) {
+                adopted.rows.push(task_id);
+                adopted.replaced.extend(unpublished);
+            }
+        }
+        if !adopted.rows.is_empty() {
+            // The next pass reads the adopted decisions as live work.
+            self.mark_dirty(key);
+            poke(own);
+        }
+        Ok(adopted)
+    }
+
+    /// Admit the start of the claimed activity `row` in its file, through
+    /// the driver `own`.
+    ///
+    /// The file applies each gate whose state it holds, as an inline claim
+    /// does. An admitted start goes to the row, and the claimant then runs
+    /// the body. A held task goes back to `PENDING` in its file and spends
+    /// no attempt, so the row goes. A task past a deadline times out, and
+    /// the row goes too.
+    async fn admit(&self, row: &Row, own: &mpsc::WeakSender<Command>) -> Result<(), String> {
+        let key = row.key();
+        let build = row.claimant_build.clone().unwrap_or_default();
+        let Some(answer) =
+            ask_on(own, move |runtime| runtime.admit_remote_start(&key, &build)).await
+        else {
+            return Ok(());
+        };
+        match answer {
+            RemoteAdmit::Admitted(admission) => {
+                let text = serde_json::to_string(&admission).map_err(|error| error.to_string())?;
+                if !self.record_admission(row, text).await? {
+                    // An unclaim won the row. The next sync takes the
+                    // admission back, see `revoke`.
+                    poke(own);
+                }
+                Ok(())
+            }
+            RemoteAdmit::Withdrawn | RemoteAdmit::Settled => self.delete(row).await,
+        }
+    }
+
+    /// Take back the admission of the task of the `PENDING` activity `row`
+    /// in its file, through the driver `own`.
+    ///
+    /// The file admits a start before the row takes the admission. An
+    /// unclaim can win the row between the two writes. A put back at the end
+    /// of the grace wait does that, and so does a sweep of a dead claimant.
+    /// No claimant read the admission, so no body runs under it. The file
+    /// puts the task back to `PENDING`, and its slot and its rate token go
+    /// back. A decision needs no such step: the sync gives back the slot of
+    /// each pending decision row.
+    async fn revoke(&self, row: &Row, own: &mpsc::WeakSender<Command>) {
+        let key = row.key();
+        let revoked = run_on(own, move |runtime| runtime.revoke_remote_admission(&key)).await;
+        if revoked == Some(true) {
+            // The next pass publishes the task again.
+            poke(own);
+        }
+    }
+
+    /// Admit the claimed decision `row` through the driver `own`: the hold
+    /// of its queue, then a slot of the concurrency key of its run.
+    ///
+    /// An admitted claim gets its admission, and its claimant decides it. A
+    /// full key, or a held queue of a keyed run, drops the decision in the
+    /// driver, so the row goes. The claimant then reads no row, and claims
+    /// other work. A held queue of a claim that waits for a body admission
+    /// only keeps the row with no admission, see `DecisionAdmit::Held`.
+    async fn admit_decision(
+        &self,
+        row: &Row,
+        own: &mpsc::WeakSender<Command>,
+    ) -> Result<(), String> {
+        let key = row.key();
+        match ask_on(own, move |runtime| runtime.admit_remote_decision(&key)).await {
+            Some(DecisionAdmit::Admitted) => {
+                if !self
+                    .record_admission(row, DECISION_ADMITTED.to_owned())
+                    .await?
+                {
+                    // An unclaim won the row. The next sync sees it pending
+                    // and gives back the slot of the decision.
+                    poke(own);
+                }
+                Ok(())
+            }
+            Some(DecisionAdmit::Full | DecisionAdmit::Gone) => self.delete(row).await,
+            // The row keeps its claim with no admission. A claimant that
+            // waits puts it back at the grace, and the next sync withdraws
+            // it. A decider of an older build posts its verdict.
+            Some(DecisionAdmit::Held) | None => Ok(()),
+        }
+    }
+
+    /// Withdraw the pending decision `row` of a held queue, and drop its
+    /// decision in the driver `own`.
+    ///
+    /// A Postgres claim takes no workflow task of a held queue. The market
+    /// does not read the holds of a file, so the sync takes the row away. A
+    /// claim that took the row first keeps it. A claim that needs an
+    /// admission then gets none in the hold. Any other claim runs no body,
+    /// and the driver reads its verdict as stale in the hold. The next
+    /// drive after the release publishes again.
+    async fn withdraw_held(
+        &self,
+        row: &Row,
+        own: &mpsc::WeakSender<Command>,
+    ) -> Result<(), String> {
+        if self.withdraw(row).await? {
+            let key = row.key();
+            run_on(own, move |runtime| Ok(runtime.withdraw_held_decision(&key))).await;
+        }
+        Ok(())
+    }
+
+    /// Write the admitted start `text` to the claim of `row`, while the
+    /// claim is current and holds no admission. Returns `false` when the
+    /// row took no admission: an unclaim won it, or the claim changed.
+    async fn record_admission(&self, row: &Row, text: String) -> Result<bool, String> {
+        let sql = format!(
+            "UPDATE harvest_fleet_tasks SET admission = ?, updated_at = ? \
+             WHERE {FENCE} AND admission IS NULL"
+        );
+        let mut conn = self.conn().await?;
+        let changed = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(text)
+            .bind::<BigInt, _>(now_ms())
+            .bind::<Text, _>(row.target_key.clone())
+            .bind::<Text, _>(row.task_id.clone())
+            .bind::<BigInt, _>(row.attempt)
+            .bind::<BigInt, _>(row.reclaims)
+            .bind::<Text, _>(row.claimant.clone().unwrap_or_default())
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market admission: {error}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Write the builds that may claim the `PENDING` `row` now over its
+    /// snapshot. A compat pair that an operator adds or removes after the
+    /// publish then applies to the next claim.
+    async fn refresh_builds(&self, row: &Row, remote: &RemoteRunning) -> Result<(), String> {
+        let builds = builds_json(remote.builds.as_deref())?;
+        if builds == row.builds {
+            return Ok(());
+        }
+        let mut conn = self.conn().await?;
+        diesel::sql_query(
+            "UPDATE harvest_fleet_tasks SET builds = ? WHERE target_key = ? AND task_id = ? \
+             AND attempt = ? AND reclaims = ? AND state = 'PENDING'",
+        )
+        .into_boxed::<autumn_web::db::RuntimeBackend>()
+        .bind::<Nullable<Text>, _>(builds)
+        .bind::<Text, _>(row.target_key.clone())
+        .bind::<Text, _>(row.task_id.clone())
+        .bind::<BigInt, _>(row.attempt)
+        .bind::<BigInt, _>(row.reclaims)
+        .execute(&mut conn)
+        .await
+        .map_err(|error| format!("task market builds: {error}"))?;
+        Ok(())
+    }
+
+    /// Time out the task of the activity `row` past a deadline, through
+    /// the driver `own`.
+    ///
+    /// A `PENDING` row goes first, by a delete fenced on its state. No
+    /// claim can then start the task, and its start deadline applies. A
+    /// claim that won the race keeps the task. A claimed row keeps its row:
+    /// only its total deadline applies, and the next sync deletes the row.
+    /// A settled row waits for its settle.
+    async fn expire(&self, row: &Row, own: &mpsc::WeakSender<Command>) -> Result<(), String> {
+        let claimed = match row.state.as_str() {
+            "PENDING" => false,
+            "RUNNING" => true,
+            _ => return self.settle(row, own).await,
+        };
+        if !claimed && !self.withdraw(row).await? {
+            return Ok(());
+        }
+        let key = row.key();
+        run_on(own, move |runtime| {
+            runtime.expire_remote_task(&key, claimed)
+        })
+        .await;
+        Ok(())
+    }
+
+    /// Settle `row`, whose task is a remote task of its file, through the
+    /// driver `own`.
+    async fn settle(&self, row: &Row, own: &mpsc::WeakSender<Command>) -> Result<(), String> {
+        if row.kind == DECISION {
+            return self.settle_decision(row, own).await;
+        }
+        let key = row.key();
+        match row.state.as_str() {
+            "DONE" => {
+                let Some(result) = row
+                    .result
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<RemoteResult>(text).ok())
+                else {
+                    return self.delete(row).await;
+                };
+                if apply_on(own, result).await.is_some() {
+                    self.delete(row).await?;
+                }
+            }
+            // A returned row with no admission ran no body. Its claimant gave
+            // it back before an admission or at a stop, and its token goes
+            // back. A row that keeps its admission can have run a body.
+            "RETURNED" if row.admission.is_none() => {
+                run_on(own, move |runtime| runtime.return_unrun_remote_task(&key)).await;
+            }
+            "RETURNED" => {
+                let heartbeat = row
+                    .heartbeat
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok());
+                run_on(own, move |runtime| {
+                    if let Some(details) = &heartbeat {
+                        runtime.record_remote_heartbeat(&key, details)?;
+                    }
+                    runtime.return_remote_task(&key)
+                })
+                .await;
+            }
+            "QUARANTINED" => {
+                let error = row.error.clone().unwrap_or_default();
+                if run_on(own, move |runtime| {
+                    runtime.quarantine_remote_task(&key, &error)
+                })
+                .await
+                .is_some()
+                {
+                    self.delete(row).await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Cut the claimed decision `row` through the driver `own`, when its
+    /// claim shows no sign of life for twice its budget.
+    ///
+    /// The driver judges the beat of the row on its own clock. The withdraw
+    /// comes first, fenced on the beat that the driver saw. So a claim that
+    /// beat since then stays, and the late verdict of a withdrawn claim
+    /// finds no row. The cut then settles with the rule of an inline cut.
+    async fn watch_decision(
+        &self,
+        row: &Row,
+        own: &mpsc::WeakSender<Command>,
+    ) -> Result<(), String> {
+        let key = row.key();
+        let probe = key.clone();
+        let beat = row.updated_at;
+        let stalled = ask_on(own, move |runtime| {
+            Ok(runtime.remote_decision_stalled(&probe, beat))
+        })
+        .await;
+        if stalled != Some(true) || !self.withdraw_stalled(row).await? {
+            return Ok(());
+        }
+        tracing::warn!(
+            decision = %row.task_id,
+            claimant = row.claimant.as_deref().unwrap_or_default(),
+            "a remote decision claim stalled; the driver cut it"
+        );
+        run_on(own, move |runtime| {
+            match runtime.cut_stalled_remote_decision(&key) {
+                Err(SqliteError::WorkflowTaskTimedOut { .. }) => Ok(true),
+                other => other,
+            }
+        })
+        .await;
+        Ok(())
+    }
+
+    /// Settle the decision `row` through the driver `own`. A verdict goes
+    /// to the driver, which applies it only on the tail that it read.
+    async fn settle_decision(
+        &self,
+        row: &Row,
+        own: &mpsc::WeakSender<Command>,
+    ) -> Result<(), String> {
+        let key = row.key();
+        match row.state.as_str() {
+            "DONE" => {
+                let Some(verdict) = row
+                    .result
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<RemoteVerdict>(text).ok())
+                else {
+                    return self.delete(row).await;
+                };
+                // A verdict whose decision still waits stays for the next
+                // sync: its settle failed, or its run is paused.
+                if apply_decision_on(own, verdict).await == Some(true) {
+                    self.delete(row).await?;
+                }
+            }
+            "RETURNED" => {
+                run_on(own, move |runtime| Ok(runtime.return_remote_decision(&key))).await;
+            }
+            "QUARANTINED" => {
+                let error = row.error.clone().unwrap_or_default();
+                if run_on(own, move |runtime| {
+                    runtime.quarantine_remote_decision(&key, &error)
+                })
+                .await
+                .is_some()
+                {
+                    self.delete(row).await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Poke each driver of this process with remote tasks.
+    fn poke_drivers(&self) {
+        let drivers: Vec<_> = self
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for own in drivers {
+            poke(&own);
+        }
+    }
+
+    // ── The control database ─────────────────────────────────────────────
+
+    /// Upsert `task` of the file `key` as `PENDING`.
+    async fn publish(&self, key: &str, task: &RemoteTask) -> Result<(), String> {
+        let text = serde_json::to_string(task).map_err(|error| error.to_string())?;
+        let row = Published {
+            key,
+            fence: &task.key(),
+            name: &task.name,
+            queue: &task.queue,
+            kind: ACTIVITY,
+            text,
+            builds: builds_json(task.builds.as_deref())?,
+            exec: task.exec_id.to_string(),
+            requires: task.required_capabilities.clone(),
+            admission: None,
+        };
+        self.publish_row(row).await
+    }
+
+    /// Upsert `decision` of the file `key` as `PENDING`. Its name is the
+    /// workflow type, so only a process that registers the type claims it.
+    async fn publish_decision(&self, key: &str, decision: &RemoteDecision) -> Result<(), String> {
+        let text = serde_json::to_string(decision).map_err(|error| error.to_string())?;
+        let row = Published {
+            key,
+            fence: &decision.key(),
+            name: &decision.workflow_name,
+            queue: &decision.queue,
+            kind: DECISION,
+            text,
+            builds: builds_json(decision.builds.as_deref())?,
+            exec: decision.exec_id.to_string(),
+            requires: None,
+            admission: (!decision.needs_admission()).then_some(DECISION_ADMITTED),
+        };
+        self.publish_row(row).await
+    }
+
+    /// Upsert one published row as `PENDING`.
+    async fn publish_row(&self, row: Published<'_>) -> Result<(), String> {
+        let now = now_ms();
+        let mut conn = self.conn().await?;
+        diesel::sql_query(PUBLISH_SQL)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(row.key.to_owned())
+            .bind::<Text, _>(row.fence.task_id.clone())
+            .bind::<BigInt, _>(i64::from(row.fence.attempt))
+            .bind::<BigInt, _>(i64::from(row.fence.reclaims))
+            .bind::<Text, _>(row.name.to_owned())
+            .bind::<Text, _>(row.queue.to_owned())
+            .bind::<Text, _>(row.kind.to_owned())
+            .bind::<Text, _>(row.text)
+            .bind::<Nullable<Text>, _>(row.builds)
+            .bind::<Text, _>(row.exec)
+            .bind::<Nullable<Text>, _>(row.requires)
+            .bind::<Nullable<Text>, _>(row.admission)
+            .bind::<BigInt, _>(now)
+            .bind::<BigInt, _>(now)
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market publish: {error}"))?;
+        Ok(())
+    }
+
+    /// The pending, claimed and posted decision rows of the file `key`.
+    async fn claimed_decisions(&self, key: &str) -> Result<Vec<ClaimedDecisionRow>, String> {
+        let mut conn = self.conn().await?;
+        diesel::sql_query(CLAIMED_DECISIONS_SQL)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(key.to_owned())
+            .load(&mut conn)
+            .await
+            .map_err(|error| format!("task market read: {error}"))
+    }
+
+    /// The published decision of the row `task_id` of the file `key`.
+    /// `None` when the row is gone or holds no decision of this build.
+    async fn decision_of(
+        &self,
+        key: &str,
+        task_id: &str,
+    ) -> Result<Option<RemoteDecision>, String> {
+        let mut conn = self.conn().await?;
+        let rows: Vec<TaskRow> = diesel::sql_query(DECISION_TASK_SQL)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(key.to_owned())
+            .bind::<Text, _>(task_id.to_owned())
+            .load(&mut conn)
+            .await
+            .map_err(|error| format!("task market read: {error}"))?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .and_then(|row| serde_json::from_str(&row.task).ok()))
+    }
+
+    /// The rows of the file `key`.
+    async fn rows_of(&self, key: &str) -> Result<Vec<Row>, String> {
+        let mut conn = self.conn().await?;
+        diesel::sql_query(ROWS_SQL)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(key.to_owned())
+            .load(&mut conn)
+            .await
+            .map_err(|error| format!("task market read: {error}"))
+    }
+
+    /// Delete `row`, while it is in the state that the read saw.
+    async fn delete(&self, row: &Row) -> Result<(), String> {
+        self.withdraw(row).await.map(|_| ())
+    }
+
+    /// Delete `row`, while it is in the state that the read saw. Returns
+    /// `false` when the row changed since the read.
+    async fn withdraw(&self, row: &Row) -> Result<bool, String> {
+        let mut conn = self.conn().await?;
+        let changed = diesel::sql_query(
+            "DELETE FROM harvest_fleet_tasks WHERE target_key = ? AND task_id = ? \
+             AND attempt = ? AND reclaims = ? AND state = ?",
+        )
+        .into_boxed::<autumn_web::db::RuntimeBackend>()
+        .bind::<Text, _>(row.target_key.clone())
+        .bind::<Text, _>(row.task_id.clone())
+        .bind::<BigInt, _>(row.attempt)
+        .bind::<BigInt, _>(row.reclaims)
+        .bind::<Text, _>(row.state.clone())
+        .execute(&mut conn)
+        .await
+        .map_err(|error| format!("task market delete: {error}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Delete each row of the runs `runs`. See [`forget_runs`].
+    #[cfg(test)]
+    async fn forget_runs(&self, runs: &[autumn_harvest::ExecutionId]) -> Result<usize, String> {
+        let runs: Vec<String> = runs.iter().map(ToString::to_string).collect();
+        forget_runs(&self.pool, &runs).await
+    }
+
+    /// Claim the oldest `PENDING` activity row of a served queue whose body
+    /// is in `names` and that `filter` lets this process take, for
+    /// `claimant`.
+    async fn claim(
+        &self,
+        names: &[String],
+        claimant: &str,
+        filter: &ClaimFilter<'_>,
+    ) -> Result<Option<Claim>, String> {
+        let fits = |candidate: &Candidate| filter.fits(candidate);
+        let Some(row) = self.claim_row(ACTIVITY, names, claimant, &fits).await? else {
+            return Ok(None);
+        };
+        let task: RemoteTask =
+            serde_json::from_str(&row.task).map_err(|error| format!("task market row: {error}"))?;
+        Ok(Some(Claim {
+            target_key: row.target_key,
+            task,
+            claimant: claimant.to_owned(),
+        }))
+    }
+
+    /// Claim the oldest `PENDING` decision of a served queue whose workflow
+    /// type is in `names`, for `claimant`.
+    async fn claim_decision(
+        &self,
+        names: &[String],
+        claimant: &str,
+    ) -> Result<Option<DecisionClaim>, String> {
+        let Some(row) = self.claim_row(DECISION, names, claimant, &|_| true).await? else {
+            return Ok(None);
+        };
+        let decision: RemoteDecision =
+            serde_json::from_str(&row.task).map_err(|error| format!("task market row: {error}"))?;
+        Ok(Some(DecisionClaim {
+            target_key: row.target_key,
+            decision,
+            claimant: claimant.to_owned(),
+        }))
+    }
+
+    /// Claim the oldest `PENDING` row of `kind` of a served queue whose name
+    /// is in `names` and that `fits`, for `claimant`. A row with builds
+    /// needs the build of this process among them, as a Postgres claim
+    /// needs an eligible build.
+    ///
+    /// The claim reads pages of candidates in publish order, and takes the
+    /// first fit by a compare-and-swap on its state. A lost swap tries the
+    /// next fit. A page with no fit moves the cursor past its last row. So
+    /// rows that this process cannot take never hide a later row that it
+    /// can take. The inline claim gets the same result from its query. The
+    /// claim records the build of this process, so the admission of the
+    /// file checks it against the compat pairs of now.
+    async fn claim_row(
+        &self,
+        kind: &str,
+        names: &[String],
+        claimant: &str,
+        fits: &(dyn Fn(&Candidate) -> bool + Sync),
+    ) -> Result<Option<ClaimedRow>, String> {
+        if names.is_empty() || self.served.is_empty() {
+            return Ok(None);
+        }
+        self.ready().await?;
+        let mut conn = self.conn().await?;
+        let mut after: Option<(i64, String, String)> = None;
+        loop {
+            let mut candidates = self
+                .claim_page(&mut conn, kind, names, after.as_ref())
+                .await?;
+            for candidate in candidates.iter().filter(|candidate| fits(candidate)) {
+                if let Some(row) = self.take_candidate(&mut conn, candidate, claimant).await? {
+                    return Ok(Some(row));
+                }
+            }
+            let full = i64::try_from(candidates.len()).is_ok_and(|len| len >= CLAIM_PAGE);
+            match candidates.pop() {
+                Some(last) if full => {
+                    after = Some((last.posted_at, last.target_key, last.task_id));
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    /// One page of `PENDING` rows of `kind` that a claim may take, in
+    /// publish order, after the cursor `after`.
+    async fn claim_page(
+        &self,
+        conn: &mut RuntimeConnection,
+        kind: &str,
+        names: &[String],
+        after: Option<&(i64, String, String)>,
+    ) -> Result<Vec<Candidate>, String> {
+        let cursor = if after.is_some() {
+            "AND (posted_at, target_key, task_id) > (?, ?, ?) "
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT target_key, task_id, name, requires, posted_at FROM harvest_fleet_tasks \
+             WHERE state = 'PENDING' AND kind = ? AND queue IN ({}) AND name IN ({}) \
+             AND {ELIGIBLE} {cursor}ORDER BY posted_at, target_key, task_id LIMIT ?",
+            placeholders(self.served.len()),
+            placeholders(names.len()),
+        );
+        let mut query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(kind.to_owned());
+        for queue in &self.served {
+            query = query.bind::<Text, _>(queue.clone());
+        }
+        for name in names {
+            query = query.bind::<Text, _>(name.clone());
+        }
+        query = query.bind::<Text, _>(self.build.clone());
+        if let Some((posted_at, target_key, task_id)) = after {
+            query = query
+                .bind::<BigInt, _>(*posted_at)
+                .bind::<Text, _>(target_key.clone())
+                .bind::<Text, _>(task_id.clone());
+        }
+        query
+            .bind::<BigInt, _>(CLAIM_PAGE)
+            .load(conn)
+            .await
+            .map_err(|error| format!("task market claim: {error}"))
+    }
+
+    /// Take `candidate` for `claimant` by a compare-and-swap on its state.
+    /// `None` when another claim took it first.
+    async fn take_candidate(
+        &self,
+        conn: &mut RuntimeConnection,
+        candidate: &Candidate,
+        claimant: &str,
+    ) -> Result<Option<ClaimedRow>, String> {
+        let now = now_ms();
+        let rows: Vec<ClaimedRow> = diesel::sql_query(format!(
+            "UPDATE harvest_fleet_tasks SET state = 'RUNNING', claimant = ?, claimed_at = ?, \
+             claimant_build = ?, admission = CASE WHEN kind = 'decision' THEN admission END, \
+             heartbeat = NULL, progress = NULL, updated_at = ? \
+             WHERE target_key = ? AND task_id = ? AND state = 'PENDING' AND {ELIGIBLE} \
+             RETURNING target_key, task"
+        ))
+        .into_boxed::<autumn_web::db::RuntimeBackend>()
+        .bind::<Text, _>(claimant.to_owned())
+        .bind::<BigInt, _>(now)
+        .bind::<Text, _>(self.build.clone())
+        .bind::<BigInt, _>(now)
+        .bind::<Text, _>(candidate.target_key.clone())
+        .bind::<Text, _>(candidate.task_id.clone())
+        .bind::<Text, _>(self.build.clone())
+        .load(conn)
+        .await
+        .map_err(|error| format!("task market claim: {error}"))?;
+        Ok(rows.into_iter().next())
+    }
+
+    /// The admitted start of `claim`. `Ok(None)` when the claim is no
+    /// longer current. `Ok(Some(None))` while the claim waits for its
+    /// admission.
+    async fn admission_of(&self, claim: &Claim) -> Result<Option<Option<String>>, String> {
+        self.admission_at(&claim.fence()).await
+    }
+
+    /// The admission of the claim `fence`, as [`admission_of`](Self::admission_of)
+    /// reads it.
+    async fn admission_at(&self, fence: &ClaimFence<'_>) -> Result<Option<Option<String>>, String> {
+        let sql = format!("SELECT admission FROM harvest_fleet_tasks WHERE {FENCE}");
+        let query = diesel::sql_query(sql).into_boxed::<autumn_web::db::RuntimeBackend>();
+        let mut conn = self.conn().await?;
+        let rows: Vec<AdmissionRow> = fenced(query, fence)
+            .load(&mut conn)
+            .await
+            .map_err(|error| format!("task market read: {error}"))?;
+        Ok(rows.into_iter().next().map(|row| row.admission))
+    }
+
+    /// Put the claim `fence` back to `PENDING`, while its file did not admit
+    /// it. No body ran, so the task keeps its attempt and its crash
+    /// strikes. Returns `false` when the claim changed.
+    async fn unclaim(&self, fence: &ClaimFence<'_>) -> Result<bool, String> {
+        let sql = format!(
+            "UPDATE harvest_fleet_tasks SET state = 'PENDING', claimant = NULL, \
+             claimed_at = NULL, claimant_build = NULL, progress = NULL, updated_at = ? \
+             WHERE {FENCE} AND admission IS NULL"
+        );
+        let query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<BigInt, _>(now_ms());
+        let mut conn = self.conn().await?;
+        let changed = fenced(query, fence)
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market unclaim: {error}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Write the latest heartbeat of `claim`, sealed with `codecs`.
+    /// Returns `false` when the claim is no longer current.
+    async fn heartbeat(
+        &self,
+        claim: &Claim,
+        details: &Value,
+        codecs: &PayloadCodecs,
+    ) -> Result<bool, String> {
+        let sealed = remote_wire::seal_heartbeat(codecs, details)
+            .map_err(|error| format!("task market heartbeat: {error}"))?;
+        let sql =
+            format!("UPDATE harvest_fleet_tasks SET heartbeat = ?, updated_at = ? WHERE {FENCE}");
+        let query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(sealed.to_string())
+            .bind::<BigInt, _>(now_ms());
+        let mut conn = self.conn().await?;
+        let changed = fenced(query, &claim.fence())
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market heartbeat: {error}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Write the live chunks `batch` of `claim`, sealed with `codecs`.
+    /// Returns `false` when the claim is no longer current.
+    async fn relay_progress(
+        &self,
+        claim: &Claim,
+        batch: &[autumn_harvest::activity_progress::ActivityProgress],
+        codecs: &PayloadCodecs,
+    ) -> Result<bool, String> {
+        let sealed = remote_wire::seal_progress(codecs, batch)
+            .map_err(|error| format!("task market progress: {error}"))?;
+        let sql =
+            format!("UPDATE harvest_fleet_tasks SET progress = ?, updated_at = ? WHERE {FENCE}");
+        let query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(sealed.to_string())
+            .bind::<BigInt, _>(now_ms());
+        let mut conn = self.conn().await?;
+        let changed = fenced(query, &claim.fence())
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market progress: {error}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Write a sign of life to the decision claim `claim`. Returns `false`
+    /// when the claim is no longer current.
+    async fn beat_decision(&self, claim: &DecisionClaim) -> Result<bool, String> {
+        let sql = format!("UPDATE harvest_fleet_tasks SET updated_at = ? WHERE {FENCE}");
+        let query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<BigInt, _>(now_ms());
+        let mut conn = self.conn().await?;
+        let changed = fenced(query, &claim.fence())
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market decision beat: {error}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Delete the claimed decision `row` while its last write is still the
+    /// write that the driver saw. Returns `false` when the claim moved.
+    async fn withdraw_stalled(&self, row: &Row) -> Result<bool, String> {
+        let claimant = row.claimant.clone().unwrap_or_default();
+        let fence = ClaimFence {
+            target_key: &row.target_key,
+            key: row.key(),
+            claimant: &claimant,
+        };
+        let sql = format!("DELETE FROM harvest_fleet_tasks WHERE updated_at = ? AND {FENCE}");
+        let query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<BigInt, _>(row.updated_at);
+        let mut conn = self.conn().await?;
+        let changed = fenced(query, &fence)
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market withdraw of a stalled claim: {error}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Post `result` of `claim` as `DONE`, sealed with `codecs`. Returns
+    /// `false` when the claim is no longer current: the late result then
+    /// changes nothing.
+    async fn post(
+        &self,
+        claim: &Claim,
+        result: &RemoteResult,
+        codecs: &PayloadCodecs,
+    ) -> Result<bool, String> {
+        let sealed = remote_wire::seal_result(codecs, result.clone());
+        let text = serde_json::to_string(&sealed).map_err(|error| error.to_string())?;
+        self.post_done(&claim.fence(), text).await
+    }
+
+    /// Post `verdict` of `claim` as `DONE`. Returns `false` when the claim
+    /// is no longer current.
+    async fn post_verdict(
+        &self,
+        claim: &DecisionClaim,
+        verdict: &RemoteVerdict,
+    ) -> Result<bool, String> {
+        let text = serde_json::to_string(verdict).map_err(|error| error.to_string())?;
+        self.post_done(&claim.fence(), text).await
+    }
+
+    /// Give back the claim `fence` with no crash strike. The row goes
+    /// `RETURNED`, with the sealed `heartbeat` of the body if it wrote one.
+    /// The driver then puts the task back to `PENDING`, as a Postgres
+    /// drain releases a claim. Returns `false` when the claim is no longer
+    /// current.
+    async fn give_back(
+        &self,
+        fence: &ClaimFence<'_>,
+        heartbeat: Option<String>,
+    ) -> Result<bool, String> {
+        let sql = format!(
+            "UPDATE harvest_fleet_tasks SET state = 'RETURNED', \
+             heartbeat = COALESCE(?, heartbeat), updated_at = ? WHERE {FENCE}"
+        );
+        let query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Nullable<Text>, _>(heartbeat)
+            .bind::<BigInt, _>(now_ms());
+        let mut conn = self.conn().await?;
+        let changed = fenced(query, fence)
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market give back: {error}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Give back the claim `fence`, under which no body ran, with no crash
+    /// strike. The row goes `RETURNED` with no admission. The driver then
+    /// puts the task back to `PENDING` and gives back the rate token of an
+    /// admission that the file wrote. Returns `false` when the claim is no
+    /// longer current.
+    ///
+    /// The write clears the admission in the same statement. The driver can
+    /// write an admission between the last read of the claimant and this
+    /// write, and that admission then goes back too.
+    async fn give_back_unrun(&self, fence: &ClaimFence<'_>) -> Result<bool, String> {
+        let sql = format!(
+            "UPDATE harvest_fleet_tasks SET state = 'RETURNED', admission = NULL, \
+             updated_at = ? WHERE {FENCE}"
+        );
+        let query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<BigInt, _>(now_ms());
+        let mut conn = self.conn().await?;
+        let changed = fenced(query, fence)
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market give back: {error}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Post the result `text` of the claim `fence` as `DONE`.
+    async fn post_done(&self, fence: &ClaimFence<'_>, text: String) -> Result<bool, String> {
+        let sql = format!(
+            "UPDATE harvest_fleet_tasks SET state = 'DONE', result = ?, updated_at = ? WHERE {FENCE}"
+        );
+        let query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(text)
+            .bind::<BigInt, _>(now_ms());
+        let mut conn = self.conn().await?;
+        let changed = fenced(query, fence)
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market post: {error}"))?;
+        Ok(changed > 0)
+    }
+
+    /// The claimed rows.
+    async fn running_rows(&self) -> Result<Vec<Row>, String> {
+        self.ready().await?;
+        let mut conn = self.conn().await?;
+        diesel::sql_query(RUNNING_SQL)
+            .load(&mut conn)
+            .await
+            .map_err(|error| format!("task market read: {error}"))
+    }
+
+    /// The files whose rows wait for their driver.
+    async fn settled_keys(&self) -> Result<Vec<String>, String> {
+        self.ready().await?;
+        let mut conn = self.conn().await?;
+        let rows: Vec<KeyRow> = diesel::sql_query(SETTLED_KEYS_SQL)
+            .load(&mut conn)
+            .await
+            .map_err(|error| format!("task market read: {error}"))?;
+        Ok(rows.into_iter().map(|row| row.target_key).collect())
+    }
+
+    /// Whether `row` is a claim that waits for the admission of its driver.
+    /// Only a decision that needs an admission waits: a keyed run or an
+    /// admitted local body. A claim of an older driver decides at once.
+    async fn awaits_slot(&self, row: &Row) -> Result<bool, String> {
+        if !row.waits_for_slot() {
+            return Ok(false);
+        }
+        let decision = self.decision_of(&row.target_key, &row.task_id).await?;
+        Ok(decision.is_some_and(|decision| decision.needs_admission()))
+    }
+
+    /// Move the claim of `row` to `state`, with one more crash strike and
+    /// `error`. Returns `false` when the claim changed since the read.
+    async fn strike(&self, row: &Row, state: &str, error: Option<&str>) -> Result<bool, String> {
+        let sql = format!(
+            "UPDATE harvest_fleet_tasks SET state = ?, crash_strikes = crash_strikes + 1, \
+             error = ?, updated_at = ? WHERE {FENCE}"
+        );
+        let mut conn = self.conn().await?;
+        let changed = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(state.to_owned())
+            .bind::<Nullable<Text>, _>(error.map(ToOwned::to_owned))
+            .bind::<BigInt, _>(now_ms())
+            .bind::<Text, _>(row.target_key.clone())
+            .bind::<Text, _>(row.task_id.clone())
+            .bind::<BigInt, _>(row.attempt)
+            .bind::<BigInt, _>(row.reclaims)
+            .bind::<Text, _>(row.claimant.clone().unwrap_or_default())
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market sweep: {error}"))?;
+        Ok(changed > 0)
+    }
+
+    // ── The sweep ────────────────────────────────────────────────────────
+
+    /// Read each claim, and return or quarantine each claim of a dead
+    /// claimant. `workers` judges each claimant.
+    async fn sweep(&self, workers: &Workers) -> Result<(), String> {
+        let rows = self.running_rows().await?;
+        let ids: HashSet<String> = rows.iter().filter_map(|row| row.claimant.clone()).collect();
+        let sightings = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            workers.sightings(&ids, self.stale).await?
+        };
+        self.sweep_rows(rows, &sightings, Instant::now()).await
+    }
+
+    /// The sweep over `rows`, with the claimants judged in `sightings`.
+    ///
+    /// A claimant with no registry row is dead only after one stale window,
+    /// so a new process that has not beat yet keeps its claim. Under the
+    /// threshold, a claim of a dead claimant returns at once. At the
+    /// threshold, it waits until two sweeps in a row saw it, as the Postgres
+    /// reclaimer does.
+    async fn sweep_rows(
+        &self,
+        rows: Vec<Row>,
+        sightings: &HashMap<String, Sighting>,
+        now: Instant,
+    ) -> Result<(), String> {
+        let orphans: Vec<(Row, OrphanClaim, bool)> = rows
+            .into_iter()
+            .filter_map(|row| {
+                let claimant = row.claimant.clone()?;
+                let sighting = sightings
+                    .get(&claimant)
+                    .copied()
+                    .unwrap_or(Sighting::Absent);
+                (sighting != Sighting::Live).then(|| {
+                    let claim = orphan_claim(&row, claimant);
+                    (row, claim, sighting == Sighting::Absent)
+                })
+            })
+            .collect();
+        let mut moves = Vec::new();
+        {
+            let mut witness = self.witness.lock().unwrap_or_else(PoisonError::into_inner);
+            witness.observe(orphans.iter().map(|(_, claim, _)| claim.clone()), now);
+            for (row, claim, absent) in orphans {
+                if absent && !witness.seen_for(&claim, now, self.stale) {
+                    continue;
+                }
+                let strikes = row.crash_strikes.saturating_add(1);
+                match quarantine_decision(strikes, self.poison_threshold) {
+                    ReclaimAction::Requeue => moves.push((row, claim, None)),
+                    ReclaimAction::Quarantine if witness.seen_twice(&claim) => {
+                        let error = DeadLetterReason::PoisonPill {
+                            crash_strikes: strikes,
+                            last_worker_id: Some(claim.worker_id.clone()),
+                        }
+                        .to_string();
+                        moves.push((row, claim, Some(error)));
+                    }
+                    ReclaimAction::Quarantine => {}
+                }
+            }
+        }
+        for (row, claim, error) in moves {
+            // No body ran on a claim that waits for its admission. No decision
+            // ran on a claim that waits for its slot. So each one goes back to
+            // `PENDING` with no crash strike.
+            if row.waits_for_admission() || self.awaits_slot(&row).await? {
+                let fence = ClaimFence {
+                    target_key: &row.target_key,
+                    key: row.key(),
+                    claimant: &claim.worker_id,
+                };
+                if self.unclaim(&fence).await? {
+                    self.witness
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .forget(&claim);
+                }
+                continue;
+            }
+            let state = if error.is_some() {
+                "QUARANTINED"
+            } else {
+                "RETURNED"
+            };
+            if self.strike(&row, state, error.as_deref()).await? {
+                self.witness
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .forget(&claim);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The witness key of the claim of `row` by `claimant`.
+fn orphan_claim(row: &Row, claimant: String) -> OrphanClaim {
+    OrphanClaim {
+        // A decision id ends with its own UUID, after the run and the tail.
+        task_id: row
+            .task_id
+            .rsplit(':')
+            .next()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .unwrap_or_default(),
+        worker_id: claimant,
+        crash_strikes: row.crash_strikes,
+        attempt: i32::try_from(row.attempt).unwrap_or(i32::MAX),
+        started_at: row
+            .claimed_at
+            .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok()),
+    }
+}
+
+/// Bind `fence` after the other binds of `query`.
+fn fenced<'a>(
+    query: diesel::query_builder::BoxedSqlQuery<
+        'a,
+        autumn_web::db::RuntimeBackend,
+        diesel::query_builder::SqlQuery,
+    >,
+    fence: &ClaimFence<'_>,
+) -> diesel::query_builder::BoxedSqlQuery<
+    'a,
+    autumn_web::db::RuntimeBackend,
+    diesel::query_builder::SqlQuery,
+> {
+    query
+        .bind::<Text, _>(fence.target_key.to_owned())
+        .bind::<Text, _>(fence.key.task_id.clone())
+        .bind::<BigInt, _>(i64::from(fence.key.attempt))
+        .bind::<BigInt, _>(i64::from(fence.key.reclaims))
+        .bind::<Text, _>(fence.claimant.to_owned())
+}
+
+/// `n` bind placeholders, comma separated.
+fn placeholders(n: usize) -> String {
+    vec!["?"; n].join(", ")
+}
+
+/// The key of the file whose driver runs this task.
+fn file_key() -> String {
+    HarvestTenant::current().map_or_else(|| CONTROL_KEY.to_owned(), |key| key.name())
+}
+
+/// The epoch milliseconds now.
+fn now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
+/// `duration` in milliseconds.
+fn millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Wake the driver `own` for one pass.
+fn poke(own: &mpsc::WeakSender<Command>) {
+    if let Some(sender) = own.upgrade() {
+        let job: Box<dyn FnOnce(&mut SqliteRuntime) + Send> = Box::new(|_| {});
+        let _ = sender.try_send(Command::Run(job));
+    }
+}
+
+/// Run `job` on the driver `own`. `None` when the driver is gone or the job
+/// failed. A failure logs a warning.
+async fn run_on(
+    own: &mpsc::WeakSender<Command>,
+    job: impl FnOnce(&mut SqliteRuntime) -> autumn_harvest_sqlite::SqliteResult<bool> + Send + 'static,
+) -> Option<bool> {
+    let sender = own.upgrade()?;
+    let (reply, answer) = oneshot::channel();
+    let job: Box<dyn FnOnce(&mut SqliteRuntime) + Send> = Box::new(move |runtime| {
+        let _ = reply.send(job(runtime));
+    });
+    sender.send(Command::Run(job)).await.ok()?;
+    match answer.await.ok()? {
+        Ok(changed) => Some(changed),
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite cannot settle a remote task");
+            None
+        }
+    }
+}
+
+/// Run `job` on the driver `own`, and return its answer. `None` when the
+/// driver is gone or the job failed. A failure logs a warning.
+async fn ask_on<T: Send + 'static>(
+    own: &mpsc::WeakSender<Command>,
+    job: impl FnOnce(&mut SqliteRuntime) -> autumn_harvest_sqlite::SqliteResult<T> + Send + 'static,
+) -> Option<T> {
+    let sender = own.upgrade()?;
+    let (reply, answer) = oneshot::channel();
+    let job: Box<dyn FnOnce(&mut SqliteRuntime) + Send> = Box::new(move |runtime| {
+        let _ = reply.send(job(runtime));
+    });
+    sender.send(Command::Run(job)).await.ok()?;
+    match answer.await.ok()? {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite cannot admit a remote task");
+            None
+        }
+    }
+}
+
+/// Apply `result` on the driver `own`. `None` when the driver is gone or
+/// the apply failed.
+async fn apply_on(own: &mpsc::WeakSender<Command>, result: RemoteResult) -> Option<bool> {
+    let sender = own.upgrade()?;
+    let (reply, answer) = oneshot::channel();
+    sender
+        .send(Command::ApplyRemote { result, reply })
+        .await
+        .ok()?;
+    match answer.await.ok()? {
+        Ok(applied) => Some(applied),
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite cannot apply a remote result");
+            None
+        }
+    }
+}
+
+/// Apply `verdict` on the driver `own`. `Some(true)` when its row may go,
+/// because its decision no longer waits. `None` when the driver is gone or
+/// the apply failed.
+async fn apply_decision_on(
+    own: &mpsc::WeakSender<Command>,
+    verdict: RemoteVerdict,
+) -> Option<bool> {
+    let sender = own.upgrade()?;
+    let (reply, answer) = oneshot::channel();
+    sender
+        .send(Command::ApplyRemoteDecision { verdict, reply })
+        .await
+        .ok()?;
+    match answer.await.ok()? {
+        Ok(applied) => Some(applied),
+        // The cut settled: it counted one strike and changed no event.
+        Err(SqliteError::WorkflowTaskTimedOut { .. }) => Some(true),
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite cannot apply a remote decision");
+            None
+        }
+    }
+}
+
+/// Write the waiting live chunks of `claim` to its row on `market`, if any
+/// came since the last write. A failed write keeps them for the next flush.
+async fn flush_progress(
+    market: &Market,
+    claim: &Claim,
+    relay: &ProgressRelay,
+    codecs: &PayloadCodecs,
+) {
+    let Some(batch) = relay.pending() else {
+        return;
+    };
+    match market.relay_progress(claim, &batch, codecs).await {
+        Ok(_) => relay.sent(&batch),
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite task market progress write failed");
+        }
+    }
+}
+
+/// How [`beat_beside`] ends.
+struct Beside<T> {
+    /// The output of the work. `None` at a halt, or when a beat answers
+    /// `false`, as a lost claim does.
+    out: Option<T>,
+    /// The beat write in flight at the end, if any. It runs on in its task.
+    writing: Option<tokio::task::JoinHandle<bool>>,
+}
+
+/// Poll `work` to its end, and run `beat` every `every` beside it, until
+/// `halt`.
+///
+/// The ticks run in the task that polls `work`. So a thread that blocks
+/// stops the beat too, and the beat stays a sign of life.
+///
+/// Each beat write runs in its own task, and the next tick waits for it.
+/// The time of a slow or hung write never counts against a budget of
+/// `work`. The end of `work` or a `halt` never drops a write in flight. The
+/// write ends in its task. A dropped `SyncConnectionWrapper` call blocks its
+/// thread until the statement ends. On a current-thread runtime, the drop
+/// panics.
+async fn beat_beside<T, B, BF>(
+    work: impl std::future::Future<Output = T>,
+    halt: impl std::future::Future<Output = ()>,
+    every: Duration,
+    mut beat: B,
+) -> Beside<T>
+where
+    B: FnMut() -> BF,
+    BF: std::future::Future<Output = bool> + Send + 'static,
+{
+    let mut ticks = tokio::time::interval(every);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick ends at once, and the claim is fresh.
+    ticks.tick().await;
+    let mut work = std::pin::pin!(work);
+    let mut halt = std::pin::pin!(halt);
+    let mut writing: Option<tokio::task::JoinHandle<bool>> = None;
+    loop {
+        let out = tokio::select! {
+            out = &mut work => Some(out),
+            () = &mut halt => None,
+            alive = async { writing.as_mut()?.await.ok() }, if writing.is_some() => {
+                writing = None;
+                match alive {
+                    Some(false) => None,
+                    Some(true) => continue,
+                    None => {
+                        tracing::warn!("harvest-sqlite beat write task failed");
+                        continue;
+                    }
+                }
+            }
+            _ = ticks.tick(), if writing.is_none() => {
+                writing = Some(tokio::spawn(beat()));
+                continue;
+            }
+        };
+        return Beside { out, writing };
+    }
+}
+
+/// The serving loops of one process: the claims of its queues and the
+/// sweep of the market.
+pub struct Serving {
+    pub market: Arc<Market>,
+    pub workers: Arc<Workers>,
+    /// The body of each registered activity, by name.
+    pub handlers: HashMap<String, ActivityHandlerFn>,
+    pub state: autumn_harvest::context::SharedState,
+    /// The codecs of this process. A claim decodes the stored input and
+    /// checkpoint of its task with them before the body runs.
+    pub codecs: autumn_harvest::payload_codec::PayloadCodecs,
+    /// The worker id of this process. Each claim names it.
+    pub worker_id: String,
+    pub fleet: Arc<OnceLock<HarvestFleet>>,
+    /// The runtime that decides the claimed decisions, with each workflow
+    /// type of the process. `None` claims no decision. The lock keeps
+    /// `&Serving` shareable: the run takes the runtime out once.
+    pub decider: std::sync::Mutex<Option<SqliteRuntime>>,
+    /// `WorkerConfig::labels`. A claim takes only a row whose `requires`
+    /// they meet.
+    pub labels: HashMap<String, String>,
+    /// `WorkerConfig::cost_hold`. A claim leaves each held activity for
+    /// another process.
+    pub cost_hold: Option<autumn_harvest::cost_hold::CostHold>,
+    /// The circuit breakers of this process. In slot mode, each driver of
+    /// the process shares them. A remote call asks them first and reports
+    /// its outcome to them, as an inline call does.
+    pub breakers: Arc<autumn_harvest::circuit_breaker::CircuitBreakerRegistry>,
+    /// The engine recorder of this process. Each remote attempt records
+    /// its attempt, panic and breaker metrics on it, as a Postgres worker
+    /// that runs the body does.
+    pub metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+    /// The build of this process, the `build_id` label of each attempt.
+    pub worker_build: String,
+    /// `HarvestBuilder::write_ledger`. A body stages its entries under it,
+    /// and the driver stores them with the completion.
+    pub write_ledger: Option<Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
+    /// The declared result cap of each registered activity that declares
+    /// one, by name. A result carries the cap of its activity, and the
+    /// driver checks the result against it.
+    pub result_caps: HashMap<String, u64>,
+}
+
+impl Serving {
+    /// Serve and sweep until `stop`. A claim in flight at the stop goes
+    /// back with no crash strike, and its body stops.
+    pub(crate) async fn run(self, stop: CancellationToken) {
+        let decider = self
+            .decider
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        tokio::join!(
+            self.serve(&stop),
+            self.serve_decisions(decider, &stop),
+            self.sweep_loop(&stop)
+        );
+    }
+
+    /// Claim and decide one decision at a time, as a Postgres worker polls
+    /// the workflow tasks of its queues apart from its activity tasks.
+    async fn serve_decisions(&self, decider: Option<SqliteRuntime>, stop: &CancellationToken) {
+        let Some(mut decider) = decider else {
+            return;
+        };
+        let mut names = decider.workflow_names();
+        names.sort_unstable();
+        let mut wake = self.market.wake();
+        loop {
+            if !self.admits(stop).await {
+                return;
+            }
+            match self.market.claim_decision(&names, &self.worker_id).await {
+                Ok(Some(claim)) => {
+                    let _held = InFlight::hold(&self.market.in_flight);
+                    if !self.decision_admitted(&claim, stop).await {
+                        continue;
+                    }
+                    let claim = Arc::new(claim);
+                    let verdict = self.decide_beating(&mut decider, &claim, stop).await;
+                    let posted = match &verdict {
+                        Some(verdict) => {
+                            self.post_until_settled(stop, || {
+                                self.market.post_verdict(&claim, verdict)
+                            })
+                            .await
+                        }
+                        None => None,
+                    };
+                    match posted {
+                        Some(true) => {}
+                        Some(false) => tracing::debug!(
+                            decision = %claim.decision.decision_id,
+                            "a remote verdict lost its claim and changes nothing"
+                        ),
+                        None => self.give_back(&claim.fence(), None, stop).await,
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "harvest-sqlite decision claim failed"),
+            }
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = self.market.draining.cancelled() => {}
+                () = tokio::time::sleep(POLL) => {}
+                () = wake.changed() => {}
+            }
+        }
+    }
+
+    /// Decide `claim` on `decider`, and beat the claim until the verdict.
+    ///
+    /// The beat runs in the task that polls the decision. So a body that
+    /// blocks its thread stops the beat too, and the driver cuts the claim.
+    /// `None` at a stop, at the drain deadline, or when the claim is gone.
+    async fn decide_beating(
+        &self,
+        decider: &mut SqliteRuntime,
+        claim: &Arc<DecisionClaim>,
+        stop: &CancellationToken,
+    ) -> Option<RemoteVerdict> {
+        let decide = self.scoped_to(&claim.target_key, decider.decide_remote(&claim.decision));
+        let halt = self.halted(stop);
+        beat_beside(decide, halt, self.market.decision_beat, || {
+            let market = Arc::clone(&self.market);
+            let claim = Arc::clone(claim);
+            async move {
+                match market.beat_decision(&claim).await {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        tracing::debug!(
+                            decision = %claim.decision.decision_id,
+                            "a remote decision lost its claim; its body stops"
+                        );
+                        false
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "harvest-sqlite decision beat failed");
+                        true
+                    }
+                }
+            }
+        })
+        .await
+        .out
+    }
+
+    /// End at `stop` or at the drain deadline.
+    async fn halted(&self, stop: &CancellationToken) {
+        tokio::select! {
+            () = stop.cancelled() => {}
+            () = self.market.releasing.cancelled() => {}
+        }
+    }
+
+    /// Wait for the driver of the file of `claim` to admit it. The driver
+    /// checks the hold of its queue, then a slot of the key of its run.
+    ///
+    /// A Postgres worker runs a workflow task only after its claim passed
+    /// the hold and the key gate. A decision with no key and no admitted
+    /// local body runs no body, so it needs no admission. `false` when the
+    /// claim is gone: the queue was held, the key was full, or the run
+    /// closed. A wait past the grace of the market puts the claim back to
+    /// `PENDING`, as the wait of an activity admission does. A stop puts it
+    /// back too. A failed write at a stop leaves the claim to the sweep,
+    /// which puts it back with no crash strike.
+    async fn decision_admitted(&self, claim: &DecisionClaim, stop: &CancellationToken) -> bool {
+        if !claim.decision.needs_admission() {
+            return true;
+        }
+        let fence = claim.fence();
+        let mut wake = self.market.wake();
+        let until = Instant::now() + self.market.grace;
+        loop {
+            match self.market.admission_at(&fence).await {
+                Ok(None) => return false,
+                Ok(Some(Some(_))) => return true,
+                Ok(Some(None)) => {}
+                Err(error) => tracing::warn!(%error, "harvest-sqlite task market read failed"),
+            }
+            if Instant::now() >= until || self.stopping(stop) {
+                match self.market.unclaim(&fence).await {
+                    Ok(true) => return false,
+                    // The driver wrote the admission or took the row first.
+                    // The next read tells which.
+                    Ok(false) => continue,
+                    Err(error) => {
+                        tracing::warn!(%error, "harvest-sqlite cannot put back a decision claim");
+                        if self.stopping(stop) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = self.market.releasing.cancelled() => {}
+                () = tokio::time::sleep(POLL) => {}
+                () = wake.changed() => {}
+            }
+        }
+    }
+
+    /// Whether this process may claim a new row. A drained process claims
+    /// nothing more, so the call waits for `stop` and answers `false`.
+    async fn admits(&self, stop: &CancellationToken) -> bool {
+        if self.market.is_draining() {
+            stop.cancelled().await;
+        }
+        !stop.is_cancelled()
+    }
+
+    /// Claim and run one task at a time.
+    async fn serve(&self, stop: &CancellationToken) {
+        let mut names: Vec<String> = self.handlers.keys().cloned().collect();
+        names.sort_unstable();
+        let mut wake = self.market.wake();
+        loop {
+            if !self.admits(stop).await {
+                return;
+            }
+            let filter = ClaimFilter {
+                labels: &self.labels,
+                cost_hold: self.cost_hold.as_ref(),
+            };
+            match self.market.claim(&names, &self.worker_id, &filter).await {
+                Ok(Some(claim)) => {
+                    self.run_claim(claim, stop).await;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "harvest-sqlite task market claim failed"),
+            }
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = self.market.draining.cancelled() => {}
+                () = tokio::time::sleep(POLL) => {}
+                () = wake.changed() => {}
+            }
+        }
+    }
+
+    /// Run the body of `claim`, write its heartbeats, and post its result.
+    ///
+    /// A task past its start or total deadline runs no body. Its claim
+    /// goes back, and the driver times the task out. The body runs only
+    /// after the file of the task admits its start. A poll or a slow read
+    /// can bring the admission late, so the total deadline is read again
+    /// after the wait. The start deadline does not apply then, because the
+    /// admission started the task. The driver reads the deadline again
+    /// with its own clock. If that clock reads it as not passed, the task
+    /// goes out again with no start deadline. A paused run times out
+    /// nothing there, so its task waits for the resume. The body runs in the scope of
+    /// that file, as an inline attempt of the file runs. A `stop` or a
+    /// drain deadline stops the body, and the claim goes back with its last
+    /// heartbeat. A post that fails runs again until the claim settles.
+    async fn run_claim(&self, claim: Claim, stop: &CancellationToken) {
+        let _held = InFlight::hold(&self.market.in_flight);
+        let Some(handler) = self.handlers.get(&claim.task.name).copied() else {
+            self.give_back_unrun(&claim.fence(), stop).await;
+            return;
+        };
+        if let Some(bound) = autumn_harvest_sqlite::remote_task_bound(&claim.task, now_ms()) {
+            tracing::debug!(
+                task_id = %claim.task.task_id,
+                %bound,
+                "a remote task passed its deadline before its claim and runs no body"
+            );
+            self.give_back_unrun(&claim.fence(), stop).await;
+            return;
+        }
+        let Some(admission) = self.admission(&claim, stop).await else {
+            return;
+        };
+        if let Some(bound) = autumn_harvest_sqlite::admitted_task_bound(&claim.task, now_ms()) {
+            tracing::debug!(
+                task_id = %claim.task.task_id,
+                %bound,
+                "a remote task passed its total deadline in its admission wait and runs no body"
+            );
+            self.give_back_unrun(&claim.fence(), stop).await;
+            return;
+        }
+        let claim = Arc::new(claim);
+        let run = self.run_admitted(&claim, handler, &admission, stop);
+        self.scoped_to(&claim.target_key, run).await;
+    }
+
+    /// Run `future` in the fleet scope of the file `target_key`. A remote
+    /// activity body and a remote decision both run there, so user code
+    /// sees the tenant of its run, as an inline body does.
+    async fn scoped_to<F: std::future::Future>(&self, target_key: &str, future: F) -> F::Output {
+        match self.scope_of(target_key) {
+            Some(key) => super::fleet::scoped(key, future).await,
+            None => future.await,
+        }
+    }
+
+    /// The fleet key of the file `target_key`, for the scope of a remote
+    /// body. `None` for the control file, whose bodies run in no tenant
+    /// scope.
+    fn scope_of(&self, target_key: &str) -> Option<autumn_web::fleet_layout::FleetDbKey> {
+        if target_key == CONTROL_KEY {
+            return None;
+        }
+        let fleet = self.fleet.get()?;
+        fleet.database_fleet().key_for_name(target_key).ok()
+    }
+
+    /// Wait for the file of `claim` to admit its start.
+    ///
+    /// `None` when the claim is gone: the file held the task, timed it
+    /// out, or took it back. A wait past the grace of the market puts the
+    /// claim back to `PENDING`, so a live driver of another process can
+    /// admit it.
+    async fn admission(&self, claim: &Claim, stop: &CancellationToken) -> Option<RemoteAdmission> {
+        let mut wake = self.market.wake();
+        let until = Instant::now() + self.market.grace;
+        loop {
+            match self.market.admission_of(claim).await {
+                Ok(None) => return None,
+                Ok(Some(Some(text))) => return self.admitted(claim, &text, stop).await,
+                Ok(Some(None)) => {}
+                Err(error) => tracing::warn!(%error, "harvest-sqlite task market read failed"),
+            }
+            if Instant::now() >= until || self.stopping(stop) {
+                return self.put_back(claim, stop).await;
+            }
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = self.market.releasing.cancelled() => {}
+                () = tokio::time::sleep(POLL) => {}
+                () = wake.changed() => {}
+            }
+        }
+    }
+
+    /// The admission `text` of `claim`. A damaged admission gives the claim
+    /// back, and the answer is `None`.
+    async fn admitted(
+        &self,
+        claim: &Claim,
+        text: &str,
+        stop: &CancellationToken,
+    ) -> Option<RemoteAdmission> {
+        match serde_json::from_str(text) {
+            Ok(admission) => Some(admission),
+            Err(error) => {
+                tracing::warn!(%error, "harvest-sqlite task market admission is damaged");
+                self.give_back_unrun(&claim.fence(), stop).await;
+                None
+            }
+        }
+    }
+
+    /// Put `claim` back to `PENDING` at the end of its admission wait.
+    ///
+    /// The driver can admit the claim after the last read of the wait and
+    /// before the unclaim. The unclaim then changes no row, so the wait
+    /// reads the admission again. An admitted claim runs its body. At a stop
+    /// or a drain deadline, it goes back instead. A failed write runs again
+    /// with a backoff. At a stop, a failed write leaves the claim to the
+    /// sweep, which puts it back once this worker stops.
+    async fn put_back(&self, claim: &Claim, stop: &CancellationToken) -> Option<RemoteAdmission> {
+        let mut wait = POST_RETRY_FIRST;
+        loop {
+            match self.market.unclaim(&claim.fence()).await {
+                Ok(true) => return None,
+                Ok(false) => match self.market.admission_of(claim).await {
+                    Ok(None) => return None,
+                    Ok(Some(Some(text))) => {
+                        let admission = self.admitted(claim, &text, stop).await?;
+                        if !self.stopping(stop) {
+                            return Some(admission);
+                        }
+                        self.give_back_unrun(&claim.fence(), stop).await;
+                        return None;
+                    }
+                    Ok(Some(None)) => {}
+                    Err(error) => tracing::warn!(%error, "harvest-sqlite task market read failed"),
+                },
+                Err(error) => tracing::warn!(
+                    %error,
+                    "harvest-sqlite cannot put back a task market claim; it runs again"
+                ),
+            }
+            if self.stopping(stop) {
+                return None;
+            }
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = self.market.releasing.cancelled() => {}
+                () = tokio::time::sleep(wait) => {}
+            }
+            wait = wait.saturating_mul(2).min(POST_RETRY_MAX);
+        }
+    }
+
+    /// Whether a stop or a drain deadline ends the claims of this process.
+    fn stopping(&self, stop: &CancellationToken) -> bool {
+        stop.is_cancelled() || self.market.releasing.is_cancelled()
+    }
+
+    /// Run the body of the admitted `claim` with `handler`, write its
+    /// heartbeats, and post its result.
+    async fn run_admitted(
+        &self,
+        claim: &Arc<Claim>,
+        handler: ActivityHandlerFn,
+        admission: &RemoteAdmission,
+        stop: &CancellationToken,
+    ) {
+        let latest: Arc<Mutex<Option<Value>>> = Arc::default();
+        let mut beat = {
+            let latest = Arc::clone(&latest);
+            move |details: &Value| {
+                *latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(details.clone());
+            }
+        };
+        let body: &ContextFn = &handler;
+        // The stream hub of the run lives on the driver of its file. So the
+        // live chunks wait here, and each flush writes them to the row.
+        let relay = Arc::new(ProgressRelay::default());
+        let serve = autumn_harvest_sqlite::RemoteServe {
+            codecs: &self.codecs,
+            handler: body,
+            state: &self.state,
+            worker_id: &self.worker_id,
+            breakers: &self.breakers,
+            admission,
+            metrics: &self.metrics,
+            worker_build: &self.worker_build,
+            write_ledger: self.write_ledger.as_ref(),
+            progress: Some(Arc::clone(&relay) as Arc<dyn ActivityProgressSink>),
+            max_result_bytes: self.result_caps.get(&claim.task.name).copied(),
+        };
+        // The body goes on the heap, so the serving loop keeps a small future.
+        let run = Box::pin(autumn_harvest_sqlite::run_remote_task(
+            &claim.task,
+            &serve,
+            &mut beat,
+        ));
+        // A flush keeps its details until its write ends. A stop lets a
+        // write in flight end, and the give back then still carries the beat.
+        // A failed write leaves them for the next flush or the give back.
+        let halt = self.halted(stop);
+        let codecs = Arc::new(self.codecs.clone());
+        let flushing = beat_beside(run, halt, self.market.flush, || {
+            let market = Arc::clone(&self.market);
+            let claim = Arc::clone(claim);
+            let relay = Arc::clone(&relay);
+            let latest = Arc::clone(&latest);
+            let codecs = Arc::clone(&codecs);
+            async move {
+                flush_progress(&market, &claim, &relay, &codecs).await;
+                let details = latest
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                let Some(details) = details else {
+                    return true;
+                };
+                match market.heartbeat(&claim, &details, &codecs).await {
+                    Ok(_) => {
+                        // A newer beat of the body waits for the next flush.
+                        let _written = latest
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take_if(|held| *held == details);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "harvest-sqlite task market heartbeat failed");
+                    }
+                }
+                true
+            }
+        })
+        .await;
+        let Some(result) = flushing.out else {
+            let details = latest.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let sealed = details
+                .and_then(|details| remote_wire::seal_heartbeat(&self.codecs, &details).ok())
+                .map(|sealed| sealed.to_string());
+            self.give_back(&claim.fence(), sealed, stop).await;
+            return;
+        };
+        // A flush in flight ends first. Its older chunks then never land
+        // after the last chunks.
+        if let Some(write) = flushing.writing {
+            let _ = write.await;
+        }
+        // The last chunks go before the result, so the driver relays them
+        // before it applies the result.
+        flush_progress(&self.market, claim, &relay, &self.codecs).await;
+        let posted = self
+            .post_until_settled(stop, || self.market.post(claim, &result, &self.codecs))
+            .await;
+        match posted {
+            Some(true) => {}
+            Some(false) => tracing::debug!(
+                task_id = %claim.task.task_id,
+                "a remote result lost its claim and changes nothing"
+            ),
+            None => self.give_back(&claim.fence(), None, stop).await,
+        }
+    }
+
+    /// Run the fenced write `post` until it answers, with a backoff between
+    /// the failures.
+    ///
+    /// A failed post or give back keeps its claim, and nothing else settles
+    /// a claim of a live process. So the write runs again until the row
+    /// takes it, or the fence shows that the claim is gone. `None` when a
+    /// stop or a drain deadline came first.
+    async fn post_until_settled<F, Fut>(
+        &self,
+        stop: &CancellationToken,
+        mut post: F,
+    ) -> Option<bool>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<bool, String>>,
+    {
+        let mut wait = POST_RETRY_FIRST;
+        loop {
+            match post().await {
+                Ok(current) => return Some(current),
+                Err(error) => {
+                    tracing::warn!(%error, "harvest-sqlite task market write failed; it runs again");
+                }
+            }
+            tokio::select! {
+                () = stop.cancelled() => return None,
+                () = self.market.releasing.cancelled() => return None,
+                () = tokio::time::sleep(wait) => {}
+            }
+            wait = wait.saturating_mul(2).min(POST_RETRY_MAX);
+        }
+    }
+
+    /// Give back the claim `fence` with no crash strike, with the sealed
+    /// `heartbeat`. A failed write runs again, as a failed post does. At a
+    /// stop or a drain deadline, a failed write leaves the claim to the
+    /// sweep, which returns it once this worker stops.
+    async fn give_back(
+        &self,
+        fence: &ClaimFence<'_>,
+        heartbeat: Option<String>,
+        stop: &CancellationToken,
+    ) {
+        let given = self
+            .post_until_settled(stop, || self.market.give_back(fence, heartbeat.clone()))
+            .await;
+        if given.is_none() {
+            tracing::warn!("harvest-sqlite cannot give back a task market claim");
+        }
+    }
+
+    /// Give back the claim `fence`, under which no body ran, with no crash
+    /// strike. The driver then gives back the rate token of its admission.
+    /// A failed write runs again, as in [`Self::give_back`].
+    async fn give_back_unrun(&self, fence: &ClaimFence<'_>, stop: &CancellationToken) {
+        let given = self
+            .post_until_settled(stop, || self.market.give_back_unrun(fence))
+            .await;
+        if given.is_none() {
+            tracing::warn!("harvest-sqlite cannot give back a task market claim");
+        }
+    }
+
+    /// Sweep the claims, and wake the driver of each file with settled
+    /// rows, at each commit and at least once per stale window.
+    async fn sweep_loop(&self, stop: &CancellationToken) {
+        let every = (self.market.stale / 2).max(Duration::from_millis(100));
+        let mut wake = self.market.wake();
+        loop {
+            if let Err(error) = self.market.sweep(&self.workers).await {
+                tracing::warn!(%error, "harvest-sqlite task market sweep failed");
+            }
+            self.nudge().await;
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(every) => {}
+                () = wake.changed() => {}
+            }
+        }
+    }
+
+    /// Wake the driver of each file with settled rows. A file of an owned
+    /// slot that no process drives opens here, so its driver settles them.
+    async fn nudge(&self) {
+        let keys = match self.market.settled_keys().await {
+            Ok(keys) => keys,
+            Err(error) => {
+                tracing::warn!(%error, "harvest-sqlite task market read failed");
+                return;
+            }
+        };
+        let Some(fleet) = self.fleet.get() else {
+            return;
+        };
+        for name in keys {
+            // A settled row with no live remote work is an orphan. Only a
+            // marked pass syncs a driver that lists no remote work, and the
+            // sync deletes the row.
+            self.market.mark_dirty(&name);
+            let driver = self
+                .market
+                .drivers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&name)
+                .cloned();
+            if let Some(own) = driver {
+                poke(&own);
+                continue;
+            }
+            let files = fleet.database_fleet();
+            let Ok(key) = files.key_for_name(&name) else {
+                continue;
+            };
+            if !files.owns(&key) || fleet.sibling_driven(&key) {
+                continue;
+            }
+            if let Ok(Some((file, _))) = fleet.open_existing_tracked(&key).await {
+                let _ = file.run(|_| ()).await;
+            }
+        }
+    }
+}
+
+pub(super) mod claim_state;
+
+#[cfg(test)]
+mod serving_tests;
+
+#[cfg(test)]
+mod decision_budget_tests;
+
+#[cfg(test)]
+mod sealed_staged_tests;
+
+#[cfg(test)]
+mod settle_retry_tests;
+
+#[cfg(test)]
+mod decision_slot_tests;
+
+#[cfg(test)]
+mod admit_race_tests;
+
+#[cfg(test)]
+mod decision_hold_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A market on a fresh control database in `dir`, with `threshold`.
+    fn market(dir: &std::path::Path, threshold: i32) -> Market {
+        let pool = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+            url: Some(format!("sqlite://{}", dir.join("control.db").display())),
+            ..autumn_web::config::DatabaseConfig::default()
+        })
+        .unwrap()
+        .unwrap();
+        let config = autumn_harvest::builder::WorkerConfig {
+            poison_pill_threshold: threshold,
+            queues: vec!["remote".to_owned()],
+            ..autumn_harvest::builder::WorkerConfig::default()
+        };
+        Market::new(pool, &config)
+    }
+
+    /// A published task of the `remote` queue.
+    fn task() -> RemoteTask {
+        RemoteTask {
+            task_id: uuid::Uuid::new_v4().to_string(),
+            exec_id: autumn_harvest::ExecutionId::new(),
+            activity_id: autumn_harvest::ActivityExecId::new(),
+            name: "far".to_owned(),
+            queue: "remote".to_owned(),
+            input: Value::Null,
+            attempt: 0,
+            reclaims: 0,
+            max_attempts: 3,
+            retry_policy: None,
+            start_to_close_ms: None,
+            schedule_to_close_at: None,
+            schedule_to_start_at: None,
+            heartbeat_timeout_ms: None,
+            heartbeat_details: None,
+            last_error: None,
+            workflow_id: "w".to_owned(),
+            workflow_type: "flow".to_owned(),
+            tenant: None,
+            context_headers: None,
+            published_at: 0,
+            builds: None,
+            required_capabilities: None,
+        }
+    }
+
+    /// The names that a claim of the tests may take.
+    /// A claim filter of a process with no labels and no cost hold.
+    fn open() -> ClaimFilter<'static> {
+        static LABELS: std::sync::LazyLock<HashMap<String, String>> =
+            std::sync::LazyLock::new(HashMap::new);
+        ClaimFilter {
+            labels: &LABELS,
+            cost_hold: None,
+        }
+    }
+
+    fn names() -> Vec<String> {
+        vec!["far".to_owned()]
+    }
+
+    /// The claimant `id` seen as `sighting`.
+    fn seen(id: &str, sighting: Sighting) -> HashMap<String, Sighting> {
+        HashMap::from([(id.to_owned(), sighting)])
+    }
+
+    /// The state and the crash strikes of the one row of the file `slot-0`.
+    async fn state_of(market: &Market) -> (String, i32, Option<String>) {
+        let row = market.rows_of("slot-0").await.unwrap().remove(0);
+        (row.state, row.crash_strikes, row.error)
+    }
+
+    /// Claim the one row for `claimant`, and admit its start as the driver
+    /// of its file does. A sweep strikes only a claim whose body can run.
+    async fn claim_admitted(market: &Market, claimant: &str) -> Claim {
+        let claim = market
+            .claim(&names(), claimant, &open())
+            .await
+            .unwrap()
+            .unwrap();
+        let row = market.rows_of(&claim.target_key).await.unwrap().remove(0);
+        let admission = r#"{"started_at":0,"llm_budget":null}"#.to_owned();
+        assert!(market.record_admission(&row, admission).await.unwrap());
+        claim
+    }
+
+    /// A dead claim that waits for its admission ran no body. The sweep
+    /// puts it back to `PENDING` with no crash strike.
+    #[tokio::test]
+    async fn a_dead_claim_with_no_admission_returns_with_no_strike() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        market.publish("slot-0", &task()).await.unwrap();
+        market
+            .claim(&names(), "dead", &open())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let rows = market.running_rows().await.unwrap();
+        market
+            .sweep_rows(rows, &seen("dead", Sighting::Dead), Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(state_of(&market).await, ("PENDING".to_owned(), 0, None));
+    }
+
+    /// Under the threshold, a claim of a dead claimant returns at once,
+    /// with one crash strike. The next publish keeps the strike.
+    #[tokio::test]
+    async fn a_dead_claim_under_the_threshold_returns_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let published = task();
+        market.publish("slot-0", &published).await.unwrap();
+        claim_admitted(&market, "dead").await;
+
+        let rows = market.running_rows().await.unwrap();
+        market
+            .sweep_rows(rows, &seen("dead", Sighting::Dead), Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(state_of(&market).await, ("RETURNED".to_owned(), 1, None));
+
+        let again = RemoteTask {
+            reclaims: 1,
+            ..published
+        };
+        market.publish("slot-0", &again).await.unwrap();
+        assert_eq!(state_of(&market).await, ("PENDING".to_owned(), 1, None));
+    }
+
+    /// At the threshold, the first sweep that sees a dead claim holds it.
+    /// The second sweep in a row quarantines it with the poison-pill
+    /// reason. Twin of `poison_pill_tests::last_strike_waits_for_a_second_sweep`.
+    #[tokio::test]
+    async fn the_last_strike_waits_for_a_second_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 1);
+        market.ready().await.unwrap();
+        market.publish("slot-0", &task()).await.unwrap();
+        claim_admitted(&market, "dead").await;
+        let dead = seen("dead", Sighting::Dead);
+
+        let rows = market.running_rows().await.unwrap();
+        market
+            .sweep_rows(rows, &dead, Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(state_of(&market).await, ("RUNNING".to_owned(), 0, None));
+
+        let rows = market.running_rows().await.unwrap();
+        market
+            .sweep_rows(rows, &dead, Instant::now())
+            .await
+            .unwrap();
+        let (state, strikes, error) = state_of(&market).await;
+        assert_eq!((state.as_str(), strikes), ("QUARANTINED", 1));
+        let expected = DeadLetterReason::PoisonPill {
+            crash_strikes: 1,
+            last_worker_id: Some("dead".to_owned()),
+        }
+        .to_string();
+        assert_eq!(error, Some(expected));
+    }
+
+    /// A live claimant keeps its claim through any number of sweeps.
+    #[tokio::test]
+    async fn a_live_claim_is_never_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 1);
+        market.ready().await.unwrap();
+        market.publish("slot-0", &task()).await.unwrap();
+        claim_admitted(&market, "live").await;
+
+        for _ in 0..3 {
+            let rows = market.running_rows().await.unwrap();
+            market
+                .sweep_rows(rows, &seen("live", Sighting::Live), Instant::now())
+                .await
+                .unwrap();
+        }
+        assert_eq!(state_of(&market).await, ("RUNNING".to_owned(), 0, None));
+    }
+
+    /// A claimant with no registry row keeps its claim for one stale
+    /// window, so a process that has not beat yet is not dead.
+    #[tokio::test]
+    async fn an_absent_claimant_waits_for_one_stale_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        market.publish("slot-0", &task()).await.unwrap();
+        claim_admitted(&market, "new").await;
+        let start = Instant::now();
+
+        let rows = market.running_rows().await.unwrap();
+        market
+            .sweep_rows(rows, &HashMap::new(), start)
+            .await
+            .unwrap();
+        assert_eq!(state_of(&market).await, ("RUNNING".to_owned(), 0, None));
+
+        let later = start + market.stale + Duration::from_millis(1);
+        let rows = market.running_rows().await.unwrap();
+        market
+            .sweep_rows(rows, &HashMap::new(), later)
+            .await
+            .unwrap();
+        assert_eq!(state_of(&market).await, ("RETURNED".to_owned(), 1, None));
+    }
+
+    /// A post of a returned claim changes nothing, and the new claim posts.
+    #[tokio::test]
+    async fn a_stale_post_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let published = task();
+        market.publish("slot-0", &published).await.unwrap();
+        let first = market.claim(&names(), "a", &open()).await.unwrap().unwrap();
+        let rows = market.running_rows().await.unwrap();
+        market
+            .sweep_rows(rows, &seen("a", Sighting::Dead), Instant::now())
+            .await
+            .unwrap();
+        let again = RemoteTask {
+            reclaims: 1,
+            ..published
+        };
+        market.publish("slot-0", &again).await.unwrap();
+        let second = market.claim(&names(), "b", &open()).await.unwrap().unwrap();
+
+        let result = |claim: &Claim| RemoteResult {
+            task_id: claim.task.task_id.clone(),
+            attempt: claim.task.attempt,
+            reclaims: claim.task.reclaims,
+            worker_id: claim.claimant.clone(),
+            outcome: Ok(Value::Null),
+            heartbeat: None,
+            elapsed_ms: 0,
+            silent: false,
+            llm_calls: Vec::new(),
+            short_circuit: false,
+            deferred_until: None,
+            staged_writes: Vec::new(),
+            result_cap: None,
+            past_publish_close: false,
+        };
+        let codecs = PayloadCodecs::default();
+        assert!(!market.post(&first, &result(&first), &codecs).await.unwrap());
+        assert!(
+            !market
+                .heartbeat(&first, &Value::Null, &codecs)
+                .await
+                .unwrap()
+        );
+        assert!(
+            market
+                .post(&second, &result(&second), &codecs)
+                .await
+                .unwrap()
+        );
+        assert_eq!(state_of(&market).await.0, "DONE");
+    }
+
+    /// A claim writes its live chunks under its fence, sealed. A stale
+    /// claim writes nothing, and a new publish of the task clears them.
+    #[tokio::test]
+    async fn a_claim_relays_its_chunks_under_its_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let published = task();
+        market.publish("slot-0", &published).await.unwrap();
+        let claim = market.claim(&names(), "a", &open()).await.unwrap().unwrap();
+        let chunk = autumn_harvest::activity_progress::ActivityProgress {
+            execution_id: published.exec_id,
+            activity_id: published.activity_id,
+            activity_type: published.name.clone(),
+            attempt: 1,
+            index: 0,
+            chunk: serde_json::json!({ "text": "hel" }),
+        };
+        let codecs = PayloadCodecs::default();
+        assert!(
+            market
+                .relay_progress(&claim, std::slice::from_ref(&chunk), &codecs)
+                .await
+                .unwrap()
+        );
+        let rows = market.rows_of("slot-0").await.unwrap();
+        let sealed: Value = serde_json::from_str(rows[0].progress.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            remote_wire::open_progress(&codecs, &sealed).unwrap(),
+            std::slice::from_ref(&chunk)
+        );
+
+        let stale = Claim {
+            claimant: "b".to_owned(),
+            ..claim
+        };
+        assert!(
+            !market
+                .relay_progress(&stale, &[chunk], &codecs)
+                .await
+                .unwrap()
+        );
+        market
+            .publish(
+                "slot-0",
+                &RemoteTask {
+                    reclaims: 1,
+                    ..published
+                },
+            )
+            .await
+            .unwrap();
+        let rows = market.rows_of("slot-0").await.unwrap();
+        assert_eq!(rows[0].progress, None, "a new publish clears the chunks");
+    }
+
+    /// A claim takes only a served queue and a registered body.
+    #[tokio::test]
+    async fn a_claim_takes_only_its_queues_and_its_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let other = RemoteTask {
+            queue: "other".to_owned(),
+            ..task()
+        };
+        market.publish("slot-0", &other).await.unwrap();
+        assert!(
+            market
+                .claim(&names(), "a", &open())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        market.publish("slot-1", &task()).await.unwrap();
+        assert!(
+            market
+                .claim(&["near".to_owned()], "a", &open())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            market
+                .claim(&names(), "a", &open())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// A claim passes over a row whose `requires` the labels of the process
+    /// miss, and takes a later row that fits. Twin of the inline claim
+    /// rule in `dispatch::gate`.
+    #[tokio::test]
+    async fn a_claim_passes_over_a_row_that_its_labels_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let gpu = RemoteTask {
+            required_capabilities: Some("gpu = true".to_owned()),
+            ..task()
+        };
+        market.publish("slot-0", &gpu).await.unwrap();
+        market.publish("slot-1", &task()).await.unwrap();
+
+        let plain = market.claim(&names(), "a", &open()).await.unwrap().unwrap();
+        assert_eq!(plain.target_key, "slot-1", "the plain row fits");
+        assert!(
+            market
+                .claim(&names(), "a", &open())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let labels = HashMap::from([("gpu".to_owned(), "true".to_owned())]);
+        let capable = ClaimFilter {
+            labels: &labels,
+            cost_hold: None,
+        };
+        let claim = market
+            .claim(&names(), "b", &capable)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.target_key, "slot-0");
+    }
+
+    /// More rows than one claim page miss the labels of the process. The
+    /// claim reads past them and takes the later row that fits, as the
+    /// inline claim filters in its query.
+    #[tokio::test]
+    async fn a_claim_reads_past_a_full_page_of_rows_that_its_labels_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let held = usize::try_from(CLAIM_PAGE).unwrap() + 8;
+        for n in 0..held {
+            let gpu = RemoteTask {
+                required_capabilities: Some("gpu = true".to_owned()),
+                ..task()
+            };
+            market.publish(&format!("slot-{n:03}"), &gpu).await.unwrap();
+        }
+        market.publish("slot-plain", &task()).await.unwrap();
+
+        let claim = market.claim(&names(), "a", &open()).await.unwrap();
+        assert_eq!(
+            claim.map(|claim| claim.target_key).as_deref(),
+            Some("slot-plain"),
+            "the plain row behind a full page of gpu rows fits"
+        );
+    }
+
+    /// A row with builds needs the build of the claimant among them. A
+    /// worker with no build claims no such row, as on Postgres.
+    #[tokio::test]
+    async fn a_claim_takes_only_a_row_of_its_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+            url: Some(format!(
+                "sqlite://{}",
+                dir.path().join("control.db").display()
+            )),
+            ..autumn_web::config::DatabaseConfig::default()
+        })
+        .unwrap()
+        .unwrap();
+        let of_build = |build: &str| {
+            let config = autumn_harvest::builder::WorkerConfig {
+                queues: vec!["remote".to_owned()],
+                build_id: build.to_owned(),
+                ..autumn_harvest::builder::WorkerConfig::default()
+            };
+            Market::new(pool.clone(), &config)
+        };
+        let (none, old, new) = (of_build(""), of_build("old"), of_build("new"));
+        new.ready().await.unwrap();
+        let pinned = RemoteTask {
+            builds: Some(vec!["new".to_owned(), "newer".to_owned()]),
+            ..task()
+        };
+        new.publish("slot-0", &pinned).await.unwrap();
+        assert!(none.claim(&names(), "a", &open()).await.unwrap().is_none());
+        assert!(old.claim(&names(), "a", &open()).await.unwrap().is_none());
+        assert!(new.claim(&names(), "a", &open()).await.unwrap().is_some());
+        new.publish("slot-1", &task()).await.unwrap();
+        assert!(none.claim(&names(), "b", &open()).await.unwrap().is_some());
+    }
+
+    /// A codec that flips each byte, so a stored cell holds no plaintext.
+    #[derive(Debug)]
+    struct FlipCodec;
+
+    impl autumn_harvest::payload_codec::PayloadCodec for FlipCodec {
+        fn codec_id(&self) -> &'static str {
+            "flip"
+        }
+
+        fn encode(&self, raw: &[u8]) -> Result<Vec<u8>, autumn_harvest::payload_codec::CodecError> {
+            Ok(raw.iter().map(|byte| !byte).collect())
+        }
+
+        fn decode(
+            &self,
+            encoded: &[u8],
+        ) -> Result<Vec<u8>, autumn_harvest::payload_codec::CodecError> {
+            Ok(encoded.iter().map(|byte| !byte).collect())
+        }
+    }
+
+    /// The flip codecs with column encoding on.
+    fn flip_codecs() -> autumn_harvest::payload_codec::PayloadCodecs {
+        let mut codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
+        codecs.set_default(Arc::new(FlipCodec));
+        codecs.set_column_encoding(true);
+        codecs
+    }
+
+    /// The stored `(heartbeat, result)` of the one row of the file `slot-0`.
+    async fn cells_of(market: &Market) -> (Option<String>, Option<String>) {
+        let row = market.rows_of("slot-0").await.unwrap().remove(0);
+        (row.heartbeat, row.result)
+    }
+
+    /// The heartbeat and the result that a serving process writes hold
+    /// envelopes, as the file of the run holds them. Twin of
+    /// `codec_column_coverage_tests::a_heartbeat_checkpoint_is_ciphertext_and_the_retry_reads_plaintext`.
+    #[tokio::test]
+    async fn the_market_row_of_an_encrypted_run_holds_no_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let codecs = flip_codecs();
+        market.publish("slot-0", &task()).await.unwrap();
+        let claim = market.claim(&names(), "a", &open()).await.unwrap().unwrap();
+        let secret = serde_json::json!({ "ssn": "plain-ssn" });
+
+        assert!(market.heartbeat(&claim, &secret, &codecs).await.unwrap());
+        let result = RemoteResult {
+            task_id: claim.task.task_id.clone(),
+            attempt: claim.task.attempt,
+            reclaims: claim.task.reclaims,
+            worker_id: claim.claimant.clone(),
+            outcome: Ok(secret.clone()),
+            heartbeat: Some(secret.clone()),
+            elapsed_ms: 0,
+            silent: false,
+            llm_calls: Vec::new(),
+            short_circuit: false,
+            deferred_until: None,
+            staged_writes: Vec::new(),
+            result_cap: None,
+            past_publish_close: false,
+        };
+        assert!(market.post(&claim, &result, &codecs).await.unwrap());
+
+        let (heartbeat, posted) = cells_of(&market).await;
+        for cell in [heartbeat.unwrap(), posted.clone().unwrap()] {
+            assert!(
+                !cell.contains("plain-"),
+                "a market cell holds plaintext: {cell}"
+            );
+        }
+        let posted: RemoteResult = serde_json::from_str(&posted.unwrap()).unwrap();
+        let opened = autumn_harvest_sqlite::remote_wire::open_result(&codecs, posted);
+        assert_eq!(opened.outcome, Ok(secret.clone()));
+        assert_eq!(opened.heartbeat, Some(secret));
+    }
+
+    /// An erasure deletes each market row of the erased runs at once. A row
+    /// of another run stays.
+    #[tokio::test]
+    async fn erasing_a_run_deletes_its_market_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let erased = task();
+        let kept = task();
+        market.publish("slot-0", &erased).await.unwrap();
+        market.publish("slot-1", &kept).await.unwrap();
+
+        let gone = market.forget_runs(&[erased.exec_id]).await.unwrap();
+        assert_eq!(gone, 1);
+        assert!(market.rows_of("slot-0").await.unwrap().is_empty());
+        assert_eq!(market.rows_of("slot-1").await.unwrap().len(), 1);
+    }
+
+    /// The open adds the `builds` and `exec_id` columns to a table of an
+    /// older build.
+    #[tokio::test]
+    async fn the_open_adds_the_builds_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        let old_schema = SCHEMA_SQL
+            .replace("    builds        TEXT,\n", "")
+            .replace("    exec_id       TEXT,\n", "");
+        assert_ne!(old_schema, SCHEMA_SQL);
+        let mut conn = market.conn().await.unwrap();
+        conn.batch_execute(&old_schema).await.unwrap();
+        assert!(!has_column(&mut conn, "builds").await.unwrap());
+        assert!(!has_column(&mut conn, "exec_id").await.unwrap());
+        drop(conn);
+        market.ready().await.unwrap();
+        let mut conn = market.conn().await.unwrap();
+        assert!(has_column(&mut conn, "builds").await.unwrap());
+        assert!(has_column(&mut conn, "exec_id").await.unwrap());
+        market.publish("slot-0", &task()).await.unwrap();
+    }
+
+    /// The open adds the `progress` column to a table of an older build.
+    #[tokio::test]
+    async fn the_open_adds_the_progress_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        let old_schema = SCHEMA_SQL.replace("    progress      TEXT,\n", "");
+        assert_ne!(old_schema, SCHEMA_SQL);
+        let mut conn = market.conn().await.unwrap();
+        conn.batch_execute(&old_schema).await.unwrap();
+        assert!(!has_column(&mut conn, "progress").await.unwrap());
+        drop(conn);
+        market.ready().await.unwrap();
+        let mut conn = market.conn().await.unwrap();
+        assert!(has_column(&mut conn, "progress").await.unwrap());
+        market.publish("slot-0", &task()).await.unwrap();
+    }
+}

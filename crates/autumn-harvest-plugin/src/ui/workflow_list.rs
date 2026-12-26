@@ -188,7 +188,7 @@ pub(super) struct LiveView {
 const LIVE_SCRIPT: &str = include_str!("ui_live.js");
 
 /// `GET /ui/assets/live.js` (issue #1982).
-pub(super) async fn live_script() -> axum::response::Response {
+pub async fn live_script() -> axum::response::Response {
     use axum::http::header;
     (
         [

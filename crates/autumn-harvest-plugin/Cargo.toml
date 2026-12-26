@@ -362,10 +362,22 @@ required-features = ["sqlite"]
 name = "sqlite_plugin_fleet_wake"
 required-features = ["sqlite"]
 
+# Slot mode across hosts: a slot file moves to the host that claims its
+# range. It needs no Docker.
+[[test]]
+name = "sqlite_plugin_fleet_takeover"
+required-features = ["sqlite"]
+
 # Slot mode: the runs of one app spread over the slot files of a named
 # SQLite fleet. It needs no Docker.
 [[test]]
 name = "sqlite_plugin_slots"
+required-features = ["sqlite"]
+
+# Two processes on one slot fleet root: the flock election of each Harvest
+# file, the control standby and the crash takeover. It needs no Docker.
+[[test]]
+name = "sqlite_plugin_processes"
 required-features = ["sqlite"]
 
 # The durable agent under `HarvestPlugin` on SQLite. It needs no Docker.

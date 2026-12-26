@@ -1,0 +1,129 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/build_routing.rs`. See `docs/ledger/README.md`.
+
+["abort_ramp"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_build_policies", "harvest_ramp_retired_ids"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
+
+["allowed_builds"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_build_compat"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
+
+["allowed_builds_of_run"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_build_compat", "harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
+
+["clear_ramp"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_build_policies", "harvest_ramp_retired_ids"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
+
+["declare_compat"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_build_compat"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
+
+["eligible"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_build_compat"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
+
+["file_reachability"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions", "harvest_tasks"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
+
+["list_compat"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_build_compat"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
+
+["list_policies"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_build_policies"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
+
+["policy_row"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_build_policies"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
+
+["ramp_steps"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_build_policies"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
+
+["retired"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_ramp_retired_ids"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
+
+["revoke_compat"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_build_compat"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
+
+["set_policy"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_build_policies", "harvest_ramp_retired_ids"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
+
+["set_ramp"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_build_policies", "harvest_ramp_retired_ids"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"
+
+["step_stats"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/build_routing.md"

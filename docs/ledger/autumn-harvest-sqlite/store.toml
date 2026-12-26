@@ -8,6 +8,21 @@ tables = ["harvest_events"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
+["append_event_seq_inline"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+
+["block_for_non_determinism"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
 ["cancel_request"]
 driver = "per_task"
 backend = ["sqlite"]
@@ -24,6 +39,44 @@ tables = ["harvest_executions"]
 measured = "docs/performance-sqlite-hot-path.md"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
+["clear_nd_block"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
+["context_headers"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
+["deliveries_since"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+
+["stored_context_headers"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
+["copy_context_headers"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
 ["copy_inherited_fields"]
 driver = "per_task"
 backend = ["sqlite"]
@@ -31,6 +84,13 @@ kind = ["read", "write"]
 tables = ["harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
+
+["copy_start_source"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
 
 ["execution_error"]
 driver = "per_request"
@@ -136,14 +196,6 @@ tables = ["harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
-["last_event"]
-driver = "per_task"
-backend = ["sqlite"]
-kind = ["read"]
-tables = ["harvest_events"]
-measured = "unmeasured"
-plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
-
 ["load_attempts"]
 driver = "per_task"
 backend = ["sqlite"]
@@ -200,7 +252,7 @@ tables = ["harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
-["record_attempt"]
+["insert_attempt"]
 driver = "per_task"
 backend = ["sqlite"]
 kind = ["write"]
@@ -336,6 +388,13 @@ tables = ["harvest_signals"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
+["stored_execution_input"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
 ["stored_tail"]
 driver = "per_task"
 backend = ["sqlite"]
@@ -345,17 +404,31 @@ measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
 ["stamp_start_source"]
-driver = "per_request"
+driver = "per_task"
 backend = ["sqlite"]
 kind = ["write"]
 tables = ["harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
+["terminal_event"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+
 ["take_start_pending"]
 driver = "per_task"
 backend = ["sqlite"]
-kind = ["write"]
+kind = ["read", "write"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
+["name_and_queue_of"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
 tables = ["harvest_executions"]
 measured = "unmeasured"
 

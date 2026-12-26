@@ -14,7 +14,7 @@ use autumn_harvest::payload_codec::{CodecError, PayloadCodec, PayloadCodecs};
 use autumn_harvest::prelude::*;
 use autumn_harvest::testing::{HistorySnapshot, ReplayStatus, WorkflowReplayer};
 use autumn_harvest_sqlite::{
-    ActivitySpec, CanarySample, ExecutionId, RunState, SqliteReader, SqliteRuntime,
+    ActivitySpec, CanarySample, ExecutionId, RunState, SqliteReader, SqliteRuntime, StartOptions,
 };
 use serde_json::{Value, json};
 
@@ -122,7 +122,7 @@ async fn the_sample_is_newest_first_and_replays_with_the_reader_codecs() {
 
     let reader = SqliteReader::open(&path).unwrap();
     reader.set_payload_codecs(reverse_codecs()).unwrap();
-    let samples = reader.canary_sample(None, &[], 10).unwrap();
+    let samples = reader.canary_sample(None, None, &[], 10).unwrap();
 
     let ids: Vec<ExecutionId> = samples.iter().map(|sample| sample.exec_id).collect();
     assert_eq!(ids, vec![third, second, first]);
@@ -153,27 +153,61 @@ async fn the_sample_takes_the_limit_the_name_and_the_skipped_names() {
     };
 
     assert_eq!(
-        ids(reader.canary_sample(None, &[], 1).unwrap()),
+        ids(reader.canary_sample(None, None, &[], 1).unwrap()),
         vec![third]
     );
     assert_eq!(
         ids(reader
-            .canary_sample(Some("canary_branch"), &[], 10)
+            .canary_sample(Some("canary_branch"), None, &[], 10)
             .unwrap()),
         vec![third, first]
     );
     assert_eq!(
         ids(reader
-            .canary_sample(None, &["canary_wait".to_owned()], 10)
+            .canary_sample(None, None, &["canary_wait".to_owned()], 10)
             .unwrap()),
         vec![third, first]
     );
     assert!(
         reader
-            .canary_sample(Some("unknown"), &[], 10)
+            .canary_sample(Some("unknown"), None, &[], 10)
             .unwrap()
             .is_empty()
     );
+}
+
+/// Twin of `the_queue_name_filter_samples_one_queue`. Each run keeps the
+/// queue of its start, so `queue_name` samples the runs of that queue only.
+#[tokio::test]
+async fn the_sample_takes_the_queue_of_each_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("harvest.sqlite3");
+    let mut rt = runtime(&path);
+    let first = parked(&mut rt, "canary_wait").await;
+    let billing = rt
+        .start_workflow_with_options(
+            "canary_wait",
+            json!({ "secret": "plain" }),
+            StartOptions::new().queue("billing"),
+        )
+        .unwrap()
+        .exec_id;
+    let state = rt.run_until_blocked(billing).await.unwrap();
+    assert!(matches!(state, RunState::WaitingSignal(_)), "{state:?}");
+
+    let reader = SqliteReader::open(&path).unwrap();
+    reader.set_payload_codecs(reverse_codecs()).unwrap();
+    let ids = |queue: &str| -> Vec<ExecutionId> {
+        reader
+            .canary_sample(None, Some(queue), &[], 10)
+            .unwrap()
+            .iter()
+            .map(|sample| sample.exec_id)
+            .collect()
+    };
+    assert_eq!(ids("default"), vec![first]);
+    assert_eq!(ids("billing"), vec![billing]);
+    assert_eq!(ids("email"), Vec::<ExecutionId>::new());
 }
 
 /// A reader without the codec of the file cannot load a sample. The canary
@@ -187,7 +221,7 @@ async fn a_reader_without_the_codec_refuses_the_sample() {
     let exec = parked(&mut rt, "canary_branch").await;
 
     let reader = SqliteReader::open(&path).unwrap();
-    let samples = reader.canary_sample(None, &[], 10).unwrap();
+    let samples = reader.canary_sample(None, None, &[], 10).unwrap();
     assert_eq!(samples.len(), 1);
     assert_eq!(samples[0].exec_id, exec);
     assert_eq!(samples[0].workflow_name, "canary_branch");

@@ -13,14 +13,18 @@
 //! | `run-chain` | `reconstruct_legacy_chain_order`, `assemble_run_chain` |
 //! | `timeline` | `derive_timeline` |
 //! | `awaitables` | `drive_query_replay_async`, `classify_replayed_wait_set` |
+//! | `diagnose` | `diagnose_core::finish` |
 //! | `history/export` | `HistoryExportRun::export` |
 //! | `admin/history/exports` | `history_bundle::export_batch` |
 //! | `admin/history/export-sample` | `history_bundle::export_sample` |
 //!
 //! So a change to one of these shapes changes both backends.
 //!
-//! One file is one shard. A fan-out field reads `complete`, and a row
-//! carries `shard_id: 0`.
+//! Each file is one shard, as `super::fanout` names it. The count, the
+//! summaries and the exports read every file, and a row carries the shard
+//! of its file. Slot mode can place a child in another slot file. So the
+//! children read and the tree read walk every file, level by level. See
+//! `super::lineage_reads`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -46,16 +50,12 @@ use serde::Deserialize;
 
 use super::HarvestSqlite;
 use super::api::{ApiState, map_error, parse_exec, resolve_key};
+use super::market::claim_state::{ClaimState, ClaimStates, Pollers};
 use crate::api;
 use crate::history_bundle::{
     self, CandidateHistory, ExportCandidate, HistoryBundleSource, SampleCandidate, VANISHED_REASON,
     history_export_error_response,
 };
-use crate::lineage::{LineageWalk, lineage_root_node};
-use crate::shard_fanout::{FanoutStatus, ShardObservation};
-
-/// The shard id of every row. One file is one shard.
-const SHARD: i32 = 0;
 
 /// A stored time, or the Unix epoch when the row has none.
 ///
@@ -139,35 +139,61 @@ pub(super) async fn count(
         started_after: params.started_after,
         started_before: params.started_before,
     };
-    let rows = state
-        .handle()?
-        .read(move |reader| reader.count_executions(&filter))
-        .await
-        .map_err(map_error)?;
     let by_state = params.group_by.contains(&WorkflowCountDimension::State);
     let by_name = params
         .group_by
         .contains(&WorkflowCountDimension::WorkflowName);
     // The merge sums the rows of one key, so a dimension that is not grouped
     // folds its groups together.
-    let rows = rows
-        .into_iter()
-        .map(|row| WorkflowCountRow {
-            state: by_state.then_some(row.state),
-            workflow_name: by_name.then_some(row.workflow_name),
-            count: row.count,
-        })
-        .collect();
-    let observation = ShardObservation {
-        shard_id: SHARD,
-        rows,
-        error: None,
-    };
+    // A slot of another host answers through its owner. A file that still
+    // fails is an unavailable shard.
+    let observations = super::fanout::observe_owned(&state, |_| ReadCounts {
+        filter: filter.clone(),
+    })
+    .await
+    .into_iter()
+    .map(|observation| crate::shard_fanout::ShardObservation {
+        shard_id: observation.shard_id,
+        rows: observation
+            .rows
+            .into_iter()
+            .map(|row| WorkflowCountRow {
+                state: by_state.then_some(row.state),
+                workflow_name: by_name.then_some(row.workflow_name),
+                count: row.count,
+            })
+            .collect(),
+        error: observation.error,
+    })
+    .collect();
     Ok(Json(crate::workflow_count::build_count_response(
         Timestamp::now(),
         usize::try_from(params.limit_groups).unwrap_or(usize::MAX),
-        vec![observation],
+        observations,
     )))
+}
+
+/// The run counts of one file, as a read-only front op. The owner of a
+/// slot of another host answers it through the inbox.
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+pub struct ReadCounts {
+    filter: CountFilter,
+}
+
+impl super::front::Forward for ReadCounts {
+    type Output = Vec<autumn_harvest_sqlite::ExecutionCount>;
+    const READ: bool = true;
+
+    /// A missing slot file holds no run.
+    fn absent(&self) -> Result<Self::Output, super::HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, super::HarvestSqliteError> {
+        let filter = self.filter;
+        file.read(move |reader| reader.count_executions(&filter))
+            .await
+    }
 }
 
 /// `GET /workflows/summaries` (issue #752).
@@ -190,25 +216,32 @@ pub(super) async fn summaries(
         cursor: filters.cursor,
         ascending: filters.order == api::WorkflowSortOrder::Asc,
     };
+    let ascending = query.ascending;
     let probe = u32::try_from(filters.limit.saturating_add(1)).unwrap_or(u32::MAX);
-    let mut rows = state
-        .handle()?
-        .read(move |reader| reader.list_summaries(&query, probe))
-        .await
-        .map_err(map_error)?;
+    // Each file gives one row past the page. A slot of another host answers
+    // through its owner. A file that still fails fails the call, as an
+    // unreachable Postgres shard does.
+    let mut rows =
+        super::fanout::gather_owned(&state, |shard| ReadSummaries::of(&query, probe, shard))
+            .await?;
+    rows.sort_by(|left, right| {
+        let order = left
+            .completed_at
+            .cmp(&right.completed_at)
+            .then_with(|| left.execution_id.cmp(&right.execution_id));
+        if ascending { order } else { order.reverse() }
+    });
     let limit = usize::try_from(filters.limit).unwrap_or(usize::MAX);
     let more = rows.len() > limit;
     rows.truncate(limit);
     let summaries = rows
         .into_iter()
-        .map(|row| {
-            Ok(api::SummaryListItem {
-                summary: execution_summary(row)?,
-                summarized: true,
-                history_available: false,
-            })
+        .map(|summary| api::SummaryListItem {
+            summary,
+            summarized: true,
+            history_available: false,
         })
-        .collect::<Result<Vec<_>, AutumnError>>()?;
+        .collect::<Vec<_>>();
     let next_cursor = more.then(|| summaries.last()).flatten().map(|last| {
         api::encode_workflow_list_cursor_raw(&last.summary.completed_at, &last.summary.execution_id)
     });
@@ -218,9 +251,77 @@ pub(super) async fn summaries(
     }))
 }
 
-/// A stored summary in the Postgres shape, on shard 0. A file has one
-/// residence, so no summary names an earlier shard.
-fn execution_summary(row: SummaryRow) -> Result<ExecutionSummary, AutumnError> {
+/// One page of the summaries of one file, as a read-only front op. The
+/// owner of a slot of another host answers it through the inbox.
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+pub struct ReadSummaries {
+    workflow_name: Option<String>,
+    workflow_id: Option<String>,
+    states: Vec<String>,
+    completed_after: Option<Timestamp>,
+    completed_before: Option<Timestamp>,
+    search_attrs: Vec<serde_json::Value>,
+    cursor: Option<(Timestamp, uuid::Uuid)>,
+    ascending: bool,
+    /// The rows to read, one past the page.
+    probe: u32,
+    /// The shard of the file, which each summary names.
+    shard: i32,
+}
+
+impl ReadSummaries {
+    /// The read of `query` in the file of `shard`.
+    fn of(query: &SummaryQuery, probe: u32, shard: i32) -> Self {
+        Self {
+            workflow_name: query.workflow_name.clone(),
+            workflow_id: query.workflow_id.clone(),
+            states: query.states.clone(),
+            completed_after: query.completed_after,
+            completed_before: query.completed_before,
+            search_attrs: query.search_attrs.clone(),
+            cursor: query.cursor,
+            ascending: query.ascending,
+            probe,
+            shard,
+        }
+    }
+}
+
+impl super::front::Forward for ReadSummaries {
+    type Output = Vec<ExecutionSummary>;
+    const READ: bool = true;
+
+    /// A missing slot file holds no summary.
+    fn absent(&self) -> Result<Self::Output, super::HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, super::HarvestSqliteError> {
+        let query = SummaryQuery {
+            workflow_name: self.workflow_name,
+            workflow_id: self.workflow_id,
+            states: self.states,
+            completed_after: self.completed_after,
+            completed_before: self.completed_before,
+            search_attrs: self.search_attrs,
+            cursor: self.cursor,
+            ascending: self.ascending,
+        };
+        let (probe, shard) = (self.probe, self.shard);
+        file.read(move |reader| reader.list_summaries(&query, probe))
+            .await?
+            .into_iter()
+            .map(|row| {
+                execution_summary(row, shard)
+                    .map_err(|error| super::HarvestSqliteError::Read(error.to_string()))
+            })
+            .collect()
+    }
+}
+
+/// A stored summary in the Postgres shape, on the shard of its file. A file
+/// has one residence, so no summary names an earlier shard.
+fn execution_summary(row: SummaryRow, shard_id: i32) -> Result<ExecutionSummary, AutumnError> {
     let id = |text: &str| {
         uuid::Uuid::parse_str(text).map_err(|_| {
             AutumnError::internal_server_error_msg(format!("summary id '{text}' is not a uuid"))
@@ -234,7 +335,7 @@ fn execution_summary(row: SummaryRow) -> Result<ExecutionSummary, AutumnError> {
         started_at: row.started_at,
         completed_at: row.completed_at,
         duration_ms: row.duration_ms,
-        shard_id: SHARD,
+        shard_id,
         search_attrs: row.search_attrs,
         result: row.result,
         error: row.error,
@@ -309,75 +410,21 @@ pub(super) async fn registered_interface(
 
 // ── Children and tree ───────────────────────────────────────────────────────
 
-const fn await_mode(child: &ChildRun) -> AwaitMode {
-    if child.detached {
-        AwaitMode::Detached
-    } else {
-        AwaitMode::Awaited
-    }
-}
-
-fn close_policy(child: &ChildRun) -> Option<autumn_harvest::ParentClosePolicy> {
-    child
-        .parent_close_policy
-        .as_deref()
-        .and_then(|policy| policy.parse().ok())
-}
-
-fn child_row(child: ChildRun, depth: u8) -> WorkflowChildRow {
-    WorkflowChildRow {
-        exec_id: child.exec_id,
-        await_mode: await_mode(&child),
-        parent_close_policy: close_policy(&child),
-        workflow_name: child.workflow_name,
-        status: child.state,
-        started_at: or_epoch(child.started_at),
-        completed_at: child.closed_at,
-        error_summary: autumn_harvest::store::summarize_error(child.error),
-        shard_id: SHARD,
-        depth,
-    }
-}
-
-/// The descendants of `root` down to `max_depth`, as the Postgres page
-/// reads them. Depth 0 is the direct children.
-fn descendants(
-    reader: &SqliteReader,
-    root: ExecutionId,
-    max_depth: u8,
-) -> autumn_harvest_sqlite::SqliteResult<Vec<WorkflowChildRow>> {
-    reader.describe(root)?;
-    let mut rows = Vec::new();
-    let mut seen = HashSet::from([root]);
-    let mut frontier = vec![root];
-    for depth in 0..=max_depth {
-        if frontier.is_empty() {
-            break;
-        }
-        let mut next = Vec::new();
-        for child in reader.children(&frontier, None)? {
-            // A corrupt parent link can form a cycle. Each run counts once.
-            if seen.insert(child.exec_id) {
-                next.push(child.exec_id);
-                rows.push(child_row(child, depth));
-            }
-        }
-        frontier = next;
-    }
-    Ok(rows)
-}
-
+/// The children page of `exec`, read from every file of its lineage.
 async fn children_page(
+    state: &ApiState,
     handle: &HarvestSqlite,
     exec: ExecutionId,
     pairs: &[(String, String)],
 ) -> Result<Json<api::WorkflowChildrenResponse>, AutumnError> {
     let filters = api::parse_workflow_children_filters(pairs)?;
-    let max_depth = filters.max_depth;
-    let mut rows: Vec<WorkflowChildRow> = handle
-        .read(move |reader| descendants(reader, exec, max_depth))
+    handle
+        .read(move |reader| reader.describe(exec).map(drop))
         .await
-        .map_err(map_error)?
+        .map_err(map_error)?;
+    let walk = super::lineage_reads::descendants(state, exec, filters.max_depth).await;
+    let mut rows: Vec<WorkflowChildRow> = walk
+        .rows
         .into_iter()
         .filter(|row| {
             api::workflow_child_matches_filters(row, &filters)
@@ -396,8 +443,8 @@ async fn children_page(
             .map(api::WorkflowChildResponse::from)
             .collect(),
         next_cursor,
-        status: FanoutStatus::from_counts(1, 0),
-        unavailable_shards: Vec::new(),
+        status: walk.status,
+        unavailable_shards: walk.unavailable_shards,
     }))
 }
 
@@ -409,7 +456,7 @@ pub(super) async fn children(
 ) -> Result<Json<api::WorkflowChildrenResponse>, AutumnError> {
     let pairs = decode(raw.as_deref())?;
     let exec = parse_exec(&id)?;
-    children_page(&state.handle()?, exec, &pairs).await
+    children_page(&state, &state.handle()?, exec, &pairs).await
 }
 
 /// `GET /workflows/by-id/{workflow_name}/{workflow_id}/children` (issue #805).
@@ -425,87 +472,38 @@ pub(super) async fn children_by_id(
     let handle = state.handle()?;
     let exec = resolve_key(&handle, &workflow_name, &workflow_id).await?;
     Ok(super::api::by_id_response(
-        children_page(&handle, exec, &pairs).await,
+        children_page(&state, &handle, exec, &pairs).await,
         exec,
     ))
 }
 
-fn lineage_row(child: ChildRun) -> LineageChildRow {
-    LineageChildRow {
-        exec_id: child.exec_id,
-        parent_id: Some(child.parent),
-        await_mode: await_mode(&child),
-        parent_close_policy: close_policy(&child),
-        workflow_name: child.workflow_name,
-        workflow_id: child.workflow_id,
-        state: child.state,
-        started_at: or_epoch(child.started_at),
-        completed_at: child.closed_at,
-        shard_id: SHARD,
-    }
-}
-
-/// The lineage report of `root`, by the walk of the Postgres route.
-fn lineage_report(
+/// The root row of a tree read: the run `root`, read from the file of its
+/// slot. A child as the root keeps its parent and its own mode, as on
+/// Postgres.
+fn tree_root(
     reader: &SqliteReader,
-    root: &Run,
-    limits: crate::lineage::LineageLimits,
-) -> autumn_harvest_sqlite::SqliteResult<crate::lineage::LineageTreeReport> {
-    let mut walk = LineageWalk::new(root.exec, limits);
-    let mut frontier = vec![root.exec.as_uuid()];
-    for depth in 1..=limits.max_depth {
-        if frontier.is_empty() || walk.is_exhausted() {
-            break;
-        }
-        // One row past the budget, so the walk sees an overflow.
-        let fetch = u32::try_from(walk.remaining_budget().saturating_add(1)).unwrap_or(u32::MAX);
-        let parents: Vec<ExecutionId> = frontier
-            .iter()
-            .copied()
-            .map(ExecutionId::from_uuid)
-            .collect();
-        let rows: Vec<LineageChildRow> = reader
-            .children(&parents, Some(fetch))?
-            .into_iter()
-            .map(lineage_row)
-            .collect();
-        let saturated = rows.len() >= usize::try_from(fetch).unwrap_or(usize::MAX);
-        frontier = walk.admit_level(depth, rows);
-        if saturated {
-            walk.note_saturated_fetch_window();
-        }
-    }
-    // Name only the unexpanded leaves that have children.
-    if !frontier.is_empty() {
-        let parents: Vec<ExecutionId> = frontier.into_iter().map(ExecutionId::from_uuid).collect();
-        let with_children: Vec<uuid::Uuid> = reader
-            .parents_with_children(&parents)?
-            .iter()
-            .map(ExecutionId::as_uuid)
-            .collect();
-        walk.record_probe_result(&with_children);
-    }
-    let link = reader.parent_link(root.exec)?;
+    exec: ExecutionId,
+    shard_id: i32,
+) -> autumn_harvest_sqlite::SqliteResult<LineageChildRow> {
+    let root = Run::read(reader, exec)?;
+    let link = reader.parent_link(exec)?;
     let policy = link.as_ref().and_then(|(_, policy)| policy.clone());
-    let mut report = walk.finish(lineage_root_node(&LineageChildRow {
+    Ok(LineageChildRow {
         exec_id: root.exec,
         parent_id: link.map(|(parent, _)| parent),
-        workflow_name: root.workflow_name.clone(),
-        workflow_id: root.workflow_id.clone(),
-        state: root.state.clone(),
+        workflow_name: root.workflow_name,
+        workflow_id: root.workflow_id,
+        state: root.state,
         started_at: or_epoch(root.started_at),
         completed_at: root.closed_at,
-        shard_id: SHARD,
-        // A detached child as the root keeps its own mode, as on Postgres.
+        shard_id,
         await_mode: if policy.is_some() {
             AwaitMode::Detached
         } else {
             AwaitMode::Awaited
         },
         parent_close_policy: policy.and_then(|policy| policy.parse().ok()),
-    }));
-    report.status = FanoutStatus::from_counts(1, 0);
-    Ok(report)
+    })
 }
 
 /// `GET /workflows/{id}/tree` (issue #621).
@@ -517,12 +515,13 @@ pub(super) async fn tree(
     let pairs = decode(raw.as_deref())?;
     let exec = parse_exec(&id)?;
     let params = api::parse_lineage_query(&pairs)?;
-    let limits = params.limits;
-    let report = state
-        .handle()?
-        .read(move |reader| lineage_report(reader, &Run::read(reader, exec)?, limits))
+    let handle = state.handle()?;
+    let shard = super::fanout::shard_of(&state, &handle);
+    let root = handle
+        .read(move |reader| tree_root(reader, exec, shard))
         .await
         .map_err(map_error)?;
+    let report = super::lineage_reads::lineage_report(&state, &root, params.limits).await;
     Ok(if params.summary {
         Json(report.into_summary()).into_response()
     } else {
@@ -649,29 +648,47 @@ pub(super) async fn timeline(
     Path(IdParams { id }): Path<IdParams>,
 ) -> Result<Json<autumn_harvest::Timeline>, AutumnError> {
     let exec = parse_exec(&id)?;
-    let (run, rows) = state
+    let now = Timestamp::now();
+    let (_, timeline) = state
         .handle()?
-        .read(move |reader| {
-            let run = Run::read(reader, exec)?;
-            let rows = timed_rows(reader, exec, or_epoch(run.started_at))?;
-            Ok((run, rows))
-        })
+        .read(move |reader| read_timeline(reader, exec, now))
         .await
         .map_err(map_error)?;
-    let rows: Vec<autumn_harvest::timeline::TimelineEventRow> = rows
-        .into_iter()
-        .map(|(timestamp, event)| autumn_harvest::timeline::TimelineEventRow { timestamp, event })
-        .collect();
-    Ok(Json(autumn_harvest::derive_timeline(
+    Ok(Json(timeline))
+}
+
+/// The describe of `exec` and its timeline at `now`.
+///
+/// The JSON route and the Vantage page derive the timeline here, so the two
+/// agree. A run that has not started takes the epoch as its start.
+pub(super) fn read_timeline(
+    reader: &SqliteReader,
+    exec: ExecutionId,
+    now: Timestamp,
+) -> autumn_harvest_sqlite::SqliteResult<(ExecutionDescription, autumn_harvest::Timeline)> {
+    let description = reader.describe(exec)?;
+    let run = Run::of(exec, &description);
+    let rows: Vec<autumn_harvest::timeline::TimelineEventRow> =
+        timed_rows(reader, exec, or_epoch(run.started_at))?
+            .into_iter()
+            .map(
+                |(timestamp, event)| autumn_harvest::timeline::TimelineEventRow {
+                    timestamp,
+                    event,
+                },
+            )
+            .collect();
+    let timeline = autumn_harvest::derive_timeline(
         &rows,
         or_epoch(run.started_at),
-        Timestamp::now(),
+        now,
         run.closed_at,
         exec.to_string(),
         run.workflow_id,
         run.workflow_name,
         run.state,
-    )))
+    );
+    Ok((description, timeline))
 }
 
 // ── Logs ────────────────────────────────────────────────────────────────────
@@ -747,9 +764,16 @@ pub(super) async fn awaitables(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
 ) -> Result<Json<api::WorkflowAwaitablesResponse>, AutumnError> {
-    use autumn_harvest::awaitables::AWAITABLE_CATEGORY_CAP;
     let exec = parse_exec(&id)?;
-    let handle = state.handle()?;
+    awaitables_report(&state.handle()?, exec).await.map(Json)
+}
+
+/// The awaitables report of `exec`. The diagnose route replays with it too.
+async fn awaitables_report(
+    handle: &HarvestSqlite,
+    exec: ExecutionId,
+) -> Result<api::WorkflowAwaitablesResponse, AutumnError> {
+    use autumn_harvest::awaitables::AWAITABLE_CATEGORY_CAP;
     // One read decides the branch and loads the rows. A run that ends
     // between two reads then cannot answer as live with a terminal state.
     let read = handle
@@ -782,7 +806,7 @@ pub(super) async fn awaitables(
     let read = match read {
         Ok(read) => read,
         Err(run) => {
-            return Ok(Json(api::WorkflowAwaitablesResponse {
+            return Ok(api::WorkflowAwaitablesResponse {
                 execution_id: exec.to_string(),
                 workflow_id: run.workflow_id,
                 workflow_name: run.workflow_name,
@@ -794,7 +818,7 @@ pub(super) async fn awaitables(
                 truncated: false,
                 truncated_kinds: Vec::new(),
                 category_cap: AWAITABLE_CATEGORY_CAP,
-            }));
+            });
         }
     };
     let AwaitablesRows {
@@ -807,7 +831,7 @@ pub(super) async fn awaitables(
     let (wait_set, reason, mut projection) =
         wait_set(handle.catalog(), &run.workflow_name, replay, &rows, &timers).await;
     api::enrich_activity_deadlines(&mut projection, &deadlines);
-    Ok(Json(api::WorkflowAwaitablesResponse {
+    Ok(api::WorkflowAwaitablesResponse {
         execution_id: exec.to_string(),
         workflow_id: run.workflow_id,
         workflow_name: run.workflow_name,
@@ -819,7 +843,7 @@ pub(super) async fn awaitables(
         truncated: projection.truncated,
         truncated_kinds: projection.truncated_kinds,
         category_cap: projection.category_cap,
-    }))
+    })
 }
 
 /// The wait-set of a parked run, by a replay with the drive's handlers.
@@ -885,6 +909,200 @@ async fn wait_set(
     api::classify_replayed_wait_set(&ctx, outcome, rows, Some(timers))
 }
 
+// ── Diagnose ────────────────────────────────────────────────────────────────
+
+/// The route template of the diagnosis, for its decode audit row.
+const DIAGNOSE_ROUTE: &str = "GET /workflows/{id}/diagnose";
+
+/// How long the diagnosis waits for the driver to give its breakers.
+///
+/// The driver runs each activity body in its own turn. A long body keeps the
+/// driver busy, and a diagnosis must not wait for that body. A busy driver
+/// still runs, so its rows keep their live worker. The report then reads no
+/// breaker.
+const DRIVER_ANSWER_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The breakers of the driver, as a diagnosis reads them.
+///
+/// `list` prunes the window of each breaker and reads its phase, but never
+/// moves it. Only a claim moves a breaker from open to half-open. With no
+/// registry, the report knows the tracked activities from the catalog, and
+/// no phase.
+fn driver_breakers(
+    breakers: Option<&autumn_harvest::circuit_breaker::CircuitBreakerRegistry>,
+    catalog: &super::handle::Catalog,
+) -> crate::diagnose_core::DiagnoseBreakers {
+    breakers.map_or_else(
+        || crate::diagnose_core::DiagnoseBreakers {
+            tracked: catalog.breaker_tracked.clone(),
+            phases: HashMap::new(),
+        },
+        |breakers| crate::diagnose_core::DiagnoseBreakers {
+            tracked: breakers.tracked_activity_names().to_vec(),
+            phases: breakers
+                .list(std::time::Instant::now())
+                .into_iter()
+                .map(|snap| (snap.activity_name.clone(), snap))
+                .collect(),
+        },
+    )
+}
+
+/// What a diagnosis knows of the driver of the file.
+struct DriverView {
+    /// Whether a driver of the file runs.
+    runs: bool,
+    /// The worker id of the driver.
+    worker_id: String,
+    /// The labels of the driver.
+    labels: HashMap<String, String>,
+    /// The breakers that the report reads.
+    breakers: crate::diagnose_core::DiagnoseBreakers,
+    /// Whether `breakers` holds the live phases of the driver.
+    breakers_live: bool,
+}
+
+/// The driver of the file of `handle`, as this process sees it.
+///
+/// A local driver answers for itself. A front handle has no driver in this
+/// process. Its view comes from the worker registry: the worker whose
+/// heartbeat names the file, as the worker routes resolve it. A Postgres
+/// API replica reads the worker table the same way. The breakers of that
+/// worker live in its memory, so the view reads no phase.
+async fn driver_view(state: &ApiState, handle: &HarvestSqlite) -> DriverView {
+    let catalog = handle.catalog();
+    if handle.is_front() {
+        let driver = super::workers::driver_of(state, handle.path()).await;
+        let runs = driver.is_some();
+        let (worker_id, labels) = driver.map_or_else(
+            || (catalog.worker_id.clone(), catalog.worker_labels.clone()),
+            |driver| (driver.worker_id, driver.labels),
+        );
+        return DriverView {
+            runs,
+            worker_id,
+            labels,
+            breakers: driver_breakers(None, catalog),
+            breakers_live: false,
+        };
+    }
+    let probe = tokio::time::timeout(
+        DRIVER_ANSWER_BUDGET,
+        handle.run(|runtime| runtime.circuit_breakers()),
+    )
+    .await;
+    let (runs, breakers) = match probe {
+        Ok(Ok(breakers)) => (true, Some(breakers)),
+        Ok(Err(_)) => (false, None),
+        Err(_) => (true, None),
+    };
+    DriverView {
+        runs,
+        worker_id: catalog.worker_id.clone(),
+        labels: catalog.worker_labels.clone(),
+        breakers: driver_breakers(breakers.as_deref(), catalog),
+        breakers_live: true,
+    }
+}
+
+/// `GET /workflows/{id}/diagnose` (issue #809). Admin only, as on Postgres.
+///
+/// The file gives the facts, and the driver is the one worker of the file.
+/// The shared `finish` gives the verdict, so both backends share one rule.
+/// The report writes nothing and never moves a breaker. It decodes the one
+/// error that it surfaces, and audits that decode as Postgres does.
+pub(super) async fn diagnose(
+    State(state): State<ApiState>,
+    Path(IdParams { id }): Path<IdParams>,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
+) -> Result<Json<crate::diagnose_core::WorkflowDiagnoseResponse>, AutumnError> {
+    let exec = parse_exec(&id)?;
+    let decoder = super::decode::decoder(&state, session).await;
+    let handle = state.handle()?;
+    // This instant backs the event age only. It is never compared.
+    let report_started_at = Timestamp::now();
+    let driver = driver_view(&state, &handle).await;
+    // `now` follows the breaker read at once. Each comparison of the report
+    // uses it, so a cooldown that already ended reads as ended.
+    let now = Timestamp::now();
+    let facts = handle
+        .read(move |reader| reader.diagnose_facts(exec, now))
+        .await
+        .map_err(|error| match error {
+            super::HarvestSqliteError::Sqlite(SqliteError::ExecutionNotFound(_)) => {
+                AutumnError::not_found_msg(format!(
+                    "workflow execution {exec} not found \
+                     (classic DAG runs are not on the execution path)"
+                ))
+            }
+            other => map_error(other),
+        })?;
+    let catalog = handle.catalog();
+    let (claims, pollers) = market_view(&state, exec).await?;
+    let key = super::market::claim_state::key_of(&handle);
+    let liveness = super::diagnose::SqliteLiveness {
+        driver_runs: driver.runs,
+        worker_id: driver.worker_id,
+        labels: driver.labels,
+        breakers_live: driver.breakers_live,
+        activities: catalog.activities.keys().cloned().collect(),
+        workflow_registered: catalog
+            .workflows
+            .iter()
+            .any(|info| info.name == facts.run.workflow_name),
+        market: super::diagnose::MarketLiveness::of(
+            &claims,
+            pollers,
+            facts.run.workflow_name.clone(),
+        ),
+    };
+    let market = super::diagnose::Market { key: &key, claims };
+    let mut snapshot = super::diagnose::snapshot_in_market(
+        exec,
+        facts,
+        report_started_at,
+        now,
+        &catalog.requirements,
+        &market,
+    );
+    snapshot.breakers = driver.breakers;
+    let replay_handle = handle.clone();
+    let replay = move || async move { awaitables_report(&replay_handle, exec).await };
+    let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
+    let report = crate::diagnose_core::finish(
+        snapshot,
+        &liveness,
+        replay,
+        autumn_harvest_sqlite::DEFAULT_QUERY_TIMEOUT,
+        decoder.as_ref(),
+        &mut outcome,
+    )
+    .await;
+    super::decode::audit_decoded(&state, &headers, exec, DIAGNOSE_ROUTE, outcome).await;
+    Ok(Json(report))
+}
+
+/// The market rows of the run `exec` and the live processes of the worker
+/// registry. With no registry, the market holds no work of the run.
+async fn market_view(
+    state: &ApiState,
+    exec: ExecutionId,
+) -> Result<(ClaimStates, Pollers), AutumnError> {
+    let Some(workers) = state.workers.get() else {
+        return Ok(Default::default());
+    };
+    let threshold = state.flags.worker_stale_threshold();
+    let claims = ClaimStates::of_run(workers, &exec.to_string(), threshold)
+        .await
+        .map_err(AutumnError::internal_server_error_msg)?;
+    let rows = workers
+        .health_rows(state)
+        .await
+        .map_err(AutumnError::internal_server_error_msg)?;
+    Ok((claims, Pollers::of(&rows)))
+}
+
 // ── Stack ───────────────────────────────────────────────────────────────────
 
 /// What a stack reads from the file in one call.
@@ -895,16 +1113,42 @@ struct StackRows {
     children: Vec<ChildRun>,
 }
 
+/// The route template of the stack, for its decode audit row.
+const STACK_ROUTE: &str = "GET /workflows/{id}/stack";
+
+/// One pending activity of a stack, as the Postgres stack builds it.
+///
+/// The task holds the stored input and checkpoint. With a decoder the
+/// checkpoint decodes in place, and the input decodes as a column, then
+/// meets the input cap. With none the input stays out, and the checkpoint
+/// is the stored value. Each cap is the cap of the activity, so a declared
+/// cap raises the global cap, as on Postgres. `market` is the claim state of
+/// a remote task. It gives the status and the claimant, as a Postgres row
+/// does.
 fn pending_activity(
-    task: autumn_harvest_sqlite::PendingTask,
+    mut task: autumn_harvest_sqlite::PendingTask,
+    market: Option<super::market::claim_state::ClaimState>,
     now: Timestamp,
     catalog: &super::handle::Catalog,
+    decoder: Option<&autumn_harvest::payload_codec::PayloadCodecs>,
+    outcome: &mut autumn_harvest::payload_codec::LossyDecodeOutcome,
 ) -> api::PendingActivity {
+    let decoded_input = decoder.map(|codecs| {
+        if let Some(checkpoint) = task.heartbeat_details.as_mut() {
+            *outcome = outcome.merged(codecs.decode_value_lossy(checkpoint));
+        }
+        let mut input = std::mem::take(&mut task.input);
+        *outcome = outcome.merged(codecs.decode_column_lossy(&mut input));
+        input
+    });
+    let (input, input_truncated, input_bytes) =
+        decoded_input.map_or((None, None, None), |decoded| {
+            let (payload, truncated, bytes) =
+                api::project_heartbeat_details(Some(decoded), catalog.input_cap(&task.name));
+            (payload, Some(truncated), bytes)
+        });
     let (heartbeat_details, heartbeat_details_truncated, heartbeat_details_bytes) =
-        api::project_heartbeat_details(
-            task.heartbeat_details,
-            autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
-        );
+        api::project_heartbeat_details(task.heartbeat_details, catalog.result_cap(&task.name));
     let attempt = i32::try_from(task.attempt).unwrap_or(i32::MAX);
     // A task that no claim resolved yet gets the cap that the claim will
     // give it.
@@ -920,6 +1164,12 @@ fn pending_activity(
         failed_at: None,
         details: None,
     });
+    let (task_status, claimed_by_worker_id) = match market {
+        None => (task.state, None),
+        Some(ClaimState::Waiting) => ("PENDING".to_owned(), None),
+        Some(ClaimState::Held { claimant, .. }) => ("RUNNING".to_owned(), Some(claimant)),
+        Some(ClaimState::Posted) => ("RUNNING".to_owned(), None),
+    };
     api::PendingActivity {
         activity_exec_id: task.activity_id,
         activity_name: task.name,
@@ -929,13 +1179,13 @@ fn pending_activity(
         scheduled_at: task.run_at,
         attempt,
         max_attempts,
-        next_retry_at: (task.state == "PENDING" && task.run_at > now).then_some(task.run_at),
-        task_status: task.state,
-        claimed_by_worker_id: None,
-        input: None,
-        input_truncated: None,
-        input_omitted_for_budget: None,
-        input_bytes: None,
+        next_retry_at: (task_status == "PENDING" && task.run_at > now).then_some(task.run_at),
+        task_status,
+        claimed_by_worker_id,
+        input,
+        input_truncated,
+        input_omitted_for_budget: input_truncated.map(|_| false),
+        input_bytes,
         last_heartbeat_at: None,
         heartbeat_details,
         heartbeat_details_truncated,
@@ -950,9 +1200,41 @@ fn pending_activity(
     }
 }
 
-async fn stack_body(
+/// The pending activities of a stack. A remote task maps through its market
+/// row, so a task that waits in the task market reads as `PENDING`.
+async fn pending_activities(
+    state: &ApiState,
     handle: &HarvestSqlite,
     exec: ExecutionId,
+    tasks: Vec<autumn_harvest_sqlite::PendingTask>,
+    decoder: Option<&autumn_harvest::payload_codec::PayloadCodecs>,
+    outcome: &mut autumn_harvest::payload_codec::LossyDecodeOutcome,
+) -> Result<Vec<api::PendingActivity>, AutumnError> {
+    let now = Timestamp::now();
+    let claims = if tasks.iter().any(|task| task.remote.is_some()) {
+        market_view(state, exec).await?.0
+    } else {
+        ClaimStates::default()
+    };
+    let key = super::market::claim_state::key_of(handle);
+    Ok(tasks
+        .into_iter()
+        .map(|task| {
+            let market = task
+                .remote
+                .as_ref()
+                .map(|remote| claims.of_task(&key, remote));
+            pending_activity(task, market, now, handle.catalog(), decoder, outcome)
+        })
+        .collect())
+}
+
+async fn stack_body(
+    state: &ApiState,
+    handle: &HarvestSqlite,
+    exec: ExecutionId,
+    decoder: Option<&autumn_harvest::payload_codec::PayloadCodecs>,
+    outcome: &mut autumn_harvest::payload_codec::LossyDecodeOutcome,
 ) -> Result<Json<api::WorkflowStackResponse>, AutumnError> {
     let read = handle
         .read(move |reader| {
@@ -989,17 +1271,20 @@ async fn stack_body(
     if is_terminal {
         return Ok(Json(body));
     }
-    let now = Timestamp::now();
-    body.pending_activities = read
-        .work
-        .tasks
-        .into_iter()
-        .map(|task| pending_activity(task, now, handle.catalog()))
-        .collect();
+    body.pending_activities =
+        pending_activities(state, handle, exec, read.work.tasks, decoder, outcome).await?;
     body.checkpoints_truncated_for_budget = api::apply_checkpoint_response_budget(
         &mut body.pending_activities,
         autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
     );
+    // The decoded inputs share one budget, as on Postgres. A read with no
+    // decoder surfaces no input, so the flag stays absent.
+    body.inputs_truncated_for_budget = decoder.map(|_| {
+        api::apply_input_response_budget(
+            &mut body.pending_activities,
+            autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
+        )
+    });
     let numbered: Vec<(i64, autumn_harvest::WorkflowEvent, Timestamp)> = read
         .history
         .iter()
@@ -1050,28 +1335,51 @@ async fn stack_body(
 }
 
 /// `GET /workflows/{id}/stack` (issue #486).
+///
+/// The stack decodes for an admin under the read-path gate, as on Postgres.
+/// It decodes the input and the checkpoint of each pending activity. Then
+/// it writes one audit row.
 pub(super) async fn stack(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
 ) -> Result<Json<api::WorkflowStackResponse>, AutumnError> {
     let exec = parse_exec(&id)?;
-    stack_body(&state.handle()?, exec).await
+    let decoder = super::decode::decoder(&state, session).await;
+    let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
+    let body = stack_body(
+        &state,
+        &state.handle()?,
+        exec,
+        decoder.as_ref(),
+        &mut outcome,
+    )
+    .await?;
+    super::decode::audit_decoded(&state, &headers, exec, STACK_ROUTE, outcome).await;
+    Ok(body)
 }
 
 /// `GET /workflows/by-id/{workflow_name}/{workflow_id}/stack` (issue #805).
+///
+/// It decodes and audits as [`stack`] does, under the route template of
+/// the stack, as on Postgres.
 pub(super) async fn stack_by_id(
     State(state): State<ApiState>,
     Path(ByIdParams {
         workflow_name,
         workflow_id,
     }): Path<ByIdParams>,
+    headers: HeaderMap,
+    session: Option<axum::Extension<Session>>,
 ) -> Result<Response, AutumnError> {
     let handle = state.handle()?;
     let exec = resolve_key(&handle, &workflow_name, &workflow_id).await?;
-    Ok(super::api::by_id_response(
-        stack_body(&handle, exec).await,
-        exec,
-    ))
+    let decoder = super::decode::decoder(&state, session).await;
+    let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
+    let body = stack_body(&state, &handle, exec, decoder.as_ref(), &mut outcome).await;
+    super::decode::audit_decoded(&state, &headers, exec, STACK_ROUTE, outcome).await;
+    Ok(super::api::by_id_response(body, exec))
 }
 
 // ── History export ──────────────────────────────────────────────────────────
@@ -1094,8 +1402,9 @@ pub(super) async fn history_export(
     let pairs = decode(raw.as_deref())?;
     let exec = parse_exec(&id)?;
     let query = api::parse_history_export_query(&pairs)?;
-    let (run, replay) = state
-        .handle()?
+    let handle = state.handle()?;
+    let shard = super::fanout::shard_of(&state, &handle);
+    let (run, replay) = handle
         .read(move |reader| Ok((Run::read(reader, exec)?, reader.stored_replay_input(exec)?)))
         .await
         .map_err(map_error)?;
@@ -1114,7 +1423,9 @@ pub(super) async fn history_export(
         parent_execution_id: replay.parent(),
         execution_timeout,
         deadline_at,
-        ..export_run_defaults(exec)
+        context_headers: replay.stored_context_headers().cloned(),
+        queue_name: Some(replay.queue_name().to_owned()),
+        ..export_run_defaults(exec, shard)
     };
     let mut outcome = autumn_harvest::payload_codec::LossyDecodeOutcome::default();
     let result = export_run.export(
@@ -1133,18 +1444,20 @@ pub(super) async fn history_export(
     })
 }
 
-/// The export fields that this backend never stores.
+/// The export fields that this backend never stores, and no context
+/// headers or queue.
 ///
-/// The drive of a run feeds no queue name, no context headers and no start
-/// provenance to the workflow context. An export that carried one would
-/// make a replay diverge from the run, so each one stays `None`.
-const fn export_run_defaults(exec: ExecutionId) -> HistoryExportRun {
+/// The drive of a run feeds no start provenance to the workflow context. An
+/// export that carried one would make a replay diverge from the run, so it
+/// stays `None`. Each caller sets the stored queue of the run, and its
+/// stored header cell. The export decodes that cell only under its gate.
+const fn export_run_defaults(exec: ExecutionId, shard_id: i32) -> HistoryExportRun {
     HistoryExportRun {
         workflow_name: String::new(),
         workflow_id: None,
         queue_name: None,
         execution_id: exec,
-        shard_id: SHARD,
+        shard_id,
         state: String::new(),
         context_headers: None,
         execution_timeout: None,
@@ -1160,9 +1473,10 @@ const BATCH_EXPORT_ROUTE: &str = "GET /admin/history/exports";
 /// `GET /admin/history/exports`.
 ///
 /// The query, the order, the limit, the documents and the response are those
-/// of Postgres. The file is shard 0. A request for another shard reads it as
-/// unavailable, so the status reads `partial`. The `full` policy decodes under
-/// the read-path gate and writes one audit row for the whole request.
+/// of Postgres. Each file is the shard of `super::fanout`. A file that cannot
+/// be read is unavailable, so the status reads `partial`. The `full` policy
+/// decodes under the read-path gate and writes one audit row for the whole
+/// request.
 pub(super) async fn history_exports(
     State(state): State<ApiState>,
     RawQuery(raw): RawQuery,
@@ -1171,9 +1485,7 @@ pub(super) async fn history_exports(
 ) -> Result<Response, AutumnError> {
     let pairs = decode(raw.as_deref())?;
     let query = api::parse_history_batch_export_query(&pairs)?;
-    let source = SqliteHistorySource {
-        handle: state.handle()?,
-    };
+    let source = SqliteHistorySource::of(&state);
     // A decode only to redact would expose plaintext for nothing.
     let decoder = if query.payload_policy == HistoryPayloadPolicy::Full {
         super::decode::decoder(&state, session).await
@@ -1193,10 +1505,10 @@ const SAMPLE_EXPORT_ROUTE: &str = "GET /admin/history/export-sample";
 /// `GET /admin/history/export-sample`.
 ///
 /// The query, the stratification, the byte budget, the manifest and the
-/// response are those of Postgres. The file is shard 0. A request for
-/// another shard reads it as unavailable, so the status reads `partial`. The
-/// `full` policy decodes under the read-path gate and writes one audit row
-/// for the whole request.
+/// response are those of Postgres. Each file is the shard of
+/// `super::fanout`. A file that cannot be read is unavailable, so the status
+/// reads `partial`. The `full` policy decodes under the read-path gate and
+/// writes one audit row for the whole request.
 pub(super) async fn history_sample(
     State(state): State<ApiState>,
     RawQuery(raw): RawQuery,
@@ -1205,9 +1517,7 @@ pub(super) async fn history_sample(
 ) -> Result<Response, AutumnError> {
     let pairs = decode(raw.as_deref())?;
     let query = api::parse_history_sample_export_query(&pairs)?;
-    let source = SqliteHistorySource {
-        handle: state.handle()?,
-    };
+    let source = SqliteHistorySource::of(&state);
     // A decode only to redact would expose plaintext for nothing.
     let decoder = if query.payload_policy == HistoryPayloadPolicy::Full {
         super::decode::decoder(&state, session).await
@@ -1221,19 +1531,40 @@ pub(super) async fn history_sample(
     Ok(Json(response).into_response())
 }
 
-/// The candidate reads and history loads of the Harvest file.
-struct SqliteHistorySource {
-    handle: super::HarvestSqlite,
+/// The candidate reads and history loads of the Harvest files, by shard.
+///
+/// A slot with no file holds no candidate. A file that this process cannot
+/// open keeps its error, so the export names its shard as unavailable. A
+/// load reads the file that its candidate read opened. See
+/// [`HeldFiles`](super::fanout::HeldFiles).
+struct SqliteHistorySource<'a> {
+    shards: Vec<i32>,
+    files: super::fanout::HeldFiles<'a>,
 }
 
-impl HistoryBundleSource for SqliteHistorySource {
+impl<'a> SqliteHistorySource<'a> {
+    /// The files of the request.
+    fn of(state: &'a ApiState) -> Self {
+        Self {
+            shards: super::fanout::expected(state),
+            files: super::fanout::HeldFiles::new(state),
+        }
+    }
+
+    /// The file of `shard_id`. `None` is a slot with no file.
+    async fn file(&self, shard_id: i32) -> Result<Option<super::HarvestSqlite>, String> {
+        self.files.get(shard_id).await
+    }
+}
+
+impl HistoryBundleSource for SqliteHistorySource<'_> {
     fn shards(&self) -> Vec<i32> {
-        vec![SHARD]
+        self.shards.clone()
     }
 
     async fn candidates(
         &self,
-        _shard_id: i32,
+        shard_id: i32,
         query: &history_bundle::HistoryBatchExportQuery,
     ) -> Result<Vec<ExportCandidate>, String> {
         let filter = HistoryExportFilter {
@@ -1243,8 +1574,10 @@ impl HistoryBundleSource for SqliteHistorySource {
             updated_before: query.updated_before,
             limit: query.limit,
         };
-        let rows = self
-            .handle
+        let Some(handle) = self.file(shard_id).await? else {
+            return Ok(Vec::new());
+        };
+        let rows = handle
             .read(move |reader| reader.history_export_rows(&filter))
             .await
             .map_err(|error| error.to_string())?;
@@ -1256,7 +1589,9 @@ impl HistoryBundleSource for SqliteHistorySource {
                     workflow_id: Some(row.workflow_id),
                     state: row.state,
                     parent_execution_id: row.parent,
-                    ..export_run_defaults(row.exec_id)
+                    context_headers: row.context_headers,
+                    queue_name: Some(row.queue_name),
+                    ..export_run_defaults(row.exec_id, shard_id)
                 },
                 last_history_event_at: row.last_history_event_at,
             })
@@ -1265,7 +1600,12 @@ impl HistoryBundleSource for SqliteHistorySource {
 
     async fn load(&self, candidate: &ExportCandidate) -> CandidateHistory {
         let exec = candidate.run.execution_id;
-        self.handle
+        let handle = match self.file(candidate.run.shard_id).await {
+            Ok(Some(handle)) => handle,
+            Ok(None) => return CandidateHistory::Dropped(VANISHED_REASON.to_owned()),
+            Err(error) => return CandidateHistory::Failed(error),
+        };
+        handle
             .read(move |reader| Ok(load_export_candidate(reader, exec)))
             .await
             .unwrap_or_else(|error| CandidateHistory::Failed(error.to_string()))
@@ -1273,7 +1613,7 @@ impl HistoryBundleSource for SqliteHistorySource {
 
     async fn sample_candidates(
         &self,
-        _shard_id: i32,
+        shard_id: i32,
         query: &history_bundle::HistorySampleExportQuery,
     ) -> Result<Vec<SampleCandidate>, String> {
         let filter = HistorySampleFilter {
@@ -1283,8 +1623,10 @@ impl HistoryBundleSource for SqliteHistorySource {
             order: query.order,
             max_total: autumn_harvest::replay_sample::MAX_SAMPLE_TOTAL,
         };
-        let rows = self
-            .handle
+        let Some(handle) = self.file(shard_id).await? else {
+            return Ok(Vec::new());
+        };
+        let rows = handle
             .read(move |reader| reader.history_sample_rows(&filter))
             .await
             .map_err(|error| error.to_string())?;
@@ -1296,7 +1638,9 @@ impl HistoryBundleSource for SqliteHistorySource {
                     workflow_id: Some(row.workflow_id),
                     state: row.state,
                     parent_execution_id: row.parent,
-                    ..export_run_defaults(row.exec_id)
+                    context_headers: row.context_headers,
+                    queue_name: Some(row.queue_name),
+                    ..export_run_defaults(row.exec_id, shard_id)
                 },
                 started_at: row.started_at,
                 in_flight_total: row.in_flight_total,
