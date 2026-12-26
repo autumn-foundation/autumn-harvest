@@ -298,8 +298,12 @@ async fn an_old_file_gets_the_queue_column_at_open() {
         rt.start_workflow("queued", json!(0)).unwrap()
     };
     let raw = rusqlite::Connection::open(&path).unwrap();
-    raw.execute_batch("ALTER TABLE harvest_executions DROP COLUMN queue_name")
-        .unwrap();
+    // An old file has no ramp guard index either, and that index blocks the drop.
+    raw.execute_batch(
+        "DROP INDEX idx_harvest_executions_ramp_guard;
+         ALTER TABLE harvest_executions DROP COLUMN queue_name",
+    )
+    .unwrap();
     drop(raw);
 
     let mut rt = runtime_at(&path, &clock);
