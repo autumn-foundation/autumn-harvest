@@ -38,6 +38,9 @@ use super::dispatch_support::assert_replays;
 /// The queue that only the deciders serve.
 const FAR: &str = "far";
 
+/// A second queue that only the deciders serve.
+const YON: &str = "yon";
+
 /// The count of the bodies of [`keyed_body`] that ran.
 static KEYED_BODIES: AtomicU32 = AtomicU32::new(0);
 
@@ -176,10 +179,15 @@ fn decider(name: &str) -> SqliteRuntime {
 
 /// Start `keyed_local` on the `far` queue, with the key `doc`.
 fn start_far(rt: &mut SqliteRuntime, doc: &str, n: i64) -> ExecutionId {
+    start_on(rt, FAR, doc, n)
+}
+
+/// Start `keyed_local` on `queue`, with the key `doc`.
+fn start_on(rt: &mut SqliteRuntime, queue: &str, doc: &str, n: i64) -> ExecutionId {
     rt.start_workflow_with_options(
         "keyed_local",
         json!({ "doc": doc, "n": n }),
-        StartOptions::new().queue(FAR),
+        StartOptions::new().queue(queue),
     )
     .unwrap()
     .exec_id
@@ -508,6 +516,82 @@ async fn a_held_verdict_of_a_paused_run_frees_the_slot() {
         HashSet::from([second]),
         "the held verdict frees the slot"
     );
+}
+
+// A run on a held queue whose body ran holds no slot while its verdict
+// waits for the resume. A run of the key on another queue goes ahead. A
+// Postgres hold leaves no claimed workflow task once the task in flight
+// completes. Twin: `a_held_queue_holds_no_slot_after_its_task`.
+#[tokio::test]
+async fn a_held_verdict_of_a_held_queue_frees_the_slot() {
+    let mut rt = driver();
+    let mut far = decider("decider-1");
+    let first = start_far(&mut rt, "hv", 1);
+    let scheduling = far
+        .decide_remote(&decision_of(&pass(&mut rt).await, first))
+        .await;
+    assert!(rt.apply_remote_decision(scheduling).await.unwrap());
+    let second = start_on(&mut rt, YON, "hv", 2);
+
+    // The body runs on the decider. The queue of the run is held before
+    // the verdict comes back, so the verdict waits for the resume.
+    let body = decision_of(&pass(&mut rt).await, first);
+    let ran = far.decide_remote(&body).await;
+    assert!(ran.cycle.ran_a_local_body(), "{ran:?}");
+    rt.pause_queue(FAR, "decider outage", "oncall").unwrap();
+    assert!(
+        !rt.apply_remote_decision(ran).await.unwrap(),
+        "the verdict waits"
+    );
+
+    let after_hold = pass(&mut rt).await;
+    assert_eq!(
+        runs_of(&after_hold),
+        HashSet::from([second]),
+        "the held verdict frees the slot"
+    );
+}
+
+// A hold of the queue of a run with an admitted local activity frees its
+// slot. A run of the key on another queue takes it. After the resume the
+// admitted body passes the slot gate again. The next Postgres task of the
+// run passes the key gate of its claim in the same way. Twin:
+// `a_held_queue_holds_no_slot_after_its_task`.
+#[tokio::test]
+async fn a_held_queue_with_an_admitted_body_frees_the_slot() {
+    let mut rt = driver();
+    let mut far = decider("decider-1");
+    let first = start_far(&mut rt, "ha", 1);
+    let scheduling = far
+        .decide_remote(&decision_of(&pass(&mut rt).await, first))
+        .await;
+    assert!(!scheduling.cycle.ran_a_local_body(), "{scheduling:?}");
+    assert!(rt.apply_remote_decision(scheduling).await.unwrap());
+    let second = start_on(&mut rt, YON, "ha", 2);
+
+    rt.pause_queue(FAR, "decider outage", "oncall").unwrap();
+    let taken = pass(&mut rt).await;
+    let held = decision_of(&taken, second);
+    rt.resume_queue(FAR, "oncall").unwrap();
+    let after_resume = pass(&mut rt).await;
+    assert!(
+        !runs_of(&after_resume).contains(&first),
+        "the admitted body waits for the slot: {:?}",
+        runs_of(&after_resume)
+    );
+
+    let verdict = far.decide_remote(&held).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    one_at_a_time(&mut rt, &mut far, &[first, second]).await;
+    for (exec, n) in [(first, 1), (second, 2)] {
+        assert!(
+            matches!(rt.outcome(exec).unwrap(), ExecutionOutcome::Completed(ref v) if v == &json!(n + 1)),
+            "{:?}",
+            rt.outcome(exec)
+        );
+        let history = rt.load_history(exec).unwrap();
+        assert_replays("keyed_local", keyed_local_info().handler, history).await;
+    }
 }
 
 // A restarted driver knows no claimed decision of its runs until its first

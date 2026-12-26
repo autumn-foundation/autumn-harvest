@@ -231,6 +231,15 @@ impl Decisions {
         })
     }
 
+    /// The runs whose admitted local activity holds a slot of its key.
+    pub(super) fn slot_admissions(&self) -> Vec<ExecutionId> {
+        self.admitted
+            .iter()
+            .filter(|(_, admission)| admission.slot)
+            .map(|(run, _)| *run)
+            .collect()
+    }
+
     /// Take the slot from the admitted local activity of `exec`. A pause
     /// calls it, so a resumed run passes the slot gate again.
     pub(super) fn release_admitted_slot(&mut self, exec: ExecutionId) {

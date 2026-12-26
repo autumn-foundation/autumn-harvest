@@ -2727,7 +2727,12 @@ reaches every file and names the shard of each one. See
 - A queue hold holds the activity tasks of the queue. It also holds the
   decision cycles of each run on it, as a Postgres hold holds its workflow
   tasks. A diagnosis of a held run that a drive has work for reads
-  `workflow_queue_paused`.
+  `workflow_queue_paused`. An activity task of a held run on another queue
+  still runs, as on Postgres.
+- `held_task_count` and `released_task_count` count the held activity
+  tasks and the held decision cycles. A run counts when its next drive has
+  work: a first drive or a staged signal. Postgres counts the `PENDING`
+  workflow tasks of the queue in the same place.
 
 The rules of each hold are in
 [the backend guide](sqlite-backend.md#pause-an-activity-type-or-a-queue-issue-2938).

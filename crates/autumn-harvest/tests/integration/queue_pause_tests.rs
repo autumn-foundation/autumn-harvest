@@ -130,6 +130,22 @@ async fn enqueue_workflow_task(conn: &mut AsyncPgConnection, queue: &str) -> Uui
     queue::enqueue(conn, &params).await.expect("enqueue")
 }
 
+/// The run of the task `id`.
+async fn execution_of(conn: &mut AsyncPgConnection, id: Uuid) -> Uuid {
+    use diesel_async::RunQueryDsl;
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::Uuid)]
+        workflow_exec_id: Uuid,
+    }
+    diesel::sql_query("SELECT workflow_exec_id FROM harvest_task_queue WHERE id = $1")
+        .bind::<diesel::sql_types::Uuid, _>(id)
+        .get_result::<Row>(conn)
+        .await
+        .expect("task run")
+        .workflow_exec_id
+}
+
 async fn task_state(conn: &mut AsyncPgConnection, id: Uuid) -> String {
     use diesel_async::RunQueryDsl;
     #[derive(diesel::QueryableByName)]
@@ -458,13 +474,45 @@ async fn a_queue_pause_holds_the_workflow_tasks_of_the_queue() {
         "a workflow task of another queue is not held"
     );
 
-    queue_pause::resume_queue(&mut conn, &held_q, "alice")
+    let resumed = queue_pause::resume_queue(&mut conn, &held_q, "alice")
         .await
         .expect("resume");
+    assert_eq!(
+        resumed.released_task_count, 1,
+        "the resume counts the released workflow task"
+    );
     assert_eq!(
         claim_one(&mut conn, &held_q).await,
         Some(held),
         "the resume releases the workflow task"
+    );
+}
+
+/// A hold of the workflow queue of a run holds only the rows of that queue.
+/// An activity task of the run on another queue is still claimed. The
+/// `SQLite` twin is `a_queue_hold_runs_the_activity_tasks_of_another_queue`.
+#[tokio::test]
+async fn a_queue_pause_does_not_hold_the_activity_tasks_of_another_queue() {
+    let (mut conn, _c) = setup_db().await;
+    let workflow_q = unique_queue("wf-held");
+    let activity_q = unique_queue("act-live");
+    let decision = enqueue_workflow_task(&mut conn, &workflow_q).await;
+    let exec_id = execution_of(&mut conn, decision).await;
+    let mut params = EnqueueParams::new(&activity_q, TaskType::Activity, serde_json::json!({}));
+    params.workflow_exec_id = Some(exec_id);
+    params.activity_name = Some("noop".to_string());
+    params.activity_id = Some(Uuid::new_v4());
+    params.schedule_to_start = Some(jiff::SignedDuration::from_secs(3));
+    let activity = queue::enqueue(&mut conn, &params).await.expect("enqueue");
+
+    queue_pause::pause_queue(&mut conn, &workflow_q, "decider outage", "alice", None)
+        .await
+        .expect("pause");
+    assert_eq!(claim_one(&mut conn, &workflow_q).await, None);
+    assert_eq!(
+        claim_one(&mut conn, &activity_q).await,
+        Some(activity),
+        "an activity task of another queue is not held"
     );
 }
 

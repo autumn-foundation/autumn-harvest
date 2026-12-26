@@ -3239,9 +3239,7 @@ paused run waits. The diagnosis of a held run reads
 the old rule. The Postgres twins are
 `pending_workflow_task_with_no_live_worker_reports_workflow_no_worker`,
 `sleeping_timer_on_a_paused_workflow_queue_reports_queue_paused` and the
-new `a_queue_pause_holds_the_workflow_tasks_of_the_queue`. The held count
-of a SQLite queue hold still counts its activity tasks only, because a
-SQLite run has no workflow task row.
+new `a_queue_pause_holds_the_workflow_tasks_of_the_queue`.
 
 A SQLite driver no longer runs an inline cycle beside a remote decision
 that waits for its verdict. A build compat pair, a new served queue or a
@@ -3315,6 +3313,25 @@ sends no body, and its SQLite twin
 backends now state two SQLite gaps with their port issue, #3195:
 `load_shed` sheds no start, and a dispatched activity retries with no
 jitter.
+
+A SQLite queue hold now holds only what a Postgres hold holds. The held
+decision cycles of a run stopped its activity tasks of another queue too,
+so such a task ran only after the resume and timed out on its start
+budget. The drive of a held run now runs those tasks, and the wake read
+counts them again. A held verdict and an admitted local activity of a
+held run held a slot of the concurrency key of the run, so a run of the
+key on another queue waited for the resume. They now hold no slot, and
+the admitted body passes the slot gate again after the resume. The held
+count, the paused-queue list and the resume count the held decision
+cycles too, as Postgres counts its `PENDING` workflow tasks. A run counts
+when its next drive has work: a first drive or a staged signal. The new
+SQLite tests are `a_queue_hold_runs_the_activity_tasks_of_another_queue`,
+`a_queue_pause_counts_the_held_decision_cycles`,
+`a_held_verdict_of_a_held_queue_frees_the_slot` and
+`a_held_queue_with_an_admitted_body_frees_the_slot`. Their Postgres twins
+are the new `a_queue_pause_does_not_hold_the_activity_tasks_of_another_queue`
+and `a_held_queue_holds_no_slot_after_its_task`, and a resume count check
+in `a_queue_pause_holds_the_workflow_tasks_of_the_queue`.
 
 A SQLite remote result that comes back while its run is paused is now kept,
 past the total deadline of its claim too. Before, the driver compared the
