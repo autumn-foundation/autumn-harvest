@@ -117,7 +117,9 @@ impl SqliteRuntime {
     ///
     /// One transaction appends `WorkflowExecutionPaused`, moves the run to
     /// `PAUSED`, and stores the time, the reason and the actor. A paused run
-    /// runs no cycle, so its activities and timers wait too. A drive returns
+    /// runs no cycle, so its activities and timers wait too. A published
+    /// task that no file admitted goes back to `PENDING` in the same
+    /// transaction, so it waits as an inline task does. A drive returns
     /// [`RunState::Paused`](crate::RunState::Paused). Signals stay staged
     /// until the resume. An update is refused with
     /// [`SqliteError::WorkflowPaused`]. A cancel or a terminate ends the run
@@ -190,6 +192,9 @@ impl SqliteRuntime {
             },
         )?;
         stored::set_paused(&tx, exec, paused_at.as_microsecond(), reason, &actor)?;
+        // A published task that no file admitted waits in the file again,
+        // so the pause holds it as it holds an inline task.
+        crate::remote_task::withdraw_unadmitted(&tx, crate::remote_task::PauseScope::Run(exec))?;
         tx.commit()?;
         // The next cycle after the resume replays from the store.
         self.history_cache.forget(exec);

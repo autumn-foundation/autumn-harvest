@@ -299,6 +299,10 @@ impl SqliteRuntime {
     /// deadline applies. The finalize is that of the inline claim. A late
     /// result of the claim then changes nothing.
     ///
+    /// An operator pause never reaches this call with a held task that no
+    /// file admitted. The pause puts such a task back to `PENDING`, so its
+    /// fence fails here. The hold rules of a `PENDING` task then apply.
+    ///
     /// # Errors
     ///
     /// Returns a persistence error.

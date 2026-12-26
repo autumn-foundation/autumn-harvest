@@ -1002,9 +1002,10 @@ async fn the_admission_takes_the_rate_token_and_the_publish_takes_none() {
     );
 }
 
-/// A queue pause after the publish holds a claimed task. The task goes back
-/// to `PENDING` with its attempt and its reclaims, and the next publish
-/// after the resume hands it out again. Twin of
+/// A queue pause after the publish holds a task that no file admitted. The
+/// pause puts it back to `PENDING` with its attempt and its reclaims. A
+/// later claim fails its fence and runs no body. The next publish after
+/// the resume hands it out again. Twin of
 /// `claim_recheck_pipeline_db_tests::a_queue_and_a_run_pause_release_the_row_once`.
 #[tokio::test]
 async fn a_queue_pause_after_the_publish_withdraws_the_claim() {
@@ -1014,9 +1015,10 @@ async fn a_queue_pause_after_the_publish_withdraws_the_claim() {
     let task = rt.publish_remote_tasks(16).unwrap().remove(0);
 
     rt.pause_queue("remote", "maintenance", "op").unwrap();
+    assert_eq!(task_states(&path, exec)[1], "PENDING");
     assert_eq!(
         rt.admit_remote_start(&task.key(), "").unwrap(),
-        RemoteAdmit::Withdrawn
+        RemoteAdmit::Settled
     );
     assert_eq!(task_states(&path, exec)[1], "PENDING");
     assert_eq!(rt.publish_remote_tasks(16).unwrap(), [] as [RemoteTask; 0]);

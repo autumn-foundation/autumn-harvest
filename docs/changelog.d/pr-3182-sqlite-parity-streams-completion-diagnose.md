@@ -3000,3 +3000,21 @@ still count only the started tasks, so a task in the market blocks no
 inline start. The SQLite test is
 `a_publish_puts_no_more_tasks_of_a_key_in_the_market_than_its_cap`. The
 Postgres twin is `concurrency_cap_limits_concurrent_claims_cluster_wide`.
+
+An operator pause now holds a remote task that waits in the task market and
+that no file admitted. An activity hold, a queue hold and a run pause put
+each such task back to `PENDING` in its file, in the transaction of the
+pause. So the rules of a held pending task apply: the start budget does not
+apply in the pause, and the resume credits the held time. An activity or a
+queue hold keeps the total deadline. A run pause moves it by the pause span
+at the resume. Before, the market sync timed such a task out with
+`ScheduleToStart` in the pause, and the resume gave it no credit. The pause
+count now includes it. An admitted task is not touched. The SQLite tests
+are in `remote_task_pause.rs`. The Postgres twins are
+`resume_credits_the_held_time_only_not_the_whole_wait`,
+`schedule_to_start_is_suspended_while_paused_and_after_resume`,
+`queue_pause_suppresses_only_schedule_to_start`,
+`resume_shifts_scheduled_at_for_frozen_rows_only`,
+`schedule_to_close_scanner_skips_paused_executions`,
+`resume_shifts_schedule_to_close_at_by_pause_span` and
+`pause_does_not_abort_in_flight_instances`.

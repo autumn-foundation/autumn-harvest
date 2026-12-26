@@ -2024,6 +2024,12 @@ cannot drift on a field.
 - In slot mode, each live registry row covers each slot. Its process
   claims a task of a queue that it serves from the task market of each
   slot, whichever owner drives the slot.
+- An activity hold, a queue hold or a run pause puts each task in its
+  scope that waits in the task market and that no file admitted back to
+  `PENDING` in its file. So the pause holds it as it holds an inline task.
+  Its start budget does not apply in the pause, and the resume credits
+  the held time. An activity or a queue hold keeps its total deadline. A
+  claim of its market row in the pause runs no body.
 - A task that a driver hands to the task market stays `RUNNING` in its
   file. Each queue read counts it by its market row. A task that waits in
   the market is pending demand and backlog. A task that a process holds
