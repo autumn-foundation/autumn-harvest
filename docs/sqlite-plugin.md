@@ -2155,6 +2155,13 @@ reads merge the files and name the diverged queues and pairs.
   at once. So it holds its slot from the adoption to its settle. A dead
   claim that waits for its admission ran no decision. The sweep puts it
   back to `PENDING` with no crash strike.
+- The limit of a keyed run is the limit that its start stored, as a
+  Postgres task row keeps its cap. In a rolling deployment, a driver whose
+  build registers a wider limit keeps the frozen limit of a child. An
+  operator override raises the stored limit, and a lower one changes
+  nothing, as on Postgres. A paused run gives back the slot of its
+  admitted local activity. After the resume, the body waits until the key
+  has a free slot again.
 - A decision runs in the fleet scope of the file of its run. So a local
   activity of a remote cycle sees its tenant or slot through
   `HarvestTenant::current()`, as an inline one does.

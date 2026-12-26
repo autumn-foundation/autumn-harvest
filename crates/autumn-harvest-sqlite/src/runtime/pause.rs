@@ -193,6 +193,9 @@ impl SqliteRuntime {
         tx.commit()?;
         // The next cycle after the resume replays from the store.
         self.history_cache.forget(exec);
+        // A paused run holds no slot. Its admitted body passes the slot
+        // gate again after the resume, see `decision_slots`.
+        self.remote_decisions.release_admitted_slot(exec);
         emit_workflow_paused(
             self.metrics.as_ref(),
             true,

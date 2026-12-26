@@ -187,6 +187,95 @@ async fn a_paused_run_holds_no_slot_after_its_task() {
     assert_eq!(second.workflow_exec_id, Some(other));
 }
 
+/// Mark the run `exec_id` `RUNNING` again, as a resume does.
+async fn resume(conn: &mut AsyncPgConnection, exec_id: Uuid) {
+    diesel::sql_query("UPDATE harvest_workflow_executions SET state = 'RUNNING' WHERE id = $1")
+        .bind::<SqlUuid, _>(exec_id)
+        .execute(conn)
+        .await
+        .expect("resume");
+}
+
+/// A paused run gives its slot to the other run of the key. After the
+/// resume, its next task goes through the key gate again. So it waits until
+/// the other task completes. SQLite twin:
+/// `a_resumed_run_with_an_admitted_body_waits_for_its_slot`.
+#[tokio::test]
+async fn a_resumed_run_waits_for_its_key() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let mut conn = connect(&url).await;
+    let queue = unique("wtkg-resume");
+    let key = unique("doc");
+    let a = enqueue(&mut conn, &queue, &key, 1).await;
+    let b = enqueue(&mut conn, &queue, &key, 1).await;
+
+    let first = claim(&mut conn, &queue, "w1").await.expect("one task");
+    let paused = first.workflow_exec_id.expect("a run");
+    let other = if paused == a { b } else { a };
+    pause(&mut conn, paused).await;
+    queue::complete_task(&mut conn, &claim_of(&first), json!(null))
+        .await
+        .expect("complete");
+    let second = claim(&mut conn, &queue, "w2")
+        .await
+        .expect("the key is free");
+    assert_eq!(second.workflow_exec_id, Some(other));
+
+    resume(&mut conn, paused).await;
+    let mut next = EnqueueParams::new(&queue, TaskType::Workflow, json!({ "doc": key }));
+    next.workflow_exec_id = Some(paused);
+    next.concurrency_key = Some(key.clone());
+    next.max_concurrent = Some(1);
+    queue::enqueue(&mut conn, &next).await.expect("enqueue");
+    assert!(
+        claim(&mut conn, &queue, "w3").await.is_none(),
+        "the resumed run waits for its key"
+    );
+    queue::complete_task(&mut conn, &claim_of(&second), json!(null))
+        .await
+        .expect("complete");
+    let resumed = claim(&mut conn, &queue, "w3")
+        .await
+        .expect("the key is free again");
+    assert_eq!(resumed.workflow_exec_id, Some(paused));
+}
+
+/// A task row keeps the cap of the start that wrote it. A later start of a
+/// newer registration writes a cap of two. That task runs beside the first
+/// one, but the older task of a cap of one still waits. SQLite twin:
+/// `a_frozen_limit_wins_over_a_wider_registration_of_the_driver`.
+#[tokio::test]
+async fn a_start_time_cap_wins_over_a_later_registration() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let mut conn = connect(&url).await;
+    let queue = unique("wtkg-cap");
+    let key = unique("doc");
+    let first_run = enqueue(&mut conn, &queue, &key, 1).await;
+    let first = claim(&mut conn, &queue, "w1").await.expect("one task");
+    assert_eq!(first.workflow_exec_id, Some(first_run));
+    let older = enqueue(&mut conn, &queue, &key, 1).await;
+    let wider = enqueue(&mut conn, &queue, &key, 2).await;
+
+    let beside = claim(&mut conn, &queue, "w2")
+        .await
+        .expect("the cap of two admits one more");
+    assert_eq!(beside.workflow_exec_id, Some(wider));
+    queue::complete_task(&mut conn, &claim_of(&first), json!(null))
+        .await
+        .expect("complete");
+    assert!(
+        claim(&mut conn, &queue, "w3").await.is_none(),
+        "the stored cap of one holds while a task of the key runs"
+    );
+    queue::complete_task(&mut conn, &claim_of(&beside), json!(null))
+        .await
+        .expect("complete");
+    let last = claim(&mut conn, &queue, "w3")
+        .await
+        .expect("the key is free");
+    assert_eq!(last.workflow_exec_id, Some(older));
+}
+
 /// A pending task that no worker takes holds no slot. Its queue has no
 /// poller, and a claim on another queue takes the other task of the key.
 /// The limit still holds at the next claim of the first task. SQLite twin:
