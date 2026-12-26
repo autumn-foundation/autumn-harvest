@@ -93,7 +93,8 @@ impl Driver {
                 | RunState::WaitingMutex(_)
                 | RunState::WaitingExternal(_)
                 | RunState::WaitingDelivery
-                | RunState::Paused,
+                | RunState::Paused
+                | RunState::QueueHeld(_),
             ) => {
                 let events = self.rt.load_history(exec).unwrap_or_default();
                 if has_pending_work(&events) {
