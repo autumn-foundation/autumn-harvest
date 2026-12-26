@@ -360,23 +360,30 @@ const ADMISSION: &str = r#"'{"started_at":0,"llm_budget":null}'"#;
 /// The driver can admit a claim before the total deadline of its task,
 /// while the claimant reads that admission only after the deadline. The
 /// claim then runs no body. It goes back with no admission and no crash
-/// strike, and the driver times the task out. A Postgres claim admits and
-/// checks `schedule_to_close_at` in one statement, so it has no such wait.
-/// Postgres twin:
-/// `schedule_to_close_tests::scanner_times_out_pending_task_with_expired_schedule_to_close`.
+/// strike, and the driver times the task out. A Postgres claim reads the
+/// clock again after its wait for the bucket lock. A deadline that passes
+/// in that wait rejects the claim and debits no rate token. Postgres twins:
+/// `claim_batched_tests::batched_claim_attempt_rejects_a_deadline_that_passes_while_waiting_on_the_bucket_lock`
+/// and
+/// `claim_batched_tests::batched_claim_attempt_never_debits_rate_limit_for_a_candidate_past_its_deadline`.
+///
+/// The serving loops exist before the clock read, so a slow setup takes
+/// none of the window. The claimant reads the admission again one poll
+/// after its claim, and the deadline comes before that read.
 #[tokio::test]
 async fn an_admission_read_after_the_close_deadline_runs_no_body() {
     let dir = tempfile::tempdir().unwrap();
     let market = market(dir.path());
     market.ready().await.unwrap();
-    let close_at = now_ms() + 700;
+    let serving = serving(&market, dir.path()).await;
+    let close_at = now_ms() + 800;
     let closing = RemoteTask {
         schedule_to_close_at: Some(close_at),
         ..task("closed")
     };
     market.publish("slot-0", &closing).await.unwrap();
     let stop = CancellationToken::new();
-    let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
+    let loops = tokio::spawn(serving.run(stop.clone()));
     wait_for(&market, "RUNNING", Duration::from_secs(10)).await;
     // The claimant read no admission. Its next read comes one poll later.
     tokio::time::sleep(Duration::from_millis(100)).await;
