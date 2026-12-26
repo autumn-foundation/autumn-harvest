@@ -363,12 +363,25 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Warnings {
 
 impl Warnings {
     fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
         let warnings = Self::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(warnings.clone())
             .with_max_level(tracing::Level::WARN)
             .with_ansi(false)
             .finish();
+        // With no live subscriber, a callsite that registers caches the
+        // interest `never`. A registration on another test thread can race
+        // the rebuild below and keep that value. A global subscriber at the
+        // same level removes the empty case, so a warning callsite is never
+        // cached as `never`.
+        GLOBAL.call_once(|| {
+            let sink = tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(sink);
+        });
         let guard = tracing::subscriber::set_default(subscriber);
         // Another test thread can cache a callsite interest that leaves this
         // subscriber out. A rebuild after the set makes each callsite ask it.
