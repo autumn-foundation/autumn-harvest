@@ -969,8 +969,9 @@ async fn fork_probe_flow(ctx: &WorkflowContext, input: Value) -> Result<Value, S
     Ok(json!("done"))
 }
 
-/// A local activity that never returns. Its own budget is the 60-second cap.
-#[activity(local = true)]
+/// A local activity that never returns. Its own budget of three seconds
+/// ends it, past the one second chain cap of its flows.
+#[activity(local = true, start_to_close = "3s")]
 async fn hung_locally(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
     std::future::pending::<()>().await;
     Ok(0)
@@ -1155,14 +1156,17 @@ async fn a_queue_hold_keeps_the_body_claim_of_an_older_decider() {
 }
 
 /// Drive `info` on `far` on the real clock. The chain deadline is the
-/// first deadline of the run. Assert that it bounds the local attempt on
-/// the decider. The decider keeps the cut attempt, because the body ran.
-/// Assert that the driver ends the run as a chain timeout, and that no
-/// result of the attempt lands.
+/// first deadline of the run, and it passes while the local body runs.
 ///
-/// The test bound is shorter than the run timeout and the local cap. So a
-/// decider that ignores the chain deadline fails here and does not hang.
-async fn assert_the_chain_deadline_bounds_the_remote_attempt(info: &WorkflowInfo) {
+/// The decider cannot see a pause, so the deadline that the decision froze
+/// does not bound the body. The own attempt budget of the activity ends
+/// it, as a Postgres worker bounds a local body. Assert that the decider
+/// keeps the attempt. Assert that the driver ends the run as a chain
+/// timeout at the settle, and that no result of the attempt lands.
+///
+/// The test bound is shorter than the local cap. So a decider that ignores
+/// the own attempt budget fails here and does not hang.
+async fn assert_the_chain_deadline_ends_a_run_past_the_remote_attempt(info: &WorkflowInfo) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ch.db");
     let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
@@ -1173,16 +1177,22 @@ async fn assert_the_chain_deadline_bounds_the_remote_attempt(info: &WorkflowInfo
     let exec = start_far(&mut rt, info.name, json!(1));
 
     let decision = admitted(&mut rt, &mut far, exec).await;
+    let deadline = decision.attempt_deadline().expect("the chain deadline");
     let verdict = tokio::time::timeout(Duration::from_secs(10), far.decide_remote(&decision))
         .await
-        .expect("the chain deadline must end the remote attempt");
+        .expect("the own attempt budget must end the remote attempt");
+    assert!(
+        Timestamp::now().as_millisecond() > deadline,
+        "the body outlives the chain deadline"
+    );
     let local = verdict.cycle.local.as_ref().expect("the local activity");
+    let own_budget = Err("local activity 'hung_locally' timed out after 3s".to_owned());
     assert!(
         matches!(
             local.attempts.as_slice(),
-            [cut] if cut.attempt == 1 && cut.result.is_err() && cut.deadline_cut
+            [ended] if ended.attempt == 1 && ended.result == own_budget && !ended.deadline_cut
         ),
-        "the decider keeps the cut attempt: {local:?}"
+        "the own attempt budget ends the body: {local:?}"
     );
     assert!(verdict.cycle.ran_a_local_body(), "{verdict:?}");
     rt.apply_remote_decision(verdict).await.unwrap();
@@ -1208,18 +1218,22 @@ async fn assert_the_chain_deadline_bounds_the_remote_attempt(info: &WorkflowInfo
     assert_replays(info.name, info.handler, history).await;
 }
 
-// The chain deadline bounds a remote local attempt of a run with no run
-// timeout. Twin of `the_chain_deadline_bounds_a_local_activity_attempt`.
+// The chain deadline ends a run with no run timeout past its remote local
+// attempt. The inline twin, which cuts the body at the deadline, is
+// `the_chain_deadline_bounds_a_local_activity_attempt`.
 #[tokio::test]
-async fn the_chain_deadline_bounds_a_remote_local_attempt() {
-    assert_the_chain_deadline_bounds_the_remote_attempt(&chain_hung_local_flow_info()).await;
+async fn the_chain_deadline_ends_a_run_past_a_remote_local_attempt() {
+    assert_the_chain_deadline_ends_a_run_past_the_remote_attempt(&chain_hung_local_flow_info())
+        .await;
 }
 
-// An earlier chain deadline bounds a remote local attempt, not the later
-// run deadline. Twin of `an_earlier_chain_deadline_bounds_a_local_attempt`.
+// An earlier chain deadline ends a run past its remote local attempt, not
+// the later run deadline. The inline twin is
+// `an_earlier_chain_deadline_bounds_a_local_attempt`.
 #[tokio::test]
-async fn an_earlier_chain_deadline_bounds_a_remote_local_attempt() {
-    assert_the_chain_deadline_bounds_the_remote_attempt(&chain_first_local_flow_info()).await;
+async fn an_earlier_chain_deadline_ends_a_run_past_a_remote_local_attempt() {
+    assert_the_chain_deadline_ends_a_run_past_the_remote_attempt(&chain_first_local_flow_info())
+        .await;
 }
 
 // A decider can read the admission of its claim after the first deadline

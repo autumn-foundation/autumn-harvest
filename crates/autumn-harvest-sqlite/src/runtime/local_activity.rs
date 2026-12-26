@@ -143,9 +143,9 @@ impl SqliteRuntime {
                 .seal_timed_out(exec, fired, now)
                 .map(AttemptEnd::Closed);
         }
-        // The deadline in force has not passed, so a pause moved it past a
-        // cut of the frozen deadline. The cut body has no result, and it
-        // spends no attempt. The next decision runs it again.
+        // The deadline in force has not passed. A body that the frozen
+        // deadline of the decision cut has no result, and it spends no
+        // attempt. The next decision runs it again.
         let fresh = recorded
             .attempts
             .iter()
@@ -332,20 +332,18 @@ pub(super) enum AttemptEnd {
 /// The attempt follows the rules of an inline drive: it starts after the
 /// failures that history records. `deadline_at` is the first deadline of
 /// the decision: the run deadline or the chain deadline, as an inline
-/// attempt reads it. An attempt never starts past it, and it bounds the
-/// body together with the own attempt budget of the activity.
+/// attempt reads it. An attempt never starts past it.
 ///
-/// The decider keeps each attempt that ran, also when it ends past
-/// `deadline_at`. That deadline is frozen at the publish, and the decider
-/// cannot see a pause. A pause in the body suspends the run deadline, and
-/// the resume moves it. So the driver of the file applies the deadline in
-/// force at the settle. A run past that deadline ends `TIMED_OUT`, and no
-/// result lands. A paused run holds the verdict until its resume.
+/// That deadline does not bound the body. It is frozen at the publish, and
+/// the decider cannot see a pause. A pause in the body suspends the run
+/// deadline, and the resume moves it. A cut at the frozen deadline would
+/// end the body too early. So the body runs on its own attempt budget, as
+/// a Postgres local attempt does. The decider keeps each attempt that ran.
 ///
-/// A body that `deadline_at` cut has no result. Its attempt says so, see
-/// [`RecordedAttempt::deadline_cut`]. When a pause moved the deadline in
-/// force past the cut, the settle commits no attempt for it. A cut is then
-/// no failure of the body, and the next decision runs the body again.
+/// The driver of the file applies the deadline in force at the settle. A
+/// run past that deadline ends `TIMED_OUT`, and no result lands. A paused
+/// run holds the verdict until its resume. A dropped attempt would let the
+/// next decision run the body again.
 ///
 /// A completed attempt carries the write ledger entries that it staged,
 /// and the settle stores them. `queue` is the queue of the run. A panic
@@ -373,15 +371,9 @@ pub(super) async fn record_local_attempt(
     if attempt > run.max_attempts() {
         return recorded;
     }
-    let left = match deadline_at {
-        Some(at) if now() >= at => return recorded,
-        Some(at) => Some(std::time::Duration::from_millis(
-            at.saturating_sub(now()).max(0).unsigned_abs(),
-        )),
-        None => None,
-    };
-    // The decision deadline binds only when it ends before the own budget.
-    let deadline_budget = left.filter(|left| *left < run.budget());
+    if deadline_at.is_some_and(|at| now() >= at) {
+        return recorded;
+    }
     let (result, llm_calls, staged_writes) = worker::run_local_attempt(
         exec,
         owner,
@@ -389,16 +381,13 @@ pub(super) async fn record_local_attempt(
         run,
         attempt,
         run.last_error.clone(),
-        left,
+        None,
         (now(), queue),
     )
     .await;
-    let deadline_cut = deadline_budget.is_some_and(|budget| {
-        result.as_ref().err() == Some(&worker::local_timeout_error(run, budget))
-    });
     recorded.attempts.push(RecordedAttempt {
         attempt,
-        deadline_cut,
+        deadline_cut: false,
         result,
         llm_calls: llm_calls.iter().map(RemoteLlmCall::from).collect(),
         staged_writes: staged_writes

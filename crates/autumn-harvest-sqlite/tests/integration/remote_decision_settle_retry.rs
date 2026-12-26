@@ -96,24 +96,53 @@ async fn paused_flow(ctx: &WorkflowContext, key: String) -> Result<String, Strin
         .map_err(|e| e.to_string())
 }
 
-/// Tells the test that the first body of [`cut_local`] runs.
-static CUT_BODY_STARTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// How long the first body of an outliving local activity runs, on the
+/// real clock. It is longer than the one second run timeout of its flow,
+/// and shorter than its own ten second attempt budget.
+const OUTLIVE: Duration = Duration::from_millis(1_500);
 
-/// A local activity with one attempt. Its first body never ends, so the
-/// run deadline of its decision cuts it. A second body ends at once.
-#[activity(local = true, retry = RetryPolicy::fixed(1, Duration::ZERO))]
-async fn cut_local(_ctx: &ActivityContext, key: String) -> Result<String, String> {
+/// Count one body of `key`. The first body tells `started`, then runs for
+/// [`OUTLIVE`]. A later body ends at once, so a test that runs it fails and
+/// does not hang.
+async fn outlive_body(key: String, started: &tokio::sync::Notify) -> Result<String, String> {
     if count_body(&key) == 1 {
-        CUT_BODY_STARTED.notify_one();
-        std::future::pending::<()>().await;
+        started.notify_one();
+        tokio::time::sleep(OUTLIVE).await;
     }
     Ok(format!("ran:{key}"))
 }
 
-/// Runs [`cut_local`] for `key`, under a one second run timeout.
+/// Tells the test that the first body of [`outlive_paused_local`] runs.
+static OUTLIVE_PAUSED_STARTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// A local activity with one attempt. Its first body outlives the run
+/// deadline of its decision, within its own attempt budget.
+#[activity(local = true, start_to_close = "10s", retry = RetryPolicy::fixed(1, Duration::ZERO))]
+async fn outlive_paused_local(_ctx: &ActivityContext, key: String) -> Result<String, String> {
+    outlive_body(key, &OUTLIVE_PAUSED_STARTED).await
+}
+
+/// Runs [`outlive_paused_local`] for `key`, under a one second run timeout.
 #[workflow(execution_timeout = "1s")]
-async fn cut_flow(ctx: &WorkflowContext, key: String) -> Result<String, String> {
-    ctx.execute_local_activity(&cut_local_info(), key)
+async fn outlive_paused_flow(ctx: &WorkflowContext, key: String) -> Result<String, String> {
+    ctx.execute_local_activity(&outlive_paused_local_info(), key)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Tells the test that the first body of [`outlive_late_local`] runs.
+static OUTLIVE_LATE_STARTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// The twin of [`outlive_paused_local`] for a run with no pause.
+#[activity(local = true, start_to_close = "10s", retry = RetryPolicy::fixed(1, Duration::ZERO))]
+async fn outlive_late_local(_ctx: &ActivityContext, key: String) -> Result<String, String> {
+    outlive_body(key, &OUTLIVE_LATE_STARTED).await
+}
+
+/// Runs [`outlive_late_local`] for `key`, under a one second run timeout.
+#[workflow(execution_timeout = "1s")]
+async fn outlive_late_flow(ctx: &WorkflowContext, key: String) -> Result<String, String> {
+    ctx.execute_local_activity(&outlive_late_local_info(), key)
         .await
         .map_err(|e| e.to_string())
 }
@@ -139,7 +168,8 @@ fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&once_flow_info());
     rt.register_workflow(&flaky_flow_info());
     rt.register_workflow(&paused_flow_info());
-    rt.register_workflow(&cut_flow_info());
+    rt.register_workflow(&outlive_paused_flow_info());
+    rt.register_workflow(&outlive_late_flow_info());
 }
 
 /// The driver of the file `path`. It serves only `default`.
@@ -159,7 +189,8 @@ fn decider() -> SqliteRuntime {
     rt.register_activity(&once_local_info());
     rt.register_activity(&flaky_local_info());
     rt.register_activity(&paused_local_info());
-    rt.register_activity(&cut_local_info());
+    rt.register_activity(&outlive_paused_local_info());
+    rt.register_activity(&outlive_late_local_info());
     rt.set_worker_id("decider");
     rt
 }
@@ -561,23 +592,23 @@ async fn a_local_attempt_that_ends_in_a_pause_past_the_run_deadline_is_kept() {
 }
 
 // The run is paused while its admitted local body runs on the decider. The
-// body outlives the run deadline that the decision froze, so the decider
-// cuts it there, on the real timer. The resume moves the run deadline. The
-// settle then reads the moved deadline, and the cut spends no attempt:
-// that deadline never passed. The next decision runs the body again, and
-// the run completes. The decider cannot see the pause, so a Postgres
-// worker keeps such a body instead, see
+// body outlives the run deadline that the decision froze, within its own
+// attempt budget. The decider cannot see the pause, so that frozen deadline
+// does not bound the body: the body ends by itself. The resume moves the run
+// deadline, and the settle commits the result under the moved deadline. No
+// premature failure lands, and the body runs once. A Postgres worker bounds
+// a local body by its own budget too, see
 // `pause_tests::a_local_attempt_in_a_pause_past_the_run_deadline_is_kept`.
 #[tokio::test]
-async fn a_local_attempt_cut_at_the_frozen_deadline_in_a_pause_spends_no_attempt() {
+async fn a_local_body_that_outlives_the_frozen_deadline_in_a_pause_completes() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("cut_local.db");
+    let path = dir.path().join("outlive_paused.db");
     let mut rt = driver_at(&path);
     let clock = TestClock::install(&mut rt, T0);
     let mut far = decider();
     clock.share(&mut far);
-    let key = "cut_local";
-    let exec = start_far(&mut rt, "cut_flow", key);
+    let key = "outlive_paused";
+    let exec = start_far(&mut rt, "outlive_paused_flow", key);
     let verdict = scheduling(&mut rt, &mut far, exec).await;
     assert!(rt.apply_remote_decision(verdict).await.unwrap());
     let decision = published(&mut rt, exec).await;
@@ -585,25 +616,94 @@ async fn a_local_attempt_cut_at_the_frozen_deadline_in_a_pause_spends_no_attempt
     let deadline = decision.attempt_deadline().expect("the run deadline");
 
     let (verdict, ()) = tokio::join!(far.decide_remote(&decision), async {
-        CUT_BODY_STARTED.notified().await;
+        OUTLIVE_PAUSED_STARTED.notified().await;
         rt.pause_workflow(exec, None, "oncall").unwrap();
         clock.advance(deadline.saturating_sub(clock.now()).saturating_add(1_000));
     });
     assert_eq!(bodies(key), 1);
     let local = verdict.cycle.local.as_ref().expect("the local activity");
+    let expected = Ok(json!(format!("ran:{key}")));
     assert!(
-        matches!(local.attempts.as_slice(), [cut] if cut.result.is_err() && cut.deadline_cut),
-        "the run deadline cuts the body: {local:?}"
+        matches!(
+            local.attempts.as_slice(),
+            [done] if done.result == expected && !done.deadline_cut
+        ),
+        "the body runs on its own attempt budget: {local:?}"
     );
     assert!(!rt.apply_remote_decision(verdict.clone()).await.unwrap());
+    assert!(
+        rt.remote_decision_waits(&verdict.decision_id),
+        "a held verdict keeps its decision"
+    );
     rt.resume_workflow(exec, "oncall").unwrap();
     assert!(rt.apply_remote_decision(verdict).await.unwrap());
     assert_eq!(
         stored_of(&rt, exec, "LocalActivityFailed"),
         0,
-        "a cut at a deadline that moved spends no attempt"
+        "a deadline that moved records no failure"
     );
-    ends_once(&mut rt, &mut far, exec, (key, 2), cut_flow_info()).await;
+    ends_once(
+        &mut rt,
+        &mut far,
+        exec,
+        (key, 1),
+        outlive_paused_flow_info(),
+    )
+    .await;
+}
+
+// The twin of the test above with no pause. The body outlives the run
+// deadline and ends by itself. That deadline is still in force at the
+// settle, so the driver ends the run `TIMED_OUT`, and no result of the
+// attempt lands.
+#[tokio::test]
+async fn a_local_body_past_the_run_deadline_with_no_pause_ends_timed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outlive_late.db");
+    let mut rt = driver_at(&path);
+    let clock = TestClock::install(&mut rt, T0);
+    let mut far = decider();
+    clock.share(&mut far);
+    let key = "outlive_late";
+    let exec = start_far(&mut rt, "outlive_late_flow", key);
+    let verdict = scheduling(&mut rt, &mut far, exec).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    let decision = published(&mut rt, exec).await;
+    assert!(decision.admitted_local.is_some(), "{decision:?}");
+    let deadline = decision.attempt_deadline().expect("the run deadline");
+
+    let (verdict, ()) = tokio::join!(far.decide_remote(&decision), async {
+        OUTLIVE_LATE_STARTED.notified().await;
+        clock.advance(deadline.saturating_sub(clock.now()).saturating_add(1_000));
+    });
+    assert_eq!(bodies(key), 1);
+    let local = verdict.cycle.local.as_ref().expect("the local activity");
+    let ended = Ok(json!(format!("ran:{key}")));
+    assert!(
+        matches!(local.attempts.as_slice(), [done] if done.result == ended),
+        "the body ends by itself past the run deadline: {local:?}"
+    );
+    rt.apply_remote_decision(verdict).await.unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    let expected = autumn_harvest::HarvestError::Timeout {
+        timeout_type: autumn_harvest::TimeoutType::WorkflowExecution,
+        task_name: "outlive_late_flow".to_owned(),
+    }
+    .to_string();
+    assert!(
+        matches!(state, RunState::TimedOut(ref error) if error == &expected),
+        "expected the timeout {expected:?}, got {state:?}"
+    );
+    assert_eq!(stored_of(&rt, exec, "LocalActivityCompleted"), 0);
+    assert_eq!(stored_of(&rt, exec, "LocalActivityFailed"), 0);
+    assert_eq!(bodies(key), 1, "no body runs again");
+    let history = rt.load_history(exec).unwrap();
+    assert_replays(
+        "outlive_late_flow",
+        outlive_late_flow_info().handler,
+        history,
+    )
+    .await;
 }
 
 // A decision of an older tail is not adopted: the run moved past it, and
