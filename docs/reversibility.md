@@ -128,13 +128,14 @@ use autumn_harvest_agent::{AgentError, ErrorKind, Tool, ToolContext, ToolEffect}
 use serde_json::{Value, json};
 
 /// Your client of the booking service.
-trait Bookings: Send + Sync {
+trait Bookings: std::fmt::Debug + Send + Sync {
     /// Book under `key`. A repeat with the same key books nothing more.
     fn book<'a>(&'a self, key: &'a str, room: &'a str) -> BoxFuture<'a, Result<(), AgentError>>;
     /// Cancel the booking of `key`.
     fn cancel<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), AgentError>>;
 }
 
+#[derive(Debug)]
 struct BookRoom {
     bookings: Arc<dyn Bookings>,
 }
