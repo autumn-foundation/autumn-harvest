@@ -28,6 +28,13 @@ kind = ["read"]
 tables = ["harvest_tasks"]
 measured = "unmeasured"
 
+["running_or_published_with_key"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+
 ["stored_bucket"]
 driver = "per_task"
 backend = ["sqlite"]

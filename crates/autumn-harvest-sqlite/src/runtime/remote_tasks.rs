@@ -41,9 +41,13 @@ impl SqliteRuntime {
     ///
     /// Each task passes the readiness steps of an inline claim first. A
     /// task past its start or total deadline times out here. The freeze
-    /// resolves its defaults. A full concurrency key leaves it `PENDING`,
-    /// and a published task counts on its key. The publish then marks it
-    /// `RUNNING` with its publish time. Session
+    /// resolves its defaults. A full concurrency key leaves it `PENDING`.
+    /// Here the key counts its running tasks and each published task that
+    /// waits for an admission
+    /// ([`running_or_published_with_key`](dispatch::running_or_published_with_key)).
+    /// So the market holds at most the cap of a key. A published task still
+    /// holds no slot against an inline start until its admission. The
+    /// publish then marks it `RUNNING` with its publish time. Session
     /// tasks never leave this runtime. With no served list, nothing is
     /// published.
     ///
@@ -449,8 +453,19 @@ impl Publisher<'_> {
             worker::finalize_timeout_within_tx(tx, exec, &task, bound)?;
             return Ok(None);
         }
+        // The publish also counts the published tasks of the key that wait
+        // for an admission. So one pass never fills the market with a backlog
+        // that the admission then withdraws.
+        if let (Some(key), Some(cap)) = (
+            task.dispatch.concurrency_key.as_deref(),
+            task.dispatch.concurrency_cap,
+        ) && dispatch::running_or_published_with_key(tx, key)? >= i64::from(cap)
+        {
+            return Ok(None);
+        }
         let mut unlabelled = task.clone();
         unlabelled.dispatch.required_capabilities = None;
+        unlabelled.dispatch.concurrency_key = None;
         let gates = dispatch::Gates {
             labels: &HashMap::new(),
             rate: spec.and_then(|spec| spec.dispatch.rate_limit.as_ref()),

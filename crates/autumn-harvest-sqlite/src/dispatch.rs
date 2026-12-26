@@ -734,6 +734,27 @@ pub fn running_with_key(conn: &Connection, key: &str) -> SqliteResult<i64> {
         .query_row(params![key], |row| row.get(0))?)
 }
 
+/// The count of `RUNNING` rows of the concurrency key, with each published
+/// remote task that no start was admitted for.
+///
+/// The publish gates the key on this count, so the market holds at most the
+/// cap of a key. A freed slot then publishes one task, not the backlog. The
+/// inline claim and the admission use [`running_with_key`], so a task in the
+/// market blocks no start.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the read
+/// fails.
+pub fn running_or_published_with_key(conn: &Connection, key: &str) -> SqliteResult<i64> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT COUNT(*) FROM harvest_tasks \
+             WHERE state = 'RUNNING' AND concurrency_key = ?1",
+        )?
+        .query_row(params![key], |row| row.get(0))?)
+}
+
 /// What a claim does with one ready row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {

@@ -2949,3 +2949,12 @@ SQLite tests are `an_unclaimed_remote_task_holds_no_slot_of_its_key`,
 The Postgres twins are `pending_keyed_row_on_an_unpolled_queue_holds_no_slot`,
 `returned_claim_frees_its_key_slot` and
 `per_key_concurrency_cap_enforced_across_fleet`.
+
+The publish of a remote task again bounds a concurrency key at its cap. It
+counts each published task of the key that waits for an admission. Before,
+one pass could put a whole backlog of a full key in the market, and the
+admission then withdrew all but one. The inline claim and the admission
+still count only the started tasks, so a task in the market blocks no
+inline start. The SQLite test is
+`a_publish_puts_no_more_tasks_of_a_key_in_the_market_than_its_cap`. The
+Postgres twin is `concurrency_cap_limits_concurrent_claims_cluster_wide`.
