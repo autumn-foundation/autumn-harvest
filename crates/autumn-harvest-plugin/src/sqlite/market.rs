@@ -2598,8 +2598,11 @@ impl Serving {
     ///
     /// A task past its start or total deadline runs no body. Its claim
     /// goes back, and the driver times the task out. The body runs only
-    /// after the file of the task admits its start. It runs in the scope of
-    /// that file, as an inline attempt of the file runs. A `stop` or a
+    /// after the file of the task admits its start. A poll or a slow read
+    /// can bring the admission late, so the total deadline is read again
+    /// after the wait. The start deadline does not apply then, because the
+    /// admission started the task. The body runs in the scope of that file,
+    /// as an inline attempt of the file runs. A `stop` or a
     /// drain deadline stops the body, and the claim goes back with its last
     /// heartbeat. A post that fails runs again until the claim settles.
     async fn run_claim(&self, claim: Claim, stop: &CancellationToken) {
@@ -2620,6 +2623,15 @@ impl Serving {
         let Some(admission) = self.admission(&claim, stop).await else {
             return;
         };
+        if let Some(bound) = autumn_harvest_sqlite::admitted_task_bound(&claim.task, now_ms()) {
+            tracing::debug!(
+                task_id = %claim.task.task_id,
+                %bound,
+                "a remote task passed its total deadline in its admission wait and runs no body"
+            );
+            self.give_back_unrun(&claim.fence(), stop).await;
+            return;
+        }
         let claim = Arc::new(claim);
         let run = self.run_admitted(&claim, handler, &admission, stop);
         self.scoped_to(&claim.target_key, run).await;

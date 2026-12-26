@@ -530,6 +530,25 @@ pub fn remote_task_bound(task: &crate::remote_task::RemoteTask, now: i64) -> Opt
     passed_bound(&task.to_claimed(), now)
 }
 
+/// The total deadline that the admitted remote task `task` passed at `now`,
+/// if any.
+///
+/// A serving process reads it after its admission wait, before the body
+/// runs. The admission started the task, so its start deadline no longer
+/// applies, as for a claimed task in
+/// [`expire_remote_task`](crate::SqliteRuntime::expire_remote_task).
+#[must_use]
+pub const fn admitted_task_bound(
+    task: &crate::remote_task::RemoteTask,
+    now: i64,
+) -> Option<TimeoutType> {
+    if schedule_to_close_exceeded(now, task.schedule_to_close_at) {
+        Some(TimeoutType::ScheduleToClose)
+    } else {
+        None
+    }
+}
+
 /// How the finalize transaction of one attempt opens.
 ///
 /// An inline attempt committed its start before its body. A remote attempt

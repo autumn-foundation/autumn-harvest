@@ -777,6 +777,24 @@ async fn chain_first_local_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, St
         .map_err(|e| e.to_string())
 }
 
+/// The runs of [`late_locally`]. Only one test runs it.
+static LATE_LOCAL_RUNS: AtomicU32 = AtomicU32::new(0);
+
+/// A local activity that answers at once, and counts its runs.
+#[activity(local = true)]
+async fn late_locally(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    LATE_LOCAL_RUNS.fetch_add(1, Ordering::SeqCst);
+    Ok(n)
+}
+
+/// Awaits [`late_locally`] under a one-second chain cap and no run timeout.
+#[workflow(chain_execution_timeout = "1s")]
+async fn chain_late_local_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_local_activity(&late_locally_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// The stored error of `exec`, read on a raw connection.
 fn run_error(path: &Path, exec: ExecutionId) -> Option<String> {
     let raw = rusqlite::Connection::open(path).unwrap();
@@ -926,6 +944,51 @@ async fn the_chain_deadline_bounds_a_remote_local_attempt() {
 #[tokio::test]
 async fn an_earlier_chain_deadline_bounds_a_remote_local_attempt() {
     assert_the_chain_deadline_bounds_the_remote_attempt(&chain_first_local_flow_info()).await;
+}
+
+// A decider can read the admission of its claim after the first deadline
+// of the run. Its local body then never starts, as no inline attempt
+// starts past that deadline. The driver ends the run as a chain timeout.
+// Twin of `claim_run_deadline_tests::chain_deadline_also_stops_the_claim`.
+#[tokio::test]
+async fn a_decision_decided_past_the_chain_deadline_starts_no_local_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("late.db");
+    let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
+    rt.register_workflow(&chain_late_local_flow_info());
+    let mut far = decider();
+    far.register_workflow(&chain_late_local_flow_info());
+    far.register_activity(&late_locally_info());
+    let exec = start_far(&mut rt, "chain_late_local_flow", json!(1));
+
+    let decision = admitted(&mut rt, &mut far, exec).await;
+    let deadline = decision.attempt_deadline().expect("the chain deadline");
+    while Timestamp::now().as_millisecond() <= deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let verdict = far.decide_remote(&decision).await;
+    assert_eq!(LATE_LOCAL_RUNS.load(Ordering::SeqCst), 0, "no body ran");
+    assert!(
+        verdict
+            .cycle
+            .local
+            .as_ref()
+            .is_some_and(|local| local.attempts.is_empty()),
+        "a late decision records no attempt: {:?}",
+        verdict.cycle.local
+    );
+    rt.apply_remote_decision(verdict).await.unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    let expected = autumn_harvest::HarvestError::Timeout {
+        timeout_type: autumn_harvest::TimeoutType::WorkflowChain,
+        task_name: "chain_late_local_flow".to_owned(),
+    }
+    .to_string();
+    assert!(
+        matches!(state, RunState::TimedOut(ref error) if error == &expected),
+        "expected the timeout {expected:?}, got {state:?}"
+    );
+    assert_eq!(LATE_LOCAL_RUNS.load(Ordering::SeqCst), 0, "no body ran");
 }
 
 /// The result of a remote attempt of `task` with `outcome`.
