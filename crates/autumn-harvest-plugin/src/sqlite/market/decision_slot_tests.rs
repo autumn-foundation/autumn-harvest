@@ -631,3 +631,41 @@ async fn a_dead_claim_of_an_older_driver_gets_a_strike() {
         "{row:?}"
     );
 }
+
+/// The put back of a decider wins the row after the driver admitted its
+/// claim. The decider reads no admission, so it decides nothing. The next
+/// sync sees the row pending and frees the slot, so another run of the key
+/// publishes. Twin: `a_lost_lease_frees_the_key`.
+#[tokio::test]
+async fn a_decision_admission_that_loses_to_the_put_back_frees_its_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lost-admission.db");
+    let market = ready_market(dir.path()).await;
+    let rt: Shared = Arc::new(tokio::sync::Mutex::new(file_driver(&path)));
+    let sender = drive(Arc::clone(&rt));
+    let a = start(&rt, "slot_near", "l", "remote").await;
+    let first = one_decision(&rt, a).await;
+    pass_with(&market, &sender, std::slice::from_ref(&first)).await;
+    let held = claim(&market, &["slot_near"], "w-1").await;
+    let read = row_of(&market, &first).await.unwrap();
+
+    let admitted = rt.lock().await.admit_remote_decision(&read.key()).unwrap();
+    assert_eq!(admitted, DecisionAdmit::Admitted);
+    assert!(market.unclaim(&held.fence()).await.unwrap());
+    assert!(
+        !market
+            .record_admission(&read, DECISION_ADMITTED.to_owned())
+            .await
+            .unwrap(),
+        "the row takes no admission"
+    );
+    assert_eq!(market.admission_at(&held.fence()).await.unwrap(), None);
+    let b = start(&rt, "slot_near", "l", "remote").await;
+    let (_, none) = drive_and_take(&rt, b).await;
+    assert!(none.is_empty(), "the admission holds the slot: {none:?}");
+
+    pass(&market, &sender).await;
+    let (_, decisions) = drive_and_take(&rt, b).await;
+    let runs: Vec<ExecutionId> = decisions.iter().map(|decision| decision.exec_id).collect();
+    assert_eq!(runs, [b], "the pending row gave back its slot");
+}

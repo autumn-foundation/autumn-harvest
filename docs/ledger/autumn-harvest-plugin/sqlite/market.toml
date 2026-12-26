@@ -30,6 +30,13 @@ kind = ["write"]
 tables = ["harvest_fleet_tasks"]
 measured = "unmeasured"
 
+["Market::give_back_unrun"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
 ["Market::heartbeat"]
 driver = "per_task"
 backend = ["postgres", "sqlite"]

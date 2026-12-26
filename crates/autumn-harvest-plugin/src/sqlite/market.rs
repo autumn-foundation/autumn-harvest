@@ -33,6 +33,11 @@
 //!   letter.
 //! - A remote task with no row after the grace returns to `PENDING` too. A
 //!   crash between the publish and the upsert leaves such a task.
+//! - The file admits a start before its row takes the admission. A put
+//!   back or a sweep can unclaim the row between the two writes. No
+//!   claimant then reads the admission, so no body runs. The next sync sees
+//!   the admitted task on a `PENDING` row, and the file takes the admission
+//!   back. The task goes back to `PENDING` with its slot and its rate token.
 //! - A session task never comes here. Its session lives on the driver.
 //! - A run of a queue that the driver does not serve sends its decisions
 //!   here too, as rows of kind `decision`. A row holds the history, the
@@ -981,6 +986,9 @@ impl Market {
             }
             match row {
                 Some(row) if row.waits_for_admission() => self.admit(row, own).await?,
+                Some(row) if row.kind == ACTIVITY && row.state == "PENDING" && remote.admitted => {
+                    self.revoke(row, own).await;
+                }
                 Some(row)
                     if row.kind == ACTIVITY
                         && remote.past_deadline(now, row.state != "PENDING") =>
@@ -1159,9 +1167,33 @@ impl Market {
         match answer {
             RemoteAdmit::Admitted(admission) => {
                 let text = serde_json::to_string(&admission).map_err(|error| error.to_string())?;
-                self.record_admission(row, text).await
+                if !self.record_admission(row, text).await? {
+                    // An unclaim won the row. The next sync takes the
+                    // admission back, see `revoke`.
+                    poke(own);
+                }
+                Ok(())
             }
             RemoteAdmit::Withdrawn | RemoteAdmit::Settled => self.delete(row).await,
+        }
+    }
+
+    /// Take back the admission of the task of the `PENDING` activity `row`
+    /// in its file, through the driver `own`.
+    ///
+    /// The file admits a start before the row takes the admission. An
+    /// unclaim can win the row between the two writes. A put back at the end
+    /// of the grace wait does that, and so does a sweep of a dead claimant.
+    /// No claimant read the admission, so no body runs under it. The file
+    /// puts the task back to `PENDING`, and its slot and its rate token go
+    /// back. A decision needs no such step: the sync gives back the slot of
+    /// each pending decision row.
+    async fn revoke(&self, row: &Row, own: &mpsc::WeakSender<Command>) {
+        let key = row.key();
+        let revoked = run_on(own, move |runtime| runtime.revoke_remote_admission(&key)).await;
+        if revoked == Some(true) {
+            // The next pass publishes the task again.
+            poke(own);
         }
     }
 
@@ -1179,8 +1211,15 @@ impl Market {
         let key = row.key();
         match ask_on(own, move |runtime| runtime.admit_remote_decision(&key)).await {
             Some(DecisionAdmit::Admitted) => {
-                self.record_admission(row, DECISION_ADMITTED.to_owned())
-                    .await
+                if !self
+                    .record_admission(row, DECISION_ADMITTED.to_owned())
+                    .await?
+                {
+                    // An unclaim won the row. The next sync sees it pending
+                    // and gives back the slot of the decision.
+                    poke(own);
+                }
+                Ok(())
             }
             Some(DecisionAdmit::Full | DecisionAdmit::Gone) => self.delete(row).await,
             None => Ok(()),
@@ -1188,14 +1227,15 @@ impl Market {
     }
 
     /// Write the admitted start `text` to the claim of `row`, while the
-    /// claim is current and holds no admission.
-    async fn record_admission(&self, row: &Row, text: String) -> Result<(), String> {
+    /// claim is current and holds no admission. Returns `false` when the
+    /// row took no admission: an unclaim won it, or the claim changed.
+    async fn record_admission(&self, row: &Row, text: String) -> Result<bool, String> {
         let sql = format!(
             "UPDATE harvest_fleet_tasks SET admission = ?, updated_at = ? \
              WHERE {FENCE} AND admission IS NULL"
         );
         let mut conn = self.conn().await?;
-        diesel::sql_query(sql)
+        let changed = diesel::sql_query(sql)
             .into_boxed::<autumn_web::db::RuntimeBackend>()
             .bind::<Text, _>(text)
             .bind::<BigInt, _>(now_ms())
@@ -1207,7 +1247,7 @@ impl Market {
             .execute(&mut conn)
             .await
             .map_err(|error| format!("task market admission: {error}"))?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     /// Write the builds that may claim the `PENDING` `row` now over its
@@ -1279,6 +1319,12 @@ impl Market {
                 if apply_on(own, result).await.is_some() {
                     self.delete(row).await?;
                 }
+            }
+            // A returned row with no admission ran no body. Its claimant gave
+            // it back before an admission or at a stop, and its token goes
+            // back. A row that keeps its admission can have run a body.
+            "RETURNED" if row.admission.is_none() => {
+                run_on(own, move |runtime| runtime.return_unrun_remote_task(&key)).await;
             }
             "RETURNED" => {
                 let heartbeat = row
@@ -1867,6 +1913,31 @@ impl Market {
         let query = diesel::sql_query(sql)
             .into_boxed::<autumn_web::db::RuntimeBackend>()
             .bind::<Nullable<Text>, _>(heartbeat)
+            .bind::<BigInt, _>(now_ms());
+        let mut conn = self.conn().await?;
+        let changed = fenced(query, fence)
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market give back: {error}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Give back the claim `fence`, under which no body ran, with no crash
+    /// strike. The row goes `RETURNED` with no admission. The driver then
+    /// puts the task back to `PENDING` and gives back the rate token of an
+    /// admission that the file wrote. Returns `false` when the claim is no
+    /// longer current.
+    ///
+    /// The write clears the admission in the same statement. The driver can
+    /// write an admission between the last read of the claimant and this
+    /// write, and that admission then goes back too.
+    async fn give_back_unrun(&self, fence: &ClaimFence<'_>) -> Result<bool, String> {
+        let sql = format!(
+            "UPDATE harvest_fleet_tasks SET state = 'RETURNED', admission = NULL, \
+             updated_at = ? WHERE {FENCE}"
+        );
+        let query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
             .bind::<BigInt, _>(now_ms());
         let mut conn = self.conn().await?;
         let changed = fenced(query, fence)
@@ -2534,7 +2605,7 @@ impl Serving {
     async fn run_claim(&self, claim: Claim, stop: &CancellationToken) {
         let _held = InFlight::hold(&self.market.in_flight);
         let Some(handler) = self.handlers.get(&claim.task.name).copied() else {
-            self.give_back(&claim.fence(), None, stop).await;
+            self.give_back_unrun(&claim.fence(), stop).await;
             return;
         };
         if let Some(bound) = autumn_harvest_sqlite::remote_task_bound(&claim.task, now_ms()) {
@@ -2543,7 +2614,7 @@ impl Serving {
                 %bound,
                 "a remote task passed its deadline before its claim and runs no body"
             );
-            self.give_back(&claim.fence(), None, stop).await;
+            self.give_back_unrun(&claim.fence(), stop).await;
             return;
         }
         let Some(admission) = self.admission(&claim, stop).await else {
@@ -2615,7 +2686,7 @@ impl Serving {
             Ok(admission) => Some(admission),
             Err(error) => {
                 tracing::warn!(%error, "harvest-sqlite task market admission is damaged");
-                self.give_back(&claim.fence(), None, stop).await;
+                self.give_back_unrun(&claim.fence(), stop).await;
                 None
             }
         }
@@ -2641,7 +2712,7 @@ impl Serving {
                         if !self.stopping(stop) {
                             return Some(admission);
                         }
-                        self.give_back(&claim.fence(), None, stop).await;
+                        self.give_back_unrun(&claim.fence(), stop).await;
                         return None;
                     }
                     Ok(Some(None)) => {}
@@ -2824,6 +2895,18 @@ impl Serving {
         }
     }
 
+    /// Give back the claim `fence`, under which no body ran, with no crash
+    /// strike. The driver then gives back the rate token of its admission.
+    /// A failed write runs again, as in [`Self::give_back`].
+    async fn give_back_unrun(&self, fence: &ClaimFence<'_>, stop: &CancellationToken) {
+        let given = self
+            .post_until_settled(stop, || self.market.give_back_unrun(fence))
+            .await;
+        if given.is_none() {
+            tracing::warn!("harvest-sqlite cannot give back a task market claim");
+        }
+    }
+
     /// Sweep the claims, and wake the driver of each file with settled
     /// rows, at each commit and at least once per stale window.
     async fn sweep_loop(&self, stop: &CancellationToken) {
@@ -2901,6 +2984,9 @@ mod settle_retry_tests;
 
 #[cfg(test)]
 mod decision_slot_tests;
+
+#[cfg(test)]
+mod admit_race_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2987,7 +3073,7 @@ mod tests {
             .unwrap();
         let row = market.rows_of(&claim.target_key).await.unwrap().remove(0);
         let admission = r#"{"started_at":0,"llm_budget":null}"#.to_owned();
-        market.record_admission(&row, admission).await.unwrap();
+        assert!(market.record_admission(&row, admission).await.unwrap());
         claim
     }
 

@@ -4060,6 +4060,24 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   driver can admit the claim just before that unclaim. The unclaim then
   changes no row, and the serving process reads the admission again. The
   admitted body runs, or goes back at a stop.
+- **An admission that loses its row goes back.** The file admits a start
+  before the market row takes the admission. A put back of the claimant
+  or a sweep of a dead claimant can unclaim the row between the two
+  writes. The row then takes no admission, so no claimant reads it and no
+  body runs. The next sync sees the admitted task on a `PENDING` row. The
+  file then puts the task back to `PENDING` with its attempt and its
+  reclaims. Its slot and its rate token go back, and the next claim
+  passes each gate again. A decision needs no such step, because a pending
+  row gives back the slot of its decision. Postgres keeps a claim and its
+  start in one row, so it has no such race.
+- **A claim that goes back with no body gives back its token.** A claimant
+  gives back a claim before its body at a stop in its admission wait. It
+  also does so for a missing body, a passed deadline or a damaged
+  admission. That give back clears the admission on its `RETURNED` row.
+  The driver then returns the task and gives back the rate token of an
+  admission that the file wrote. A row that keeps its admission can have
+  run a body, so its token stays spent. A Postgres drain release of a
+  handler that never ran also gives back its token.
 - **A pause holds a published task that no file admitted.** An activity
   hold, a queue hold or a run pause puts each such task in its scope back
   to `PENDING`, in the transaction of the pause. On Postgres such a task is

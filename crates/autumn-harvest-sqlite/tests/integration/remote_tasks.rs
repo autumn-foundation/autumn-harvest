@@ -1002,6 +1002,112 @@ async fn the_admission_takes_the_rate_token_and_the_publish_takes_none() {
     );
 }
 
+/// A market row that an unclaim won holds no admission, so the file takes
+/// its admission back. The task goes back to `PENDING` with its attempt
+/// and its reclaims, and frees the slot of its key. A revoke of a task
+/// that no file admitted changes nothing, and neither does a second one.
+/// Twin of `returned_claim_frees_its_key_slot`.
+#[tokio::test]
+async fn a_revoked_admission_frees_the_slot_of_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock, path) = clocked_file(&dir);
+    let (remote_exec, remote) = published(&mut rt, "capped").await;
+    assert!(
+        !rt.revoke_remote_admission(&remote.key()).unwrap(),
+        "no file admitted the task"
+    );
+    assert!(!rt.remote_running_tasks().unwrap()[0].admitted);
+    let admitted = rt.admit_remote_start(&remote.key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+    assert!(rt.remote_running_tasks().unwrap()[0].admitted);
+
+    assert!(rt.revoke_remote_admission(&remote.key()).unwrap());
+    assert!(
+        !rt.revoke_remote_admission(&remote.key()).unwrap(),
+        "the claim is no longer current"
+    );
+    assert_eq!(task_states(&path, remote_exec), ["PENDING"]);
+    let inline = rt
+        .start_workflow("deadline_flow", json!("capped_near"))
+        .unwrap();
+    ends_with(&mut rt, inline, "ran 1").await;
+
+    let again = rt.publish_remote_tasks(16).unwrap().remove(0);
+    assert_eq!(
+        (again.attempt, again.reclaims),
+        (remote.attempt, remote.reclaims),
+        "the revoke spent no attempt and no reclaim"
+    );
+    let admitted = rt.admit_remote_start(&again.key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+    let result = run_remote(&again, "worker-b").await;
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    ends_with(&mut rt, remote_exec, "ran 1").await;
+}
+
+/// A revoked admission gives back its rate token, so the next claim of the
+/// task gets an admission in the same second. Twin of
+/// `capability_miss_tests::releasing_a_rate_limited_activity_refunds_its_token`,
+/// whose release of an unstarted claim gives back its token.
+#[tokio::test]
+async fn a_revoked_admission_gives_back_its_rate_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _path) = admitting(&dir);
+    let _clock = TestClock::install(&mut rt, T0);
+    admitted_run(&mut rt, "paced").await;
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+    let admitted = rt.admit_remote_start(&task.key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+    assert!(rt.revoke_remote_admission(&task.key()).unwrap());
+
+    let again = rt.publish_remote_tasks(16).unwrap().remove(0);
+    let admitted = rt.admit_remote_start(&again.key(), "").unwrap();
+    assert!(
+        matches!(admitted, RemoteAdmit::Admitted(_)),
+        "the token came back: {admitted:?}"
+    );
+}
+
+/// A return with no body gives back the rate token of its admission, so
+/// the next claim gets an admission in the same second. A plain return
+/// keeps the token, because a body can run under its admission. Twin of
+/// `capability_miss_tests::releasing_a_rate_limited_activity_refunds_its_token`.
+#[tokio::test]
+async fn an_unrun_return_gives_back_its_rate_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _path) = admitting(&dir);
+    let _clock = TestClock::install(&mut rt, T0);
+    admitted_run(&mut rt, "paced").await;
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+    let admitted = rt.admit_remote_start(&task.key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+    assert!(rt.return_unrun_remote_task(&task.key()).unwrap());
+    assert!(
+        !rt.return_unrun_remote_task(&task.key()).unwrap(),
+        "the claim is no longer current"
+    );
+
+    let again = rt.publish_remote_tasks(16).unwrap().remove(0);
+    assert_eq!(
+        (again.attempt, again.reclaims),
+        (task.attempt, task.reclaims + 1),
+        "the return spends a reclaim, as a plain return does"
+    );
+    let admitted = rt.admit_remote_start(&again.key(), "").unwrap();
+    assert!(
+        matches!(admitted, RemoteAdmit::Admitted(_)),
+        "the token came back: {admitted:?}"
+    );
+    assert!(rt.return_remote_task(&again.key()).unwrap());
+
+    let last = rt.publish_remote_tasks(16).unwrap().remove(0);
+    let admitted = rt.admit_remote_start(&last.key(), "").unwrap();
+    assert!(
+        matches!(admitted, RemoteAdmit::Withdrawn),
+        "a plain return keeps the token: {admitted:?}"
+    );
+}
+
 /// A queue pause after the publish holds a task that no file admitted. The
 /// pause puts it back to `PENDING` with its attempt and its reclaims. A
 /// later claim fails its fence and runs no body. The next publish after

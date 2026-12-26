@@ -744,7 +744,7 @@ pub struct RemoteApplyLocal<'a> {
 
 /// Give back the rate token that the admission of the remote `task` took.
 /// A task that no admission started took none.
-fn refund_remote_token(conn: &Connection, task: &ClaimedTask, now: i64) -> SqliteResult<()> {
+pub fn refund_remote_token(conn: &Connection, task: &ClaimedTask, now: i64) -> SqliteResult<()> {
     if let Some(key) = &task.dispatch.rate_limit_key
         && crate::remote_task::started_at(conn, &task.task_id)?.is_some()
     {

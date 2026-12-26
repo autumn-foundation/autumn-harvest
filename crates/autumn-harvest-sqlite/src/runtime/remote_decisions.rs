@@ -450,6 +450,7 @@ impl SqliteRuntime {
                 schedule_to_start_at: None,
                 schedule_to_close_at: None,
                 builds: crate::build_routing::allowed_builds_of_run(&self.conn, exec)?,
+                admitted: false,
             });
         }
         Ok(running)

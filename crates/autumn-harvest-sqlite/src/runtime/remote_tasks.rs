@@ -236,6 +236,40 @@ impl SqliteRuntime {
         }))
     }
 
+    /// Take back the admission of the remote task of `key`. Returns `false`
+    /// when this file did not admit the claim, or the claim is no longer
+    /// current.
+    ///
+    /// The market calls it when the row of an admitted task is `PENDING`.
+    /// An unclaim won the row after this file admitted the start. A put back
+    /// at the end of the grace wait does that, and so does a sweep of a dead
+    /// claimant. An unclaim changes only a row with no admission, and a
+    /// claimant runs a body only after it reads the admission on its row. So
+    /// no body runs under an admission that no row holds.
+    ///
+    /// The task goes back to `PENDING` in this file with no reclaim and no
+    /// spent attempt, as a withdraw at the start does. It then holds no slot
+    /// of its key, and its rate token goes back. The next publish hands it
+    /// out again, and the next claim passes each gate again.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn revoke_remote_admission(&mut self, key: &RemoteKey) -> SqliteResult<bool> {
+        let now = (self.now_fn)().as_millisecond();
+        let tx = queue::begin_claim(&mut self.conn)?;
+        let Some((_, task)) = remote_task::fenced(&tx, key)? else {
+            return Ok(false);
+        };
+        if remote_task::started_at(&tx, &task.task_id)?.is_none() {
+            return Ok(false);
+        }
+        worker::refund_remote_token(&tx, &task, now)?;
+        remote_task::withdraw(&tx, &task.task_id)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// The remote tasks that are `RUNNING`, oldest first.
     ///
     /// # Errors
@@ -342,6 +376,33 @@ impl SqliteRuntime {
     /// Returns a persistence error.
     pub fn return_remote_task(&mut self, key: &RemoteKey) -> SqliteResult<bool> {
         remote_task::give_back(&self.conn, key)
+    }
+
+    /// Put the remote task of `key` back to `PENDING` with one more reclaim,
+    /// and give back the rate token of its admission. Returns `false` when
+    /// the claim is no longer current.
+    ///
+    /// The market calls it for a returned row with no admission. Its
+    /// claimant ran no body: it gave back the claim before it read an
+    /// admission, or it stopped before the body. A Postgres drain release
+    /// of a handler that never ran gives back its token too. A task that
+    /// this file did not admit took no token, so none goes back.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn return_unrun_remote_task(&mut self, key: &RemoteKey) -> SqliteResult<bool> {
+        let now = (self.now_fn)().as_millisecond();
+        let tx = queue::begin_claim(&mut self.conn)?;
+        let Some((_, task)) = remote_task::fenced(&tx, key)? else {
+            return Ok(false);
+        };
+        worker::refund_remote_token(&tx, &task, now)?;
+        if !remote_task::give_back(&tx, key)? {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Store the sealed `details` as the heartbeat of the remote task of
