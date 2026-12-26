@@ -574,6 +574,12 @@ pub fn remote_task_bound(task: &crate::remote_task::RemoteTask, now: i64) -> Opt
 /// runs. The admission started the task, so its start deadline no longer
 /// applies, as for a claimed task in
 /// [`expire_remote_task`](crate::SqliteRuntime::expire_remote_task).
+///
+/// The serving process reads the deadline of the publish, and it cannot
+/// see a workflow pause. So a claim past that deadline runs no body and
+/// goes back unrun. The driver then applies the deadline in force, see
+/// [`return_unrun_remote_task`](crate::SqliteRuntime::return_unrun_remote_task).
+/// A paused run times out nothing there, and its task waits for the resume.
 #[must_use]
 pub const fn admitted_task_bound(
     task: &crate::remote_task::RemoteTask,
@@ -660,6 +666,9 @@ pub async fn apply_remote(
     let Some((exec_id, mut task)) = crate::remote_task::fenced(conn, &result.key())? else {
         return Ok(None);
     };
+    // The run can be paused while the body runs, since the fence accepts a
+    // `PAUSED` run. Then no total deadline applies, as on Postgres.
+    refresh_close_deadline(conn, &mut task)?;
     let opening = Opening::Remote {
         result,
         now: failure_now(),
@@ -2790,9 +2799,25 @@ type BodyClock<'a> = (
     &'a (dyn Fn() -> i64 + Send + Sync),
 );
 
+/// Read the total deadline in force into `task`, see
+/// [`crate::pause::close_deadline`]. A task with no row keeps its copy.
+///
+/// A remote result can come back while its run is paused. Its finalize
+/// then times out nothing on the total deadline, and after the resume the
+/// moved deadline applies. An inline body needs no read. The driver holds
+/// the writer lock of the file while the body runs, and a pause goes
+/// through the driver. So no pause and no resume land in an inline body.
+pub fn refresh_close_deadline(conn: &Connection, task: &mut ClaimedTask) -> SqliteResult<()> {
+    task.schedule_to_close_at =
+        crate::pause::close_deadline(conn, &task.task_id)?.or(task.schedule_to_close_at);
+    Ok(())
+}
+
 /// Returns the timeout that an attempt overran, if any.
 ///
 /// Start-to-close comes first, so an overrun of both records `StartToClose`.
+/// The caller reads the total deadline in force first, see
+/// [`refresh_close_deadline`].
 fn post_body_timeout(
     elapsed: std::time::Duration,
     task: &ClaimedTask,
@@ -3367,7 +3392,13 @@ fn requeue_for_retry(
     // `record_schedule_to_close_activity_timeout` path does the same
     // once `now + retry_delay >= deadline`. The failed attempt is
     // already recorded. The workflow sees `HistoryMatch::TimedOut`.
-    if schedule_to_close_exceeded(run_at, task.schedule_to_close_at) {
+    //
+    // The deadline in force comes from the task row in this transaction. A
+    // paused run has none, so a failed attempt in a pause retries, as the
+    // Postgres retry path skips a `PAUSED` run. The resume moves the
+    // deadline of the requeued row.
+    let close_at = crate::pause::close_deadline(conn, &task.task_id)?.or(task.schedule_to_close_at);
+    if schedule_to_close_exceeded(run_at, close_at) {
         store::append_event(
             conn,
             exec_id,
@@ -3945,6 +3976,7 @@ mod tests {
         local_attempt_events, payload_too_large_activity_envelope, schedule_to_close_exceeded,
         signal_timeout_name, silent_between, start_to_close_exceeded,
     };
+    use crate::pause::CloseDeadline;
     use crate::queue::{self, ClaimedTask};
     use crate::runtime::ActivitySpec;
     use crate::{schema, store};
@@ -4195,6 +4227,73 @@ mod tests {
             Some("RUNNING"),
             "task must stay RUNNING after a rolled-back finalize"
         );
+    }
+
+    /// A run with one `RUNNING` task of `act`, whose stored total deadline
+    /// is the epoch millisecond 1000. The run state is `state`.
+    fn run_with_deadline(conn: &Connection, state: &str) -> (ExecutionId, ClaimedTask) {
+        let exec = ExecutionId::new();
+        store::insert_execution(
+            conn,
+            exec,
+            "wf",
+            &exec.to_string(),
+            &serde_json::json!(null),
+        )
+        .unwrap();
+        let mut task = seed_running_task(conn, exec, "act");
+        task.schedule_to_close_at = Some(1_000);
+        conn.execute("UPDATE harvest_tasks SET schedule_to_close_at = 1000", [])
+            .unwrap();
+        conn.execute("UPDATE harvest_executions SET state = ?1", [state])
+            .unwrap();
+        (exec, task)
+    }
+
+    /// The total deadline in force is the stored deadline of a live run,
+    /// and none in a pause. A task id with no row has no answer.
+    #[test]
+    fn the_total_deadline_in_force_follows_the_pause() {
+        let conn = open();
+        let (_, task) = run_with_deadline(&conn, "RUNNING");
+        assert_eq!(
+            crate::pause::close_deadline(&conn, &task.task_id).unwrap(),
+            CloseDeadline::Stored(Some(1_000))
+        );
+        conn.execute("UPDATE harvest_executions SET state = 'PAUSED'", [])
+            .unwrap();
+        assert_eq!(
+            crate::pause::close_deadline(&conn, &task.task_id).unwrap(),
+            CloseDeadline::Paused
+        );
+        assert_eq!(
+            crate::pause::close_deadline(&conn, "absent").unwrap(),
+            CloseDeadline::NoTask
+        );
+    }
+
+    /// The retry check that the inline, the session and the remote
+    /// finalize share reads the total deadline in force. A failed attempt
+    /// of a paused run past its deadline retries. A live run seals it.
+    /// Twin of `activity_timeout_retry_tests::paused_execution_retries_past_the_deadline`.
+    #[test]
+    fn a_failed_attempt_of_a_paused_run_retries_past_its_total_deadline() {
+        for (state, retried) in [("PAUSED", true), ("RUNNING", false)] {
+            let mut conn = open();
+            let (exec, task) = run_with_deadline(&conn, state);
+            let tx = conn.transaction().unwrap();
+            let produced =
+                finalize_within_tx(&tx, exec, &task, 3, 2_000, 2_000, Err("boom".into()), &[])
+                    .unwrap();
+            tx.commit().unwrap();
+            assert_eq!(produced, !retried, "{state}");
+            let expected = if retried { "PENDING" } else { "DONE" };
+            assert_eq!(
+                queue::task_state(&conn, &task.task_id).unwrap().as_deref(),
+                Some(expected),
+                "{state}"
+            );
+        }
     }
 
     // AC7: a commit keeps both, a terminal-only history and a DONE task row.

@@ -3332,3 +3332,16 @@ SQLite tests are `a_queue_hold_runs_the_activity_tasks_of_another_queue`,
 are the new `a_queue_pause_does_not_hold_the_activity_tasks_of_another_queue`
 and `a_held_queue_holds_no_slot_after_its_task`, and a resume count check
 in `a_queue_pause_holds_the_workflow_tasks_of_the_queue`.
+
+A SQLite remote result that comes back while its run is paused is now kept,
+past the total deadline of its claim too. Before, the driver compared the
+result with the deadline that the pause had not moved yet, and timed the
+activity out. A resume could not bring the result back. A failed remote
+attempt in a pause now retries, as the Postgres retry path skips a `PAUSED`
+run. Each total deadline check of the remote path reads one rule in
+`crates/autumn-harvest-sqlite/src/pause.rs`: a paused run has no total
+deadline in force, and after the resume the moved deadline applies. The
+start-to-close and the heartbeat timeouts still apply in a pause. The new
+SQLite tests are in `remote_close_pause` and `inline_close_pause`, and two
+unit tests in `worker`. The Postgres twin is
+`pause_tests::a_result_in_a_pause_past_the_total_deadline_is_kept`.

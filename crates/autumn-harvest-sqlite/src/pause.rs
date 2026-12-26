@@ -191,6 +191,56 @@ pub fn shift_open_work(
     Ok(())
 }
 
+/// The total deadline of one task that is in force now, see
+/// [`close_deadline`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseDeadline {
+    /// No task row has the id.
+    NoTask,
+    /// The run of the task is paused, so no total deadline is in force.
+    Paused,
+    /// The stored deadline of a task of a live run. `None` when the task
+    /// has no total deadline.
+    Stored(Option<i64>),
+}
+
+impl CloseDeadline {
+    /// The deadline in force. A task with no row keeps `copy`, the copy
+    /// that its caller read.
+    #[must_use]
+    pub const fn or(self, copy: Option<i64>) -> Option<i64> {
+        match self {
+            Self::NoTask => copy,
+            Self::Paused => None,
+            Self::Stored(at) => at,
+        }
+    }
+}
+
+/// The total deadline of the task `task_id` that is in force now.
+///
+/// A workflow pause stops the total clock of each open activity, as on
+/// Postgres. So a task of a `PAUSED` run has no total deadline in force.
+/// The start-to-close and the heartbeat timeouts do not stop. Else the
+/// answer is the stored deadline. Each resume moved it by its pause span,
+/// see [`shift_open_work`]. So a copy that a claim or a publish read
+/// before a pause can be stale.
+pub fn close_deadline(conn: &Connection, task_id: &str) -> SqliteResult<CloseDeadline> {
+    let row: Option<(bool, Option<i64>)> = conn
+        .prepare_cached(
+            "SELECT e.state = 'PAUSED', t.schedule_to_close_at \
+             FROM harvest_tasks t JOIN harvest_executions e ON e.exec_id = t.exec_id \
+             WHERE t.task_id = ?1",
+        )?
+        .query_row(params![task_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    Ok(match row {
+        None => CloseDeadline::NoTask,
+        Some((true, _)) => CloseDeadline::Paused,
+        Some((false, at)) => CloseDeadline::Stored(at),
+    })
+}
+
 /// Clear the pause columns of `exec`, in the transaction of a terminal
 /// write.
 ///

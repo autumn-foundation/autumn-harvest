@@ -1472,6 +1472,188 @@ async fn retry_path_requeues_when_a_concurrent_resume_shifted_the_deadline() {
     );
 }
 
+/// Activity handler that pauses its own run and moves the total deadline
+/// of its task into the past, then succeeds. Its result then comes back in
+/// a pause past the total deadline that the claim read.
+fn pausing_success_activity<'a>(
+    _ctx: &'a autumn_harvest::ActivityContext,
+    input: Value,
+) -> Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        let db_url = input
+            .get("db_url")
+            .and_then(Value::as_str)
+            .expect("test input must carry db_url")
+            .to_string();
+        let exec_id: ExecutionId = input
+            .get("exec_id")
+            .and_then(Value::as_str)
+            .expect("test input must carry exec_id")
+            .parse()
+            .expect("exec_id must parse");
+        let mut conn = <AsyncPgConnection as AsyncConnection>::establish(&db_url)
+            .await
+            .map_err(|e| e.to_string())?;
+        pause_workflow_execution(&mut conn, exec_id, Some("contain"), "oncall", &NoOpMetrics)
+            .await
+            .map_err(|e| e.to_string())?;
+        diesel::sql_query(
+            "UPDATE harvest_task_queue \
+             SET schedule_to_close_at = NOW() - INTERVAL '1 second' \
+             WHERE activity_name = 'pausing_success_activity'",
+        )
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!("kept"))
+    })
+}
+
+/// A result that comes back while the run is paused, past the total
+/// deadline, is kept. A pause stops the total clock: the scanner skips the
+/// task of a `PAUSED` run, and the completion write reads no total
+/// deadline. The SQLite twin is
+/// `remote_close_pause::a_remote_result_in_a_pause_past_the_total_deadline_is_kept`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn a_result_in_a_pause_past_the_total_deadline_is_kept() {
+    use autumn_harvest::info::ActivityInfo;
+    use autumn_harvest::queue::{EnqueueParams, TaskType};
+    use autumn_harvest::timeout::{TimeoutReason, find_timed_out_tasks};
+    use autumn_harvest::types::ActivityExecId;
+
+    let (url, _c) = setup().await;
+    let mut conn = connect(&url).await;
+
+    // A run row with no workflow task: only the activity result path runs.
+    let exec_id = ExecutionId::new_for_shard(ShardId::new(0));
+    diesel::sql_query(
+        "INSERT INTO harvest_workflow_executions \
+         (id, workflow_name, workflow_id, shard_id, input) \
+         VALUES ($1, 'wf', $2, 0, 'null'::jsonb)",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+    .bind::<diesel::sql_types::Text, _>(exec_id.to_string())
+    .execute(&mut conn)
+    .await
+    .expect("insert execution row");
+    let input = serde_json::json!({"db_url": url, "exec_id": exec_id.to_string()});
+    let activity_id = ActivityExecId::new();
+    store::append_events(
+        &mut conn,
+        exec_id,
+        &[
+            WorkflowEvent::WorkflowStarted {
+                input: serde_json::json!({}),
+                timestamp: jiff::Timestamp::now(),
+                last_completion_result: None,
+                last_error: None,
+                scheduled_time: None,
+            },
+            WorkflowEvent::ActivityScheduled {
+                activity_id,
+                name: "pausing_success_activity".to_string(),
+                input: input.clone(),
+                queue: "default".to_string(),
+            },
+        ],
+        0,
+    )
+    .await
+    .expect("append history");
+    let mut params = EnqueueParams::new("default", TaskType::Activity, input);
+    params.workflow_exec_id = Some(exec_id.as_uuid());
+    params.activity_name = Some("pausing_success_activity".to_string());
+    params.activity_id = Some(activity_id.as_uuid());
+    params.schedule_to_close_at =
+        Some(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(30));
+    let task_id = queue::enqueue(&mut conn, &params)
+        .await
+        .expect("enqueue activity task");
+
+    let registry = Arc::new(HandlerRegistry::new(
+        vec![],
+        vec![ActivityInfo {
+            name: "pausing_success_activity",
+            module: "pause_tests",
+            default_retry_policy: None,
+            default_start_to_close: None,
+            default_heartbeat_timeout: None,
+            default_schedule_to_start: None,
+            default_schedule_to_close: None,
+            default_queue: Some("default"),
+            max_concurrent: None,
+            concurrency_key: None,
+            rate_limit_rps: None,
+            rate_limit_burst: None,
+            rate_limit_key: None,
+            rate_limit_key_expr: None,
+            circuit_breaker: None,
+            is_local: false,
+            max_input_bytes: None,
+            max_result_bytes: None,
+            requires: None,
+            handler: pausing_success_activity,
+            input_schema: None,
+            output_schema: None,
+        }],
+    ));
+    let worker = Arc::new(make_worker(registry));
+    let pool = build_pool(&url);
+    let runner = Arc::clone(&worker);
+    let pool_for_run = pool.clone();
+    let handle = tokio::spawn(async move {
+        runner.run(&pool_for_run).await;
+    });
+
+    use autumn_harvest::schema::harvest_task_queue as t;
+    let poll_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let state = loop {
+        let state: String = t::table
+            .filter(t::id.eq(task_id))
+            .select(t::state)
+            .first(&mut conn)
+            .await
+            .expect("task must exist");
+        if (state != "PENDING" && state != "RUNNING") || std::time::Instant::now() > poll_deadline {
+            break state;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    worker.shutdown();
+    handle.await.expect("worker task should join");
+
+    assert_eq!(state, "COMPLETED", "a result in a pause is kept");
+    let events = history(&mut conn, exec_id).await;
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            WorkflowEvent::ActivityCompleted { output, .. } if output == &serde_json::json!("kept")
+        )),
+        "the result reaches history: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, WorkflowEvent::ActivityTimedOut { .. })),
+        "no total deadline applies in a pause: {events:?}"
+    );
+    let timed_out = find_timed_out_tasks(&mut conn)
+        .await
+        .expect("scan should succeed");
+    assert!(
+        !timed_out
+            .iter()
+            .any(|(t, r)| t.id == task_id && *r == TimeoutReason::ScheduleToClose),
+        "the scanner times out no task of a paused run"
+    );
+    assert_eq!(get_state(&mut conn, exec_id).await, "PAUSED");
+    resume_workflow_execution(&mut conn, exec_id, "oncall", &NoOpMetrics)
+        .await
+        .expect("resume should succeed");
+    assert_eq!(get_state(&mut conn, exec_id).await, "RUNNING");
+}
+
 // ── Issue #609 hardening: pause after the gate ──────────────────────────────
 
 /// Activity handler that reproduces an operator pause that commits inside a
