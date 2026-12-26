@@ -3107,7 +3107,22 @@ late decider starts no local body. The SQLite tests are
 `an_admitted_claim_given_back_past_its_total_deadline_times_out_on_it` and
 `a_decision_decided_past_the_chain_deadline_starts_no_local_body`. The
 Postgres twins are
-`scanner_times_out_pending_task_with_expired_schedule_to_close`,
+`batched_claim_attempt_rejects_a_deadline_that_passes_while_waiting_on_the_bucket_lock`
+with
+`batched_claim_attempt_never_debits_rate_limit_for_a_candidate_past_its_deadline`,
 `scanner_times_out_running_task_with_expired_schedule_to_close` and
 `chain_deadline_also_stops_the_claim`. A Postgres claim checks both
 deadlines in its claim statement.
+
+The serving process and the driver can disagree on the total deadline of
+a remote task. A clock skew or a resume that moved the deadline can make
+a claimant refuse a live admission. The driver clock and the stored
+deadline now decide. An admitted task that comes back unrun keeps no
+start deadline, so the next publish hands it out again. Before, the next
+publish timed out such a started task with `ScheduleToStart`. A `PAUSED`
+run still times out no admitted task. The SQLite tests are
+`an_admitted_claim_given_back_before_its_total_deadline_keeps_no_start_deadline`
+and
+`an_admitted_claim_given_back_in_a_pause_past_its_total_deadline_does_not_time_out`.
+The Postgres twins are the new `a_started_task_never_times_out_to_start`
+and `paused_execution_retries_past_the_deadline`.

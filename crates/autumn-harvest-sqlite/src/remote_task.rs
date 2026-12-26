@@ -821,6 +821,18 @@ pub(crate) fn give_back(conn: &Connection, key: &RemoteKey) -> SqliteResult<bool
     Ok(changed > 0)
 }
 
+/// Clear the start deadline of the task `task_id`. Its file admitted the
+/// task, so the task started, and only its total deadline applies to it.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn clear_start_deadline(conn: &Connection, task_id: &str) -> SqliteResult<()> {
+    conn.prepare_cached("UPDATE harvest_tasks SET schedule_to_start_at = NULL WHERE task_id = ?1")?
+        .execute(params![task_id])?;
+    Ok(())
+}
+
 /// Write the activity dead letter of the task `task_id`, with `error` at
 /// `failed_at` epoch microseconds. The row copies the triage tags, the type
 /// and the quota key of the run, as a run dead letter does.

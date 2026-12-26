@@ -2601,8 +2601,10 @@ impl Serving {
     /// after the file of the task admits its start. A poll or a slow read
     /// can bring the admission late, so the total deadline is read again
     /// after the wait. The start deadline does not apply then, because the
-    /// admission started the task. The body runs in the scope of that file,
-    /// as an inline attempt of the file runs. A `stop` or a
+    /// admission started the task. The driver reads the deadline again
+    /// with its own clock. If that clock reads it as not passed, the task
+    /// goes out again with no start deadline. The body runs in the scope of
+    /// that file, as an inline attempt of the file runs. A `stop` or a
     /// drain deadline stops the body, and the claim goes back with its last
     /// heartbeat. A post that fails runs again until the claim settles.
     async fn run_claim(&self, claim: Claim, stop: &CancellationToken) {

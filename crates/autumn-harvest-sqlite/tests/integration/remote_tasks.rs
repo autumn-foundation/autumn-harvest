@@ -758,6 +758,76 @@ async fn an_admitted_claim_given_back_past_its_total_deadline_times_out_on_it() 
     ends_with(&mut rt, exec, "timed out ScheduleToClose").await;
 }
 
+/// The serving process and the driver can disagree on the total deadline.
+/// A clock skew or a pause that moved the deadline can make a claimant
+/// refuse a live admission. The driver then reads the deadline as not
+/// passed. The admission started the task, so the task goes back with no
+/// start deadline. The next claim runs its body, and no `ScheduleToStart`
+/// timeout comes. A Postgres claim starts the task, and the scanner never
+/// times out a `RUNNING` row with `ScheduleToStart`. Twin of
+/// `activity_timeout_retry_tests::a_started_task_never_times_out_to_start`.
+#[tokio::test]
+async fn an_admitted_claim_given_back_before_its_total_deadline_keeps_no_start_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = published(&mut rt, "prompt_bounded").await;
+    clock.advance(900);
+    let admitted = rt.admit_remote_start(&task.key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+
+    clock.advance(1_090);
+    assert!(rt.return_unrun_remote_task(&task.key()).unwrap());
+    let mut again = rt.publish_remote_tasks(16).unwrap();
+    assert_eq!(again.len(), 1, "the task goes out again: {again:?}");
+    let again = again.remove(0);
+    assert_eq!(
+        (again.reclaims, again.schedule_to_start_at),
+        (task.reclaims + 1, None),
+        "the start deadline no longer applies"
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(timeouts(&history).0, [] as [TimeoutType; 0]);
+    let admitted = rt.admit_remote_start(&again.key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+    let result = run_remote(&again, "worker-b").await;
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    ends_with(&mut rt, exec, "ran 1").await;
+}
+
+/// A paused run times out no task, an admitted one too. So an admitted
+/// claim that goes back unrun past its total deadline in a pause goes back
+/// to `PENDING`. The resume moves the deadline by the pause span, and the
+/// next claim runs the body. Twin of
+/// `activity_timeout_retry_tests::paused_execution_retries_past_the_deadline`.
+#[tokio::test]
+async fn an_admitted_claim_given_back_in_a_pause_past_its_total_deadline_does_not_time_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = published(&mut rt, "prompt_bounded").await;
+    let admitted = rt.admit_remote_start(&task.key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+    rt.pause_workflow(exec, None, "ops").unwrap();
+
+    clock.advance(2_500);
+    assert!(rt.return_unrun_remote_task(&task.key()).unwrap());
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(
+        timeouts(&history).0,
+        [] as [TimeoutType; 0],
+        "a paused run times out no task"
+    );
+    rt.resume_workflow(exec, "ops").unwrap();
+    let mut again = rt.publish_remote_tasks(16).unwrap();
+    assert_eq!(again.len(), 1, "the task goes out again: {again:?}");
+    let again = again.remove(0);
+    assert_eq!(again.schedule_to_close_at, Some(T0 + 4_500), "{again:?}");
+    let admitted = rt.admit_remote_start(&again.key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+    let result = run_remote(&again, "worker-b").await;
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    ends_with(&mut rt, exec, "ran 1").await;
+}
+
 /// A ready task behind a full page of tasks of a saturated key still goes
 /// to the market. The publish reads past each task that its gate skips.
 /// Twin of `concurrency_cap_null_key_tasks_are_unaffected_by_saturated_key`.

@@ -397,6 +397,13 @@ impl SqliteRuntime {
     /// the Postgres scanner times out a `RUNNING` row. A `PAUSED` run times
     /// out no task here, as in [`Self::expire_remote_task`].
     ///
+    /// The claimant reads its own clock and the deadline of the publish. A
+    /// clock skew or a resume that moved the deadline can make it refuse a
+    /// live admission. This clock and the stored deadline decide. An
+    /// admitted task that goes back here keeps no start deadline. So the
+    /// next publish hands it out again, and no `ScheduleToStart` timeout
+    /// comes for a task that started.
+    ///
     /// # Errors
     ///
     /// Returns a persistence error.
@@ -419,6 +426,9 @@ impl SqliteRuntime {
         }
         if !remote_task::give_back(&tx, key)? {
             return Ok(false);
+        }
+        if admitted {
+            remote_task::clear_start_deadline(&tx, &task.task_id)?;
         }
         tx.commit()?;
         Ok(true)
