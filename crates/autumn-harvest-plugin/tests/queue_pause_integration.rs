@@ -1159,3 +1159,98 @@ async fn a_failed_pause_lookup_surfaces_as_an_error_not_an_empty_paused_set() {
          'no queues paused' with a 200: got {status} {body}"
     );
 }
+
+// ── POST /activities/{activity_name}/pause and /resume ───────────────────────
+
+/// Enqueue one `PENDING` task of the activity type `activity`.
+async fn seed_pending_activity_task(pool: &DbPool, activity: &str) {
+    let mut conn = pool.get().await.expect("pooled conn");
+    let exec_id = autumn_harvest::types::ExecutionId::new();
+    diesel::sql_query(
+        "INSERT INTO harvest_workflow_executions \
+         (id, workflow_name, workflow_id, shard_id, input, queue_name) \
+         VALUES ($1, 'ap_wf', $2, 0, '{}'::jsonb, 'default')",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+    .bind::<diesel::sql_types::Text, _>(exec_id.to_string())
+    .execute(&mut conn)
+    .await
+    .expect("insert execution");
+    diesel::sql_query(
+        "INSERT INTO harvest_task_queue \
+         (id, workflow_exec_id, task_type, activity_name, queue_name, state, scheduled_at, input) \
+         VALUES (gen_random_uuid(), $1, 'activity', $2, 'default', 'PENDING', NOW(), '{}'::jsonb)",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+    .bind::<diesel::sql_types::Text, _>(activity)
+    .execute(&mut conn)
+    .await
+    .expect("insert task");
+}
+
+/// A pause holds an activity type until the resume. Both answers keep the
+/// shared wire contract. The SQLite twin is
+/// `an_activity_pause_holds_its_type_until_the_resume`.
+#[tokio::test]
+async fn an_activity_pause_holds_its_type_until_the_resume() {
+    let (url, _c) = setup_database().await;
+    let pool = build_pool(&url);
+    let app = build_app(&pool);
+    seed_pending_activity_task(&pool, "charge").await;
+
+    let (status, body) = post_json(&app, "/activities/charge/pause", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "pause body: {body}");
+    wire_contract::activity_pause_shape(&body);
+    assert_eq!(body["activity_name"], "charge");
+    assert_eq!(body["newly_paused"], true);
+    assert_eq!(body["reason"], "operator pause (no reason given)");
+    assert_eq!(body["paused_by"], TEST_ACTOR);
+    assert_eq!(body["held_task_count"], 1);
+    assert_eq!(body["shards"][0]["shard_id"], 0);
+
+    // A repeat keeps the first provenance.
+    let (status, body) = post_json(
+        &app,
+        "/activities/charge/pause",
+        json!({ "reason": "later", "actor": "oncall-bot" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "repeat body: {body}");
+    assert_eq!(body["newly_paused"], false);
+    assert_eq!(body["paused_by"], TEST_ACTOR);
+
+    // A resume takes no field.
+    let (status, body) =
+        post_json(&app, "/activities/charge/resume", json!({ "actor": "x" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "refused body: {body}");
+
+    let (status, body) = post_json(&app, "/activities/charge/resume", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "resume body: {body}");
+    wire_contract::activity_resume_shape(&body);
+    assert_eq!(body["newly_resumed"], true);
+    assert_eq!(body["released_task_count"], 1);
+    assert_eq!(body["released_reason"], "operator pause (no reason given)");
+
+    // A body label names the operator. The audit row keeps the caller.
+    let (status, body) = post_json(
+        &app,
+        "/activities/charge/pause",
+        json!({ "reason": "drill", "actor": "oncall-bot" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "labelled body: {body}");
+    assert_eq!(body["paused_by"], "oncall-bot");
+    let rows = audit_rows(&pool, "activity.pause").await;
+    let last = rows.last().expect("an audit row");
+    assert_eq!(last.actor, TEST_ACTOR);
+    assert_eq!(last.target_type, "activity");
+    let summary = last.error_summary.as_deref().unwrap_or_default();
+    assert!(summary.contains("on behalf of: oncall-bot"), "{summary}");
+    let resumes = audit_rows(&pool, "activity.resume").await;
+    assert_eq!(
+        resumes.len(),
+        2,
+        "the refused resume is audited: {resumes:?}"
+    );
+    assert_eq!(resumes[0].status, "failed");
+}

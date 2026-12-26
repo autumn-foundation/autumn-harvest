@@ -414,6 +414,25 @@ async fn a_live_fork_refuses_a_callback_target_the_policy_rejects() {
         "https://stale-receiver.example.com/hook",
     );
 
+    // A stored value that does not decode as a list of targets is a `400`.
+    // The SQLite twin stores text that is not JSON. JSONB holds only JSON,
+    // so this stores JSON of the wrong shape.
+    let source_id: ExecutionId = source.parse().expect("the source id");
+    diesel::update(harvest_workflow_executions::table.find(source_id.as_uuid()))
+        .set(SetExt(
+            harvest_workflow_executions_ext::completion_callbacks.eq(Some(json!("not a list"))),
+        ))
+        .execute(&mut conn)
+        .await
+        .expect("store unparseable callback targets");
+    let (status, body) = post_fork(&app, &source, json!({ "effects": "live" }), true).await;
+    wire_contract::unparseable_stored_callbacks_shape(&wire_contract::Reply {
+        status: status.as_u16(),
+        retry_after: None,
+        execution_id: None,
+        body,
+    });
+
     let (status, body) = post_fork(&app, &source, json!({}), true).await;
     assert_eq!(status, StatusCode::CREATED, "body: {body}");
 }

@@ -711,6 +711,30 @@ pub fn paused_queues_shape(body: &Value) {
     }
 }
 
+// ── POST /workflows/{id}/activities/{activity_exec_id}/retry-now ─────────────
+
+/// The retry-now answer. Only an advanced task names its new
+/// `next_retry_at`. A no-op answer has no such key.
+pub fn retry_now_shape(body: &Value) {
+    let mut fields = vec![
+        "ok",
+        "execution_id",
+        "activity_exec_id",
+        "queue",
+        "advanced",
+        "already_eligible",
+    ];
+    let advanced = body["advanced"].as_bool().expect("advanced is a bool");
+    if advanced {
+        fields.push("next_retry_at");
+        assert!(body["next_retry_at"].is_string(), "{body}");
+    }
+    has_exactly(body, &fields);
+    assert_eq!(body["ok"], true, "{body}");
+    assert!(body["already_eligible"].is_boolean(), "{body}");
+    assert!(body["queue"].is_string(), "{body}");
+}
+
 // ── Reset, batch operations and DAG retry ────────────────────────────────────
 
 /// `POST /workflows/{id}/reset`: the new run and the cleanup counts.

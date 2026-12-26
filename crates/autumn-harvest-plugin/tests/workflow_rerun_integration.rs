@@ -3863,6 +3863,30 @@ async fn rerun_rejects_a_cloned_completion_callback_no_longer_allowlisted() {
         rows.iter().any(|r| r.status == "failed"),
         "expected a failed audit row: {rows:?}"
     );
+
+    // A stored value that does not decode as a list of targets is a `400`.
+    // The SQLite twin stores text that is not JSON. JSONB holds only JSON,
+    // so this stores JSON of the wrong shape.
+    diesel::sql_query(
+        "UPDATE harvest_workflow_executions SET completion_callbacks = $1 WHERE id = $2::uuid",
+    )
+    .bind::<Jsonb, _>(json!("not a list"))
+    .bind::<Text, _>(&source)
+    .execute(&mut conn)
+    .await
+    .expect("store unparseable callback targets");
+    let (status, body) = post_json(&app, &rerun_uri(&source), json!({})).await;
+    wire_contract::unparseable_stored_callbacks_shape(&wire_contract::Reply {
+        status: status.as_u16(),
+        retry_after: None,
+        execution_id: None,
+        body,
+    });
+    assert_eq!(
+        load_execs_for_key(&mut conn, wf, &wf_id).await.len(),
+        1,
+        "no execution should be created for unparseable callback targets"
+    );
 }
 
 /// Regression guard for R-64: a source with NO `completion_callbacks` at all

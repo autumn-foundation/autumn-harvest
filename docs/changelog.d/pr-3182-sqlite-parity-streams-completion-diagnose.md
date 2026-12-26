@@ -3173,3 +3173,16 @@ Postgres twins are
 `scanner_times_out_running_task_with_expired_schedule_to_close` and
 `chain_deadline_also_stops_the_claim`. A Postgres claim checks both
 deadlines in its claim statement.
+
+The Postgres suites now call each shared wire contract check that only the
+SQLite suite called before. These are the reset, reset plan and invalid
+point checks, the batch reset, batch start, batch job and batch preview
+checks, and the DAG retry check. They also include the activity pause and
+resume checks, the pinned row check, the shard health check and the check of
+unparseable stored callbacks. The new check `retry_now_shape` covers the
+retry-now body on both backends. The new Postgres HTTP tests are
+`retry_now_over_http_advances_a_backing_off_task` and
+`an_activity_pause_holds_its_type_until_the_resume`. Their SQLite twins are
+`retry_now_over_http_runs_a_backing_off_task_at_once` and
+`an_activity_pause_holds_its_type_until_the_resume`. Each Postgres body
+matched its check on review, so no backend changes.

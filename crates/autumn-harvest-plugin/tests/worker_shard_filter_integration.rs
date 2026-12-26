@@ -163,6 +163,25 @@ async fn seed_worker(url: &str, worker_id: &str, shard_assignments_json: &str) {
     conn.batch_execute(&sql).await.expect("seed worker");
 }
 
+/// Seed one run with a parked task that `worker_id` holds by sticky routing.
+async fn seed_pinned_run(url: &str, worker_id: &str, shard: i32) {
+    let mut conn = <AsyncPgConnection as AsyncConnection>::establish(url)
+        .await
+        .expect("connect");
+    let exec_id = Uuid::new_v4();
+    let sql = format!(
+        "INSERT INTO harvest_workflow_executions \
+            (id, workflow_name, workflow_id, shard_id, input, queue_name) \
+         VALUES ('{exec_id}', 'pinned_wf', 'pinned-1', {shard}, '{{}}'::jsonb, 'default'); \
+         INSERT INTO harvest_task_queue \
+            (id, workflow_exec_id, task_type, queue_name, state, scheduled_at, input, \
+             sticky_worker_id, sticky_until) \
+         VALUES (gen_random_uuid(), '{exec_id}', 'workflow', 'default', 'PENDING', NOW(), \
+                 '{{}}'::jsonb, '{worker_id}', NOW() + INTERVAL '5 minutes')"
+    );
+    conn.batch_execute(&sql).await.expect("seed pinned run");
+}
+
 fn worker_ids(rows: &[Value]) -> Vec<&str> {
     rows.iter()
         .filter_map(|w| w["worker_id"].as_str())
@@ -334,4 +353,13 @@ async fn the_worker_routes_keep_the_wire_contract() {
     let (status, body) = get_json(&app, "/workers/contract-a/pinned").await;
     assert_eq!(status, StatusCode::OK, "got {body}");
     assert_eq!(body, serde_json::json!([]));
+
+    // The SQLite twin is `pinned_lists_the_runs_of_the_file_that_a_worker_drives`.
+    seed_pinned_run(&url1, "contract-b", 1).await;
+    let (status, body) = get_json(&app, "/workers/contract-b/pinned").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    let rows = body.as_array().expect("bare array response");
+    assert_eq!(rows.len(), 1, "{body}");
+    wire_contract::pinned_row_shape(&rows[0]);
+    assert_eq!(rows[0]["workflow_id"], "pinned-1", "{body}");
 }
