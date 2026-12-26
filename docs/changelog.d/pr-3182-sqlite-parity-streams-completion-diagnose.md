@@ -3491,6 +3491,18 @@ so its verdict now waits for the release and settles. The new SQLite tests are
 `remote_decisions::a_queue_hold_keeps_the_body_claim_of_an_older_decider`
 and `decision_hold_tests::a_hold_keeps_the_body_claim_of_an_older_decider`.
 
+A Postgres local attempt that ends in a pause is now kept. The body runs
+outside a transaction, so an operator can pause the run while it runs. The
+pause took the event id that the attempt expected. The append of the attempt
+then failed on that id, and the cycle re-drove. So the attempt was lost, and
+the body ran again after the resume, past its attempt budget. Now the append
+takes the run row lock and goes after each pause or resume marker, which
+replay passes over. Another event on that id still re-drives the cycle. The
+SQLite decider keeps such an attempt too. The test is
+`pause_tests::a_local_attempt_in_a_pause_past_the_run_deadline_is_kept`. The
+test now pauses the run from the test thread while the body waits, so the
+pause and the deadline no longer race the claim.
+
 The tree read now bounds the relay rows of a child that waits for its
 start. Before, each level loaded every such row of its frontier, so one
 parent with a large relay backlog made a small `max_nodes` read load and
