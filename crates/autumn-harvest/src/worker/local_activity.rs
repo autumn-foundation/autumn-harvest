@@ -362,9 +362,9 @@ async fn append_attempt_events(
 /// is lost, and the body runs again after the resume.
 ///
 /// Replay passes over a pause marker, so the attempt can follow it. The
-/// paused run then keeps its attempt, as the `SQLite` decider does. The
-/// persist of the cycle still parks a paused run, so no new command goes
-/// out in the pause.
+/// paused run then keeps its attempt, as the `SQLite` decider does. When
+/// the run is still paused, the cycle stops after that attempt. See
+/// [`ends_paused`].
 ///
 /// [`store::next_event_id_for`] takes the `FOR UPDATE` lock of the run row.
 /// A pause and a resume take the same lock, so no marker lands after this
@@ -397,12 +397,39 @@ fn markers_only(tail: Vec<WorkflowEvent>) -> Vec<WorkflowEvent> {
     }
 }
 
+/// Whether `markers` leave the run paused: the last one is a pause.
+///
+/// A cycle that goes on after such an attempt would run another body in
+/// the pause. A retry would run, or a re-drive would start the next local
+/// activity. So the cycle returns [`LocalActivityInlineOutcome::Paused`],
+/// and the caller parks the run. The `SQLite` decider runs one attempt per
+/// decision, and the settle of a paused run holds the verdict. So no other
+/// body runs there in the pause either.
+const fn ends_paused(markers: &[WorkflowEvent]) -> bool {
+    matches!(
+        markers.last(),
+        Some(WorkflowEvent::WorkflowExecutionPaused { .. })
+    )
+}
+
 /// The event id after `markers`, which start at `start`.
 fn start_past(start: i32, markers: &[WorkflowEvent]) -> HarvestResult<i32> {
     i32::try_from(markers.len())
         .ok()
         .and_then(|n| start.checked_add(n))
         .ok_or_else(|| HarvestError::Config("event count overflow".into()))
+}
+
+/// The outcome of an inline run that reached a terminal event.
+///
+/// `paused` says that its last append passed a pause that still holds.
+/// See [`ends_paused`].
+const fn inline_end(events: Vec<WorkflowEvent>, paused: bool) -> LocalActivityInlineOutcome {
+    if paused {
+        LocalActivityInlineOutcome::Paused(events)
+    } else {
+        LocalActivityInlineOutcome::Complete(events)
+    }
 }
 
 /// Run a local activity inline, appending durability events to `harvest_events`.
@@ -418,6 +445,8 @@ fn start_past(start: i32, markers: &[WorkflowEvent]) -> HarvestResult<i32> {
 /// when the history reaches a hard cap, before or between attempts. An
 /// exhausted retry policy still returns
 /// [`LocalActivityInlineOutcome::Complete`], because the failure is in history.
+/// Returns [`LocalActivityInlineOutcome::Paused`] when an attempt lands after
+/// a pause that still holds. No other body then runs in this cycle.
 ///
 /// # Errors
 ///
@@ -812,6 +841,7 @@ pub(super) async fn run_local_activity_inline(
                 )
                 .await?;
                 *next_event_id = start_past(*next_event_id, &markers)? + 1;
+                let paused = ends_paused(&markers);
                 all_new_events.extend(markers);
                 all_new_events.push(completed_event);
                 if let Some(breach) =
@@ -822,7 +852,7 @@ pub(super) async fn run_local_activity_inline(
                         breach,
                     });
                 }
-                return Ok(LocalActivityInlineOutcome::Complete(all_new_events));
+                return Ok(inline_end(all_new_events, paused));
             }
             Err(error) => {
                 // Per issue #227: honour `ActivityFailure::non_retryable`
@@ -907,6 +937,7 @@ pub(super) async fn run_local_activity_inline(
                     *next_event_id = start_past(*next_event_id, &markers)?
                         + i32::try_from(terminal_pair.len())
                             .map_err(|_| HarvestError::Config("event count overflow".into()))?;
+                    let paused = ends_paused(&markers);
                     all_new_events.extend(markers);
                     all_new_events.extend(terminal_pair);
                     if let Some(breach) =
@@ -922,7 +953,7 @@ pub(super) async fn run_local_activity_inline(
                     // (i.e. `attempt < max_attempts`). Without the return, the
                     // `for` loop would run the side-effecting handler again on
                     // the next iteration, and defeat the fail-fast guarantee.
-                    return Ok(LocalActivityInlineOutcome::Complete(all_new_events));
+                    return Ok(inline_end(all_new_events, paused));
                 }
 
                 // Non-terminal attempt: record the failure, optionally sleep,
@@ -936,6 +967,7 @@ pub(super) async fn run_local_activity_inline(
                 )
                 .await?;
                 *next_event_id = start_past(*next_event_id, &markers)? + 1;
+                let paused = ends_paused(&markers);
                 all_new_events.extend(markers);
                 all_new_events.push(failed_event);
                 // Capture error for previous_failure() on the next attempt.
@@ -947,6 +979,11 @@ pub(super) async fn run_local_activity_inline(
                         events: all_new_events,
                         breach,
                     });
+                }
+                // The retry waits for the resume. History records this
+                // attempt, so the resumed cycle starts at the next one.
+                if paused {
+                    return Ok(LocalActivityInlineOutcome::Paused(all_new_events));
                 }
 
                 // Issue #744 (PR #1140): honor an ActivityFailure::retry_after
@@ -973,7 +1010,7 @@ pub(super) async fn run_local_activity_inline(
 
 #[cfg(test)]
 mod pause_marker_tests {
-    use super::{markers_only, start_past};
+    use super::{ends_paused, markers_only, start_past};
     use crate::event::WorkflowEvent;
     use crate::types::ActivityExecId;
 
@@ -1008,6 +1045,14 @@ mod pause_marker_tests {
         );
         assert_eq!(start_past(7, &markers).unwrap(), 10);
         assert_eq!(start_past(7, &[]).unwrap(), 7);
+    }
+
+    #[test]
+    fn only_a_trailing_pause_stops_the_cycle() {
+        assert!(ends_paused(&[paused()]));
+        assert!(ends_paused(&[paused(), resumed(), paused()]));
+        assert!(!ends_paused(&[paused(), resumed()]));
+        assert!(!ends_paused(&[]));
     }
 
     #[test]

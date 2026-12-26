@@ -3518,3 +3518,14 @@ lands in an inline body. The SQLite tests are
 and `remote_decisions::an_earlier_chain_deadline_ends_a_run_past_a_remote_local_attempt`.
 The Postgres twin is
 `pause_tests::a_local_attempt_in_a_pause_past_the_run_deadline_is_kept`.
+
+A pause that lands in a Postgres local attempt now stops the cycle after
+that attempt. The attempt goes after the pause marker, as before. When the
+pause still holds, the cycle parks the run. Before, the cycle went on in the
+pause: a retry ran after its backoff, or the re-drive ran the next local
+activity. The resume now runs the next body. The SQLite decider runs one
+attempt per decision, and the settle of a paused run holds the verdict, so
+the two backends agree. The Postgres tests are
+`pause_tests::a_pause_in_a_failed_local_attempt_holds_the_retry` and
+`pause_tests::a_pause_in_a_local_attempt_holds_the_next_local_activity`. The
+SQLite twins have the same names in `remote_decision_settle_retry`.

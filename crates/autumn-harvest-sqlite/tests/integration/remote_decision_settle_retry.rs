@@ -163,9 +163,22 @@ async fn flaky_flow(ctx: &WorkflowContext, key: String) -> Result<String, String
         .map_err(|e| e.to_string())
 }
 
+/// Runs [`once_local`] for `key`, then for `key` with a `:next` suffix.
+#[workflow]
+async fn two_once_flow(ctx: &WorkflowContext, key: String) -> Result<String, String> {
+    let _: String = ctx
+        .execute_local_activity(&once_local_info(), key.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    ctx.execute_local_activity(&once_local_info(), format!("{key}:next"))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Register the workflow types of this suite on `rt`.
 fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&once_flow_info());
+    rt.register_workflow(&two_once_flow_info());
     rt.register_workflow(&flaky_flow_info());
     rt.register_workflow(&paused_flow_info());
     rt.register_workflow(&outlive_paused_flow_info());
@@ -589,6 +602,82 @@ async fn a_local_attempt_that_ends_in_a_pause_past_the_run_deadline_is_kept() {
     rt.resume_workflow(exec, "oncall").unwrap();
     assert!(rt.apply_remote_decision(verdict).await.unwrap());
     ends_once(&mut rt, &mut far, exec, (key, 1), paused_flow_info()).await;
+}
+
+// The run is paused while its first local attempt fails on the decider.
+// The settle holds the verdict until the resume, so no decision runs the
+// retry in the pause. The resume settles the failed attempt, and the next
+// decision runs the retry. The Postgres twin is
+// `pause_tests::a_pause_in_a_failed_local_attempt_holds_the_retry`.
+#[tokio::test]
+async fn a_pause_in_a_failed_local_attempt_holds_the_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paused_retry.db");
+    let mut rt = driver_at(&path);
+    let mut far = decider();
+    let key = "paused_retry";
+    let exec = start_far(&mut rt, "flaky_flow", key);
+    let (_, verdict) = decided(&mut rt, &mut far, exec).await;
+    assert_eq!(bodies(key), 1, "a decision runs one attempt");
+
+    rt.pause_workflow(exec, None, "oncall").unwrap();
+    assert!(!rt.apply_remote_decision(verdict.clone()).await.unwrap());
+    assert!(
+        rt.remote_decision_waits(&verdict.decision_id),
+        "a held verdict keeps its decision"
+    );
+    rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        rt.take_remote_decisions().is_empty(),
+        "a paused run publishes no decision"
+    );
+    assert_eq!(bodies(key), 1, "no attempt runs in the pause");
+
+    rt.resume_workflow(exec, "oncall").unwrap();
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    assert_eq!(stored_of(&rt, exec, "LocalActivityFailed"), 1);
+    ends_once(&mut rt, &mut far, exec, (key, 2), flaky_flow_info()).await;
+}
+
+// The run is paused while its first local body runs on the decider, and
+// the body completes. The settle holds the verdict until the resume, so no
+// decision runs the next local activity in the pause. The Postgres twin is
+// `pause_tests::a_pause_in_a_local_attempt_holds_the_next_local_activity`.
+#[tokio::test]
+async fn a_pause_in_a_local_attempt_holds_the_next_local_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paused_next.db");
+    let mut rt = driver_at(&path);
+    let mut far = decider();
+    let key = "paused_next";
+    let next = format!("{key}:next");
+    let exec = start_far(&mut rt, "two_once_flow", key);
+    let (_, verdict) = decided(&mut rt, &mut far, exec).await;
+    assert_eq!(bodies(key), 1);
+
+    rt.pause_workflow(exec, None, "oncall").unwrap();
+    assert!(!rt.apply_remote_decision(verdict.clone()).await.unwrap());
+    rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        rt.take_remote_decisions().is_empty(),
+        "a paused run publishes no decision"
+    );
+    assert_eq!(bodies(&next), 0, "no next body runs in the pause");
+    assert_eq!(stored_of(&rt, exec, "LocalActivityScheduled"), 1);
+
+    rt.resume_workflow(exec, "oncall").unwrap();
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    let state = decide_to_the_end(&mut rt, &mut far, exec).await;
+    let expected = json!(format!("ran:{next}"));
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &expected),
+        "{state:?}"
+    );
+    assert_eq!([bodies(key), bodies(&next)], [1, 1], "each body runs once");
+    assert_eq!(stored_of(&rt, exec, "LocalActivityCompleted"), 2);
+    let history = rt.load_history(exec).unwrap();
+    let workflow = two_once_flow_info();
+    assert_replays(workflow.name, workflow.handler, history).await;
 }
 
 // The run is paused while its admitted local body runs on the decider. The
