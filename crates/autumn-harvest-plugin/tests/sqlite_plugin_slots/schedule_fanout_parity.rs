@@ -105,10 +105,10 @@ async fn the_decision_list_reads_each_slot_file_and_names_its_shard() {
 }
 
 /// A slot of another host makes the herd report `partial` and names the
-/// slot. The decision list fails, as the Postgres list fails on a shard
-/// that it cannot reach. Postgres answers `503` there. The run page shows the banner of a partial list.
-/// Twins of the Postgres `get_schedule_herd_partial_names_down_shard`,
-/// `fleet_decisions_fail_when_a_shard_is_down` and
+/// slot. The decision list reads that slot through its owner, so it
+/// answers. The run page shows the banner of a partial list. Twins of the
+/// Postgres `get_schedule_herd_partial_names_down_shard`,
+/// `fleet_decisions_name_the_shard_of_each_row` and
 /// `ui_workflows_partial_shard_banner`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slot_of_another_host_makes_the_schedule_reads_partial() {
@@ -137,9 +137,10 @@ async fn a_slot_of_another_host_makes_the_schedule_reads_partial() {
         .get("/harvest/admin/schedules/decisions")
         .send()
         .await;
-    // The refusal of a slot of another host is `421`, as on each read that
-    // fails on such a slot.
-    assert_eq!(response.status.as_u16(), 421, "a shard it cannot read");
+    // The owner of the slot answers the read, so the list is whole.
+    response.assert_ok();
+    let rows: Value = response.json();
+    assert_eq!(rows, json!([]), "no schedule decided yet");
 
     let page = a.client.get("/harvest/ui/workflows").send().await;
     page.assert_ok();
@@ -148,6 +149,87 @@ async fn a_slot_of_another_host_makes_the_schedule_reads_partial() {
     assert!(html.contains("Unavailable shard(s): 8192"), "{html}");
     a.close_all().await;
     b.close_all().await;
+}
+
+/// Boot a host of a two-host slot fleet whose plugin runs the `slot_dag`
+/// schedule each second.
+fn boot_scheduled(dir: &Path, name: &str, owner: &str, slots: &str) -> Host {
+    let control = dir.join(format!("{name}.harvest.db"));
+    boot_with(
+        dir,
+        name,
+        plugin(2, &control).workflow_schedule(dag_schedule(Duration::from_secs(1))),
+        Some((owner, slots)),
+        |_config| {},
+    )
+}
+
+/// The fleet decision list of a host reads a slot of another host through
+/// its owner. Each row names the shard of its file. Twin of the Postgres
+/// `fleet_decisions_name_the_shard_of_each_row`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_decision_list_reads_a_slot_of_another_host_through_its_owner() {
+    const N: u32 = 2;
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot_scheduled(dir.path(), "a", "host-a", "0-8191");
+    let b = boot_scheduled(dir.path(), "b", "host-b", "8192-16383");
+    let home = router(N).pick_for_dag("slot_dag");
+    // The host that does not own the home slot reads the decisions.
+    let (owner, reader) = if home.as_i32() < 8192 {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while schedule_names(&owner.slot_file(home)).is_empty() {
+        assert!(Instant::now() < deadline, "the home slot holds no schedule");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let id = dag_schedule_id(N, home);
+
+    let fleet = wait_for(
+        &reader.client,
+        "/harvest/admin/schedules/decisions?schedule_name=slot_dag",
+        |body| body.as_array().is_some_and(|rows| !rows.is_empty()),
+    )
+    .await;
+    for row in fleet.as_array().unwrap() {
+        assert_eq!(row["shard_id"], i64::from(home.as_i32()), "{fleet}");
+        assert_eq!(row["schedule_id"], id.as_str(), "{fleet}");
+    }
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// A slot file that cannot open fails the fleet decision list with `503`.
+/// The list has no partial envelope. Twin of the Postgres
+/// `fleet_decisions_fail_when_a_shard_is_down`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slot_file_that_cannot_open_fails_the_decision_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let id = id_on(2, "slot_flow", slot(8192), "broken");
+    start(&host.client, "slot_flow", &id, json!(false)).await;
+    host.close_open().await;
+    let broken = host.slot_file(slot(8192));
+    for suffix in ["-wal", "-shm"] {
+        let mut side = broken.clone().into_os_string();
+        side.push(suffix);
+        let _ = std::fs::remove_file(side);
+    }
+    std::fs::write(
+        &broken,
+        b"this is not a SQLite database, it is damaged on purpose",
+    )
+    .expect("damage the slot file");
+
+    let response = host
+        .client
+        .get("/harvest/admin/schedules/decisions")
+        .send()
+        .await;
+    assert_eq!(response.status.as_u16(), 503, "a shard it cannot read");
+    host.close_all().await;
 }
 
 /// The hrefs of the run links of a Vantage run list page.

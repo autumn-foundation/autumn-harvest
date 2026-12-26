@@ -7,6 +7,11 @@
 //! rule. An abort clears the step in each file by a compare-and-swap, and
 //! writes one `build_routing.ramp.auto_abort` audit row.
 //!
+//! In a slot fleet with many hosts, a slot of another host answers the
+//! read and the clear through its owner. So each guard judges the counts
+//! of every file, as a Postgres guard reads every shard pool. A host that
+//! is down fails the read, and the pass judges nothing, as on Postgres.
+//!
 //! The backend keeps no abort marker and no report ledger:
 //!
 //! - A clear retires the ids of the ramp in its file. That refuses a late
@@ -33,11 +38,13 @@ use autumn_harvest::ramp_guard::{
 };
 use autumn_harvest::telemetry::MetricsRecorder;
 use autumn_harvest_sqlite::RampStep;
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use super::HarvestSqlite;
 use super::api::ApiState;
 use super::fanout::ShardFile;
+use super::front::Forward;
+use super::{HarvestSqlite, HarvestSqliteError};
 
 /// One ramp generation: the queue, the base build, the target build and the
 /// stored ramp id. A partial fan-out can leave two ramps of the same builds
@@ -231,6 +238,102 @@ async fn report<F: RampFiles>(files: &mut F, abort: &RampAbort, failed: &[(i32, 
     files.report(abort, &shards).await;
 }
 
+/// The guard read of the ramp steps of one file. The owner of a slot of
+/// another host answers it through the inbox.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadRampSteps {}
+
+/// The outcome counts of one build, as the inbox carries them.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct WireOutcomes {
+    started: u64,
+    completed: u64,
+    failed: u64,
+    nd_blocked: u64,
+}
+
+impl From<BuildOutcomeStats> for WireOutcomes {
+    fn from(stats: BuildOutcomeStats) -> Self {
+        Self {
+            started: stats.started,
+            completed: stats.completed,
+            failed: stats.failed,
+            nd_blocked: stats.nd_blocked,
+        }
+    }
+}
+
+impl From<WireOutcomes> for BuildOutcomeStats {
+    fn from(wire: WireOutcomes) -> Self {
+        Self {
+            started: wire.started,
+            completed: wire.completed,
+            failed: wire.failed,
+            nd_blocked: wire.nd_blocked,
+        }
+    }
+}
+
+/// One ramp step, as the inbox carries it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireRampStep {
+    queue_name: String,
+    base_build_id: String,
+    target_build_id: String,
+    ramp_percent: i32,
+    ramp_id: Option<uuid::Uuid>,
+    step: jiff::Timestamp,
+    base: WireOutcomes,
+    target: WireOutcomes,
+}
+
+impl From<RampStep> for WireRampStep {
+    fn from(step: RampStep) -> Self {
+        Self {
+            queue_name: step.queue_name,
+            base_build_id: step.base_build_id,
+            target_build_id: step.target_build_id,
+            ramp_percent: step.ramp_percent,
+            ramp_id: step.ramp_id,
+            step: step.step,
+            base: step.base.into(),
+            target: step.target.into(),
+        }
+    }
+}
+
+impl From<WireRampStep> for RampStep {
+    fn from(wire: WireRampStep) -> Self {
+        Self {
+            queue_name: wire.queue_name,
+            base_build_id: wire.base_build_id,
+            target_build_id: wire.target_build_id,
+            ramp_percent: wire.ramp_percent,
+            ramp_id: wire.ramp_id,
+            step: wire.step,
+            base: wire.base.into(),
+            target: wire.target.into(),
+        }
+    }
+}
+
+impl Forward for ReadRampSteps {
+    type Output = Vec<WireRampStep>;
+    const READ: bool = true;
+
+    /// A missing slot file holds no ramp.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let steps = file
+            .read(autumn_harvest_sqlite::SqliteReader::build_ramp_steps)
+            .await?;
+        Ok(steps.into_iter().map(WireRampStep::from).collect())
+    }
+}
+
 /// The merged counts of one generation over each file that holds it.
 #[derive(Debug, Default)]
 struct Merged {
@@ -254,22 +357,21 @@ impl RampFiles for StateFiles {
     async fn read(&mut self) -> Result<Vec<(i32, Vec<RampStep>)>, String> {
         let mut handles = BTreeMap::new();
         let mut read = Vec::new();
-        let mut each = super::fanout::files(&self.state, false);
+        // A slot of another host answers through its owner. Its handle
+        // then sends the clear of an abort to that owner too.
+        let mut each = super::fanout::owner_files(&self.state);
         while let Some(ShardFile { shard_id, file }) = each.next().await {
             let handle = match file {
                 Ok(Some(handle)) => handle,
                 Ok(None) => continue,
                 Err(error) => return Err(format!("shard {shard_id}: {error}")),
             };
-            let steps = tokio::time::timeout(
-                self.bound,
-                handle.read(autumn_harvest_sqlite::SqliteReader::build_ramp_steps),
-            )
-            .await
-            .map_err(|_| format!("shard {shard_id}: the read timed out"))?
-            .map_err(|error| format!("shard {shard_id}: {error}"))?;
+            let steps = tokio::time::timeout(self.bound, handle.forward(ReadRampSteps {}))
+                .await
+                .map_err(|_| format!("shard {shard_id}: the read timed out"))?
+                .map_err(|error| format!("shard {shard_id}: {error}"))?;
             handles.insert(shard_id, handle);
-            read.push((shard_id, steps));
+            read.push((shard_id, steps.into_iter().map(RampStep::from).collect()));
         }
         self.handles = handles;
         Ok(read)

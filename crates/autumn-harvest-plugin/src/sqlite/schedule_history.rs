@@ -15,7 +15,7 @@ use axum::Router;
 use axum::extract::{Path, Query, RawQuery, State};
 use axum::middleware;
 use axum::routing::get;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::api::{ApiState, map_error};
 use super::reads::IdParams;
@@ -114,32 +114,99 @@ pub(super) fn decision_of(
     }
 }
 
+/// The decisions that a filter keeps in one file, in the Postgres shape.
+/// The owner of a slot of another host answers it through the inbox.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadScheduleDecisions {
+    /// The shard of the file, which each decision names.
+    pub shard: i32,
+    pub schedule_name: Option<String>,
+    pub since: Option<jiff::Timestamp>,
+    pub decision: Option<String>,
+    pub reason: Option<String>,
+    pub limit: Option<u32>,
+}
+
+impl ReadScheduleDecisions {
+    /// The read of `filter` in the file of `shard`.
+    fn of(shard: i32, filter: &DecisionFilter) -> Self {
+        Self {
+            shard,
+            schedule_name: filter.schedule_name.clone(),
+            since: filter.since,
+            decision: filter.decision.clone(),
+            reason: filter.reason.clone(),
+            limit: filter.limit,
+        }
+    }
+
+    /// The filter of this read.
+    fn filter(&self) -> DecisionFilter {
+        let mut filter = DecisionFilter::new();
+        if let Some(name) = &self.schedule_name {
+            filter = filter.schedule_name(name.clone());
+        }
+        if let Some(since) = self.since {
+            filter = filter.since(since);
+        }
+        if let Some(decision) = &self.decision {
+            filter = filter.decision(decision.clone());
+        }
+        if let Some(reason) = &self.reason {
+            filter = filter.reason(reason.clone());
+        }
+        if let Some(limit) = self.limit {
+            filter = filter.limit(limit);
+        }
+        filter
+    }
+}
+
+impl super::front::Forward for ReadScheduleDecisions {
+    type Output = Vec<ScheduleDecision>;
+    const READ: bool = true;
+
+    /// A missing slot file holds no decision.
+    fn absent(&self) -> Result<Self::Output, super::HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(
+        self,
+        file: &super::HarvestSqlite,
+    ) -> Result<Self::Output, super::HarvestSqliteError> {
+        let filter = self.filter();
+        let slot = file.schedule_slot();
+        let rows = file
+            .read(move |reader| reader.list_schedule_decisions(&filter))
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| decision_of(row, slot, self.shard))
+            .collect())
+    }
+}
+
 /// Read the decisions that `filter` keeps from each file of the request,
 /// newest first, and keep `limit` of them, as the Postgres merge does.
 ///
-/// A file that cannot be read fails the read, as an unreachable Postgres
-/// shard does. The fleet route reads every file. A route of one schedule
-/// reads the file that holds it.
+/// A slot of another host answers through its owner. A file that cannot
+/// be read fails the read, as an unreachable Postgres shard does. The
+/// fleet route reads every file. A route of one schedule reads the file
+/// that holds it.
 async fn read(
     state: &ApiState,
     filter: DecisionFilter,
     limit: u32,
 ) -> Result<Vec<ScheduleDecision>, AutumnError> {
-    let rows = super::fanout::gather(state, |shard, handle| {
-        let filter = filter.clone();
-        async move {
-            let slot = handle.schedule_slot();
-            let rows = handle
-                .read(move |reader| reader.list_schedule_decisions(&filter))
-                .await
-                .map_err(map_error)?;
-            Ok(rows
-                .into_iter()
-                .map(|row| decision_of(row, slot, shard))
-                .collect())
+    let mut rows = Vec::new();
+    let mut files = super::fanout::owner_files(state);
+    while let Some(super::fanout::ShardFile { shard_id, file }) = files.next().await {
+        if let Some(handle) = file.map_err(map_error)? {
+            let read = ReadScheduleDecisions::of(shard_id, &filter);
+            rows.extend(handle.forward(read).await.map_err(map_error)?);
         }
-    })
-    .await?;
+    }
     let merged = crate::shard_fanout::FanoutRows {
         rows,
         status: crate::shard_fanout::FanoutStatus::Complete,

@@ -540,6 +540,8 @@ front_writes! {
     ClearBuildRamp(forwarded::ClearBuildRamp),
     /// The ramp guard clear of one ramp step, for each file.
     AbortBuildRamp(forwarded::AbortBuildRamp),
+    /// The ramp guard read of the ramp steps, for each file.
+    ReadRampSteps(super::ramp_guard::ReadRampSteps),
     /// `POST /admin/build-routing/compat`, for each file.
     DeclareBuildCompat(forwarded::DeclareBuildCompat),
     /// `DELETE /admin/build-routing/compat/{build_id}/{compat_with}`, for
@@ -620,6 +622,8 @@ front_writes! {
     EraseCrossSlotChild(super::erase_fleet::EraseCrossSlotChild),
     /// The scrub of the relay copy of a child spec, in the file of the parent.
     ScrubCrossSlotChildSpec(super::erase_fleet::ScrubCrossSlotChildSpec),
+    /// `GET /admin/schedules/decisions`, for each file of the fleet.
+    ReadScheduleDecisions(super::schedule_history::ReadScheduleDecisions),
     /// One level of a lineage read, in each file of the fleet.
     ReadLineageLevel(super::lineage_reads::ReadLineageLevel),
     /// The probe of the unexpanded leaves of a tree read, in each file.

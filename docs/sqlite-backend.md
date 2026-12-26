@@ -1044,7 +1044,8 @@ counts them. `SqliteRuntime::abort_build_ramp` clears one step by a
 compare-and-swap on the base build, the target build and the step. It
 retires the ids of the ramp, so a late keyed retry of the request is
 refused. The plugin ramp guard judges the merged counts of each file with
-`ramp_guard::judge`, the Postgres rule. See
+`ramp_guard::judge`, the Postgres rule. In a slot fleet with many hosts, a
+slot of another host answers the guard through its owner. See
 [Build ramp guard](operations/build-ramp-guard.md#sqlite).
 
 Load shedding is a gap on this backend. The `load_shed` option stores its

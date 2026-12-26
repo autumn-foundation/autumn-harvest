@@ -103,6 +103,9 @@ mod lineage_parity;
 #[path = "sqlite_plugin_slots/schedule_fanout_parity.rs"]
 mod schedule_fanout_parity;
 
+#[path = "sqlite_plugin_slots/ramp_guard_parity.rs"]
+mod ramp_guard_parity;
+
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
 

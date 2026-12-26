@@ -778,10 +778,11 @@ its slot:
   herd forecast `GET {api}/admin/schedules/herd` and the fleet decision log
   `GET {api}/admin/schedules/decisions` read each slot file and the control
   file, as Postgres reads each shard. A slot that this process cannot read
-  makes the schedule list and the herd forecast `partial`. It fails the
-  decision log with `421`, as an unreachable shard fails it with `503` on
-  Postgres. Each decision
-  names the shard of its file. The control file holds shard `0xFFFF`,
+  makes the schedule list and the herd forecast `partial`. The decision log
+  reads a slot of another host through its owner, by the inbox. A file that
+  still fails, such as a file that cannot open or a host that is down,
+  fails the decision log with `503`, as an unreachable shard does on
+  Postgres. Each decision names the shard of its file. The control file holds shard `0xFFFF`,
   which the `i16` field shows as `-1`.
 
 **The first boot in slot mode moves each code schedule off the control
@@ -3423,7 +3424,8 @@ Postgres. See
 [Automatic load shedding](operations/load-shedding.md#sqlite).
 
 `ramp_guard` runs on SQLite. The guard reads and clears each Harvest file,
-and writes its audit row to the control store. See
+and writes its audit row to the control store. A slot of another host
+answers the guard through its owner. See
 [Build ramp guard](operations/build-ramp-guard.md#sqlite) for the
 differences from Postgres.
 

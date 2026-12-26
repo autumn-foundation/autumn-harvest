@@ -17,7 +17,9 @@
 //! with no file holds no row, so a read counts it as read. A read never
 //! creates a slot file. A slot that this process cannot open, such as a
 //! slot of another host, is an unavailable shard. A fan-out read then
-//! answers `partial`, as on Postgres.
+//! answers `partial`, as on Postgres. A read that needs each file, such as
+//! the ramp guard or the fleet decision log, reaches the owner of such a
+//! slot instead. See [`owner_files`].
 //!
 //! An admin write with no shard scope, such as a queue pause, reaches each
 //! file. A write that leaves a hold or a setting, such as a pause or a
@@ -424,6 +426,20 @@ pub(super) fn files(state: &ApiState, create: bool) -> FanOut<'_> {
         own: VecDeque::new(),
         owners: OwnerWatch::new(),
     }
+}
+
+/// Every file of a fan-out read that reaches the owner of each slot, in
+/// ascending shard order.
+///
+/// A slot of another host answers through its owner, as for an admin
+/// write. So a host reads each slot file of the fleet, as Postgres reads
+/// each shard. On a standby process the control file answers through the
+/// relay. A read never creates a missing slot file. A host that is down
+/// fails its slots, and the caller decides the answer.
+pub(super) fn owner_files(state: &ApiState) -> FanOut<'_> {
+    let mut targets = files(state, false);
+    targets.reach_owners = true;
+    targets
 }
 
 /// Every file of one level of a lineage read, in ascending shard order.

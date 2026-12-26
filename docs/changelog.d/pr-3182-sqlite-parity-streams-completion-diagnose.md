@@ -3201,3 +3201,17 @@ and
 `an_admitted_claim_given_back_in_a_pause_past_its_total_deadline_does_not_time_out`.
 The Postgres twins are the new `a_started_task_never_times_out_to_start`
 and `paused_execution_retries_past_the_deadline`.
+
+In a slot fleet with many hosts, the SQLite ramp guard and the fleet
+decision log `GET /admin/schedules/decisions` now read a slot of another
+host through its owner, by the inbox. Before, such a slot was a `NotOwner`
+refusal. So the guard judged no ramp on any host, and the decision log
+always answered `421`. Each host now reads every file, as Postgres reads
+every shard. A file that still fails makes the guard judge nothing and the
+decision log answer `503`, as an unreachable Postgres shard does. The new
+SQLite tests are `the_guard_judges_a_ramp_over_the_slots_of_two_hosts`,
+`the_decision_list_reads_a_slot_of_another_host_through_its_owner` and
+`a_slot_file_that_cannot_open_fails_the_decision_list`. Their Postgres
+twins are `guard_merges_pools_clears_each_and_audits_once`,
+`fleet_decisions_name_the_shard_of_each_row` and
+`fleet_decisions_fail_when_a_shard_is_down`.

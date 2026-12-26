@@ -398,6 +398,10 @@ write the same audit summary with `ramp_guard::abort_summary`.
   Postgres query, with the run start as the start time.
 - A pass merges the files of one ramp generation, and judges the merged
   counts. A file that cannot be read makes the pass judge nothing.
+- In a slot fleet with many hosts, a slot of another host answers the read
+  and the clear through its owner, by the inbox. So the guard of each host
+  judges every file, as a Postgres guard reads every pool. A host that is
+  down fails the read, and the pass judges nothing.
 - An abort clears the step in each file with
   `SqliteRuntime::abort_build_ramp`, a compare-and-swap on the base build,
   the target build and the step. The clear retires the ids of the ramp, so

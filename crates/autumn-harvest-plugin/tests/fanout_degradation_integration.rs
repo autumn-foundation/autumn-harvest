@@ -739,7 +739,8 @@ async fn get_schedule_herd_partial_names_down_shard() {
 
 /// The fleet decision list reads every shard, and each row names its shard.
 /// Twin of the SQLite
-/// `the_decision_list_reads_each_slot_file_and_names_its_shard`.
+/// `the_decision_list_reads_each_slot_file_and_names_its_shard` and
+/// `the_decision_list_reads_a_slot_of_another_host_through_its_owner`.
 #[tokio::test]
 async fn fleet_decisions_name_the_shard_of_each_row() {
     let ((url0, url1), _guard) = setup_two_shards().await;
@@ -774,7 +775,7 @@ async fn fleet_decisions_name_the_shard_of_each_row() {
 
 /// The fleet decision list fails on a down shard. It has no partial
 /// envelope. Twin of the SQLite
-/// `a_slot_of_another_host_makes_the_schedule_reads_partial`.
+/// `a_slot_file_that_cannot_open_fails_the_decision_list`.
 #[tokio::test]
 async fn fleet_decisions_fail_when_a_shard_is_down() {
     let ((url0, url1), _guard) = setup_two_shards().await;
