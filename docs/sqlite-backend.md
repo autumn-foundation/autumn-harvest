@@ -1171,11 +1171,17 @@ decider froze a target of that type for another close. Such a fire resolves
 its pair once, and its start waits in the outbox with the `awaits_type`
 mark. The relay backs off until a restart of the driver registers the type.
 It then starts the target with the limits and the input cap of that
-registration. A pair that the decision held, with no frozen target of its
-type, has no limits on the decider either. It starts at once, as a Postgres
-worker starts a type that it does not register. The decider also freezes
-nothing for a trigger whose state no planned close reaches. Such a fire
-reads the registry of the driver. An inline cycle and a cascade close read
+registration. The wait ends after 10 minutes. A driver can never register
+the type, for example when only a far worker of another queue serves it.
+So after the wait the relay starts the target with no declared values, as
+a Postgres worker starts a type that it does not register. A pair that the
+decision held, with no frozen target of its type, starts at once in the
+same way. The decider freezes nothing for a type that it does not
+register. It also freezes nothing for a trigger whose state no planned
+close reaches, whether or not it registers the type. The verdict does not
+name the registered types of the decider, so the driver cannot tell the
+two cases apart. Such a target starts with no quota key, no concurrency
+limit and no run timeout. This is a known gap of the remote settle. An inline cycle and a cascade close read
 the registry of the driver too, as on Postgres. A target that a
 decider of an older build froze has no digest. Its frozen keys apply as
 they did on that build, also to the input of a changed mapping. A cancel seal counts a

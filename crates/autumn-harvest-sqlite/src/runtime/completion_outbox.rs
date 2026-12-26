@@ -27,7 +27,9 @@
 //!   does not decode keeps the row.
 //! - A row that waits for its target type backs off until this process
 //!   registers the type, see `awaits_type`. Its start then takes the limits
-//!   and the input cap of the registration.
+//!   and the input cap of the registration. After [`AWAITS_TYPE_GRACE_MS`]
+//!   the row stops its wait. Its start then has no declared values, as a
+//!   Postgres worker starts a type that it does not register.
 //!
 //! One writer holds the file, so a relay needs no claim lock. Each row
 //! commits in its own transaction, and the counters follow the commit.
@@ -56,6 +58,14 @@ const RETRY_SLOTS: usize = 10;
 /// The backoff of a refused relay, in milliseconds. Postgres uses 5 s for a
 /// full quota and for each other refusal.
 const BACKOFF_MS: i64 = 5_000;
+
+/// The longest wait of a row for its target type, in milliseconds.
+///
+/// The wait gives a driver of an older build the time of a rolling upgrade
+/// to register the type. A driver can also never register it, for example
+/// when only a far worker of another queue serves the type. So the wait
+/// ends, and the start then reads the registry of this process.
+const AWAITS_TYPE_GRACE_MS: i64 = 600_000;
 
 /// What the relay did with one row.
 enum Relayed {
@@ -119,26 +129,36 @@ fn open_frozen(
         })
 }
 
-/// The input cap of the relayed start of `row`. `None` when the row waits
-/// for a target type that this process does not register, see
-/// `awaits_type`. The row then backs off.
+/// The input cap of the relayed start of `row` at `now`, in epoch
+/// milliseconds. `None` when the row waits for a target type that this
+/// process does not register, see `awaits_type`. The row then backs off.
 ///
 /// The fire of a row that waits for its type knew no cap of the type. So
-/// the cap of the registration applies to it.
-fn relay_cap(effects: &TerminalEffects<'_>, row: &OutboxRow) -> Option<u64> {
+/// the cap of the registration applies to it. A row that waited for
+/// [`AWAITS_TYPE_GRACE_MS`] keeps the cap of its fire.
+fn relay_cap(effects: &TerminalEffects<'_>, row: &OutboxRow, now: i64) -> Option<u64> {
     if !row.awaits_type {
         return Some(row.max_workflow_input_bytes);
     }
-    let Some(policy) = effects.policies.get(&row.target_workflow_name) else {
-        tracing::debug!(
+    if let Some(policy) = effects.policies.get(&row.target_workflow_name) {
+        return Some(policy.admission().input_cap());
+    }
+    if now.saturating_sub(row.created_at_us / 1000) >= AWAITS_TYPE_GRACE_MS {
+        tracing::warn!(
             outbox_id = %row.id,
             target_workflow = %row.target_workflow_name,
-            "completion trigger outbox: this process does not register the target type; \
-             the row backs off"
+            "completion trigger outbox: no registration of the target type came within the \
+             grace; the target starts with no declared values"
         );
-        return None;
-    };
-    Some(policy.admission().input_cap())
+        return Some(row.max_workflow_input_bytes);
+    }
+    tracing::debug!(
+        outbox_id = %row.id,
+        target_workflow = %row.target_workflow_name,
+        "completion trigger outbox: this process does not register the target type; \
+         the row backs off"
+    );
+    None
 }
 
 /// Drop the row `row` when its input is over `cap`. Its fires row records
@@ -207,7 +227,7 @@ fn relay_row(
         stored::delete_outbox(conn, &row.id)?;
         return Ok(Relayed::Delivered);
     }
-    let Some(cap) = relay_cap(effects, row) else {
+    let Some(cap) = relay_cap(effects, row, now) else {
         return backoff(conn);
     };
     // The relay resolves the queue of the target run again, as the Postgres

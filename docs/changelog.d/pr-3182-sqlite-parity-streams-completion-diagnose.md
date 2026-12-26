@@ -3377,9 +3377,15 @@ type. Such a start waits in the outbox with the new `awaits_type` mark.
 The relay backs off until the driver registers the type, then starts the
 target with its quota key, concurrency limit and run timeout. The same
 rule holds for a close that the decider did not plan, such as a history cap
-failure, when the decider registers the type. A trigger that the decision
-held, with a type that no process registers, starts at once, as on
-Postgres. The tests are in `remote_frozen_triggers::late`. The Postgres
+failure, when the decider froze the type for another close of the trigger.
+The wait ends after 10 minutes, because a driver can never register the
+type. The relay then starts the target with no declared values, as a
+Postgres worker starts a type that it does not register. A trigger that the
+decision held, with no frozen target of its type, starts at once in the
+same way. The verdict does not name the registered types of the decider.
+So a held trigger whose state no planned close reaches also starts with no
+declared values, whether or not the decider registers the type. The tests are
+in `remote_frozen_triggers::late`. The Postgres
 twin is
 `run_defaults_start_paths_tests::an_inline_target_of_a_type_the_worker_does_not_register_takes_no_declared_values`.
 

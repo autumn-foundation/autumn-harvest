@@ -1650,7 +1650,8 @@ CREATE INDEX IF NOT EXISTS idx_harvest_completion_trigger_fires_fired_at
 -- the source run, and the target run gets it. `frozen_target_json` holds
 -- the target type that a remote verdict froze. NULL reads the registry.
 -- `awaits_type` marks a start with no frozen type and no registration of
--- its type. The relay keeps it until the driver registers the type.
+-- its type. The relay keeps it until the driver registers the type, for
+-- a bounded time.
 CREATE TABLE IF NOT EXISTS harvest_completion_trigger_outbox (
     id                       TEXT    PRIMARY KEY,
     source_exec_id           TEXT    NOT NULL,

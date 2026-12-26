@@ -8,11 +8,12 @@
 //! the type, so its registry has no quota key, no concurrency limit and no
 //! run timeout either. The fire never starts such a target with no limits.
 //! It waits in the outbox, and the relay starts it once the driver
-//! registers the type.
+//! registers the type. The wait has a bound. After it, the relay starts the
+//! target with no declared values, as a Postgres worker does.
 //!
-//! The decider can also register the type and freeze no run for the close
-//! that the settle seals, such as a history cap failure. That fire waits in
-//! the same way.
+//! The decider can also freeze the type for one close of a trigger, and
+//! the settle seals another close, such as a history cap failure. That fire
+//! waits in the same way.
 //!
 //! A trigger that the decision held, with a target type that neither
 //! process registers, starts at once with no declared values. The Postgres
@@ -44,6 +45,10 @@ const LATE_TIMEOUT_MS: i64 = 3_600_000;
 
 /// The concurrency limit of the late target type.
 const LATE_LIMIT: i64 = 3;
+
+/// The longest wait of a start for its target type, in milliseconds. The
+/// relay starts the target without the type after it.
+const AWAITS_TYPE_GRACE_MS: i64 = 600_000;
 
 /// A target type that only the decider registers at first. It waits for
 /// `go`, so a target stays open.
@@ -96,6 +101,17 @@ fn declared_facts() -> Started {
         quota_key: Some("a".to_owned()),
         concurrency_key: Some("a".to_owned()),
         concurrency_limit: Some(LATE_LIMIT),
+    }
+}
+
+/// The facts of a target of the type `name` that no process registers.
+fn unregistered_facts(name: &str) -> Started {
+    Started {
+        workflow_name: name.to_owned(),
+        timeout_ms: None,
+        quota_key: None,
+        concurrency_key: None,
+        concurrency_limit: None,
     }
 }
 
@@ -246,6 +262,34 @@ async fn a_history_cap_failure_waits_for_a_type_that_only_the_decider_registers(
     );
 }
 
+// An operator adds a trigger to a type that neither process registers.
+// The wait gives a driver of an older build time to register the type. No
+// registration comes, so the relay starts the target after the grace with
+// no declared values, as a Postgres worker does.
+#[tokio::test]
+async fn a_late_target_that_no_process_registers_starts_after_the_grace() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("late_grace.db");
+    let (mut rt, clock) = driver(&path);
+    let mut far = late_decider();
+    let id = Uuid::new_v4();
+    let source = start_source(&mut rt, json!({ "tenant": "a" }));
+    drive_until_closed_changing(&mut rt, &mut far, &path, source, |rt| {
+        rt.put_completion_trigger(&late_trigger(id, "tf_nowhere"))
+            .unwrap();
+    })
+    .await;
+    assert_eq!(run_state(&path, source), "COMPLETED");
+    assert_waits_for_the_type(&mut rt, &clock, &path, (id, source)).await;
+
+    clock.advance(AWAITS_TYPE_GRACE_MS);
+    relay_until_empty(&mut rt, &clock, &path).await;
+    assert_eq!(
+        started(&path, id, source),
+        Some(unregistered_facts("tf_nowhere"))
+    );
+}
+
 // The decision held the trigger, and neither process registers its target
 // type. No process has limits for it, so the fire starts it at once with
 // no declared values, as the Postgres worker does. Twin of the Postgres
@@ -264,16 +308,7 @@ async fn a_held_trigger_of_a_type_that_no_process_registers_starts_at_once() {
 
     assert_eq!(outbox_rows(&path), 0, "nothing waits");
     let target = started(&path, id, source).expect("the target starts at once");
-    assert_eq!(
-        target,
-        Started {
-            workflow_name: "tf_nowhere".to_owned(),
-            timeout_ms: None,
-            quota_key: None,
-            concurrency_key: None,
-            concurrency_limit: None,
-        }
-    );
+    assert_eq!(target, unregistered_facts("tf_nowhere"));
 }
 
 // The same fire of an inline cycle starts the target at once with no
