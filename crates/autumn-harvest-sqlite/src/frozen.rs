@@ -111,9 +111,10 @@ impl FrozenRuns {
     ///
     /// The target type keeps the schema of the decider for the plan of the
     /// driver. The frozen keys apply only to the input that the decider
-    /// planned, see [`FrozenTarget::run_for`]. A trigger whose mapping
-    /// changed before the settle plans another input. Its start then reads
-    /// the registry of this process, as a fire of an older decider does.
+    /// planned, see [`FrozenRun::planned_for`]. A trigger whose mapping
+    /// changed before the settle plans another input. Its start keeps the
+    /// other frozen values, and resolves its keys with the key expressions
+    /// of the registry of this process.
     #[must_use]
     pub fn target(
         &self,

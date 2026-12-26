@@ -142,6 +142,30 @@ impl AdmissionPolicy {
         )
     }
 
+    /// This frozen policy with the key expressions of `registry`.
+    ///
+    /// A frozen policy holds no key expression. The decider resolved its
+    /// keys for the input that it planned. Another input needs a key
+    /// expression, and only the registry of this process holds one. So
+    /// the caps and the limits stay frozen, and only the key expressions
+    /// come from `registry`. `None` when `registry` has no key expression
+    /// for a keyed policy of this one.
+    pub(super) fn rekeyed(&self, registry: Option<&Self>) -> Option<Self> {
+        let mut policy = self.clone();
+        if let Some(frozen) = policy.concurrency.as_mut() {
+            frozen.key_expr = registry?.concurrency.as_ref()?.key_expr;
+        }
+        if let Some(frozen) = policy
+            .quota
+            .as_mut()
+            .filter(|quota| autumn_harvest::quota::QuotaPolicy::uses_key(quota))
+        {
+            frozen.key_expr = registry?.quota.as_ref()?.key_expr;
+        }
+        policy.batch = registry.and_then(|registry| registry.batch.clone());
+        Some(policy)
+    }
+
     /// The concurrency and quota keys of a run with `input`.
     ///
     /// A quota policy with run LLM caps only gives no quota key.

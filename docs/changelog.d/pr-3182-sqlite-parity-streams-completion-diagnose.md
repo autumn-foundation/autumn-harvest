@@ -2884,3 +2884,25 @@ driver, as for an older decider. The SQLite tests are
 Postgres has no frozen path. Its fire resolves the keys of the planned
 input, as
 `a_failed_source_starts_its_target_with_the_key_of_its_stored_error` shows.
+
+A changed trigger mapping no longer drops the whole frozen SQLite target.
+Only the frozen keys depend on the planned input. The fire and the relay
+now keep the frozen owner, timeouts, retry policy, caps and limits, and
+resolve the keys of the new input with the key expressions of the driver.
+A driver with no key expression for a keyed target defers the start to
+the outbox, so a target never starts unkeyed. A frozen target with no
+input digest, from a decider of an older build, keeps its frozen keys.
+The SQLite tests are
+`a_mapping_change_keeps_the_frozen_values_that_do_not_depend_on_the_input`,
+`a_mapping_change_on_a_driver_without_the_type_waits_in_the_outbox`,
+`an_owner_gate_blocks_the_target_of_a_changed_mapping` and
+`a_frozen_target_with_no_input_digest_keeps_its_keys`. Postgres has no
+frozen path. The twins are named on each test.
+
+A bounded read of another host on a current-thread runtime now ends at
+its budget. The call ran on a scoped runtime, and the drop of that runtime
+cancelled the call and waited for the statement. The call now runs on a
+detached thread with a runtime of its own, and runs to its end there. The
+plugin tests time the wait on each runtime flavor. The test of a stop
+during a heartbeat write now checks that the give back stores the last
+beat, not the beat of the write in flight.

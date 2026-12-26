@@ -611,9 +611,9 @@ async fn an_unchanged_mapping_keeps_the_frozen_target() {
 }
 
 // An outbox row holds an input that differs from the input of its frozen
-// type. A row that a driver of an older build deferred can hold such a
-// pair. The relay then resolves the keys of the input that it relays, from
-// the registry of the driver. Twin of the Postgres
+// type. A fire of a changed mapping defers such a pair, and the test
+// writes one directly. The relay then resolves the keys of the input that
+// it relays, with the key expression of the driver. Twin of the Postgres
 // `completion_trigger_defers_to_outbox_when_target_quota_exceeded`, whose
 // relay resolves the keys of the stored input.
 #[tokio::test]
@@ -658,4 +658,144 @@ async fn a_relayed_input_that_differs_from_the_frozen_input_resolves_fresh_keys(
         Some("b"),
         "the key comes from the relayed input, not from the frozen tenant a: {relayed:?}"
     );
+}
+
+/// `tf_target` of an older build that keeps the quota of the decider: a
+/// longer timeout, no owner and no schema.
+fn keyed_older_target() -> WorkflowInfo {
+    let mut info = tf_target_info();
+    info.execution_timeout = Some(Duration::from_secs(7200));
+    info.owner = None;
+    info
+}
+
+// A changed mapping plans another input. Only the frozen keys depend on
+// the input, so the other frozen values still apply. The fire takes the
+// frozen run timeout, and resolves the key of the new input with the key
+// expression of the driver. Twin of the Postgres
+// `an_inline_target_start_takes_the_declared_values`, whose fire reads the
+// declared values and the key of its planned input.
+#[tokio::test]
+async fn a_mapping_change_keeps_the_frozen_values_that_do_not_depend_on_the_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rekeyed.db");
+    let (mut rt, _clock) = driver(&path);
+    rt.register_workflow(&keyed_older_target());
+    let mut far = decider();
+    let id = trigger(&mut rt);
+    let source = start_source(&mut rt, json!({ "tenant": "a" }));
+    drive_until_closed_changing(&mut rt, &mut far, &path, source, |rt| {
+        re_put_trigger(rt, id, InputMapping::Static(json!({ "tenant": "b" })));
+    })
+    .await;
+
+    let target = target_of(&path, id, source).expect("the target started");
+    assert_eq!(target.timeout_ms, Some(DECIDER_TIMEOUT_MS), "{target:?}");
+    assert_eq!(target.quota_key.as_deref(), Some("b"), "{target:?}");
+}
+
+// The driver does not register the target type, so it has no key
+// expression for the new input of a changed mapping. The fire never starts
+// the target unkeyed. It waits in the outbox, and the relay starts it once
+// the driver registers the type. Twin of the Postgres
+// `completion_trigger_defers_to_outbox_when_target_quota_exceeded`, whose
+// relay resolves the keys of the stored input.
+#[tokio::test]
+async fn a_mapping_change_on_a_driver_without_the_type_waits_in_the_outbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unkeyed.db");
+    let (mut rt, clock) = driver(&path);
+    let mut far = decider();
+    let id = trigger(&mut rt);
+    let source = start_source(&mut rt, json!({ "tenant": "a" }));
+    drive_until_closed_changing(&mut rt, &mut far, &path, source, |rt| {
+        re_put_trigger(rt, id, InputMapping::Static(json!({ "tenant": "b" })));
+    })
+    .await;
+
+    assert_eq!(run_state(&path, source), "COMPLETED");
+    assert!(
+        target_of(&path, id, source).is_none(),
+        "no key expression resolves tenant b, so the target does not start unkeyed"
+    );
+    assert_eq!(outbox_rows(&path), 1, "the fire waits in the outbox");
+    clock.advance(10_000);
+    rt.poll_once().await.unwrap();
+    assert_eq!(
+        outbox_rows(&path),
+        1,
+        "the relay still has no key expression"
+    );
+
+    rt.register_workflow(&keyed_older_target());
+    relay_until_empty(&mut rt, &clock, &path).await;
+    let relayed = target_of(&path, id, source).expect("the relay starts the target");
+    assert_eq!(relayed.timeout_ms, Some(DECIDER_TIMEOUT_MS), "{relayed:?}");
+    assert_eq!(relayed.quota_key.as_deref(), Some("b"), "{relayed:?}");
+}
+
+// The owner of the frozen type does not depend on the input. So an owner
+// gate still blocks the target of a changed mapping on a driver that does
+// not register the type. Twin of the Postgres
+// `admission_gate_authoritative_tests::completion_trigger_owner_gate_matches_the_owner_of_the_target`.
+#[tokio::test]
+async fn an_owner_gate_blocks_the_target_of_a_changed_mapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("owner_remapped.db");
+    let (mut rt, _clock) = driver(&path);
+    let mut far = decider();
+    let id = trigger(&mut rt);
+    let source = start_source(&mut rt, json!({ "tenant": "a" }));
+    rt.create_admission_gate(
+        &GateScope::Owner("payments".to_owned()),
+        "freeze",
+        None,
+        "ops",
+        None,
+    )
+    .unwrap();
+    drive_until_closed_changing(&mut rt, &mut far, &path, source, |rt| {
+        re_put_trigger(rt, id, InputMapping::Static(json!({ "tenant": "b" })));
+    })
+    .await;
+
+    assert!(target_of(&path, id, source).is_none(), "the gate blocks it");
+    assert_eq!(outbox_rows(&path), 0, "a blocked fire waits nowhere");
+    let fire = rt
+        .completion_trigger_fire(source, id)
+        .unwrap()
+        .expect("the block resolves the pair");
+    assert_eq!(fire.outcome.as_deref(), Some("admission_blocked"));
+}
+
+/// The verdict of a decider of the build before the input digest: each
+/// frozen target run holds no digest.
+fn digestless_decider(verdict: RemoteVerdict) -> RemoteVerdict {
+    let mut wire = serde_json::to_value(verdict).unwrap();
+    let targets = wire["cycle"]["targets"].as_array_mut().unwrap();
+    for target in targets {
+        if let Some(run) = target["run"].as_object_mut() {
+            run.remove("input_digest");
+        }
+    }
+    serde_json::from_value(wire).unwrap()
+}
+
+// A decider of the build before the input digest freezes no digest. Its
+// frozen keys still apply, as they did on that build. Twin of the Postgres
+// `an_inline_target_start_takes_the_declared_values`.
+#[tokio::test]
+async fn a_frozen_target_with_no_input_digest_keeps_its_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("digestless.db");
+    let (mut rt, _clock) = driver(&path);
+    rt.register_workflow(&older_target());
+    let mut far = decider();
+    let id = trigger(&mut rt);
+    let source = start_source(&mut rt, json!({ "tenant": "a" }));
+    drive_until_closed_with(&mut rt, &mut far, &path, source, digestless_decider).await;
+
+    let target = target_of(&path, id, source).expect("the target started");
+    assert_eq!(target.timeout_ms, Some(DECIDER_TIMEOUT_MS), "{target:?}");
+    assert_eq!(target.quota_key.as_deref(), Some("a"), "{target:?}");
 }

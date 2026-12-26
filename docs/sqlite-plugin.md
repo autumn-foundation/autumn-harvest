@@ -2190,7 +2190,11 @@ reads merge the files and name the diverged queues and pairs.
   A close with another state or another error than the decider planned,
   such as a history cap failure, reads none too. A fire or a relay of
   another input than the decider planned reads no frozen keys. A trigger
-  mapping that changed before the settle gives such an input.
+  mapping that changed before the settle gives such an input. Its start
+  keeps the other frozen values, and resolves the keys with the key
+  expressions of the driver. A driver with no key expression waits in the
+  outbox until it registers the type. A frozen target of an older decider
+  has no input digest, so its frozen keys apply to each input.
 - Gap: a session of a run that the driver may not run waits, because a
   session task never leaves its file.
 - `POST /admin/build-routing/retire` counts the open runs and the pending
