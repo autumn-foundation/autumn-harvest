@@ -1184,7 +1184,13 @@ task row with frozen defaults as a registered activity, so it records
 the registry of the process that serves the fork, as on Postgres. The
 first deadline of
 the run bounds each remote local attempt, as it bounds an inline attempt.
-That is the run deadline or the chain deadline. A recorded fork runs no
+That is the run deadline or the chain deadline. The decider keeps each
+attempt that ran, also past that deadline. The deadline is frozen at the
+publish, and a pause in the body suspends it. So the driver applies the
+deadline in force at the settle. A run past it ends `TIMED_OUT`, and no
+result lands. A paused run holds the verdict, and after the resume the
+moved deadline applies. So the body never runs twice. The local
+activity keeps its own attempt budget. A recorded fork runs no
 local body that its record cannot serve. The decider applies the refusal
 rule of the settle to the history of the decision, before the body runs.
 A local body runs only after the driver admits it. An inline cycle commits
@@ -4416,7 +4422,9 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   appends the planned events that the decision read, then the batch. New
   signals, a due timer and a cancel request wait for the next decision. A
   verdict for a paused run waits for the resume, and replay skips the
-  pause events. Another writer can append to the run while the decision is
+  pause events. A local attempt that ends in a pause past the frozen run
+  deadline is kept too. After the resume, the settle reads the moved
+  deadline, as Postgres times out only a `RUNNING` run. Another writer can append to the run while the decision is
   out: an update and its result, a remote activity result, an operator
   activity failure, a child result or an outbox outcome. The driver then
   appends the verdict after those events. Replay finds each of them by its

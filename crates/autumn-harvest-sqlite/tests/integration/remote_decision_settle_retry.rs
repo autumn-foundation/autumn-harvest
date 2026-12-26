@@ -24,7 +24,7 @@ use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{RemoteDecision, RemoteVerdict, RunState, SqliteRuntime, StartOptions};
 use serde_json::json;
 
-use super::dispatch_support::assert_replays;
+use super::dispatch_support::{T0, TestClock, assert_replays};
 
 /// The queue that only the decider serves.
 const FAR: &str = "far";
@@ -70,6 +70,32 @@ async fn flaky_local(_ctx: &ActivityContext, key: String) -> Result<String, Stri
     Ok(format!("ran:{key}"))
 }
 
+/// Tells the test that the body of [`paused_local`] runs.
+static PAUSED_BODY_STARTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Lets the first body of [`paused_local`] end.
+static PAUSED_BODY_RELEASE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// A local activity with one attempt. Its first body waits until the test
+/// paused its run. A second body ends at once, so a test that runs it
+/// fails and does not hang.
+#[activity(local = true, retry = RetryPolicy::fixed(1, Duration::ZERO))]
+async fn paused_local(_ctx: &ActivityContext, key: String) -> Result<String, String> {
+    if count_body(&key) == 1 {
+        PAUSED_BODY_STARTED.notify_one();
+        PAUSED_BODY_RELEASE.notified().await;
+    }
+    Ok(format!("ran:{key}"))
+}
+
+/// Runs [`paused_local`] for `key`, under a one second run timeout.
+#[workflow(execution_timeout = "1s")]
+async fn paused_flow(ctx: &WorkflowContext, key: String) -> Result<String, String> {
+    ctx.execute_local_activity(&paused_local_info(), key)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Runs [`once_local`] for `key`.
 #[workflow]
 async fn once_flow(ctx: &WorkflowContext, key: String) -> Result<String, String> {
@@ -90,6 +116,7 @@ async fn flaky_flow(ctx: &WorkflowContext, key: String) -> Result<String, String
 fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&once_flow_info());
     rt.register_workflow(&flaky_flow_info());
+    rt.register_workflow(&paused_flow_info());
 }
 
 /// The driver of the file `path`. It serves only `default`.
@@ -108,6 +135,7 @@ fn decider() -> SqliteRuntime {
     register(&mut rt);
     rt.register_activity(&once_local_info());
     rt.register_activity(&flaky_local_info());
+    rt.register_activity(&paused_local_info());
     rt.set_worker_id("decider");
     rt
 }
@@ -453,6 +481,50 @@ async fn a_verdict_held_over_a_pause_survives_a_restart() {
     rt.resume_workflow(exec, "oncall").unwrap();
     assert!(rt.apply_remote_decision(verdict).await.unwrap());
     ends_once(&mut rt, &mut far, exec, (key, 1), once_flow_info()).await;
+}
+
+// The run is paused while its admitted local body runs on the decider. The
+// run deadline of the decision passes in the pause, and the resume moves
+// that deadline. The decider keeps the attempt, so the verdict waits for
+// the resume. The settle then reads the moved deadline and commits the
+// attempt. The body runs once, although the activity has one attempt.
+#[tokio::test]
+async fn a_local_attempt_that_ends_in_a_pause_past_the_run_deadline_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paused_local.db");
+    let mut rt = driver_at(&path);
+    let clock = TestClock::install(&mut rt, T0);
+    let mut far = decider();
+    clock.share(&mut far);
+    let key = "paused_local";
+    let exec = start_far(&mut rt, "paused_flow", key);
+    let verdict = scheduling(&mut rt, &mut far, exec).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    let decision = published(&mut rt, exec).await;
+    assert!(decision.admitted_local.is_some(), "{decision:?}");
+    let deadline = decision.attempt_deadline().expect("the run deadline");
+
+    let (verdict, ()) = tokio::join!(far.decide_remote(&decision), async {
+        PAUSED_BODY_STARTED.notified().await;
+        rt.pause_workflow(exec, None, "oncall").unwrap();
+        clock.advance(deadline.saturating_sub(clock.now()).saturating_add(1_000));
+        PAUSED_BODY_RELEASE.notify_one();
+    });
+    assert_eq!(bodies(key), 1);
+    assert!(clock.now() > deadline, "the frozen run deadline passed");
+    assert!(
+        verdict.cycle.ran_a_local_body(),
+        "the decider keeps the attempt that ran: {:?}",
+        verdict.cycle.local
+    );
+    assert!(!rt.apply_remote_decision(verdict.clone()).await.unwrap());
+    assert!(
+        rt.remote_decision_waits(&verdict.decision_id),
+        "a held verdict keeps its decision"
+    );
+    rt.resume_workflow(exec, "oncall").unwrap();
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    ends_once(&mut rt, &mut far, exec, (key, 1), paused_flow_info()).await;
 }
 
 // A decision of an older tail is not adopted: the run moved past it, and
