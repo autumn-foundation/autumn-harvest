@@ -16,6 +16,16 @@ Production statistics can change that choice. A
 where a keyed index also exists. It is a hint, not a finding.
 A full scan of a partial index reads only the rows that match its predicate.
 
+## `abort_ramp`
+
+Statements: 3. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT id, queue_name, build_id, deployment_name, created_at, updated_at, target_build_id, ramp_p...` | `harvest_build_policies`: Search on `sqlite_autoindex_harvest_build_policies_2` |
+| 2 | `UPDATE harvest_build_policies SET target_build_id = NULL, ramp_percent = NULL, ramp_id = NULL, ra...` | `harvest_build_policies`: Search on `sqlite_autoindex_harvest_build_policies_2` |
+| 3 | `INSERT INTO harvest_ramp_retired_ids (ramp_id, queue_name) VALUES (?1, ?2) ON CONFLICT (queue_nam...` | no table |
+
 ## `allowed_builds`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
@@ -92,6 +102,14 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT id, queue_name, build_id, deployment_name, created_at, updated_at, target_build_id, ramp_p...` | `harvest_build_policies`: Search on `sqlite_autoindex_harvest_build_policies_2` |
 
+## `ramp_steps`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT id, queue_name, build_id, deployment_name, created_at, updated_at, target_build_id, ramp_p...` | `harvest_build_policies`: Full scan of index `sqlite_autoindex_harvest_build_policies_2` |
+
 ## `retired`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
@@ -130,3 +148,11 @@ Statements: 4. Backend: SQLite. Tables with no usable index: none.
 | 2 | `SELECT 1 FROM harvest_ramp_retired_ids WHERE queue_name = ?1 AND ramp_id = ?2` | `harvest_ramp_retired_ids`: Search on `sqlite_autoindex_harvest_ramp_retired_ids_1` |
 | 3 | `UPDATE harvest_build_policies SET target_build_id = ?2, ramp_percent = ?3, ramp_id = ?4, ramp_cal...` | `harvest_build_policies`: Search on `sqlite_autoindex_harvest_build_policies_2` |
 | 4 | `INSERT INTO harvest_ramp_retired_ids (ramp_id, queue_name) VALUES (?1, ?2) ON CONFLICT (queue_nam...` | no table |
+
+## `step_stats`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT assigned_build_id, COUNT(*), COALESCE(SUM(state = 'COMPLETED'), 0), COALESCE(SUM(state IN ...` | `harvest_executions`: Search on `idx_harvest_executions_ramp_guard` |
