@@ -534,7 +534,10 @@ directory `app.harvest-slots`.
   failure that the policy lists never counts toward a trip of a breaker.
   Its claim reads past each row that these gates
   refuse, so a held row never hides a later row that fits. The file of the task admits each start against
-  its pauses, its compat pairs and its rate limit. The body sees the LLM
+  its pauses, its compat pairs, its rate limit and its concurrency key. A
+  task of a key holds a slot only from its admission, as a Postgres row
+  holds one only from its claim. A full key gives the claim back with no
+  crash strike, and the task waits in its file until a slot frees. The body sees the LLM
   budget of its run, writes its ledger rows and runs in the scope of its
   slot. See
   [The task market](sqlite-backend.md#the-task-market-issue-2948).

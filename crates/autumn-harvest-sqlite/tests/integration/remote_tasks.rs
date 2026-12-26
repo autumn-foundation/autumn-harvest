@@ -135,6 +135,7 @@ async fn run_remote(task: &RemoteTask, worker: &str) -> RemoteResult {
         "far" => far_info().handler,
         "flaky" => flaky_info().handler,
         "bounded" => bounded_info().handler,
+        "capped" => capped_info().handler,
         other => panic!("no remote body for {other}"),
     };
     let state = autumn_harvest::context::empty_shared_state();
@@ -503,12 +504,37 @@ async fn capped(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
 
+/// One slot of the `busy` key on the served `default` queue.
+#[activity(max_concurrent = 1, concurrency_key = "busy")]
+async fn capped_near(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Signals [`HELD_NEAR_STARTED`] when its body starts.
+static HELD_NEAR_STARTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Set once the first body of [`held_near`] hangs.
+static HELD_NEAR_HUNG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One slot of the `busy` key on `default`. The first body signals its
+/// start and then hangs. Each later body answers at once.
+#[activity(max_concurrent = 1, concurrency_key = "busy")]
+async fn held_near(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    if !HELD_NEAR_HUNG.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        HELD_NEAR_STARTED.notify_one();
+        std::future::pending::<()>().await;
+    }
+    Ok(n)
+}
+
 /// Runs the activity that `name` names, and reports how it ended.
 #[workflow]
 async fn deadline_flow(ctx: &WorkflowContext, name: String) -> Result<String, String> {
     let info = match name.as_str() {
         "prompt" => prompt_info(),
         "bounded" => bounded_info(),
+        "capped_near" => capped_near_info(),
+        "held_near" => held_near_info(),
         _ => capped_info(),
     };
     match ctx.execute_activity::<_, i64>(&info, 1).await {
@@ -520,13 +546,26 @@ async fn deadline_flow(ctx: &WorkflowContext, name: String) -> Result<String, St
 
 /// A runtime that serves only `default`, on a clock at [`T0`].
 fn clocked(dir: &tempfile::TempDir) -> (SqliteRuntime, TestClock) {
-    let (mut rt, _path) = served(dir);
+    let (rt, clock, _path) = clocked_file(dir);
+    (rt, clock)
+}
+
+/// As [`clocked`], with the path of its file.
+fn clocked_file(dir: &tempfile::TempDir) -> (SqliteRuntime, TestClock, std::path::PathBuf) {
+    let (mut rt, path) = served(dir);
     let clock = TestClock::install(&mut rt, T0);
+    register_deadlines(&mut rt);
+    (rt, clock, path)
+}
+
+/// Register [`deadline_flow`] and each activity that it runs.
+fn register_deadlines(rt: &mut SqliteRuntime) {
     rt.register_workflow(&deadline_flow_info());
     rt.register_activity(&prompt_info());
     rt.register_activity(&bounded_info());
     rt.register_activity(&capped_info());
-    (rt, clock)
+    rt.register_activity(&capped_near_info());
+    rt.register_activity(&held_near_info());
 }
 
 /// Start `deadline_flow` on `name`, and publish its one remote task.
@@ -654,6 +693,11 @@ async fn a_concurrency_blocked_head_does_not_starve_later_remote_tasks() {
     let (mut rt, _clock) = clocked(&dir);
     let (_, first) = published(&mut rt, "capped").await;
     assert_eq!(first.name, "capped");
+    let admitted = rt.admit_remote_start(&first.key(), "").unwrap();
+    assert!(
+        matches!(admitted, RemoteAdmit::Admitted(_)),
+        "the admission takes the one slot: {admitted:?}"
+    );
     for _ in 0..3 {
         let exec = rt.start_workflow("deadline_flow", json!("capped")).unwrap();
         rt.run_until_blocked(exec).await.unwrap();
@@ -671,6 +715,161 @@ async fn a_concurrency_blocked_head_does_not_starve_later_remote_tasks() {
     let tasks = rt.publish_remote_tasks(2).unwrap();
     let names: Vec<&str> = tasks.iter().map(|task| task.name.as_str()).collect();
     assert_eq!(names, ["bounded"]);
+}
+
+/// Start `deadline_flow` on `name`, and drive it until it waits.
+async fn blocked_run(rt: &mut SqliteRuntime, name: &str) -> ExecutionId {
+    let exec = rt.start_workflow("deadline_flow", json!(name)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(!matches!(state, RunState::Completed(_)), "{state:?}");
+    exec
+}
+
+/// A published task that no process claims holds no slot of its key. An
+/// inline task of the key runs. Postgres counts only the claimed rows of a
+/// key, so a `PENDING` row of a queue that no worker polls holds none.
+/// Twin of `pending_keyed_row_on_an_unpolled_queue_holds_no_slot`.
+#[tokio::test]
+async fn an_unclaimed_remote_task_holds_no_slot_of_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock) = clocked(&dir);
+    let (remote_exec, remote) = published(&mut rt, "capped").await;
+
+    let inline = rt
+        .start_workflow("deadline_flow", json!("capped_near"))
+        .unwrap();
+    ends_with(&mut rt, inline, "ran 1").await;
+
+    let admitted = rt.admit_remote_start(&remote.key(), "").unwrap();
+    assert!(
+        matches!(admitted, RemoteAdmit::Admitted(_)),
+        "the inline attempt ended, so the slot is free: {admitted:?}"
+    );
+    let result = run_remote(&remote, "worker-b").await;
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    ends_with(&mut rt, remote_exec, "ran 1").await;
+}
+
+/// The cap binds at the admission. Two published tasks of a key with one
+/// slot get one admission. The admitted claim holds the slot against an
+/// inline task. The refused claim goes back to `PENDING` with its attempt
+/// and its reclaims, so it spends nothing. Twin of
+/// `per_key_concurrency_cap_enforced_across_fleet`.
+#[tokio::test]
+async fn the_admission_binds_the_key_across_remote_and_inline_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock, path) = clocked_file(&dir);
+    let first = blocked_run(&mut rt, "capped").await;
+    let second = blocked_run(&mut rt, "capped").await;
+    let tasks = rt.publish_remote_tasks(16).unwrap();
+    assert_eq!(tasks.len(), 2, "a publish takes no slot: {tasks:?}");
+
+    let admitted = rt.admit_remote_start(&tasks[0].key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+    assert_eq!(
+        rt.admit_remote_start(&tasks[1].key(), "").unwrap(),
+        RemoteAdmit::Withdrawn,
+        "the key has one slot"
+    );
+    let (held, refused) = if tasks[0].exec_id == first {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(task_states(&path, refused), ["PENDING"]);
+    assert_eq!(task_states(&path, held), ["RUNNING"]);
+
+    let inline = blocked_run(&mut rt, "capped_near").await;
+    assert_eq!(task_states(&path, inline), ["PENDING"], "the slot is held");
+    assert_eq!(
+        rt.publish_remote_tasks(16).unwrap(),
+        [] as [RemoteTask; 0],
+        "a full key publishes no task"
+    );
+
+    let result = run_remote(&tasks[0], "worker-b").await;
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    ends_with(&mut rt, held, "ran 1").await;
+    ends_with(&mut rt, inline, "ran 1").await;
+    let again = rt.publish_remote_tasks(16).unwrap().remove(0);
+    assert_eq!(again.exec_id, refused);
+    assert_eq!(
+        (again.attempt, again.reclaims),
+        (tasks[1].attempt, tasks[1].reclaims),
+        "the refused claim spent no attempt and no reclaim"
+    );
+}
+
+/// An inline attempt in flight holds the slot of its key. A remote claim
+/// that the driver admits while that body runs goes back to `PENDING`.
+/// Twin of `per_key_concurrency_cap_enforced_across_fleet`.
+#[tokio::test]
+async fn an_inline_attempt_in_flight_refuses_a_remote_admission_of_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock, path) = clocked_file(&dir);
+    let (remote_exec, remote) = published(&mut rt, "capped").await;
+
+    let inline = rt
+        .start_workflow("deadline_flow", json!("held_near"))
+        .unwrap();
+    tokio::select! {
+        state = rt.run_until_blocked(inline) => {
+            panic!("the inline task starts while the remote task waits for a claim: {state:?}")
+        }
+        () = HELD_NEAR_STARTED.notified() => {}
+    }
+    assert_eq!(task_states(&path, inline), ["RUNNING"]);
+    assert_eq!(
+        rt.admit_remote_start(&remote.key(), "").unwrap(),
+        RemoteAdmit::Withdrawn,
+        "the inline attempt holds the one slot"
+    );
+    assert_eq!(task_states(&path, remote_exec), ["PENDING"]);
+
+    ends_with(&mut rt, inline, "ran 1").await;
+    let again = rt.publish_remote_tasks(16).unwrap().remove(0);
+    let admitted = rt.admit_remote_start(&again.key(), "").unwrap();
+    assert!(
+        matches!(admitted, RemoteAdmit::Admitted(_)),
+        "the slot frees with the inline attempt: {admitted:?}"
+    );
+}
+
+/// An admitted claim keeps its slot across a restart of the driver. A
+/// returned claim frees it, and a waiting task of the key runs. Twin of
+/// `returned_claim_frees_its_key_slot`.
+#[tokio::test]
+async fn a_returned_claim_frees_its_key_and_an_admitted_one_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock, path) = clocked_file(&dir);
+    let (remote_exec, remote) = published(&mut rt, "capped").await;
+    let admitted = rt.admit_remote_start(&remote.key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+    let inline = blocked_run(&mut rt, "capped_near").await;
+    drop(rt);
+
+    let mut rt = SqliteRuntime::open(&path).unwrap();
+    register(&mut rt);
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+    let _clock = TestClock::install(&mut rt, T0);
+    register_deadlines(&mut rt);
+    let state = rt.run_until_blocked(inline).await.unwrap();
+    assert!(
+        !matches!(state, RunState::Completed(_)),
+        "the admitted claim keeps its slot: {state:?}"
+    );
+    assert_eq!(task_states(&path, inline), ["PENDING"]);
+
+    assert!(rt.return_remote_task(&remote.key()).unwrap());
+    assert_eq!(task_states(&path, remote_exec), ["PENDING"]);
+    ends_with(&mut rt, inline, "ran 1").await;
+    let again = rt.publish_remote_tasks(16).unwrap().remove(0);
+    assert_eq!((again.attempt, again.reclaims), (0, 1));
+    let admitted = rt.admit_remote_start(&again.key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+    let result = run_remote(&again, "worker-b").await;
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    ends_with(&mut rt, remote_exec, "ran 1").await;
 }
 
 // ── The admission of a remote start ─────────────────────────────────────
