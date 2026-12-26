@@ -348,9 +348,10 @@ async fn an_undelivered_cross_slot_start_shows_as_a_pending_start() {
 }
 
 /// A parent with more pending cross-slot starts than `max_nodes` gives a
-/// tree within the budget that reports the cut. Each file gives its relay
-/// rows in one bounded window, so the backlog is never loaded whole. Twin
-/// of the Postgres `a_pending_backlog_past_max_nodes_truncates_the_tree`.
+/// tree within the budget that reports the cut. The walk names the parent
+/// of a row past the budget. `the_relay_rows_of_a_level_stop_at_the_fetch_window`
+/// proves the bounded read. Twin of the Postgres
+/// `a_pending_backlog_past_max_nodes_truncates_the_tree`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pending_backlog_past_max_nodes_truncates_the_tree() {
     let dir = tempfile::tempdir().unwrap();
@@ -402,6 +403,77 @@ async fn a_pending_backlog_past_max_nodes_truncates_the_tree() {
     .await;
     assert_eq!(summary["truncated"], true, "{summary}");
     assert_eq!(summary["total_descendants"], 2, "{summary}");
+    host.close_all().await;
+}
+
+/// A tree level reads at most one window of relay rows from each file, and
+/// a full window reports the cut. The window here holds a cycle row and the
+/// real child. The cycle row takes a slot of the window but no node of the
+/// budget. So the walk admits the child, sees no row past the budget, and
+/// only the full window reports the cut. A read past the window would see
+/// the third row and name the parent. Twin of the Postgres
+/// `the_relay_rows_of_a_level_stop_at_the_fetch_window`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_relay_rows_of_a_level_stop_at_the_fetch_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let away = 8192;
+    let away_file = refuse_leaves_on(&host, away).await;
+    let id = id_on(2, "xlineage_pinned", slot(0), "window");
+    let parent = start(&host.client, "xlineage_pinned", &id, json!(away)).await;
+    let home_file = host.slot_file(slot(0));
+    let child = recorded_pending_child(&host.client, &parent, &home_file).await;
+    // A cycle row before the child and one more row after it. The walk has
+    // seen the parent, so it skips the cycle row. The cycle row waits in a
+    // long retry backoff, so the relay never tries it.
+    let past = ExecutionId::new_for_shard(slot(away)).to_string();
+    let home = open(&home_file);
+    for (row, shift, attempts, retry_at) in [
+        (parent.as_str(), -1, 1, Some(i64::MAX / 2)),
+        (past.as_str(), 1, 0, None),
+    ] {
+        home.execute(
+            "INSERT INTO harvest_cross_shard_children (child_exec_id, parent_exec_id, \
+             target_shard, status, parent_close_policy, workflow_name, child_spec, created_at, \
+             attempts, last_attempt_at) \
+             SELECT ?1, parent_exec_id, target_shard, status, parent_close_policy, \
+                    workflow_name, child_spec, created_at + ?3, ?4, ?5 \
+             FROM harvest_cross_shard_children WHERE child_exec_id = ?2",
+            rusqlite::params![row, child.as_str(), shift, attempts, retry_at],
+        )
+        .expect("add a relay row");
+    }
+    assert!(!holds(&away_file, &past), "the target file holds no child");
+
+    for query in ["max_nodes=2", "max_nodes=2&summary=true"] {
+        let tree = read(&host.client, &format!("/workflows/{parent}/tree?{query}")).await;
+        assert_eq!(tree["status"], "complete", "{query}: {tree}");
+        assert_eq!(tree["truncated"], true, "{query}: {tree}");
+        assert_eq!(tree["truncation_reason"], "max_nodes", "{query}: {tree}");
+        assert_eq!(
+            tree["truncated_parent_ids"],
+            json!([]),
+            "the row past the window is never read: {query}: {tree}"
+        );
+    }
+    let tree = read(
+        &host.client,
+        &format!("/workflows/{parent}/tree?max_nodes=2"),
+    )
+    .await;
+    wire_contract::tree_shape(&tree);
+    assert_eq!(tree["node_count"], 2, "{tree}");
+    let below = nodes(&tree["root"]);
+    assert_eq!(below.len(), 1, "{tree}");
+    assert_eq!(below[0]["execution_id"], child.as_str(), "{tree}");
+    assert_eq!(below[0]["state"], "PENDING_START", "{tree}");
+    for row in [parent.as_str(), past.as_str()] {
+        assert_eq!(
+            relay_status(&home_file, row).as_deref(),
+            Some("PENDING_START"),
+            "each row of the window test still waits: {row}"
+        );
+    }
     host.close_all().await;
 }
 

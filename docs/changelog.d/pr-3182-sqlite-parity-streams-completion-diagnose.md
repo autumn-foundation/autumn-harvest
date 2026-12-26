@@ -3535,6 +3535,15 @@ backends. The tests are
 `the_fetch_window_is_one_row_past_the_remaining_budget` and
 `a_full_window_of_pending_starts_truncates_within_the_budget`.
 
+The tree read tests of the relay window now fail when the window is not
+passed. The earlier backlog tests pass with an unbounded relay read too,
+because the walk itself cuts the rows past the budget.
+`the_relay_rows_of_a_level_stop_at_the_fetch_window`, on each backend,
+puts a cycle row and the real child in the window and one more row past
+it. The tree must report the cut with no parent named. A read past the
+window names the parent, and a read without the saturation check reports
+no cut.
+
 A pause that lands in a Postgres local attempt now stops the cycle after
 that attempt. The attempt goes after the pause marker, as before. When the
 pause still holds, the cycle parks the run. Before, the cycle went on in the
