@@ -123,6 +123,24 @@ async fn local_pause_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> 
         .map_err(|e| e.to_string())
 }
 
+/// The count of the bodies of [`quad_hold`] that ran.
+static QUADS_HOLD: AtomicU32 = AtomicU32::new(0);
+
+/// A local activity that only the decider registers, with its own counter.
+#[activity(local = true)]
+async fn quad_hold(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    QUADS_HOLD.fetch_add(1, Ordering::SeqCst);
+    Ok(n * 4)
+}
+
+/// Runs [`quad_hold`] as a local activity.
+#[workflow]
+async fn local_hold_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_local_activity(&quad_hold_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// An activity of the `far` queue that only the decider registers.
 #[activity(queue = "far", retry = RetryPolicy::fixed(4, Duration::ZERO), start_to_close = "7s")]
 async fn far_bump(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
@@ -204,6 +222,7 @@ fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&nap_flow_info());
     rt.register_workflow(&local_then_go_flow_info());
     rt.register_workflow(&local_pause_flow_info());
+    rt.register_workflow(&local_hold_flow_info());
     rt.register_workflow(&far_paced_flow_info());
     rt.register_workflow(&far_big_flow_info());
     rt.register_activity(&bump_info());
@@ -226,6 +245,7 @@ fn decider() -> SqliteRuntime {
     rt.register_activity(&far_bump_info());
     rt.register_activity(&quad_signal_info());
     rt.register_activity(&quad_pause_info());
+    rt.register_activity(&quad_hold_info());
     rt.register_activity(&far_paced_info());
     rt.register_activity(&far_big_info());
     rt.set_worker_id("decider");
@@ -729,6 +749,58 @@ async fn a_pause_while_a_local_decision_is_out_keeps_its_attempts() {
     );
     let history = rt.load_history(exec).unwrap();
     assert_replays("local_pause_flow", local_pause_flow_info().handler, history).await;
+}
+
+// An operator holds the queue of the run while a decision that runs a
+// local activity is out. A hold holds the decision cycles of the run, so
+// the verdict waits for the resume, as the verdict of a paused run waits.
+// The body runs once. A Postgres hold holds the workflow task of the run.
+#[tokio::test]
+async fn a_queue_hold_while_a_local_decision_is_out_keeps_its_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lh.db");
+    let mut rt = driver_on(SqliteRuntime::open(&path).unwrap());
+    let mut far = decider();
+    let exec = start_far(&mut rt, "local_hold_flow", json!(2));
+    let before = QUADS_HOLD.load(Ordering::SeqCst);
+
+    let out = admitted(&mut rt, &mut far, exec).await;
+    let verdict = far.decide_remote(&out).await;
+    rt.pause_queue(FAR, "decider outage", "oncall").unwrap();
+    let held = stored(&path, exec);
+    assert!(
+        !rt.apply_remote_decision(verdict.clone()).await.unwrap(),
+        "a run on a held queue settles nothing"
+    );
+    assert!(rt.remote_decision_waits(&verdict.decision_id));
+    assert_eq!(stored(&path, exec), held, "no event lands in the hold");
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(&state, RunState::QueueHeld(queue) if queue == FAR),
+        "{state:?}"
+    );
+    assert!(
+        rt.take_remote_decisions().is_empty(),
+        "a held run publishes nothing"
+    );
+    rt.resume_queue(FAR, "oncall").unwrap();
+    assert!(
+        rt.apply_remote_decision(verdict).await.unwrap(),
+        "the verdict settles after the resume"
+    );
+
+    let state = decide_to_the_end(&mut rt, &mut far, exec).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(8)),
+        "{state:?}"
+    );
+    assert_eq!(
+        QUADS_HOLD.load(Ordering::SeqCst),
+        before + 1,
+        "one body ran"
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert_replays("local_hold_flow", local_hold_flow_info().handler, history).await;
 }
 
 /// The count of the bodies of [`fork_probe`] that ran.

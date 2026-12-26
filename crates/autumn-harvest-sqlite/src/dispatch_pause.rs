@@ -18,8 +18,11 @@
 //! - Neither call writes to `harvest_events`, so a held run replays as if it
 //!   never waited.
 //!
-//! A run on this backend has no task queue. So a queue hold holds only the
-//! activity tasks of the queue. The decision cycles of a run keep going.
+//! A queue hold also holds the decision cycles of each run on the queue. A
+//! Postgres hold holds the workflow tasks of the queue, because its claim
+//! gate has no task-type guard. Here a drive reads [`queue_held`] before it
+//! runs a cycle, and the wake read skips the timers of a held run. A run
+//! deadline still ends a held run, as the Postgres scan ends it.
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -43,6 +46,35 @@ macro_rules! held_task_sql {
     };
 }
 pub(crate) use held_task_sql;
+
+/// Whether an operator hold holds the queue of the run row `$r`.
+///
+/// `$r` names the run table or its alias. The probe is a key lookup on the
+/// queue pause table, which is empty in steady state.
+macro_rules! held_run_sql {
+    ($r:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM harvest_queue_pauses qp WHERE qp.queue_name = ",
+            $r,
+            ".queue_name)"
+        )
+    };
+}
+pub(crate) use held_run_sql;
+
+/// Whether an operator hold holds the queue `queue` now.
+///
+/// A drive reads it before each cycle of a run on `queue`. A held run runs
+/// no cycle, as a Postgres worker claims no workflow task of a held queue.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn queue_held(conn: &Connection, queue: &str) -> SqliteResult<bool> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM harvest_queue_pauses WHERE queue_name = ?1)")?
+        .query_row(params![queue], |row| row.get(0))?)
+}
 
 /// What a hold names: an activity type or a queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

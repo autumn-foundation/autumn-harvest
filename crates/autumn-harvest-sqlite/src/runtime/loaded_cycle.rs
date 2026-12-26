@@ -242,7 +242,8 @@ impl SqliteRuntime {
     }
 
     /// The state of an open run that runs no cycle now, such as a run past
-    /// its deadline or a retry in its backoff. `None` lets the cycle run.
+    /// its deadline, a retry in its backoff or a run on a held queue. `None`
+    /// lets the cycle run.
     ///
     /// A plain function keeps these locals out of the frame that polls the
     /// workflow body in a debug build.
@@ -286,6 +287,13 @@ impl SqliteRuntime {
         // and the body sees the cancel.
         if config.local_retry_at.is_some_and(|at| now < at) && row.cancel.is_none() {
             return Ok(Some(RunState::WaitingTimer));
+        }
+        // A queue hold holds the decision cycles of each run on the queue,
+        // as a Postgres hold holds the workflow tasks of the queue. The run
+        // deadline above still ends a held run.
+        let queue = config.queue();
+        if crate::dispatch_pause::queue_held(&self.conn, queue)? {
+            return Ok(Some(RunState::QueueHeld(queue.to_owned())));
         }
         Ok(None)
     }

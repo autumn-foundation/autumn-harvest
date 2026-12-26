@@ -1,6 +1,6 @@
 # Ledger profiles for `crates/autumn-harvest-sqlite/src/dispatch_pause.rs`. See `docs/ledger/README.md`.
 # An operator pause, resume or read of an activity hold or a queue hold
-# sends these statements.
+# sends these statements. Each decision cycle reads `queue_held`.
 
 ["held_count"]
 driver = "per_request"
@@ -23,6 +23,14 @@ driver = "per_request"
 backend = ["sqlite"]
 kind = ["read", "write"]
 tables = ["harvest_activity_pauses", "harvest_queue_pauses"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/dispatch_pause.md"
+
+["queue_held"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_queue_pauses"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/dispatch_pause.md"
 

@@ -5,8 +5,8 @@
 //! of the queue and writes nothing to the history. A held task does not time
 //! out on its start budget. A resume credits the held time back to it.
 //!
-//! A run on this backend has no task queue, so a queue pause holds activity
-//! tasks only. The decision cycles of a run keep going.
+//! A pause also holds the decision cycles of each run on the queue, as a
+//! Postgres pause holds the workflow tasks of the queue.
 
 // The `#[workflow]` macro reads its input through an underscore binding.
 #![allow(clippy::used_underscore_binding)]
@@ -16,7 +16,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use autumn_harvest::prelude::*;
-use autumn_harvest_sqlite::{ActivitySpec, SqliteError, SqliteRuntime};
+use autumn_harvest_sqlite::{
+    ActivitySpec, ExecutionOutcome, RunState, SqliteError, SqliteRuntime, StartOptions,
+};
 use serde_json::{Value, json};
 
 use super::dispatch_support::{
@@ -46,6 +48,13 @@ async fn pays_default(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
 #[workflow]
 async fn waits(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
     ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
+}
+
+/// Sleeps one second, then returns `rested`.
+#[workflow]
+async fn naps(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
+    ctx.timer("nap", 1).await.map_err(|e| e.to_string())?;
+    Ok(json!("rested"))
 }
 
 /// A job with a 3 s start budget on the `gpu` queue. It needs a GPU, so a
@@ -88,6 +97,7 @@ impl Fixture {
             pays_info(),
             pays_default_info(),
             waits_info(),
+            naps_info(),
             renders_info(),
         ] {
             rt.register_workflow(&info);
@@ -200,18 +210,80 @@ async fn schedule_to_start_is_suspended_while_paused_and_credited_on_resume() {
     .await;
 }
 
-/// A queue pause holds activity tasks only. A run has no queue on this
-/// backend, so its decision cycles keep going.
+/// A queue pause holds the decision cycles of each run on the queue, as a
+/// Postgres pause holds the workflow tasks of the queue. A run on another
+/// queue keeps going. The resume releases the held run. Twin of
+/// `a_queue_pause_holds_the_workflow_tasks_of_the_queue`.
 #[tokio::test]
-async fn a_queue_pause_does_not_hold_decision_cycles() {
+async fn a_queue_pause_holds_the_decision_cycles_of_its_runs() {
     let mut f = Fixture::new();
     f.rt.pause_queue("default", "hold", "oncall").unwrap();
-    let exec = f.rt.start_workflow("waits", json!(0)).unwrap();
-    f.rt.send_signal(exec, "go", json!("ok")).unwrap();
+    let held = f.rt.start_workflow("waits", json!(0)).unwrap();
+    let free =
+        f.rt.start_workflow_with_options("waits", json!(1), StartOptions::new().queue("fast"))
+            .unwrap()
+            .exec_id;
+    f.rt.send_signal(held, "go", json!("held")).unwrap();
+    f.rt.send_signal(free, "go", json!("free")).unwrap();
+
+    let state = f.rt.run_until_blocked(held).await.unwrap();
+    assert!(
+        matches!(&state, RunState::QueueHeld(queue) if queue == "default"),
+        "{state:?}"
+    );
+    assert_completed(
+        &f.rt.run_until_blocked(free).await.unwrap(),
+        &json!("free"),
+        "a run on another queue is not held",
+    );
+    f.rt.run_until_idle().await.unwrap();
+    assert!(
+        matches!(f.rt.outcome(held).unwrap(), ExecutionOutcome::Running),
+        "a fleet pass does not drive a held run either"
+    );
+
+    f.rt.resume_queue("default", "oncall").unwrap();
+    assert_completed(
+        &f.rt.run_until_blocked(held).await.unwrap(),
+        &json!("held"),
+        "the resume releases the held run",
+    );
+    assert_replays(
+        "waits",
+        waits_info().handler,
+        f.rt.load_history(held).unwrap(),
+    )
+    .await;
+}
+
+/// A held run waits for a resume, not for a time. So its due timer is no
+/// wake of the file, and a drive past the timer runs no cycle. The resume
+/// makes the timer due again.
+#[tokio::test]
+async fn a_queue_pause_holds_the_timers_of_its_runs() {
+    let mut f = Fixture::new();
+    let exec = f.rt.start_workflow("naps", json!(0)).unwrap();
+    assert!(matches!(
+        f.rt.run_until_blocked(exec).await.unwrap(),
+        RunState::WaitingTimer
+    ));
+    assert_eq!(f.rt.next_wake_at().unwrap(), Some(T0 + 1_000));
+    f.rt.pause_queue("default", "hold", "oncall").unwrap();
+    assert_eq!(
+        f.rt.next_wake_at().unwrap(),
+        None,
+        "the timer of a held run is no wake"
+    );
+    f.clock.advance(2_000);
+    let state = f.rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::QueueHeld(_)), "{state:?}");
+
+    f.rt.resume_queue("default", "oncall").unwrap();
+    assert_eq!(f.rt.next_wake_at().unwrap(), Some(T0 + 1_000));
     assert_completed(
         &f.rt.run_until_blocked(exec).await.unwrap(),
-        &json!("ok"),
-        "",
+        &json!("rested"),
+        "the resume fires the timer",
     );
 }
 

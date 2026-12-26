@@ -335,8 +335,8 @@ fn a_run_due_for_a_drive_gets_a_pending_workflow_task() {
     assert_eq!(task.scheduled_at, due);
     assert_eq!(task.timer_fires_at, None, "no timer owns a drive");
     assert!(
-        !task.held_by_queue_pause,
-        "a queue hold holds only the activity tasks of the queue"
+        task.held_by_queue_pause,
+        "a queue hold holds the decision cycles of the runs of the queue"
     );
 }
 

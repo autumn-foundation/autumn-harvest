@@ -356,15 +356,17 @@ fn market_workflow_task(decision: MarketDecision) -> DiagnoseWorkflowTask {
         sticky_worker_id: None,
         created_at: None,
         timer_fires_at: None,
-        held_by_queue_pause: false,
+        // A queue hold holds the decisions of the queue, as on Postgres.
+        held_by_queue_pause: true,
     }
 }
 
 /// The `PENDING` workflow task that stands in for the next drive of a run.
 ///
 /// The drive takes the decisions of the run on `queue`, the task queue of
-/// the run. A drive has no row, so no timer owns it, no repend stamped it and
-/// no queue hold holds it.
+/// the run. A hold on that queue holds the drive, as a Postgres hold holds
+/// the workflow task. A drive has no row, so no timer owns it and no repend
+/// stamped it.
 fn workflow_task(due: Timestamp, queue: String) -> DiagnoseWorkflowTask {
     DiagnoseWorkflowTask {
         state: "PENDING".to_owned(),
@@ -378,7 +380,7 @@ fn workflow_task(due: Timestamp, queue: String) -> DiagnoseWorkflowTask {
         // No repend of a row moved the drive time.
         created_at: None,
         timer_fires_at: None,
-        held_by_queue_pause: false,
+        held_by_queue_pause: true,
     }
 }
 

@@ -5,11 +5,12 @@
 //! [`dispatch_pause`](crate::dispatch_pause) for the stored rows and the
 //! claim gate.
 //!
-//! Two rules differ, because this backend has one shard and no run queue:
+//! A queue hold holds the decision cycles of each run on the queue too, as a
+//! Postgres hold holds the workflow tasks of the queue. A drive of a held
+//! run runs no cycle and returns [`RunState::QueueHeld`](crate::RunState::QueueHeld).
 //!
-//! - Every hold is fleet-wide, so `scope_shard_id` is always `None`.
-//! - A queue hold holds the activity tasks of the queue only. A run has no
-//!   task queue on this backend, so its decision cycles keep going.
+//! One rule differs, because this backend has one shard: every hold is
+//! fleet-wide, so `scope_shard_id` is always `None`.
 
 use autumn_harvest::activity_pause::{
     ActivityPauseOutcome, ActivityResumeOutcome, PausedActivity, validate_activity_name,
@@ -147,9 +148,10 @@ impl SqliteRuntime {
     /// `queue_pause::pause_queue` does.
     ///
     /// The hold applies to each `PENDING` activity task of the queue, with
-    /// the rules of [`pause_activity`](Self::pause_activity). A run has no
-    /// task queue on this backend, so the hold does not stop its decision
-    /// cycles.
+    /// the rules of [`pause_activity`](Self::pause_activity). It also holds
+    /// the decision cycles of each run on the queue. A held run runs no
+    /// cycle until the resume, so its timers and its inline activities wait
+    /// too. A run deadline still ends a held run.
     ///
     /// # Errors
     ///

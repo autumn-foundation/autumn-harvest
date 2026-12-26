@@ -67,6 +67,16 @@ pub enum RunState {
     /// [`SqliteRuntime::set_max_workflow_pause_duration`](crate::SqliteRuntime::set_max_workflow_pause_duration)
     /// resumes at the next drive.
     Paused,
+    /// An operator hold holds the task queue of the run, which this names.
+    /// The drive ran no cycle.
+    ///
+    /// A Postgres queue hold holds the workflow tasks of the queue, so the
+    /// hold holds the decision cycles of each run on the queue here too.
+    /// The activities and timers of the run wait, because they run inside
+    /// the cycle. A run deadline still ends the run. Call
+    /// [`SqliteRuntime::resume_queue`](crate::SqliteRuntime::resume_queue),
+    /// then drive the run again.
+    QueueHeld(String),
 }
 
 /// The stored, non-driving outcome of an execution — a pure read accessor.

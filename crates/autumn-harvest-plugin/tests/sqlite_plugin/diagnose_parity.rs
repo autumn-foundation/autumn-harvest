@@ -1012,6 +1012,47 @@ async fn ac2_paused_queue_reports_activity_queue_paused() {
     assert_eq!(body["health"], "blocked_external", "{body}");
 }
 
+/// Twin of `sleeping_timer_on_a_paused_workflow_queue_reports_queue_paused`.
+/// A hold on the queue of the run holds its decision cycles, so a run that a
+/// drive has work for waits for the resume. A drive has no row for a future
+/// timer, so a buffered signal makes the run due here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_run_on_a_paused_workflow_queue_reports_queue_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let started = post(
+        &client,
+        "/workflows/waiter/start",
+        &json!({ "input": 1, "queue": "fast" }),
+    )
+    .await;
+    assert_eq!(started.status, 201, "{started:?}");
+    let exec = started.body["execution_id"].as_str().unwrap().to_owned();
+    diagnose_kind(&client, &exec, "awaiting_signal").await;
+    let paused = post(
+        &client,
+        "/admin/queues/fast/pause",
+        &json!({ "reason": "incident-99" }),
+    )
+    .await;
+    assert_eq!(paused.status, 200, "{paused:?}");
+    let signalled = post(
+        &client,
+        &format!("/workflows/{exec}/signal/approval"),
+        &json!(true),
+    )
+    .await;
+    assert!(signalled.status < 300, "{signalled:?}");
+
+    let body = diagnose_kind(&client, &exec, "workflow_queue_paused").await;
+    assert_eq!(body["blocked_on"]["queue"], "fast", "{body}");
+    assert_eq!(body["health"], "blocked_external", "{body}");
+    assert_eq!(
+        body["state"], "RUNNING",
+        "the held run does not complete: {body}"
+    );
+}
+
 /// Twin of `ac2_pending_external_handoff_reports_the_token`.
 #[tokio::test(flavor = "multi_thread")]
 async fn ac2_pending_external_handoff_reports_the_token() {
