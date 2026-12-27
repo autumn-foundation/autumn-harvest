@@ -661,6 +661,9 @@ front_writes! {
     /// The runs that one file holds of the unlisted relay children of a
     /// tree level.
     ProbeExecutions(super::lineage_reads::ProbeExecutions),
+    /// The runs that one file holds of the unlisted relay children of a
+    /// children page.
+    ReadHeldChildren(super::lineage_reads::ReadHeldChildren),
     /// `POST /admin/schedules/workflow`.
     CreateSchedule(super::ops::CreateSchedule),
     /// `PATCH /admin/schedules/{id}`.

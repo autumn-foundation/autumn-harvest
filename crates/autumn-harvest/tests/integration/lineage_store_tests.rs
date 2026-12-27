@@ -25,7 +25,7 @@ use autumn_harvest::store::{
     AwaitMode, PendingCrossShardStartPage, WorkflowChildCursor, load_existing_execution_ids,
     load_parents_with_children, load_parents_with_pending_cross_shard_starts,
     load_pending_cross_shard_starts, load_pending_cross_shard_starts_page,
-    load_workflow_children_batch,
+    load_workflow_children_batch, load_workflow_children_by_id,
 };
 use autumn_harvest::types::{ExecutionId, ShardId};
 use diesel::{ExpressionMethods, QueryDsl};
@@ -456,8 +456,10 @@ async fn page_ids(
 
 /// A children page reads one window of relay rows, newest record first,
 /// then by child id, past its key, with its name filter. The existence
-/// read names the held runs in one query. Twin of the SQLite
-/// `the_pending_start_page_read_stops_at_its_window`.
+/// read names the held runs in one query, and the row read gives their
+/// child rows. Twin of the SQLite
+/// `the_pending_start_page_read_stops_at_its_window` and
+/// `the_existence_read_names_the_runs_that_the_file_holds`.
 #[tokio::test]
 async fn the_pending_start_page_read_stops_at_its_window() {
     let (url, _guard) = setup_db().await;
@@ -508,4 +510,39 @@ async fn the_pending_start_page_read_stops_at_its_window() {
         .await
         .expect("empty existence read");
     assert_eq!(nothing, [] as [uuid::Uuid; 0]);
+
+    // The row read of a children page gives the child row of each held
+    // run, whatever its parent, at depth 0.
+    let child = insert(&mut conn, child_of(parent, &format!("pc-{suffix}"), -5)).await;
+    let rows = load_workflow_children_by_id(
+        &mut conn,
+        &[
+            child.as_uuid(),
+            other.as_uuid(),
+            backlog[0],
+            child.as_uuid(),
+        ],
+    )
+    .await
+    .expect("row read");
+    let mut ids: Vec<uuid::Uuid> = rows.iter().map(|row| row.exec_id.as_uuid()).collect();
+    ids.sort();
+    let mut expected = [child.as_uuid(), other.as_uuid()];
+    expected.sort();
+    assert_eq!(ids, expected, "only the runs that the shard holds, once");
+    let row = rows
+        .iter()
+        .find(|row| row.exec_id == child)
+        .expect("the child row");
+    assert_eq!(row.workflow_name, "child_wf");
+    assert_eq!(row.status, "RUNNING");
+    assert_eq!(row.depth, 0);
+    assert_eq!(row.await_mode, AwaitMode::Awaited);
+    let none: Vec<ExecutionId> = load_workflow_children_by_id(&mut conn, &[])
+        .await
+        .expect("empty row read")
+        .into_iter()
+        .map(|row| row.exec_id)
+        .collect();
+    assert_eq!(none, [] as [ExecutionId; 0]);
 }

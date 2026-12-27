@@ -1141,3 +1141,111 @@ async fn a_tree_level_keeps_a_relay_row_whose_target_window_is_not_full() {
     assert_eq!(tree["truncated"], false, "{tree}");
     host.close_all().await;
 }
+
+/// A children page shows a child that the relay created after the child
+/// read of its target file, while the relay row still waits.
+///
+/// The page reads its files once, in slot order. So the relay can create a
+/// child in its target file after the read of that file. The file of the
+/// relay row can come later in that order. The child is then absent from
+/// the child read, and its relay row still waits. The page reads the run of
+/// that child from its target file, and the run shows with its own status.
+/// The filters and the cursor of the page apply to that run, so it shows
+/// once and in its place. The test makes that state: the target file holds
+/// a run with no parent, and the home file holds a relay row for it. Twin
+/// of the Postgres
+/// `a_children_page_shows_a_child_that_its_child_read_did_not_list`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_children_page_shows_a_child_that_its_child_read_did_not_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let away = 8192;
+    let id = id_on(2, "xlineage_pair", slot(0), "late_page");
+    let parent = start(&host.client, "xlineage_pair", &id, json!([away])).await;
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{parent}"),
+        |body| {
+            assert_ne!(body["execution"]["state"], "FAILED", "{body}");
+            body["execution"]["state"] == "COMPLETED"
+        },
+    )
+    .await;
+    let children = started_children(&host.client, &parent).await;
+    let [listed] = children.as_slice() else {
+        panic!("the parent started one child: {children:?}");
+    };
+    let home_file = host.slot_file(slot(0));
+    let away_file = host.slot_file(slot(away));
+    // The relay created this child after the child read of its file. The
+    // run has no parent, so the child read leaves it out as the race does.
+    let late = autumn_harvest::types::ExecutionId::new().to_string();
+    let started_at = jiff::Timestamp::now().as_microsecond();
+    open(&away_file)
+        .execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state, \
+             started_at) VALUES (?1, 'xlineage_leaf', 'null', 'RUNNING', ?2)",
+            rusqlite::params![late.as_str(), started_at],
+        )
+        .expect("add the late child");
+    assert!(holds(&away_file, &late), "the target file holds the child");
+    let recorded_at = jiff::Timestamp::now().as_millisecond() - 3_600_000;
+    let written = open(&home_file)
+        .execute(
+            "INSERT INTO harvest_cross_shard_children (child_exec_id, parent_exec_id, \
+             target_shard, status, workflow_name, child_spec, created_at, attempts, \
+             last_attempt_at) \
+             VALUES (?1, ?2, ?3, 'PENDING_START', 'xlineage_leaf', '{}', ?4, 1, ?5)",
+            rusqlite::params![
+                late.as_str(),
+                parent.as_str(),
+                away,
+                recorded_at,
+                i64::MAX / 2
+            ],
+        )
+        .expect("hold the relay row");
+    assert_eq!(written, 1, "the test writes one relay row");
+    let base = format!("/workflows/{parent}/children");
+
+    let all = read(&host.client, &format!("{base}?limit=10")).await;
+    wire_contract::children_shape(&all);
+    assert_eq!(all["status"], "complete", "{all}");
+    assert_eq!(
+        item_ids(&all),
+        sorted(&[listed, &late]),
+        "the late child shows: {all}"
+    );
+    assert_eq!(item(&all, &late)["status"], "Running", "{all}");
+
+    // The late child starts last, so it leads the first page. The second
+    // page is past it, so the late child does not show again.
+    let first = read(&host.client, &format!("{base}?limit=1")).await;
+    assert_eq!(first["status"], "complete", "{first}");
+    assert_eq!(item_ids(&first), sorted(&[&late]), "{first}");
+    assert_eq!(cursor_id(&first).as_deref(), Some(late.as_str()), "{first}");
+    let cursor = first["next_cursor"].as_str().unwrap().replace('|', "%7C");
+    let second = read(&host.client, &format!("{base}?limit=1&cursor={cursor}")).await;
+    assert_eq!(second["status"], "complete", "{second}");
+    assert_eq!(item_ids(&second), sorted(&[listed]), "{second}");
+    assert_eq!(second["next_cursor"], Value::Null, "{second}");
+
+    for (filter, expected) in [
+        ("status=PendingStart", Vec::new()),
+        ("status=Running,PendingStart", sorted(&[&late])),
+        ("status=Completed", sorted(&[listed])),
+        ("workflow_name=xlineage_leaf", sorted(&[listed, &late])),
+        ("workflow_name=xlineage_other", Vec::new()),
+    ] {
+        let page = read(&host.client, &format!("{base}?{filter}")).await;
+        assert_eq!(page["status"], "complete", "{filter}: {page}");
+        assert_eq!(item_ids(&page), expected, "{filter}: {page}");
+    }
+
+    // A deep read keeps the relay row, as a tree level keeps it, so the
+    // late child shows there too.
+    let deep = read(&host.client, &format!("{base}?limit=10&depth=1")).await;
+    assert_eq!(deep["status"], "complete", "{deep}");
+    assert_eq!(item_ids(&deep), sorted(&[listed, &late]), "{deep}");
+    host.close_all().await;
+}

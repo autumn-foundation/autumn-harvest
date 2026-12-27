@@ -152,8 +152,9 @@ pub(crate) use children::encode_workflow_list_cursor_raw;
 #[cfg(feature = "sqlite")]
 pub(crate) use children::{
     encode_workflow_children_cursor, parse_lineage_query, parse_workflow_children_filters,
-    sort_workflow_child_rows, workflow_child_is_after_cursor, workflow_child_matches_filters,
+    sort_workflow_child_rows,
 };
+pub(crate) use children::{workflow_child_is_after_cursor, workflow_child_matches_filters};
 pub use completion_triggers::CreateCompletionTriggerRequest;
 #[cfg(feature = "sqlite")]
 pub(crate) use completion_triggers::with_unrestored;

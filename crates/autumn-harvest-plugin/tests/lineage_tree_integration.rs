@@ -1332,6 +1332,104 @@ fn cursor_id(body: &Value) -> Option<String> {
         .map(|(_, id)| id.to_owned())
 }
 
+/// A children page shows a child that the relay created after the child
+/// read of its target shard, while the relay row still waits.
+///
+/// The page reads the child runs of each shard before the relay rows. So
+/// the relay can create a child between those reads. The child is then
+/// absent from the child read, and its relay row still waits. The page
+/// reads the run of that child from its target shard, and the run shows
+/// with its own status. The filters and the cursor of the page apply to
+/// that run, so it shows once and in its place. The test makes that state:
+/// shard 1 holds a run with no parent, and shard 0 holds a relay row for
+/// it. No window is full. Twin of the SQLite
+/// `a_children_page_shows_a_child_that_its_child_read_did_not_list`.
+#[tokio::test]
+async fn a_children_page_shows_a_child_that_its_child_read_did_not_list() {
+    let (admin, _guard) = setup_server().await;
+    let url0 = create_shard_db(&admin, &unique("lineage_r0")).await;
+    let url1 = create_shard_db(&admin, &unique("lineage_r1")).await;
+    let mut conn0 = AsyncPgConnection::establish(&url0).await.expect("shard 0");
+    let mut conn1 = AsyncPgConnection::establish(&url1).await.expect("shard 1");
+
+    let root = insert(&mut conn0, Spec::root("root")).await;
+    let listed = insert(
+        &mut conn1,
+        Spec::child(root, "listed", -20)
+            .on_shard(1)
+            .in_state("COMPLETED"),
+    )
+    .await;
+    // The relay created this child after the child read of shard 1. The
+    // run has no parent, so the child read leaves it out as the race does.
+    let late = insert(
+        &mut conn1,
+        Spec {
+            parent: None,
+            ..Spec::child(root, "late", 0).on_shard(1)
+        },
+    )
+    .await;
+    insert_pending_start_at(
+        &mut conn0,
+        root,
+        late.as_uuid(),
+        Timestamp::now() - SignedDuration::from_hours(1),
+    )
+    .await;
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url0));
+    pools.insert(ShardId::new(1), build_pool(&url1));
+    let app = build_app(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0, 1]),
+    );
+    let base = format!("/workflows/{root}/children");
+
+    let (status, all) = get_json(&app, &format!("{base}?limit=10")).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    wire_contract::children_shape(&all);
+    assert_eq!(all["status"], "complete", "{all}");
+    assert_eq!(
+        item_ids(&all),
+        sorted_ids(&[listed, late]),
+        "the late child shows: {all}"
+    );
+    assert_eq!(item(&all, late)["status"], "Running", "{all}");
+
+    // The late child starts last, so it leads the first page. The second
+    // page is past it, so the late child does not show again.
+    let (_, first) = get_json(&app, &format!("{base}?limit=1")).await;
+    assert_eq!(first["status"], "complete", "{first}");
+    assert_eq!(item_ids(&first), sorted_ids(&[late]), "{first}");
+    assert_eq!(cursor_id(&first), Some(late.to_string()), "{first}");
+    let cursor = first["next_cursor"].as_str().unwrap().replace('|', "%7C");
+    let (_, second) = get_json(&app, &format!("{base}?limit=1&cursor={cursor}")).await;
+    assert_eq!(second["status"], "complete", "{second}");
+    assert_eq!(item_ids(&second), sorted_ids(&[listed]), "{second}");
+    assert_eq!(second["next_cursor"], Value::Null, "{second}");
+
+    for (filter, expected) in [
+        ("status=PendingStart", Vec::new()),
+        ("status=Running,PendingStart", sorted_ids(&[late])),
+        ("status=Completed", sorted_ids(&[listed])),
+        ("workflow_name=child_wf", sorted_ids(&[listed, late])),
+        ("workflow_name=other_wf", Vec::new()),
+    ] {
+        let (status, page) = get_json(&app, &format!("{base}?{filter}")).await;
+        assert_eq!(status, StatusCode::OK, "{filter}: {page}");
+        assert_eq!(page["status"], "complete", "{filter}: {page}");
+        assert_eq!(item_ids(&page), expected, "{filter}: {page}");
+    }
+
+    // A deep read reads each child run of the level. It keeps the relay
+    // row, as a tree level keeps it, so the late child shows there too.
+    let (_, deep) = get_json(&app, &format!("{base}?limit=10&depth=1")).await;
+    assert_eq!(deep["status"], "complete", "{deep}");
+    assert_eq!(item_ids(&deep), sorted_ids(&[listed, late]), "{deep}");
+}
+
 /// A children page reads one window of relay rows past its cursor, newest
 /// first, with its status and name filters in the query. The newest row
 /// belongs to a child that its target shard holds already, so the read

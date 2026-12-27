@@ -135,6 +135,13 @@ kind = ["read"]
 tables = ["harvest_workflow_executions"]
 measured = "unmeasured"
 
+["load_workflow_children_by_id"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+
 ["load_histories_undecoded_batch"]
 driver = "per_task"
 backend = ["postgres"]

@@ -3649,3 +3649,22 @@ schedule stores its queue, and a SQLite file still fires it once per slot.
 The SQLite test `canary_parity::a_fired_probe_runs_on_its_probe_queue`
 failed on the old code. Its Postgres twin in `canary_integration.rs` has
 the same name.
+
+A `/workflows/{id}/children` page no longer loses a child that the relay
+created between its two reads. The page reads the child runs before the
+relay rows. On Postgres the page then dropped each relay row whose target
+shard held its child. A child that the relay created between the reads was
+in neither result, and the page said `complete`. On SQLite such a child
+showed as `PendingStart` with a stale status. Now each backend reads the
+run of that child from its target, in one read for each target. The run
+takes the place of its relay row, past the filters and the cursor of the
+page. So the order, the next cursor and the filter results stay the same
+without the race. `split_held` in the plugin lineage module holds the
+rule. `load_workflow_children_by_id` and `SqliteReader::child_runs_by_id`
+read the runs. A `?depth` read keeps such a row as `PendingStart`, as a
+tree level does. The test
+`a_children_page_shows_a_child_that_its_child_read_did_not_list` on each
+backend proves it, with the unit test
+`a_held_run_takes_the_place_of_its_relay_row`. Both route tests failed on
+the old code: Postgres lost the child, and SQLite showed it as
+`PendingStart`.
