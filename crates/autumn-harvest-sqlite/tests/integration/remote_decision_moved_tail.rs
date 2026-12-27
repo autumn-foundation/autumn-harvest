@@ -354,6 +354,7 @@ fn remote_result(task: &autumn_harvest_sqlite::RemoteTask, outcome: Value) -> Re
         staged_writes: Vec::new(),
         result_cap: None,
         past_publish_close: false,
+        served_build: String::new(),
     }
 }
 

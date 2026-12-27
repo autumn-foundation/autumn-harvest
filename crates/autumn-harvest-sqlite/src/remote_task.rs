@@ -224,10 +224,18 @@ pub struct RemoteResult {
     /// `true` when the serving process read the total deadline of the
     /// publish as passed at the end of the body. A pause can move that
     /// deadline, and the serving process cannot see it. So its breaker
-    /// heard nothing, and the driver counts the attempt by the deadline in
-    /// force. A result of an older process has `false`.
+    /// heard nothing, and it recorded no attempt metric. The driver counts
+    /// the attempt and records its metrics by the deadline in force. A
+    /// result of an older process has `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub past_publish_close: bool,
+    /// The build of the serving process that ran the body. The driver
+    /// records an attempt past the total deadline of the publish with this
+    /// build label, see
+    /// [`past_publish_close`](Self::past_publish_close). A result with no
+    /// body, or of an older process, has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub served_build: String,
 }
 
 /// The result cap that the process that ran a body registers.
@@ -260,6 +268,7 @@ impl RemoteResult {
             staged_writes: Vec::new(),
             result_cap: None,
             past_publish_close: false,
+            served_build: String::new(),
         }
     }
 

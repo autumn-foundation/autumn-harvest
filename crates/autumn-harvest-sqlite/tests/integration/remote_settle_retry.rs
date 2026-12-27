@@ -86,6 +86,7 @@ fn result_of(task: &RemoteTask, outcome: Result<Value, String>) -> RemoteResult 
         staged_writes: Vec::new(),
         result_cap: None,
         past_publish_close: false,
+        served_build: String::new(),
     }
 }
 

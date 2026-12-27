@@ -146,6 +146,7 @@ fn completed(claim: &Claim) -> RemoteResult {
         staged_writes: vec![staged()],
         result_cap: None,
         past_publish_close: false,
+        served_build: String::new(),
     }
 }
 

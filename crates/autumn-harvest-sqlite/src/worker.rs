@@ -452,11 +452,12 @@ pub struct RemoteServe<'a> {
 ///
 /// The serving process records the metrics of the attempt on its own
 /// recorder, with its build. These are the attempt, a contained panic, each
-/// breaker transition and each deferral. A short circuit of an open `FailFast`
-/// breaker and a cell that does not decode count as failed attempts, as
-/// inline. The driver records the retry when its finalize puts the task
-/// back. The body gets the write ledger switch and the progress sink of the
-/// serving process. The result carries the staged entries of a completed
+/// breaker transition and each deferral. An attempt past the total deadline
+/// of the publish records on the driver instead, by the deadline in force.
+/// A short circuit of an open `FailFast` breaker and a cell that does not
+/// decode count as failed attempts, as inline. The driver records the retry
+/// when its finalize puts the task back. The body gets the write ledger
+/// switch and the progress sink of the serving process. The result carries the staged entries of a completed
 /// body, and the driver stores them with the completion.
 ///
 /// The result holds plain values, the LLM calls of the body, the last
@@ -526,20 +527,24 @@ pub async fn run_remote_task(
     emit_activity_panic(serve.metrics.as_ref(), &task.name, &task.queue, &run.result);
     let outcome = autumn_harvest::payload_depth::refuse_deep_result(&task.name, run.result);
     let timed_out = post_body_timeout(elapsed, &claimed, Timestamp::now().as_millisecond());
-    if run.silent {
-        record_timed_out_attempt(recorder, &claimed, elapsed, TimeoutType::Heartbeat);
-    } else if let Some(timeout) = timed_out.clone() {
-        record_timed_out_attempt(recorder, &claimed, elapsed, timeout);
-    } else {
-        record_attempt(recorder, &claimed, elapsed, &outcome, false);
-    }
     // The total deadline of the task is the copy of the publish. The serving
     // process cannot see a workflow pause or the move of a resume. So an
-    // attempt past that deadline counts nothing here. The driver counts it
-    // by the deadline in force, as the Postgres timeout enforcer counts a
-    // timeout of a started handler.
+    // attempt past that deadline counts nothing here, and records no attempt
+    // metric. The driver counts and records it by the deadline in force, as
+    // the Postgres timeout enforcer counts a timeout of a started handler,
+    // see `record_deferred_attempt`.
+    // A heartbeat and a start-to-close timeout do not depend on a pause, so
+    // they record here, as the Postgres worker of the body records them.
     let attempt_overrun = run.silent || start_to_close_exceeded(elapsed, claimed.start_to_close_ms);
     let past_publish_close = !attempt_overrun && timed_out == Some(TimeoutType::ScheduleToClose);
+    if run.silent {
+        record_timed_out_attempt(recorder, &claimed, elapsed, TimeoutType::Heartbeat);
+    } else if !past_publish_close {
+        match timed_out {
+            Some(timeout) => record_timed_out_attempt(recorder, &claimed, elapsed, timeout),
+            None => record_attempt(recorder, &claimed, elapsed, &outcome, false),
+        }
+    }
     if past_publish_close {
         ticket.cancel();
     } else {
@@ -571,6 +576,7 @@ pub async fn run_remote_task(
             .map(crate::remote_task::RemoteLlmCall::from)
             .collect(),
         past_publish_close,
+        served_build: serve.worker_build.to_owned(),
         ..RemoteResult::without_body(task, serve.worker_id, outcome)
     }
 }
@@ -668,9 +674,11 @@ impl Opening<'_> {
 ///
 /// `local` holds the recorder and the write ledger switch of the driver. A
 /// retry that the finalize writes records `harvest.activity.retries` on the
-/// recorder. The serving process recorded each other metric of the
-/// attempt. The staged entries of a completion are stored under the switch,
-/// after the check of [`crate::write_ledger::from_remote`].
+/// recorder. The driver also records the attempt past the total deadline of
+/// its publish, see [`record_deferred_attempt`]. The serving process
+/// recorded each other metric of the attempt. The staged entries of a
+/// completion are stored under the switch, after the check of
+/// [`crate::write_ledger::from_remote`].
 pub async fn apply_remote(
     conn: &mut Connection,
     activities: &HashMap<String, ActivitySpec>,
@@ -719,13 +727,14 @@ pub async fn apply_remote(
     let serving_counted = !result.past_publish_close && body_failed;
     if let Some(timeout) = post_body_timeout(elapsed, &task, now) {
         let total = timeout == TimeoutType::ScheduleToClose;
-        finalize_timeout_opened(conn, exec_id, &task, timeout, opening)?;
+        finalize_timeout_opened(conn, exec_id, &task, timeout.clone(), opening)?;
         // The serving process counted a start-to-close overrun. A total
         // deadline timeout counts here once, as the Postgres timeout
         // enforcer counts a timeout of a started handler.
         if total && !serving_counted {
             breaker.count_failure();
         }
+        record_deferred_attempt(local.metrics, &task, result, Err(timeout));
         return Ok(Some(exec_id));
     }
     // A pause moved the deadline, and the result lands. A retryable failure
@@ -756,8 +765,42 @@ pub async fn apply_remote(
         (staged_writes, opening),
     )
     .await?;
+    record_deferred_attempt(local.metrics, &task, result, Ok(&result.outcome));
     record_retry(local.metrics, &task, settled);
     Ok(Some(exec_id))
+}
+
+/// Record the attempt metrics of a remote attempt past the total deadline
+/// of its publish, on the recorder of the driver. Any other result records
+/// nothing here.
+///
+/// The serving process cannot see a workflow pause, so it records no such
+/// attempt, see
+/// [`RemoteResult::past_publish_close`](crate::remote_task::RemoteResult::past_publish_close).
+/// The driver read the deadline in force. `finished` is the timeout that the
+/// finalize wrote, or the outcome of the body that it kept. So a success
+/// inside a deadline that a pause moved records no failed attempt, as on
+/// Postgres. The metrics carry the build of the serving process, as each
+/// other metric of the attempt does. The caller records after the finalize,
+/// so a failed settle records nothing, and its retry records once.
+fn record_deferred_attempt(
+    metrics: &dyn MetricsRecorder,
+    task: &ClaimedTask,
+    result: &crate::remote_task::RemoteResult,
+    finished: Result<&Result<Value, String>, TimeoutType>,
+) {
+    if !result.past_publish_close {
+        return;
+    }
+    let recorder = AttemptRecorder {
+        metrics,
+        build: &result.served_build,
+    };
+    let elapsed = std::time::Duration::from_millis(result.elapsed_ms);
+    match finished {
+        Ok(outcome) => record_attempt(recorder, task, elapsed, outcome, false),
+        Err(timeout) => record_timed_out_attempt(recorder, task, elapsed, timeout),
+    }
 }
 
 /// Ask the breakers of the serving process before a remote body.

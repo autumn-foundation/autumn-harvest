@@ -1472,6 +1472,48 @@ async fn retry_path_requeues_when_a_concurrent_resume_shifted_the_deadline() {
     );
 }
 
+/// Records each activity attempt and each `harvest.activity.failed` call.
+#[derive(Default)]
+struct AttemptSpy(std::sync::Mutex<Vec<String>>);
+
+impl AttemptSpy {
+    /// Each recorded call, in order.
+    fn calls(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn push(&self, call: String) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(call);
+    }
+}
+
+impl autumn_harvest::telemetry::MetricsRecorder for AttemptSpy {
+    fn record_activity_attempt(
+        &self,
+        _activity_name: &str,
+        _queue: &str,
+        outcome: autumn_harvest::telemetry::ActivityStatus,
+    ) {
+        self.push(format!("attempt {}", outcome.as_str()));
+    }
+
+    fn record_activity_failed(
+        &self,
+        _activity_name: &str,
+        _workflow_type: &str,
+        error_type: &str,
+        _non_retryable: bool,
+    ) {
+        self.push(format!("failed {error_type}"));
+    }
+}
+
 /// Activity handler that pauses its own run and moves the total deadline
 /// of its task into the past, then succeeds. Its result then comes back in
 /// a pause past the total deadline that the claim read.
@@ -1514,6 +1556,11 @@ fn pausing_success_activity<'a>(
 /// task of a `PAUSED` run, and the completion write reads no total
 /// deadline. The SQLite twin is
 /// `remote_close_pause::a_remote_result_in_a_pause_past_the_total_deadline_is_kept`.
+///
+/// The worker records one completed attempt and no failure. The SQLite
+/// twins of that check are
+/// `remote_close_pause::a_remote_success_in_a_pause_records_no_failed_attempt`
+/// and `a_remote_success_inside_the_moved_deadline_records_no_failed_attempt`.
 ///
 /// The worker breaker hears the success of the body, and it reads no total
 /// deadline. The SQLite twins of that check are
@@ -1577,7 +1624,13 @@ async fn a_result_in_a_pause_past_the_total_deadline_is_kept() {
         .await
         .expect("enqueue activity task");
 
-    let registry = Arc::new(HandlerRegistry::new(
+    let spy = Arc::new(AttemptSpy::default());
+    let telemetry = Arc::new(
+        autumn_harvest::telemetry::TelemetryConfig::builder()
+            .metrics(Arc::clone(&spy) as Arc<dyn autumn_harvest::telemetry::MetricsRecorder>)
+            .build(),
+    );
+    let registry = Arc::new(HandlerRegistry::with_state_and_telemetry(
         vec![],
         vec![ActivityInfo {
             name: "pausing_success_activity",
@@ -1607,6 +1660,8 @@ async fn a_result_in_a_pause_past_the_total_deadline_is_kept() {
             input_schema: None,
             output_schema: None,
         }],
+        autumn_harvest::context::empty_shared_state(),
+        telemetry,
     ));
     let breakers = registry.circuit_breakers();
     let worker = Arc::new(make_worker(registry));
@@ -1642,6 +1697,11 @@ async fn a_result_in_a_pause_past_the_total_deadline_is_kept() {
         (snapshot.state, snapshot.rolling_failure_count),
         ("closed", 0),
         "the worker breaker counts no total deadline overrun: {snapshot:?}"
+    );
+    assert_eq!(
+        spy.calls(),
+        ["attempt completed".to_owned()],
+        "the worker records one completed attempt and no failure"
     );
     let events = history(&mut conn, exec_id).await;
     assert!(

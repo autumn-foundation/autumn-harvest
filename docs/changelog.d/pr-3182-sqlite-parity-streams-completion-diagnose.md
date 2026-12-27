@@ -3616,3 +3616,26 @@ the rule for both backends. The test
 backend proves it, with the unit test
 `only_a_full_target_window_checks_its_relay_rows`. The backend docs no
 longer say that the tree never shows a started child as `PENDING_START`.
+
+A remote attempt past the total deadline of its publish now records its
+attempt metrics at the driver of its file. The serving process read the
+frozen deadline of the publish, and it cannot see a workflow pause. So a
+success inside a deadline that a pause moved recorded a failed attempt
+and `harvest.activity.failed`, though the settle kept the completion. Now
+the serving process records no such attempt. The driver records it after
+the finalize, by the deadline in force, with the build of the serving
+process. A success inside the moved deadline records one completed
+attempt. A success past it records one failed attempt with the timeout
+error type, once. A heartbeat and a start-to-close timeout still record
+on the serving process. `RemoteResult::served_build` carries the build.
+The Postgres worker records one completed attempt for a result in a
+pause, and `pause_tests::a_result_in_a_pause_past_the_total_deadline_is_kept`
+now checks it. The new SQLite tests are
+`remote_close_pause::a_remote_success_inside_the_moved_deadline_records_no_failed_attempt`,
+`remote_close_pause::a_remote_success_in_a_pause_records_no_failed_attempt`,
+`remote_close_pause::a_remote_success_past_the_moved_deadline_records_one_timed_out_attempt`
+and `remote_close_pause::a_remote_failure_inside_the_moved_deadline_records_its_own_error_type`.
+Each one failed on the old code. The tests
+`remote_close_pause::a_remote_start_to_close_overrun_records_on_the_serving_process`
+and `remote_close_pause::a_silent_remote_attempt_records_on_the_serving_process`
+keep those timeouts on the serving process.

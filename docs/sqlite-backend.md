@@ -4291,9 +4291,18 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   each breaker trip and close and each deferral on its own recorder. Each
   metric names the queue of the task and the build of the serving process.
   A short circuit of an open `FailFast` breaker and a cell that does not
-  decode count as failed attempts, as inline. The driver records only the
+  decode count as failed attempts, as inline. The driver records the
   retry, because its finalize puts the task back. A Postgres worker that
-  runs a body records the same metrics on its own recorder.
+  runs a body records the same metrics on its own recorder. An attempt
+  past the total deadline of the publish is the one exception. The
+  serving process cannot see a workflow pause, so it records no such
+  attempt. The driver records it at the settle, by the deadline in force,
+  with the build of the serving process. A success inside a deadline that
+  a pause moved then records a completed attempt and no
+  `harvest.activity.failed`, as on Postgres. A success past the moved
+  deadline records one failed attempt, as the Postgres timeout enforcer
+  does. A heartbeat and a start-to-close timeout still record on the
+  serving process.
 - **A remote attempt stages its write ledger entries.** The body stages
   its entries under the write ledger switch of the serving process. A
   completed result carries them, with each value sealed under the event

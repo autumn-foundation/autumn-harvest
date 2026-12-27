@@ -14,24 +14,30 @@
 //!
 //! A serving process reads the total deadline of the publish, and it cannot
 //! see a pause. So its circuit breaker hears no total deadline overrun. The
-//! driver of the file applies the deadline in force.
+//! driver of the file applies the deadline in force. For the same reason
+//! the driver records the attempt metrics of an attempt past the total
+//! deadline of the publish. The serving process still records a heartbeat
+//! and a start-to-close timeout.
 
 // The `#[workflow]` and `#[activity]` macros need an `async fn`.
 #![allow(clippy::unused_async)]
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use autumn_harvest::circuit_breaker::{CircuitBreakerRegistry, CircuitSnapshot};
 use autumn_harvest::policy::{CircuitBreakerPolicy, RetryPolicy};
 use autumn_harvest::prelude::*;
-use autumn_harvest::telemetry::{MetricsRecorder, NoOpMetrics};
+use autumn_harvest::telemetry::{ActivityStatus, MetricsRecorder, NoOpMetrics};
 use autumn_harvest::{HarvestError, TimeoutType, WorkflowEvent};
 use autumn_harvest_sqlite::{RemoteAdmit, RemoteResult, RemoteTask, RunState, SqliteRuntime};
 use serde_json::{Value, json};
 
 use super::dispatch_support::{T0, TestClock, assert_replays, file_runtime};
+
+/// The build of the serving process.
+const SERVING_BUILD: &str = "serving-9";
 
 /// Answers on the `remote` queue, with a one second total budget.
 #[activity(queue = "remote", schedule_to_close = "1s")]
@@ -157,6 +163,7 @@ fn result_of(task: &RemoteTask, outcome: Result<Value, String>, elapsed_ms: u64)
         staged_writes: Vec::new(),
         result_cap: None,
         past_publish_close: false,
+        served_build: String::new(),
     }
 }
 
@@ -189,7 +196,8 @@ async fn served(task: &RemoteTask) -> (RemoteResult, CircuitSnapshot) {
         .circuit_breaker
         .expect("the activity declares a breaker");
     let breakers = CircuitBreakerRegistry::new(HashMap::from([(task.name.clone(), policy)]));
-    served_on(task, &info, &breakers).await
+    let metrics: Arc<dyn MetricsRecorder> = Arc::new(NoOpMetrics);
+    served_on(task, &info, &breakers, &metrics).await
 }
 
 /// Serve `task` with the handler of `info` and the breakers `breakers`.
@@ -198,6 +206,7 @@ async fn served_on(
     task: &RemoteTask,
     info: &ActivityInfo,
     breakers: &CircuitBreakerRegistry,
+    metrics: &Arc<dyn MetricsRecorder>,
 ) -> (RemoteResult, CircuitSnapshot) {
     let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
     let state = autumn_harvest::context::empty_shared_state();
@@ -205,7 +214,6 @@ async fn served_on(
         started_at: 0,
         llm_budget: None,
     };
-    let metrics: Arc<dyn MetricsRecorder> = Arc::new(NoOpMetrics);
     let serve = autumn_harvest_sqlite::RemoteServe {
         codecs: &codecs,
         handler: &info.handler,
@@ -213,8 +221,8 @@ async fn served_on(
         worker_id: "worker-a",
         breakers,
         admission: &admission,
-        metrics: &metrics,
-        worker_build: "",
+        metrics,
+        worker_build: SERVING_BUILD,
         write_ledger: None,
         progress: None,
         max_result_bytes: None,
@@ -546,7 +554,8 @@ async fn a_shared_registry_counts_one_failure_for_an_overrun() {
 
     clock.advance(1_500);
     let shared = rt.circuit_breakers();
-    let (result, snapshot) = served_on(&task, &paused_counted_info(), &shared).await;
+    let metrics: Arc<dyn MetricsRecorder> = Arc::new(NoOpMetrics);
+    let (result, snapshot) = served_on(&task, &paused_counted_info(), &shared, &metrics).await;
     counts_no_failure(&snapshot);
     assert!(rt.apply_remote_result(&result).await.unwrap());
     assert_eq!(outcomes(&rt, exec), (vec![TimeoutType::ScheduleToClose], 0));
@@ -598,4 +607,287 @@ async fn a_failure_in_a_pause_past_the_publish_deadline_counts_at_the_driver() {
         driver.state, "open",
         "the failure trips the breaker of the driver: {driver:?}"
     );
+}
+
+// ── Attempt metrics ──────────────────────────────────────────────────────────
+
+/// Records each attempt and each `harvest.activity.failed` call.
+#[derive(Default)]
+struct Spy(Mutex<Vec<(&'static str, String)>>);
+
+impl Spy {
+    fn push(&self, metric: &'static str, detail: String) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((metric, detail));
+    }
+
+    /// The details of each call of `metric`.
+    fn of(&self, metric: &str) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(name, _)| *name == metric)
+            .map(|(_, detail)| detail.clone())
+            .collect()
+    }
+}
+
+impl MetricsRecorder for Spy {
+    fn record_activity_attempt_for_build(
+        &self,
+        _activity_name: &str,
+        queue: &str,
+        build_id: &str,
+        outcome: ActivityStatus,
+    ) {
+        self.push("attempt", format!("{outcome:?}@{build_id}/{queue}"));
+    }
+
+    fn record_activity_failed(
+        &self,
+        _activity_name: &str,
+        _workflow_type: &str,
+        error_type: &str,
+        non_retryable: bool,
+    ) {
+        self.push("failed", format!("{error_type}/{non_retryable}"));
+    }
+}
+
+/// The recorders of the driver and of the serving process.
+struct Recorders {
+    driver: Arc<Spy>,
+    server: Arc<Spy>,
+}
+
+impl Recorders {
+    /// New recorders. The driver `rt` records on its recorder.
+    fn install(rt: &mut SqliteRuntime) -> Self {
+        let driver = Arc::new(Spy::default());
+        rt.set_metrics(Arc::clone(&driver) as Arc<dyn MetricsRecorder>);
+        Self {
+            driver,
+            server: Arc::new(Spy::default()),
+        }
+    }
+
+    /// Serve `task` with the handler and the breaker of `paused_guarded`,
+    /// on the recorder of the serving process.
+    async fn serve(&self, task: &RemoteTask) -> RemoteResult {
+        let info = paused_guarded_info();
+        let policy = info
+            .circuit_breaker
+            .expect("the activity declares a breaker");
+        let breakers = CircuitBreakerRegistry::new(HashMap::from([(task.name.clone(), policy)]));
+        let metrics = Arc::clone(&self.server) as Arc<dyn MetricsRecorder>;
+        served_on(task, &info, &breakers, &metrics).await.0
+    }
+}
+
+/// The detail of one attempt of `status` on the serving build.
+fn served_attempt(status: ActivityStatus) -> String {
+    format!("{status:?}@{SERVING_BUILD}/remote")
+}
+
+/// The detail of one `harvest.activity.failed` call for `timeout_type`.
+fn timed_out_failure(timeout_type: TimeoutType) -> String {
+    let error = HarvestError::Timeout {
+        timeout_type,
+        task_name: "paused_guarded".to_owned(),
+    }
+    .to_string();
+    let (error_type, non_retryable, _) = autumn_harvest::failure::parse_error_payload(&error);
+    format!("{error_type}/{non_retryable}")
+}
+
+/// A success inside the deadline that the resume moved records one
+/// completed attempt and no failure. The serving process read the earlier
+/// deadline of the publish as passed, and recorded nothing. The driver records the
+/// attempt with the build of the serving process. Twin of
+/// `pause_tests::a_result_in_a_pause_past_the_total_deadline_is_kept`,
+/// whose worker records one completed attempt.
+#[tokio::test]
+async fn a_remote_success_inside_the_moved_deadline_records_no_failed_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    clock.advance(200);
+    pause(&mut rt, exec);
+    clock.advance(2_000);
+    resume(&mut rt, exec);
+    clock.advance(700);
+    let result = spies.serve(&task).await;
+    assert!(result.past_publish_close, "{result:?}");
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(outcomes(&rt, exec), (Vec::new(), 1));
+
+    assert_eq!(spies.server.of("attempt"), [] as [String; 0]);
+    assert_eq!(spies.server.of("failed"), [] as [String; 0]);
+    assert_eq!(
+        spies.driver.of("attempt"),
+        [served_attempt(ActivityStatus::Completed)],
+        "the driver records the attempt by the deadline in force"
+    );
+    assert_eq!(spies.driver.of("failed"), [] as [String; 0]);
+    ends_with(&mut rt, exec, "ran 1").await;
+}
+
+/// A success that comes back in a pause, past the deadline of the publish,
+/// records one completed attempt and no failure. Twin of
+/// `pause_tests::a_result_in_a_pause_past_the_total_deadline_is_kept`.
+#[tokio::test]
+async fn a_remote_success_in_a_pause_records_no_failed_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    clock.advance(200);
+    pause(&mut rt, exec);
+    clock.advance(2_000);
+    let result = spies.serve(&task).await;
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(outcomes(&rt, exec), (Vec::new(), 1));
+
+    assert_eq!(spies.server.of("attempt"), [] as [String; 0]);
+    assert_eq!(
+        spies.driver.of("attempt"),
+        [served_attempt(ActivityStatus::Completed)]
+    );
+    assert_eq!(spies.driver.of("failed"), [] as [String; 0]);
+    clock.advance(100);
+    resume(&mut rt, exec);
+    ends_with(&mut rt, exec, "ran 1").await;
+}
+
+/// A success past the moved deadline times out at the driver. The driver
+/// records one failed attempt and one `harvest.activity.failed`, and the
+/// serving process records none. Twin of the attempt metrics of
+/// `ProvisionalTimeoutMark::confirm` in the Postgres timeout enforcer.
+#[tokio::test]
+async fn a_remote_success_past_the_moved_deadline_records_one_timed_out_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    clock.advance(200);
+    pause(&mut rt, exec);
+    clock.advance(2_000);
+    resume(&mut rt, exec);
+    clock.advance(800);
+    let result = spies.serve(&task).await;
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(outcomes(&rt, exec), (vec![TimeoutType::ScheduleToClose], 0));
+
+    assert_eq!(spies.server.of("attempt"), [] as [String; 0]);
+    assert_eq!(spies.server.of("failed"), [] as [String; 0]);
+    assert_eq!(
+        spies.driver.of("attempt"),
+        [served_attempt(ActivityStatus::Failed)]
+    );
+    assert_eq!(
+        spies.driver.of("failed"),
+        [timed_out_failure(TimeoutType::ScheduleToClose)]
+    );
+    // A second settle of the same result finds no current claim, so it
+    // records nothing.
+    assert!(!rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(spies.driver.of("attempt").len(), 1);
+    ends_with(&mut rt, exec, "timed out ScheduleToClose").await;
+}
+
+/// A failure inside the moved deadline records one failed attempt with the
+/// error type of the body, at the driver. The serving process records
+/// none. The worker of a Postgres body records the same attempt.
+#[tokio::test]
+async fn a_remote_failure_inside_the_moved_deadline_records_its_own_error_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    clock.advance(200);
+    pause(&mut rt, exec);
+    clock.advance(2_000);
+    resume(&mut rt, exec);
+    clock.advance(700);
+    let mut result = spies.serve(&task).await;
+    assert!(result.past_publish_close, "{result:?}");
+    result.outcome = Err("downstream refused".to_owned());
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(outcomes(&rt, exec).0, Vec::<TimeoutType>::new());
+
+    let (error_type, non_retryable, _) =
+        autumn_harvest::failure::parse_error_payload("downstream refused");
+    assert_eq!(spies.server.of("attempt"), [] as [String; 0]);
+    assert_eq!(
+        spies.driver.of("attempt"),
+        [served_attempt(ActivityStatus::Failed)]
+    );
+    assert_eq!(
+        spies.driver.of("failed"),
+        [format!("{error_type}/{non_retryable}")]
+    );
+}
+
+/// A start-to-close overrun past the deadline of the publish still records
+/// on the serving process, as the Postgres worker of the body records it.
+/// The driver records no second attempt.
+#[tokio::test]
+async fn a_remote_start_to_close_overrun_records_on_the_serving_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (exec, mut task) = admitted(&mut rt, "paused_guarded").await;
+    task.start_to_close_ms = Some(1);
+
+    clock.advance(1_500);
+    let result = spies.serve(&task).await;
+    assert!(!result.past_publish_close, "{result:?}");
+    assert_eq!(
+        spies.server.of("attempt"),
+        [served_attempt(ActivityStatus::Failed)]
+    );
+    assert_eq!(
+        spies.server.of("failed"),
+        [timed_out_failure(TimeoutType::StartToClose)]
+    );
+    rt.apply_remote_result(&result).await.unwrap();
+    assert_eq!(outcomes(&rt, exec).1, 0);
+    assert_eq!(spies.driver.of("attempt"), [] as [String; 0]);
+    assert_eq!(spies.driver.of("failed"), [] as [String; 0]);
+}
+
+/// A silent attempt past the deadline of the publish still records its
+/// heartbeat timeout on the serving process. The driver records no second
+/// attempt.
+#[tokio::test]
+async fn a_silent_remote_attempt_records_on_the_serving_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (exec, mut task) = admitted(&mut rt, "paused_guarded").await;
+    task.heartbeat_timeout_ms = Some(1);
+
+    clock.advance(1_500);
+    let result = spies.serve(&task).await;
+    assert!(result.silent, "{result:?}");
+    assert_eq!(
+        spies.server.of("attempt"),
+        [served_attempt(ActivityStatus::Failed)]
+    );
+    assert_eq!(
+        spies.server.of("failed"),
+        [timed_out_failure(TimeoutType::Heartbeat)]
+    );
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(outcomes(&rt, exec).0, [TimeoutType::Heartbeat]);
+    assert_eq!(spies.driver.of("attempt"), [] as [String; 0]);
+    assert_eq!(spies.driver.of("failed"), [] as [String; 0]);
 }
