@@ -1171,11 +1171,10 @@ fn cursor_id(body: &Value) -> Option<String> {
 /// first, with its status and name filters in the query. The newest row
 /// belongs to a child that its target shard holds already, so the read
 /// drops it. The page then reads one more window to fill itself. The
-/// SQLite twin `a_children_page_reads_one_window_of_relay_rows` proves the
-/// bound with a corrupt row past the window. A Postgres row cannot be
-/// corrupt in that way, so the query shape test
-/// `the_pending_start_page_read_carries_its_cursor_filter_and_window`
-/// proves the bound here.
+/// oldest relay row is past each window, and a read that reaches it fails.
+/// See [`refuse_relay_reads_of`]. So a page that reads only its window stays
+/// complete. Twin of the SQLite
+/// `a_children_page_reads_one_window_of_relay_rows`.
 #[tokio::test]
 async fn a_children_page_reads_one_window_of_relay_rows() {
     let (admin, _guard) = setup_server().await;
@@ -1219,6 +1218,26 @@ async fn a_children_page_reads_one_window_of_relay_rows() {
     let base_uri = format!("/workflows/{root}/children");
 
     for depth in ["", "&depth=1"] {
+        let (status, all) = get_json(&app, &format!("{base_uri}?limit=10{depth}")).await;
+        assert_eq!(status, StatusCode::OK, "{depth}: {all}");
+        assert_eq!(all["status"], "complete", "{depth}: {all}");
+        assert_eq!(
+            item_ids(&all),
+            sorted_ids(&[held, newest, newer, child, old]),
+            "each child shows once: {depth}: {all}"
+        );
+        assert_eq!(item(&all, held)["status"], "Running", "{depth}: {all}");
+    }
+
+    refuse_relay_reads_of(&mut conn0, old).await;
+    // The control: a read that reaches the oldest relay row fails shard 0.
+    for depth in ["", "&depth=1"] {
+        let (status, control) = get_json(&app, &format!("{base_uri}?limit=10{depth}")).await;
+        assert_eq!(status, StatusCode::OK, "{depth}: {control}");
+        assert_eq!(control["status"], "partial", "{depth}: {control}");
+    }
+
+    for depth in ["", "&depth=1"] {
         let query = format!("status=PendingStart&limit=1{depth}");
         let (status, first) = get_json(&app, &format!("{base_uri}?{query}")).await;
         assert_eq!(status, StatusCode::OK, "{query}: {first}");
@@ -1241,25 +1260,51 @@ async fn a_children_page_reads_one_window_of_relay_rows() {
             "{query}: {second}"
         );
 
-        for filter in ["status=Running", "workflow_name=other_wf"] {
-            let (status, none) = get_json(&app, &format!("{base_uri}?{filter}{depth}")).await;
-            assert_eq!(status, StatusCode::OK, "{filter}{depth}: {none}");
-            assert_eq!(none["status"], "complete", "{filter}{depth}: {none}");
-            assert_eq!(
-                item_ids(&none),
-                [] as [String; 0],
-                "{filter}{depth}: {none}"
-            );
+        // A status filter without PendingStart reads no relay row, so only
+        // the started child shows. A name filter in the query reads none.
+        for (filter, expected) in [
+            ("status=Running", sorted_ids(&[held])),
+            ("workflow_name=other_wf", Vec::new()),
+        ] {
+            let (status, page) = get_json(&app, &format!("{base_uri}?{filter}{depth}")).await;
+            assert_eq!(status, StatusCode::OK, "{filter}{depth}: {page}");
+            assert_eq!(page["status"], "complete", "{filter}{depth}: {page}");
+            assert_eq!(item_ids(&page), expected, "{filter}{depth}: {page}");
         }
-        let (status, all) = get_json(&app, &format!("{base_uri}?limit=10{depth}")).await;
-        assert_eq!(status, StatusCode::OK, "{depth}: {all}");
-        assert_eq!(
-            item_ids(&all),
-            sorted_ids(&[held, newest, newer, child, old]),
-            "each child shows once: {depth}: {all}"
-        );
-        assert_eq!(item(&all, held)["status"], "Running", "{depth}: {all}");
     }
+}
+
+/// Makes each read of the relay row of `child` on `conn` fail.
+///
+/// A view takes the name of the relay table. Its `target_shard` column
+/// calls a function that raises for `child`. The function is `STABLE`, so
+/// the planner merges the view into the read. A volatile function stops
+/// that merge. The planner evaluates the costly function above the sort,
+/// for each row that the `LIMIT` passes.
+/// So a read fails only when the row is in its output. This is the Postgres
+/// form of the corrupt row of the SQLite twin.
+async fn refuse_relay_reads_of(conn: &mut AsyncPgConnection, child: ExecutionId) {
+    conn.batch_execute(&format!(
+        "ALTER TABLE harvest_cross_shard_children RENAME TO harvest_cross_shard_children_rows;
+         CREATE FUNCTION harvest_test_refuse_relay_row(child UUID, shard INTEGER)
+             RETURNS INTEGER LANGUAGE plpgsql STABLE AS $$
+         BEGIN
+             IF child = '{child}' THEN
+                 RAISE EXCEPTION 'the read reached the relay row past its window';
+             END IF;
+             RETURN shard;
+         END $$;
+         CREATE VIEW harvest_cross_shard_children AS
+             SELECT child_exec_id, parent_exec_id,
+                    harvest_test_refuse_relay_row(child_exec_id, target_shard) AS target_shard,
+                    status, cancel_requested, parent_close_policy, workflow_name,
+                    child_spec, created_at, attempts, last_error, last_attempt_at,
+                    cancel_reason
+             FROM harvest_cross_shard_children_rows;",
+        child = child.as_uuid(),
+    ))
+    .await
+    .expect("refuse the reads of one relay row");
 }
 
 /// A shard that the children read cannot reach makes it partial. The answer
