@@ -1,6 +1,8 @@
 // Integration tests for the pause/resume primitive (issue #383).
 //
-// All tests use testcontainers so the `db` feature is required.
+// With `HARVEST_TEST_DATABASE_URL` set, each test makes its own migrated
+// database on that server. Otherwise each test boots a testcontainers
+// Postgres. Both paths need the `db` feature.
 #![cfg(feature = "db")]
 #![allow(clippy::items_after_statements)]
 
@@ -40,11 +42,19 @@ fn init_sql() -> Vec<u8> {
     autumn_harvest::test_init_sql().as_bytes().to_vec()
 }
 
-async fn setup() -> (String, ContainerAsync<Postgres>) {
+/// A fresh migrated database for one test, and its container guard.
+///
+/// Each test owns its database, because a worker claims every ready task in
+/// it. With `HARVEST_TEST_DATABASE_URL` set, the test makes a new database on
+/// that server and the guard is `None`. The database stays after the test.
+async fn setup() -> (String, Option<ContainerAsync<Postgres>>) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
 
+    if let Ok(shared) = std::env::var("HARVEST_TEST_DATABASE_URL") {
+        return (fresh_database(&shared).await, None);
+    }
     let container = Postgres::default()
         .with_init_sql(init_sql())
         .with_tag("16")
@@ -54,7 +64,31 @@ async fn setup() -> (String, ContainerAsync<Postgres>) {
     let host = container.get_host().await.expect("host");
     let port = container.get_host_port_ipv4(5432).await.expect("port");
     let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+    (url, Some(container))
+}
+
+/// Makes a migrated database named for one test on the `shared` server.
+async fn fresh_database(shared: &str) -> String {
+    let name = format!("harvest_pause_{}", uuid::Uuid::new_v4().simple());
+    let mut admin = connect(shared).await;
+    diesel::sql_query(format!("CREATE DATABASE {name}"))
+        .execute(&mut admin)
+        .await
+        .expect("create the test database");
+    let (base, query) = shared
+        .split_once('?')
+        .map_or((shared, None), |(base, query)| (base, Some(query)));
+    let (prefix, _) = base.rsplit_once('/').expect("a database URL has a path");
+    let url = query.map_or_else(
+        || format!("{prefix}/{name}"),
+        |query| format!("{prefix}/{name}?{query}"),
+    );
+    connect(&url)
+        .await
+        .batch_execute(&autumn_harvest::test_init_sql())
+        .await
+        .expect("apply migrations");
+    url
 }
 
 async fn connect(url: &str) -> AsyncPgConnection {
