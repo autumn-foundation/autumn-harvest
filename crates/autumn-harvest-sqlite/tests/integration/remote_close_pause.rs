@@ -975,3 +975,154 @@ async fn an_expired_running_claim_records_one_timed_out_attempt() {
     );
     assert_eq!(spies.driver.of("failed").len(), 1);
 }
+
+// ── Attempt metrics of a claim that another path took ───────────────────────
+
+/// Settle `result` twice on `rt`, as the market settles a `DONE` row again
+/// when its delete fails. Each settle finds no current claim.
+async fn settled_twice(rt: &mut SqliteRuntime, result: &RemoteResult) {
+    assert!(!rt.apply_remote_result(result).await.unwrap());
+    assert!(!rt.apply_remote_result(result).await.unwrap());
+}
+
+/// Assert that the driver recorded one completed attempt on the serving
+/// build and no failure, and that the serving process recorded nothing.
+fn records_one_completed_attempt(spies: &Recorders) {
+    assert_eq!(spies.server.of("attempt"), [] as [String; 0]);
+    assert_eq!(spies.server.of("failed"), [] as [String; 0]);
+    assert_eq!(
+        spies.driver.of("attempt"),
+        [served_attempt(ActivityStatus::Completed)],
+        "the attempt records once, with the outcome of the body"
+    );
+    assert_eq!(spies.driver.of("failed"), [] as [String; 0]);
+}
+
+/// A cancel of the paused run seals it at once, and takes the claim while
+/// the body runs. The body then ends past the deadline of the publish, so
+/// the serving process records
+/// nothing. The driver records one attempt with the outcome of the body and
+/// the build of the serving process. A second settle records nothing. Twin
+/// of `lost_claim_attempt_metrics_tests::a_cancel_that_takes_the_claim_records_the_body_attempt`,
+/// whose worker records the body outcome of a claim that a cancel took.
+#[tokio::test]
+async fn a_cancel_that_takes_a_remote_claim_records_one_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    clock.advance(200);
+    pause(&mut rt, exec);
+    rt.cancel(exec, "operator stop").unwrap();
+    let result = spies.serve(&task).await;
+    assert!(result.past_publish_close, "{result:?}");
+    settled_twice(&mut rt, &result).await;
+
+    records_one_completed_attempt(&spies);
+}
+
+/// A reset of the run takes the claim while the body runs. The driver
+/// records one attempt with the outcome of the body, once. Twin of
+/// `lost_claim_attempt_metrics_tests::a_reset_that_takes_the_claim_records_the_body_attempt`.
+#[tokio::test]
+async fn a_reset_that_takes_a_remote_claim_records_one_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    clock.advance(200);
+    let request = autumn_harvest::reset_plan::WorkflowResetRequest {
+        reset_to_event_id: Some(0),
+        reset_point: None,
+        reason: "operator reset".to_owned(),
+        operator_id: "oncall".to_owned(),
+        signal_reapply: autumn_harvest::reset_plan::ResetSignalReapplyPolicy::Drop,
+        allow_terminal_source: false,
+    };
+    rt.reset(exec, request).unwrap();
+    let result = spies.serve(&task).await;
+    assert!(result.past_publish_close, "{result:?}");
+    settled_twice(&mut rt, &result).await;
+
+    records_one_completed_attempt(&spies);
+}
+
+/// An operator fail-now takes the claim while the body runs, and the body
+/// then fails past the deadline of the publish. The driver records one
+/// failed attempt and one `harvest.activity.failed` with the error type of
+/// the body, once. Twin of
+/// `lost_claim_attempt_metrics_tests::a_fail_now_that_takes_the_claim_records_the_body_attempt`.
+#[tokio::test]
+async fn a_fail_now_that_takes_a_remote_claim_records_one_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    clock.advance(200);
+    let task_id: uuid::Uuid = task.task_id.parse().unwrap();
+    rt.fail_activity_now(exec, task_id, Some("oncall")).unwrap();
+    let mut result = spies.serve(&task).await;
+    assert!(result.past_publish_close, "{result:?}");
+    result.outcome = Err("downstream refused".to_owned());
+    settled_twice(&mut rt, &result).await;
+
+    let (error_type, non_retryable, _) =
+        autumn_harvest::failure::parse_error_payload("downstream refused");
+    assert_eq!(spies.server.of("attempt"), [] as [String; 0]);
+    assert_eq!(
+        spies.driver.of("attempt"),
+        [served_attempt(ActivityStatus::Failed)],
+        "the attempt records once, with the outcome of the body"
+    );
+    assert_eq!(
+        spies.driver.of("failed"),
+        [format!("{error_type}/{non_retryable}")]
+    );
+}
+
+/// A success past the moved deadline records one timed-out attempt at the
+/// finalize. Two later settles of the same result find no current claim,
+/// so they record nothing more.
+#[tokio::test]
+async fn a_finalized_remote_result_records_nothing_on_a_later_settle() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (_exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    clock.advance(1_500);
+    let result = spies.serve(&task).await;
+    assert!(result.past_publish_close, "{result:?}");
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+    settled_twice(&mut rt, &result).await;
+
+    assert_eq!(
+        spies.driver.of("attempt"),
+        [served_attempt(ActivityStatus::Failed)]
+    );
+    assert_eq!(
+        spies.driver.of("failed"),
+        [timed_out_failure(TimeoutType::ScheduleToClose)]
+    );
+}
+
+/// A market expiry of a started claim records its timed-out attempt. Two
+/// later settles of the late result record nothing more.
+#[tokio::test]
+async fn an_expired_remote_claim_records_nothing_on_a_later_settle() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (_exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    clock.advance(1_500);
+    assert!(rt.expire_remote_task(&task.key(), true).unwrap());
+    let result = spies.serve(&task).await;
+    settled_twice(&mut rt, &result).await;
+
+    assert_eq!(spies.driver.of("attempt").len(), 1);
+    assert_eq!(spies.driver.of("failed").len(), 1);
+}
