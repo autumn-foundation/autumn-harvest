@@ -9,8 +9,8 @@
 //! A `succeeded` row of a write that took effect is strict, as on
 //! Postgres. When it fails to write, the route answers `503` with the store
 //! error, although the write took effect. A `failed` row and the row of a
-//! replay are best effort: a failed write logs a warning and leaves the
-//! answer of the route as it is.
+//! replay are best effort. A failed write of one of them logs a warning. The
+//! answer of the route stays as it is.
 //!
 //! A webhook or connector start writes the row of the route that the
 //! Postgres trigger calls. See [`WriteAudit::write_trigger`].
