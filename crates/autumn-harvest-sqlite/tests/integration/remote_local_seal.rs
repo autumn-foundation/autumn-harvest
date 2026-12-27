@@ -105,7 +105,7 @@ fn runtime_at(path: &Path) -> SqliteRuntime {
 }
 
 /// Assert that no file in `dir` holds [`MARKER`]. The search reads the raw
-/// bytes, the write-ahead log too.
+/// bytes, the write-ahead log too. Drop each runtime of `dir` first.
 fn assert_no_plaintext(dir: &Path) {
     let needle = MARKER.as_bytes();
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -169,6 +169,8 @@ async fn an_unsealed_verdict_never_runs_its_local_body_again() {
     assert_eq!(bodies(key), 1, "the body runs once: {errors:?}");
     assert_eq!(errors, [] as [String; 0]);
     assert_encode_failure(&state);
+    // Windows refuses a read of a file that an open connection locks.
+    drop(rt);
     assert_no_plaintext(dir.path());
 }
 
@@ -196,5 +198,6 @@ async fn an_inline_attempt_that_does_not_encode_never_runs_its_body_again() {
 
     assert_eq!(bodies(key), 1, "the body runs once");
     assert_encode_failure(&last.expect("the drive ends the run"));
+    drop(rt);
     assert_no_plaintext(dir.path());
 }
