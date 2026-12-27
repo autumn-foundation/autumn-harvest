@@ -53,9 +53,9 @@ use autumn_harvest::{ExecutionId, HarvestBuilder, ShardId, WorkerConfig, migrate
 use autumn_harvest_agent::postgres::{self, PostgresAgents, RunState};
 use autumn_harvest_agent::reversibility::{
     CallRef, CompensateRequest, CompensationReport, CompensationStatus, Executed, Inverse,
-    NOT_IN_TREE, OUTCOME_UNKNOWN, OutcomeKind, Precondition, SOURCE_UNREADABLE, Settled, TargetRef,
-    TreeUndoRequest, UNIT_COMMITTED, UndoToken, UnknownCause, compensation_workflow_id,
-    reconcile_signal,
+    NOT_IN_TREE, OUTCOME_UNKNOWN, OutcomeKind, Precondition, Reversibility, SOURCE_UNREADABLE,
+    Settled, TargetRef, TreeUndoRequest, UNIT_COMMITTED, UndoToken, UnknownCause,
+    compensation_workflow_id, reconcile_signal,
 };
 use autumn_harvest_agent::{
     AgentError, AgentHarness, AgentTask, Approval, ErrorKind, FnTool, RevMode, Rule, ToolEffect,
@@ -547,9 +547,7 @@ impl autumn_harvest_agent::Tool for Counter {
         'a,
         Result<autumn_harvest_agent::reversibility::Classified, AgentError>,
     > {
-        use autumn_harvest_agent::reversibility::{
-            BeforeImage, Classified, Reversibility, TargetRef,
-        };
+        use autumn_harvest_agent::reversibility::{BeforeImage, Classified};
         self.captures.fetch_add(1, Ordering::SeqCst);
         let before = json!({"n": self.value.load(Ordering::SeqCst)});
         let target = TargetRef::new("counter:pg").expect("a short target");
@@ -1194,6 +1192,167 @@ async fn a_tree_undo_attaches_to_one_compensation_run_on_postgres() {
     let listed: Vec<ExecutionId> = runs.iter().map(|run| run.exec_id).collect();
     assert_eq!(listed, [first.exec_id, third.exec_id], "oldest first");
     assert_eq!(tool.inverses.load(Ordering::SeqCst), 0);
+}
+
+/// An app tool whose write stays compensable, so its unit stays open to the
+/// end of the run. Its first inverse lands and never returns, as when the
+/// worker dies before the result is recorded (issue #2975).
+#[derive(Debug, Default)]
+struct LostResult {
+    inverses: AtomicUsize,
+    landed: tokio::sync::Notify,
+}
+
+impl autumn_harvest_agent::Tool for LostResult {
+    fn name(&self) -> &'static str {
+        "write"
+    }
+
+    fn description(&self) -> &'static str {
+        "Write the record."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Write
+    }
+
+    fn reversibility(&self) -> Reversibility {
+        Reversibility::Residue
+    }
+
+    fn compensates(&self) -> bool {
+        true
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: Value,
+        _ctx: &'a autumn_harvest_agent::ToolContext,
+    ) -> autumn_harvest_agent::model::BoxFuture<'a, Result<Value, AgentError>> {
+        Box::pin(std::future::ready(Ok(json!({"written": true}))))
+    }
+
+    fn execute_effect<'a>(
+        &'a self,
+        _input: Value,
+        ctx: &'a autumn_harvest_agent::ToolContext,
+    ) -> autumn_harvest_agent::model::BoxFuture<'a, Result<Executed, AgentError>> {
+        let target = TargetRef::new("record:1").expect("a short target");
+        let until = Timestamp::now() + SignedDuration::from_hours(1);
+        let token =
+            UndoToken::new(ctx.effect_key(), target, Inverse::Restore).with_valid_until(until);
+        let executed = Executed::new(json!({"written": true})).with_undo(token);
+        Box::pin(std::future::ready(Ok(executed)))
+    }
+
+    fn compensate<'a>(
+        &'a self,
+        _token: &'a UndoToken,
+        _ctx: &'a autumn_harvest_agent::ToolContext,
+    ) -> autumn_harvest_agent::model::BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+        if self.inverses.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.landed.notify_one();
+            return Box::pin(std::future::pending());
+        }
+        Box::pin(std::future::ready(Ok(CompensationStatus::Restored)))
+    }
+}
+
+/// Issue #2975 on Postgres (V20). The worker dies after the inverse landed,
+/// and the compensation run ends with no recorded result. A restart through
+/// signal-with-start gives the token `InDoubt`, and the inverse ran once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_after_a_lost_result_gives_in_doubt_on_postgres() {
+    let (url, _container) = database().await;
+    let queue = unique("rev-lost");
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+    let pg = PostgresAgents::single(pool(&url)).with_queue(&queue);
+    let tool = Arc::new(LostResult::default());
+    let script = ScriptedModel::new(vec![
+        calls(&[("w1", "write", json!({}))], 1),
+        common::answer("done", 1),
+    ]);
+    let worker_harness = || {
+        AgentHarness::new(Arc::clone(&script) as Arc<dyn autumn_harvest_agent::AgentModel>)
+            .tool(Arc::clone(&tool) as Arc<dyn autumn_harvest_agent::Tool>)
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("an Enforce ceiling")
+            .undo_source(Arc::new(postgres::Sources::new(pg.clone())))
+    };
+    let worker = run_worker(&url, &[&queue, ACTIVITY_QUEUE], worker_harness());
+    let root = written_runs(&pg, 1).await[0];
+    let call = write_ref(&mut conn, root, root).await;
+    let undo = TreeUndoRequest::new(vec![call.clone()]);
+
+    let first = postgres::undo_tree(&pg, root, &undo)
+        .await
+        .expect("the first request is recorded");
+    tokio::time::timeout(LIMIT, tool.landed.notified())
+        .await
+        .expect("the inverse lands");
+    // The worker dies with the attempt in flight.
+    worker.handle.abort();
+    drop(worker);
+    autumn_harvest::execution::terminate_workflow_execution(
+        &mut conn,
+        first.exec_id,
+        "the run ends with no result",
+        &autumn_harvest::telemetry::NoOpMetrics,
+    )
+    .await
+    .expect("the run ends");
+    let events = store::load_history(&mut conn, first.exec_id)
+        .await
+        .unwrap()
+        .events;
+    let attempt = events
+        .iter()
+        .find_map(|event| match event {
+            WorkflowEvent::ActivityScheduled {
+                activity_id, name, ..
+            } if name == "agent_tool_compensate" => Some(*activity_id),
+            _ => None,
+        })
+        .expect("the run scheduled the compensate");
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            WorkflowEvent::ActivityCompleted { activity_id, .. }
+            | WorkflowEvent::ActivityFailed { activity_id, .. }
+            | WorkflowEvent::ActivityTimedOut { activity_id, .. } if *activity_id == attempt
+        )),
+        "the attempt has no recorded result"
+    );
+
+    let _worker = run_worker(&url, &[&queue, ACTIVITY_QUEUE], worker_harness());
+    let second = postgres::undo_tree(&pg, root, &undo)
+        .await
+        .expect("the second request is recorded");
+    assert!(second.started_fresh, "the restart is a fresh run");
+    let state = postgres::wait_run(&pg, second.exec_id, LIMIT)
+        .await
+        .expect("the run ends");
+    let RunState::Completed(value) = state else {
+        panic!("expected a completed compensation run, got {state:?}");
+    };
+    let report: CompensationReport = serde_json::from_value(value).expect("a report");
+    assert_eq!(
+        report.statuses,
+        [Settled::new(call, CompensationStatus::InDoubt)]
+    );
+    assert_eq!(report.compensations, 0);
+    assert_eq!(
+        tool.inverses.load(Ordering::SeqCst),
+        1,
+        "the inverse ran once"
+    );
 }
 
 /// The #3034 row. A reader with identity codecs over encoded rows gives

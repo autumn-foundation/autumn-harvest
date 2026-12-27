@@ -226,6 +226,135 @@ async fn a_restart_compensates_no_token_twice() {
     assert_eq!(ended.compensations, 1);
 }
 
+/// The compensates of `events` with no recorded result of any kind.
+fn unfinished(events: &[WorkflowEvent]) -> usize {
+    let ended = |id| {
+        events.iter().any(|event| {
+            matches!(
+                event,
+                WorkflowEvent::ActivityCompleted { activity_id, .. }
+                | WorkflowEvent::ActivityFailed { activity_id, .. }
+                | WorkflowEvent::ActivityTimedOut { activity_id, .. } if *activity_id == id
+            )
+        })
+    };
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                WorkflowEvent::ActivityScheduled { activity_id, name, .. }
+                    if name == COMPENSATE && !ended(*activity_id)
+            )
+        })
+        .count()
+}
+
+/// Drive the undo of `w2` until its inverse lands, and kill the worker
+/// before the result is recorded. End that run with no result, then ask a
+/// fresh run on a new worker for the same undo (issue #2975). Returns the
+/// new runtime, the fresh run once it blocks or ends, and both refs.
+async fn restart_after_a_lost_result(
+    rig: &Rig,
+    model: &Arc<Script>,
+    ledger: &Arc<Ledger>,
+) -> (SqliteRuntime, ExecutionId, CallRef, CallRef) {
+    let mut rt = rig.runtime(harness(model, ledger, &rig.db));
+    let (root, refs, _) = run_source(&mut rt).await;
+    let [w1, w2] = refs.try_into().expect("two calls");
+    let first = request(&mut rt, root, &[&w1]);
+    tokio::select! {
+        state = rt.run_until_blocked(first) => panic!("the inverse returned: {state:?}"),
+        () = ledger.landed.notified() => {}
+    }
+    drop(rt);
+
+    let mut rt = rig.runtime(harness(model, ledger, &rig.db));
+    rt.terminate(first, "the run ends with no result")
+        .expect("the run ends");
+    let events = rt.load_history(first).expect("the history loads");
+    assert_eq!(
+        unfinished(&events),
+        1,
+        "the attempt has no result: {events:?}"
+    );
+
+    let second = request(&mut rt, root, &[&w1]);
+    assert_ne!(first, second, "a request after the end starts a fresh run");
+    let state = rt.run_until_blocked(second).await.expect("it drives");
+    assert!(
+        matches!(state, RunState::WaitingSignal(_) | RunState::Completed(_)),
+        "{state:?}"
+    );
+    (rt, second, w1, w2)
+}
+
+/// Issue #2975 (V20). The worker dies after the inverse landed, and the run
+/// ends with no recorded status. A restart gives the token `InDoubt` and
+/// never runs its inverse again. The pass stops there, so the older token
+/// stays open. The restart replays strictly.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_after_a_lost_result_gives_in_doubt() {
+    let rig = Rig::new();
+    let model = Script::new(vec![
+        calls(&[("w1", "ledger", json!({}))]),
+        calls(&[("w2", "ledger", json!({}))]),
+        answer(),
+    ]);
+    let ledger = Arc::new(Ledger {
+        stuck: vec!["w2"],
+        ..Ledger::default()
+    });
+    let (rt, second, _, w2) = restart_after_a_lost_result(&rig, &model, &ledger).await;
+    assert_eq!(
+        ledger.log(),
+        ["do:w1", "do:w2", "undo:w2"],
+        "the inverse ran once"
+    );
+    // The restart admitted no token, so it ended at once.
+    let events = rt.load_history(second).expect("the history loads");
+    let ended: CompensationReport = events
+        .iter()
+        .find_map(|event| match event {
+            WorkflowEvent::WorkflowCompleted { output } => Some(output.clone()),
+            _ => None,
+        })
+        .map(|output| serde_json::from_value(output).expect("the report decodes"))
+        .expect("the restart ended");
+    assert_eq!(
+        ended.statuses,
+        [Settled::new(w2, CompensationStatus::InDoubt)]
+    );
+    assert_eq!(ended.compensations, 0);
+    let replay = Script::new(Vec::new());
+    assert_replays(harness(&replay, &ledger, &rig.db), second, events).await;
+}
+
+/// Issue #2975. An inverse that is idempotent under the undo key runs again
+/// after a lost result, so the restart ends the pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_runs_an_idempotent_inverse_again() {
+    let rig = Rig::new();
+    let model = Script::new(vec![
+        calls(&[("w1", "ledger", json!({}))]),
+        calls(&[("w2", "ledger", json!({}))]),
+        answer(),
+    ]);
+    let ledger = Arc::new(Ledger {
+        stuck: vec!["w2"],
+        idempotent: vec!["w2"],
+        ..Ledger::default()
+    });
+    let (mut rt, second, w1, w2) = restart_after_a_lost_result(&rig, &model, &ledger).await;
+    assert_eq!(
+        ledger.log(),
+        ["do:w1", "do:w2", "undo:w2", "undo:w2", "undo:w1"]
+    );
+    let ended = close(&mut rt, second).await;
+    assert_eq!(status(&ended, &w2), CompensationStatus::Restored);
+    assert_eq!(status(&ended, &w1), CompensationStatus::Restored);
+}
+
 /// An admitted token that no status settled gets `Expired` at the close
 /// (issue #3033). The close runs no inverse.
 #[tokio::test(flavor = "multi_thread")]

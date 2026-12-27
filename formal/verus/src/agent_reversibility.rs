@@ -93,13 +93,14 @@
 //!   never overwrites a concurrent write. In every branch the counter ends
 //!   above `v0`, so a late forward never lands. `fenced_class` keeps a
 //!   remote target `Clean` only with a remote fence.
-//! - V20. A token compensates at most once, for recorded statuses (issue
-//!   #3038). `fold_token` never goes back, so one settling status of any
+//! - V20. A token compensates at most once (issues #3038 and #2975). `fold_token` never goes back, so one settling status of any
 //!   earlier run settles the whole fold. A continue-as-new that carries
 //!   the fold reads the same state. `may_compensate` refuses a settled
 //!   token, and a re-run of an inverse that is not idempotent.
 //!   `after_failure` retries only a transient failure of an idempotent
-//!   inverse. Issue #2975 owns an attempt with no recorded result.
+//!   inverse. `count_attempt` counts each attempt of an earlier run with
+//!   no recorded result, and the count never goes down. So one such
+//!   attempt in any earlier run refuses an inverse that is not idempotent.
 //! - V22. A compensation pass is newest first and stops at the first
 //!   status that is not a success (issue #3041). `pass_step` never runs
 //!   again after a stop, so a step runs only after a success of each newer
@@ -3450,6 +3451,28 @@ pub fn may_compensate(state: TokenState, earlier_starts: u32, inverse_idempotent
     }
 }
 
+/// The unfinished attempts of a token after one more recorded attempt
+/// (V20, issue #2975).
+pub open spec fn spec_count_attempt(unfinished: u32, finished: bool) -> u32 {
+    if finished || unfinished == u32::MAX {
+        unfinished
+    } else {
+        (unfinished + 1) as u32
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs count_attempt
+pub fn count_attempt(unfinished: u32, finished: bool) -> (r: u32)
+    ensures
+        r == spec_count_attempt(unfinished, finished),
+{
+    if finished {
+        unfinished
+    } else {
+        unfinished.saturating_add(1)
+    }
+}
+
 /// What a compensate does after its inverse failed (V20).
 pub open spec fn spec_after_failure(retryable: bool, inverse_idempotent: bool) -> AfterFailure {
     if retryable && inverse_idempotent {
@@ -4461,24 +4484,37 @@ pub fn root_undoable(terminal: bool, continued: bool, migrated: bool, durable: b
 pub open spec fn spec_token_undoable(
     unit_open: bool,
     state: TokenState,
+    unfinished: u32,
+    inverse_idempotent: bool,
     valid_until: Option<i64>,
     now: i64,
 ) -> bool {
-    unit_open && state == TokenState::Open && (valid_until matches Some(until) && until > now)
+    unit_open && spec_may_compensate(state, unfinished, inverse_idempotent) && (
+    valid_until matches Some(until) && until > now)
 }
 
 // mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs token_undoable
-pub fn token_undoable(unit_open: bool, state: TokenState, valid_until_ms: Option<i64>, now_ms: i64) -> (r:
-    bool)
+pub fn token_undoable(
+    unit_open: bool,
+    state: TokenState,
+    unfinished: u32,
+    inverse_idempotent: bool,
+    valid_until_ms: Option<i64>,
+    now_ms: i64,
+) -> (r: bool)
     ensures
-        r == spec_token_undoable(unit_open, state, valid_until_ms, now_ms),
+        r == spec_token_undoable(
+            unit_open,
+            state,
+            unfinished,
+            inverse_idempotent,
+            valid_until_ms,
+            now_ms,
+        ),
 {
-    unit_open && match state {
-        TokenState::Open => match valid_until_ms {
-            Some(until) => until > now_ms,
-            None => false,
-        },
-        TokenState::Settled => false,
+    unit_open && may_compensate(state, unfinished, inverse_idempotent) && match valid_until_ms {
+        Some(until) => until > now_ms,
+        None => false,
     }
 }
 
@@ -4505,22 +4541,32 @@ pub proof fn theorem_admission_refuses_a_live_continued_or_durable_root(
 pub proof fn theorem_admission_refuses_a_committed_unbounded_or_settled_token(
     unit_open: bool,
     state: TokenState,
+    unfinished: u32,
+    idempotent: bool,
     valid_until: Option<i64>,
     now: i64,
 )
     ensures
-        !spec_token_undoable(false, state, valid_until, now),
-        !spec_token_undoable(unit_open, state, None, now),
-        !spec_token_undoable(unit_open, TokenState::Settled, valid_until, now),
-        valid_until matches Some(until) && until <= now ==> !spec_token_undoable(
+        !spec_token_undoable(false, state, unfinished, idempotent, valid_until, now),
+        !spec_token_undoable(unit_open, state, unfinished, idempotent, None, now),
+        !spec_token_undoable(
             unit_open,
-            state,
+            TokenState::Settled,
+            unfinished,
+            idempotent,
             valid_until,
             now,
         ),
-        spec_token_undoable(unit_open, state, valid_until, now) ==> (valid_until matches Some(
-            until,
-        ) && until > now),
+        valid_until matches Some(until) && until <= now ==> !spec_token_undoable(
+            unit_open,
+            state,
+            unfinished,
+            idempotent,
+            valid_until,
+            now,
+        ),
+        spec_token_undoable(unit_open, state, unfinished, idempotent, valid_until, now) ==> (
+        valid_until matches Some(until) && until > now),
 {
 }
 
@@ -4531,6 +4577,8 @@ pub proof fn theorem_admission_refuses_a_committed_unbounded_or_settled_token(
 pub proof fn theorem_a_restart_takes_no_settled_token(
     earlier: Seq<Compensation>,
     i: int,
+    unfinished: u32,
+    idempotent: bool,
     valid_until: Option<i64>,
     now: i64,
 )
@@ -4538,9 +4586,87 @@ pub proof fn theorem_a_restart_takes_no_settled_token(
         0 <= i < earlier.len(),
         spec_settles(earlier[i]),
     ensures
-        !spec_token_undoable(true, spec_fold_tokens(TokenState::Open, earlier), valid_until, now),
+        !spec_token_undoable(
+            true,
+            spec_fold_tokens(TokenState::Open, earlier),
+            unfinished,
+            idempotent,
+            valid_until,
+            now,
+        ),
 {
     theorem_one_settling_status_settles_the_whole_fold(TokenState::Open, earlier, i);
+}
+
+/// The unfinished attempts after each recorded attempt in order. Each entry
+/// says whether the history holds a result for the attempt.
+pub open spec fn spec_count_attempts(unfinished: u32, finished: Seq<bool>) -> u32
+    decreases finished.len(),
+{
+    if finished.len() == 0 {
+        unfinished
+    } else {
+        spec_count_attempts(spec_count_attempt(unfinished, finished[0]), finished.drop_first())
+    }
+}
+
+/// V20. The count of unfinished attempts never goes down.
+pub proof fn lemma_the_attempt_count_never_goes_down(unfinished: u32, finished: Seq<bool>)
+    ensures
+        spec_count_attempts(unfinished, finished) >= unfinished,
+    decreases finished.len(),
+{
+    if finished.len() > 0 {
+        lemma_the_attempt_count_never_goes_down(
+            spec_count_attempt(unfinished, finished[0]),
+            finished.drop_first(),
+        );
+    }
+}
+
+/// V20, across a restart after a lost result (issue #2975). When any
+/// attempt of any earlier run has no recorded result, admission never takes
+/// the token of an inverse that is not idempotent. No recorded status and
+/// no finished attempt changes that.
+pub proof fn theorem_an_unfinished_attempt_refuses_a_plain_inverse(
+    unfinished: u32,
+    finished: Seq<bool>,
+    i: int,
+    unit_open: bool,
+    state: TokenState,
+    valid_until: Option<i64>,
+    now: i64,
+)
+    requires
+        0 <= i < finished.len(),
+        !finished[i],
+    ensures
+        spec_count_attempts(unfinished, finished) > 0,
+        !spec_token_undoable(
+            unit_open,
+            state,
+            spec_count_attempts(unfinished, finished),
+            false,
+            valid_until,
+            now,
+        ),
+    decreases finished.len(),
+{
+    let next = spec_count_attempt(unfinished, finished[0]);
+    if i == 0 {
+        lemma_the_attempt_count_never_goes_down(next, finished.drop_first());
+    } else {
+        assert(finished.drop_first()[i - 1] == finished[i]);
+        theorem_an_unfinished_attempt_refuses_a_plain_inverse(
+            next,
+            finished.drop_first(),
+            i - 1,
+            unit_open,
+            state,
+            valid_until,
+            now,
+        );
+    }
 }
 
 /// The class that the recorder keeps from phase 3 on (V23, issue #3052).

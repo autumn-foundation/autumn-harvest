@@ -74,7 +74,8 @@
 //! [`fold_token`] folds the recorded statuses of a token into its
 //! [`TokenState`], and a settled token never opens again.
 //! [`may_compensate`] admits a compensate only for an open token, and a
-//! re-run only for an idempotent inverse. [`after_failure`] gives
+//! re-run only for an idempotent inverse. [`count_attempt`] counts the
+//! attempts of earlier runs with no recorded result (issue #2975). [`after_failure`] gives
 //! `InDoubt` for each failure that a retry could repeat.
 //!
 //! Issue #3039 adds the fence branch of `VersionCas` and `KeyedCreate` (O16,
@@ -1546,6 +1547,23 @@ pub const fn may_compensate(
     }
 }
 
+/// The unfinished attempts of a token after one more recorded attempt
+/// (V20, issue #2975).
+///
+/// An attempt is one scheduled compensate of an earlier run. `finished`
+/// says that the history holds a result for it: a completion, a failure or
+/// a timeout. An attempt with no result may have run its inverse, so it
+/// counts. The count never goes down.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn count_attempt(unfinished: u32, finished: bool) -> u32 {
+    if finished {
+        unfinished
+    } else {
+        unfinished.saturating_add(1)
+    }
+}
+
 /// What a compensate does after its inverse failed or timed out (issue
 /// #3038).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1683,21 +1701,26 @@ pub const fn root_undoable(terminal: bool, continued: bool, migrated: bool, dura
 /// each earlier run of the tree. `valid_until_ms` is the bound of the
 /// token, and `now_ms` is the clock of the admission activity. A token with
 /// no bound, or a past one, is not admitted, and neither is a settled one.
+///
+/// `unfinished` counts the attempts of the earlier runs with no recorded
+/// result (issue #2975). Such an attempt may have run the inverse, so it
+/// counts as an earlier start of [`may_compensate`]. Then only an inverse
+/// that is idempotent under the undo key is admitted (V20).
 /// `formal/verus/src/agent_reversibility.rs` proves the function.
 #[must_use]
 pub const fn token_undoable(
     unit_open: bool,
     state: TokenState,
+    unfinished: u32,
+    inverse_idempotent: bool,
     valid_until_ms: Option<i64>,
     now_ms: i64,
 ) -> bool {
     unit_open
-        && match state {
-            TokenState::Open => match valid_until_ms {
-                Some(until) => until > now_ms,
-                None => false,
-            },
-            TokenState::Settled => false,
+        && may_compensate(state, unfinished, inverse_idempotent)
+        && match valid_until_ms {
+            Some(until) => until > now_ms,
+            None => false,
         }
 }
 

@@ -870,7 +870,8 @@ users.
   past one.
 - The fold of an earlier run reads three places: its input, its report and
   each `agent_tool_compensate`. A compensate that failed for good reads
-  `InDoubt`. A compensate with no result is left to #2975.
+  `InDoubt`. A compensate with no result is an unfinished attempt (#2975,
+  below).
 - The run waits on `undo_request:tree` behind a timer to the latest
   admitted bound, plus one second. It waits even when each admitted token
   settled, so a later request attaches to it. A run that admitted no token
@@ -901,6 +902,29 @@ users.
   and a restart admits no settled token.
 - Adding `open_undos` breaks a struct literal of `AgentReport` outside the
   crate. The changelog fragment says so.
+
+**As built (#2975).** A run can end after its inverse landed and before the
+result is recorded, for example when its worker dies and an operator
+terminates the run. The fold of an earlier run now reads such an attempt.
+
+- An unfinished attempt is an `ActivityScheduled` of `agent_tool_compensate`
+  with no completion, no failure and no timeout. It counts whether the
+  activity started or not, because a start can be lost too.
+  `kernel::count_attempt` counts the attempts of each call.
+- The history does not say whether the inverse is idempotent. The token does,
+  and it stays in the source run. So `admit_token` decides, and
+  `kernel::token_undoable` takes the count as the earlier starts of
+  `may_compensate`.
+- A token with an unfinished attempt gets `InDoubt` at the admission. The run
+  records it, stops the pass and never runs the inverse. The report and each
+  continue-as-new input carry it with the other statuses.
+- An inverse that is idempotent under the undo key is admitted again. When its
+  bound passed, it gives `InDoubt`, not `Expired`, as the clock miss of the
+  compensate activity does.
+- A recorded status that settled the token wins over an unfinished attempt. An
+  unfinished readback of a `NotLanded` is one such case.
+- No query, event variant or migration is new. The recorded bytes of a run
+  with no unfinished attempt do not change.
 
 **As built (#3049).** `POST /workflows/{id}/agent-compensation` starts the
 serializer on Postgres and SQLite.
@@ -1509,7 +1533,7 @@ section][h4] states the contract regeneration and indexes every target.
 | V17 | The key preimage is injective over `(purpose, run_id, step, call_id)`. A forward key never equals an undo key. | 3 |
 | V18 | Under a monotonic counter, the fence branch restores or deletes only at `post_version`. It bumps at `v0`. It leaves the forward precondition false in every branch. This holds for `VersionCas` and `KeyedCreate`. | 3 |
 | V19 | `IfPresent` admits compensation only on a key-provenance predicate. An unknown reconcile gives P and escalation. | 3 |
-| V20 | A token compensates at most once, across a re-dispatch, a retry after the inverse landed, and a restart of `agent_compensation`. A terminal status or `InDoubt` never schedules a second compensate. | 3 |
+| V20 | A token compensates at most once, across a re-dispatch, a retry after the inverse landed, and a restart of `agent_compensation`. A terminal status or `InDoubt` never schedules a second compensate. A token with an unfinished attempt in any earlier run is never admitted for an inverse that is not idempotent (#2975). | 3 |
 | V21 | Post-terminal admission refuses a non-terminal, `CONTINUED_AS_NEW` or `MIGRATED` root, a durable-agent run, and a token of a committed unit. It also refuses a token whose `valid_until` is absent or past (#3033). | 3 |
 | V22 | Compensation is newest-first within one run and stops at the first status that is not a success. No backward compensation follows a pivot. Order across the runs of a tree is a known limit, below. | 3 |
 | V23 | An accepted class is at most the bound. Only a basis with an enforced precondition lowers it. A workspace tool that is not confined has no `HarnessVerified` basis. The kernel fns are `accepted_class`, `harness_verified`, `lift` and `lifted_role` (#3052). | 3 |
@@ -1566,6 +1590,7 @@ byte-identical histories for a run with no opt-in.
 | same | Admission refuses a post-terminal undo for a durable-agent run, a `CONTINUED_AS_NEW` root and a committed unit. It is in mod `compensation_run`, with an erased source (#3048). | 3 |
 | same | Two concurrent undo requests for one tree attach to one run, newest-first. The run continues as new after 64 compensations. The attach is in mod `compensation_run`. The C-step cases are in `reversibility/compensation_tests.rs` (#3048). | 3 |
 | same | The compensation run fails, and a person restarts it. No token compensates twice. A transport error after the inverse landed gives `InDoubt`, with no retry. A compensate that failed or timed out for good records `InDoubt` in the run, and a later admission reads it the same way. The fold cases are in `reversibility/compensation.rs` (review fix). | 3 |
+| same | The worker dies after the inverse landed, and the run ends with no recorded result. The restart gives `InDoubt`, and the inverse ran once. An idempotent inverse runs again. The SQLite cases are in `reversibility/compensation_tests.rs`, and the Postgres case is in `agent_reversibility_postgres.rs` (#2975). | 3 |
 | same | Each spelling of one execution id names one call, so a second spelling never reopens a settled token. A reset or fork copy refuses each token that it copied with `copied_token` (review fix, `reversibility/compensation.rs` and `reversibility/source_tests.rs`). | 3 |
 | same | A live undo appends the fixed-text note, and the model reads it before the next turn. | 3 |
 | same | A memory `add` of text that is already there returns `Inverse::Discard`. Its undo leaves the older entry in place. A `replace` and a `remove` restore the text with its labels. A claim undo releases only its own epoch, and a kept claim keeps the older claim. A re-run matches by legacy key. These are in mod `legacy_keys`, with the store suite cases in `tests/agent_stores_suite/mod.rs` on SQLite and Postgres (#3051). | 3 |

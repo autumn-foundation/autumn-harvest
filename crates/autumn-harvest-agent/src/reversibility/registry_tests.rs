@@ -133,6 +133,13 @@ pub(super) struct Ledger {
     /// (V10). Phase 3 acts only under `Enforce` (issue #3052), so each
     /// speculative case sets it.
     pub(super) internal: bool,
+    /// The call ids whose first inverse lands and never returns, as when
+    /// its worker dies before the result is recorded (issue #2975).
+    pub(super) stuck: Vec<&'static str>,
+    /// The call ids whose token holds an idempotent inverse (issue #2975).
+    pub(super) idempotent: Vec<&'static str>,
+    /// Signals each inverse of `stuck` once it landed.
+    pub(super) landed: tokio::sync::Notify,
 }
 
 impl Ledger {
@@ -235,6 +242,9 @@ impl Tool for Ledger {
         if self.fenced.contains(&ctx.call_id.as_str()) {
             token = token.with_fence(Fence::VersionCas);
         }
+        if self.idempotent.contains(&ctx.call_id.as_str()) {
+            token = token.with_idempotent_inverse();
+        }
         let mut executed = Executed::new(json!({"written": true})).with_undo(token);
         if let Some(sent) = ctx.precondition.clone() {
             executed = executed.with_precondition_echo(sent);
@@ -250,6 +260,10 @@ impl Tool for Ledger {
         let line = format!("undo:{}", ctx.call_id);
         let first = !self.log().contains(&line);
         self.push(line);
+        if first && self.stuck.contains(&ctx.call_id.as_str()) {
+            self.landed.notify_one();
+            return Box::pin(std::future::pending());
+        }
         let late = self.late.contains(&ctx.call_id.as_str());
         let status = if late && first {
             CompensationStatus::NotLanded

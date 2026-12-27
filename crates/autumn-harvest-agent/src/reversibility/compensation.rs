@@ -24,11 +24,13 @@
 //! - The admission folds the statuses of every earlier run of the tree, and
 //!   each continue-as-new input carries the fold. So a restart never
 //!   compensates a token that an earlier run settled (V20).
+//! - An earlier run can end with an attempt that has no recorded result,
+//!   for example after its worker died. The inverse may have landed. So the
+//!   admission gives the token `InDoubt`, unless its inverse is idempotent
+//!   under the undo key (V20, issue #2975).
 //! - Input and history hold refs, statuses and timestamps only. The token
 //!   and the forward call stay in the source run, so an erasure of the
 //!   source reaches them.
-//!
-//! Issue #2975 extends the fold to an attempt with no recorded result.
 
 use std::collections::BTreeMap;
 
@@ -345,8 +347,17 @@ impl Closed {
     }
 }
 
+/// What one or more earlier runs of a tree recorded (V20).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Earlier {
+    /// The recorded statuses, in history order.
+    settled: Vec<Settled>,
+    /// The call of each attempt with no recorded result (issue #2975).
+    unfinished: Vec<CallRef>,
+}
+
 /// The status of each call that `events`, one earlier run of the tree,
-/// recorded (issue #3048).
+/// recorded (issue #3048), and its attempts with no result (issue #2975).
 ///
 /// The run records a status in three places: the result of each
 /// `agent_tool_compensate`, the fold that its input carries, and the
@@ -354,22 +365,29 @@ impl Closed {
 /// reads `InDoubt`, because its inverse may have landed. Each call is
 /// keyed on its canonical form.
 ///
+/// A scheduled compensate with no result may have run its inverse too. The
+/// history does not say whether the inverse is idempotent, because the
+/// token stays in the source run. So the attempt goes back on its own, and
+/// [`admit_token`] decides on it.
+///
 /// # Errors
 ///
 /// A payload that does not decode gives [`SOURCE_UNREADABLE`]. The fold
 /// could then miss a status, so the admission fails closed.
-fn earlier_statuses(events: &[WorkflowEvent]) -> Result<Vec<Settled>, CompensationStatus> {
+fn earlier_statuses(events: &[WorkflowEvent]) -> Result<Earlier, CompensationStatus> {
     let unreadable = || CompensationStatus::refused(SOURCE_UNREADABLE);
-    let mut found = Vec::new();
+    let mut found = Earlier::default();
     for (at, event) in events.iter().enumerate() {
         match event {
             WorkflowEvent::WorkflowStarted { input, .. } => {
                 let input = CompensationInput::deserialize(input).map_err(|_| unreadable())?;
-                found.extend(input.settled.into_iter().map(Settled::canonical));
+                let carried = input.settled.into_iter().map(Settled::canonical);
+                found.settled.extend(carried);
             }
             WorkflowEvent::WorkflowCompleted { output } => {
                 let report = CompensationReport::deserialize(output).map_err(|_| unreadable())?;
-                found.extend(report.statuses.into_iter().map(Settled::canonical));
+                let reported = report.statuses.into_iter().map(Settled::canonical);
+                found.settled.extend(reported);
             }
             WorkflowEvent::ActivityScheduled {
                 activity_id,
@@ -403,11 +421,12 @@ fn earlier_statuses(events: &[WorkflowEvent]) -> Result<Vec<Settled>, Compensati
                         _ => {}
                     }
                 }
-                // A failed compensate may have run the inverse. A compensate
-                // with no result at all belongs to issue #2975.
+                // A failed compensate may have run the inverse.
                 let status = status.or_else(|| failed.then_some(CompensationStatus::InDoubt));
-                if let Some(status) = status {
-                    found.push(Settled::new(canonical(request.call), status));
+                let call = canonical(request.call);
+                match status {
+                    Some(status) => found.settled.push(Settled::new(call, status)),
+                    None => found.unfinished.push(call),
                 }
             }
             _ => {}
@@ -423,6 +442,8 @@ const COMPENSATE: &str = "agent_tool_compensate";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Fold {
     entries: BTreeMap<CallRef, (TokenState, CompensationStatus)>,
+    /// The attempts of each call with no recorded result (issue #2975).
+    unfinished: BTreeMap<CallRef, u32>,
 }
 
 impl Fold {
@@ -441,6 +462,20 @@ impl Fold {
                 self.entries.insert(key, (next(TokenState::Open), status));
             }
         }
+    }
+
+    /// Count one attempt of `call` with no recorded result (issue #2975).
+    fn record_unfinished(&mut self, call: &CallRef) {
+        let count = self.unfinished.entry(canonical(call.clone())).or_default();
+        *count = kernel::count_attempt(*count, false);
+    }
+
+    /// The attempts of `call` with no recorded result (issue #2975).
+    fn unfinished(&self, call: &CallRef) -> u32 {
+        self.unfinished
+            .get(&canonical(call.clone()))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// The fold state of `call`. A call with no status is open.
@@ -542,8 +577,10 @@ fn root_refusal(root: &SourceRun) -> Option<&'static str> {
 ///    of the token search, and no pass runs for it.
 /// 4. Each token of a suffix. A token that a status settled with a success
 ///    has no step. A token that a status settled otherwise keeps its
-///    status, and ends the pass. A token with no bound, or a past one,
-///    gives `Expired`. Each other token is admitted.
+///    status, and ends the pass. A token with an unfinished attempt gives
+///    `InDoubt`, unless its inverse is idempotent (issue #2975). A token
+///    with no bound, or a past one, gives `Expired`. Each other token is
+///    admitted.
 ///
 /// The JSON of the answer stays within `limit` bytes (lesson a). The
 /// admission cuts the oldest steps of the last pass first.
@@ -576,8 +613,11 @@ pub async fn admit(
     let mut fold = Fold::default();
     match earlier_runs(source, request).await {
         Ok(earlier) => {
-            for settled in &earlier {
+            for settled in &earlier.settled {
                 fold.record(&settled.call, settled.status.clone());
+            }
+            for call in &earlier.unfinished {
+                fold.record_unfinished(call);
             }
         }
         Err(status) => {
@@ -773,6 +813,11 @@ async fn admit_group(
 
 /// The step of the open token `call` of the run `run` (V21). A token that
 /// a reset or a fork copied gives [`COPIED_TOKEN`](super::COPIED_TOKEN).
+///
+/// An earlier run can hold an attempt with no recorded result (issue
+/// #2975). Its inverse may have landed, so a token that is not admitted
+/// after it gives `InDoubt`, never `Expired`. The compensate activity reads
+/// a clock miss after an earlier start in the same way.
 fn admit_token(run: &SourceRun, call: &CallRef, fold: &Fold, now: Timestamp) -> AdmitStep {
     let step = |status: Option<CompensationStatus>, valid_until: Option<Timestamp>| AdmitStep {
         call: call.clone(),
@@ -787,20 +832,26 @@ fn admit_token(run: &SourceRun, call: &CallRef, fold: &Fold, now: Timestamp) -> 
         Err(status) => return step(Some(status), None),
     };
     let until = token.valid_until();
+    let unfinished = fold.unfinished(call);
     let admitted = kernel::token_undoable(
         true,
         fold.state(call),
+        unfinished,
+        token.idempotent_inverse(),
         until.map(Timestamp::as_millisecond),
         now.as_millisecond(),
     );
     if admitted {
         step(None, until)
+    } else if unfinished > 0 {
+        step(Some(CompensationStatus::InDoubt), None)
     } else {
         step(Some(CompensationStatus::Expired), None)
     }
 }
 
-/// The statuses of every earlier run of the tree of `request` (V20).
+/// The statuses and the unfinished attempts of every earlier run of the
+/// tree of `request` (V20).
 ///
 /// # Errors
 ///
@@ -809,7 +860,7 @@ fn admit_token(run: &SourceRun, call: &CallRef, fold: &Fold, now: Timestamp) -> 
 async fn earlier_runs(
     source: &(impl Read + ?Sized),
     request: &AdmitRequest,
-) -> Result<Vec<Settled>, CompensationStatus> {
+) -> Result<Earlier, CompensationStatus> {
     let unreadable = || CompensationStatus::refused(SOURCE_UNREADABLE);
     let id = compensation_workflow_id(&request.root);
     let runs = source
@@ -819,9 +870,11 @@ async fn earlier_runs(
             tracing::warn!(root = %request.root, reason = %why, "the earlier compensation runs could not be listed");
             unreadable()
         })?;
-    let mut found = Vec::new();
+    let mut found = Earlier::default();
     // The asking run is read too. Its own compensates then count, so a pass
-    // that the result cap cut goes on from where it stopped.
+    // that the result cap cut goes on from where it stopped. The run awaits
+    // each compensate before it admits again, so none of its own attempts is
+    // unfinished here.
     for exec in runs {
         let run = match source.run(exec).await {
             Ok(Some(run)) => run,
@@ -832,7 +885,9 @@ async fn earlier_runs(
                 return Err(unreadable());
             }
         };
-        found.extend(earlier_statuses(&run.events)?);
+        let earlier = earlier_statuses(&run.events)?;
+        found.settled.extend(earlier.settled);
+        found.unfinished.extend(earlier.unfinished);
     }
     Ok(found)
 }
@@ -1122,8 +1177,40 @@ mod tests {
         ];
         assert_eq!(
             earlier_statuses(&events),
-            Ok(vec![Settled::new(call(1), CompensationStatus::InDoubt)])
+            Ok(Earlier {
+                settled: vec![Settled::new(call(1), CompensationStatus::InDoubt)],
+                unfinished: Vec::new(),
+            })
         );
+    }
+
+    /// Issue #2975. A compensate with no recorded result, started or not,
+    /// is an unfinished attempt of its canonical call. The fold counts it,
+    /// and gives the call no status.
+    #[test]
+    fn a_compensate_with_no_result_is_an_unfinished_attempt() {
+        use autumn_harvest::types::ActivityExecId;
+        let attempt = |call: CallRef| WorkflowEvent::ActivityScheduled {
+            activity_id: ActivityExecId::new(),
+            name: COMPENSATE.to_owned(),
+            input: serde_json::to_value(CompensateRequest::new(call.exec.clone(), call))
+                .expect("encodes"),
+            queue: "default".to_owned(),
+        };
+        let upper = CallRef::new(call(1).exec.to_uppercase(), 1, "w1");
+        let events = vec![attempt(call(1)), attempt(upper)];
+        let earlier = earlier_statuses(&events).expect("the history reads");
+        assert_eq!(earlier.settled, []);
+        assert_eq!(earlier.unfinished, [call(1), call(1)]);
+
+        let mut fold = Fold::default();
+        for call in &earlier.unfinished {
+            fold.record_unfinished(call);
+        }
+        assert_eq!(fold.unfinished(&call(1)), 2);
+        assert_eq!(fold.unfinished(&call(2)), 0);
+        assert_eq!(fold.state(&call(1)), TokenState::Open);
+        assert_eq!(fold.statuses(), []);
     }
 
     /// The admission limit is the lower of the fixed bound and the result
