@@ -1009,11 +1009,14 @@ impl CompletionCallbackDeliverer for Scripted {
     }
 }
 
-/// A deliverer that waits `delay`, then answers `status`.
+/// A deliverer that waits `delay`, then answers `status`. It counts the
+/// sends in flight and keeps the highest count.
 struct Slow {
     delay: Duration,
     status: u16,
     calls: AtomicU32,
+    in_flight: AtomicU32,
+    peak: AtomicU32,
 }
 
 impl Slow {
@@ -1022,6 +1025,8 @@ impl Slow {
             delay,
             status,
             calls: AtomicU32::new(0),
+            in_flight: AtomicU32::new(0),
+            peak: AtomicU32::new(0),
         })
     }
 }
@@ -1034,7 +1039,10 @@ impl CompletionCallbackDeliverer for Slow {
         _headers: &'a [(&'static str, String)],
     ) -> DeliverFuture<'a> {
         Box::pin(async move {
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
             self.calls.fetch_add(1, Ordering::SeqCst);
             DeliveryAttempt::success(self.status)
         })
@@ -1175,14 +1183,15 @@ async fn scanner_dispatches_a_batch_of_deliveries_concurrently_not_sequentially(
     let (exec, _) = f.run("cb_order", json!({}), Some(targets(&list))).await;
     assert_eq!(f.deliveries(exec).len(), N, "one row for each target");
 
-    let started = std::time::Instant::now();
     let processed = f.fire().await;
-    let elapsed = started.elapsed();
     assert_eq!(processed, N, "one tick sends the whole batch");
     assert_eq!(deliverer.calls.load(Ordering::SeqCst) as usize, N);
-    assert!(
-        elapsed < DELAY * 2,
-        "{N} deliveries of {DELAY:?} each took {elapsed:?}: the dispatch is sequential"
+    // Each send counts itself before it waits. So a concurrent tick has
+    // all N sends in flight at once, on any machine load, with no clock.
+    assert_eq!(
+        deliverer.peak.load(Ordering::SeqCst) as usize,
+        N,
+        "the dispatch is sequential: fewer than {N} sends were in flight at once"
     );
     f.assert_replays(exec).await;
 }
