@@ -1366,7 +1366,7 @@ impl SqliteReader {
     /// The runs of `exec_ids` that this file holds, in one query.
     ///
     /// A tree level asks the target file of each relay row that it did not
-    /// list. The answer shows whether the relay created the child already,
+    /// list, when the window of that file came back full. The answer shows whether the relay created the child already,
     /// as on Postgres.
     ///
     /// # Errors

@@ -1058,3 +1058,86 @@ async fn a_tree_level_drops_a_relay_row_whose_child_is_past_its_window() {
     );
     host.close_all().await;
 }
+
+/// A tree level keeps a relay row whose target file gave a window that is
+/// not full, also when that file holds its child.
+///
+/// The level reads each file once, in slot order. So the relay can create
+/// a child in its target file after the read of that file. The file of the
+/// relay row can come later in that order. The child is then absent from the
+/// level, and its relay row still waits. A window that is not full cut no
+/// child, so the level shows the row as `PENDING_START`. The test makes
+/// that state: the target file holds a run with no parent, and the home
+/// file holds a relay row for it. Twin of the Postgres
+/// `a_tree_level_keeps_a_relay_row_whose_target_window_is_not_full`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tree_level_keeps_a_relay_row_whose_target_window_is_not_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let away = 8192;
+    let id = id_on(2, "xlineage_pair", slot(0), "late");
+    let parent = start(&host.client, "xlineage_pair", &id, json!([away])).await;
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{parent}"),
+        |body| {
+            assert_ne!(body["execution"]["state"], "FAILED", "{body}");
+            body["execution"]["state"] == "COMPLETED"
+        },
+    )
+    .await;
+    let children = started_children(&host.client, &parent).await;
+    let [listed] = children.as_slice() else {
+        panic!("the parent started one child: {children:?}");
+    };
+    let home_file = host.slot_file(slot(0));
+    let away_file = host.slot_file(slot(away));
+    // The relay created this child after the level read of its file. The
+    // run has no parent, so the level read leaves it out as the race does.
+    let late = autumn_harvest::types::ExecutionId::new().to_string();
+    open(&away_file)
+        .execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+             VALUES (?1, 'xlineage_leaf', 'null', 'RUNNING')",
+            [late.as_str()],
+        )
+        .expect("add the late child");
+    assert!(holds(&away_file, &late), "the target file holds the child");
+    let recorded_at = jiff::Timestamp::now().as_millisecond() - 3_600_000;
+    let written = open(&home_file)
+        .execute(
+            "INSERT INTO harvest_cross_shard_children (child_exec_id, parent_exec_id, \
+             target_shard, status, workflow_name, child_spec, created_at, attempts, \
+             last_attempt_at) \
+             VALUES (?1, ?2, ?3, 'PENDING_START', 'xlineage_leaf', '{}', ?4, 1, ?5)",
+            rusqlite::params![
+                late.as_str(),
+                parent.as_str(),
+                away,
+                recorded_at,
+                i64::MAX / 2
+            ],
+        )
+        .expect("hold the relay row");
+    assert_eq!(written, 1, "the test writes one relay row");
+
+    let tree = read(&host.client, &format!("/workflows/{parent}/tree")).await;
+    wire_contract::tree_shape(&tree);
+    let below = nodes(&tree["root"]);
+    let state_of = |exec: &str| {
+        below
+            .iter()
+            .find(|node| node["execution_id"] == exec)
+            .map(|node| node["state"].clone())
+    };
+    assert_eq!(below.len(), 2, "{tree}");
+    assert_eq!(state_of(listed), Some(json!("COMPLETED")), "{tree}");
+    assert_eq!(
+        state_of(&late),
+        Some(json!("PENDING_START")),
+        "a child that no window cut keeps its relay row: {tree}"
+    );
+    assert_eq!(tree["status"], "complete", "{tree}");
+    assert_eq!(tree["truncated"], false, "{tree}");
+    host.close_all().await;
+}
