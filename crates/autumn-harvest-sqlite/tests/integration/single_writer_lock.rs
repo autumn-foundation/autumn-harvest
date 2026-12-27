@@ -169,12 +169,15 @@ fn a_probe_sees_the_lock_of_another_process() {
     let mut holder = ChildGuard(spawn_probe(&path, "hold"));
     assert_eq!(probe_line(&mut holder.0), HOLDING);
 
-    let began = std::time::Instant::now();
+    // The child holds the lock until it is killed. So a probe that waited
+    // for the lock would never return. The counter proves that the probe
+    // makes no held try of the open retry, on any machine load.
+    let retries = autumn_harvest_sqlite::watch_lock_retries(&path).unwrap();
     assert!(autumn_harvest_sqlite::held_by_another_process(&path).unwrap());
-    assert!(
-        began.elapsed() < std::time::Duration::from_millis(25),
-        "the probe never waits for the lock: {:?}",
-        began.elapsed()
+    assert_eq!(
+        retries.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "the probe never waits for the lock"
     );
 
     holder.0.kill().unwrap();
