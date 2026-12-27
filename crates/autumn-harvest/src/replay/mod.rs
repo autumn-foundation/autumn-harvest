@@ -33,6 +33,7 @@ mod markers;
 mod matches;
 mod new;
 mod race;
+mod race_index;
 #[cfg(test)]
 mod scan_fanout_tests;
 mod scan_set;
@@ -235,6 +236,8 @@ pub struct HistoryMatcher {
     /// The recorded result of each update.
     /// [`Self::match_update`] takes `&self`, so the index sits in a cell.
     update_results: std::cell::RefCell<UpdateResultIndex>,
+    /// The timer and signal positions that a settled deadline race reads.
+    race_indexes: Box<race_index::RaceIndexes>,
     /// The number of events that the caller lent, if it wants them back
     /// (see [`Self::lend_events`]). `None` means that the matcher owns its
     /// events and can move a payload out of them.

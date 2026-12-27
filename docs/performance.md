@@ -3201,6 +3201,8 @@ standalone note rather than part of the claim-path attribution table above:
   — a run that waits for a signal or a child with a deadline, `N` times, on
   `SqliteRuntime`. Each settled race read the history to its end, so a
   replay was quadratic: 52.16% of all `Ir` of the signal inbox at N=400.
+  An index by timer id and signal name answers it now: -50.91% `Ir` for the
+  inbox, -30.38% for the child runs, -18.80% for a poller.
 * [`docs/performance-agent-model-turn.md`](performance-agent-model-turn.md)
   — `AgentHarness::model_turn`, the activity side of one agent model turn
   (issues #1973, #2264); baseline only. The delta form re-hashes the whole

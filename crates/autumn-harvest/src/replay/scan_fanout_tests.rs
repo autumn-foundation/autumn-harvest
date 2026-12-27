@@ -69,6 +69,23 @@ enum Shape {
     /// activity scan stashes the signals. The race scan then crosses
     /// them as consumed events (issue #2349).
     RaceOverStash,
+    /// N deadline races, one after the other. Each settle looks for a late
+    /// event to the end of the history.
+    Races(Race),
+}
+
+/// The winner of each race of [`Shape::Races`].
+#[derive(Debug, Clone, Copy)]
+enum Race {
+    /// The signal of the race.
+    Signal,
+    /// The child of the race.
+    Child,
+    /// The deadline, with no late signal.
+    Deadline,
+    /// The deadline. All signals come after the last fire, so each race
+    /// claims its own late signal.
+    DeadlineThenSignals,
 }
 
 /// An external call of the loop and fan-out shapes.
@@ -79,7 +96,7 @@ enum Call {
     Await,
 }
 
-const SHAPES: [Shape; 28] = [
+const SHAPES: [Shape; 32] = [
     Shape::SignalThenActivities,
     Shape::OpenAwaitThenActivities,
     Shape::CancelThenActivities,
@@ -108,6 +125,10 @@ const SHAPES: [Shape; 28] = [
     Shape::SignalHandlers(true),
     Shape::TryReceiveReversed,
     Shape::RaceOverStash,
+    Shape::Races(Race::Signal),
+    Shape::Races(Race::Child),
+    Shape::Races(Race::Deadline),
+    Shape::Races(Race::DeadlineThenSignals),
 ];
 
 fn activity_fan_out(n: usize) -> Vec<WorkflowEvent> {
@@ -512,7 +533,66 @@ fn replay(shape: Shape, n: usize) -> u64 {
         | Shape::SignalHandlers(_)
         | Shape::TryReceiveReversed
         | Shape::RaceOverStash => replay_signals(shape, n),
+        Shape::Races(race) => replay_races(race, n),
     }
+}
+
+/// Replays `n` deadline races in a row and returns the scan steps.
+fn replay_races(race: Race, n: usize) -> u64 {
+    let signal = || WorkflowEvent::SignalReceived {
+        signal_name: "go".into(),
+        payload: Value::Null,
+    };
+    let timer = |i: usize| format!("__signal_timeout:{i}:go");
+    let mut events = Vec::new();
+    for i in 0..n {
+        let timer_id = TimerId::new(timer(i));
+        let child_id = ExecutionId::new();
+        if matches!(race, Race::Child) {
+            events.push(WorkflowEvent::ChildWorkflowStarted {
+                child_id,
+                workflow_name: "child".into(),
+                input: Value::Null,
+            });
+        }
+        events.push(WorkflowEvent::TimerStarted {
+            timer_id: timer_id.clone(),
+            duration_secs: 1,
+        });
+        events.push(match race {
+            Race::Signal => signal(),
+            Race::Child => WorkflowEvent::ChildWorkflowCompleted {
+                child_id,
+                output: Value::Null,
+            },
+            Race::Deadline | Race::DeadlineThenSignals => WorkflowEvent::TimerFired { timer_id },
+        });
+    }
+    if matches!(race, Race::DeadlineThenSignals) {
+        events.extend((0..n).map(|_| signal()));
+    }
+    let mut m = HistoryMatcher::new(events);
+    steps_of(|| {
+        for i in 0..n {
+            let timer = timer(i);
+            if matches!(race, Race::Child) {
+                assert!(matches!(
+                    m.match_child_or_timer("child", &Value::Null, &timer, Some(1)),
+                    ChildOrTimerMatch::ChildCompleted { .. }
+                ));
+                continue;
+            }
+            let want = match race {
+                Race::Signal => SignalOrTimerMatch::SignalWon {
+                    payload: Value::Null,
+                },
+                _ => SignalOrTimerMatch::TimerWon,
+            };
+            assert_eq!(m.match_signal_or_timer("go", &timer, Some(1)), want);
+            assert!(m.history_contains_timer_started(&timer));
+        }
+        assert!(!m.has_non_lifecycle_unconsumed());
+    })
 }
 
 /// The name of signal `i` of the signal shapes.

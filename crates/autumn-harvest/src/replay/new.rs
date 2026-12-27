@@ -142,6 +142,7 @@ impl HistoryMatcher {
             predicate_rejected_signal_events: HashSet::new(),
             activity_scan_index: ActivityScanIndex::default(),
             update_results: std::cell::RefCell::default(),
+            race_indexes: Box::default(),
             lent_len: None,
             released_len: None,
             lent_prefix_bytes: None,
