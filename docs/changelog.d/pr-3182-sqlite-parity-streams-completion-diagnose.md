@@ -3580,7 +3580,9 @@ shard replaces one existence query for each relay row. `PendingPage` in
 the plugin lineage module holds the rule for both backends. The SQLite
 test `a_children_page_reads_one_window_of_relay_rows` puts a corrupt
 relay row past the window, and failed with the old read. Its Postgres
-twin has the same name. The store tests are
+twin has the same name. A view in that twin makes a read of the row past
+the window fail, and the twin failed with the old read too. The store
+tests are
 `the_pending_start_page_read_stops_at_its_window` on each backend and
 `the_pending_start_page_read_carries_its_cursor_filter_and_window`.
 
