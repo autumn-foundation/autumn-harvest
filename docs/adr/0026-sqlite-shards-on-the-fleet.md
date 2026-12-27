@@ -4,11 +4,17 @@
 
 Proposed. Issues #2949 and #2948, epic #2019. It replaces the shared-file
 draft of the earlier plan for issue #2948. Slot mode builds each decision
-below, with one limit: decision 8 does not cover the control file across
-hosts, as the last paragraph of this section states. Tenant mode builds
-each decision that applies to a tenant file, except the task market of
-decision 9. A per-tenant deployment has no task market, so its drivers
-claim and decide their queues inline.
+below, with two limits. Decision 8 does not cover the control file across
+hosts, as the last paragraph of this section states. Decision 9 is only
+partly built. The registry and the task market live on the control
+database. Each Harvest file keeps its own fairness weights and build
+routing, as each Postgres shard does. A weight or routing write reaches
+each file, and a write that misses a file answers `207`. The market claim
+reads no fairness weight. Issue #3195 tracks both limits of decision 9.
+
+Tenant mode builds each decision that applies to a tenant file, with the
+limits of decision 9. A per-tenant deployment has no task market, so its
+drivers claim and decide their queues inline.
 
 Slot mode places each start on a slot file, from each start surface. It
 routes an exec id, a by-id lookup and a route of one schedule to their

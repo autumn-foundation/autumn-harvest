@@ -24,8 +24,10 @@ use super::support::duration_to_millis_saturating;
 /// author-declared field on `ScheduleActivity` is either HONORED or REJECTED
 /// LOUDLY. None is silently ignored.
 /// - `activity_id`/`name`/`input`/`queue`: honored and persisted onto the task
-///   row. One worker drains all queues in a single process. An empty `queue`
-///   takes the default queue of the activity, else `default`, as on Postgres.
+///   row. A driver runs the task only when it serves the queue. A task
+///   market hands the task of another queue to a process that serves it. An
+///   empty `queue` takes the default queue of the activity, else `default`,
+///   as on Postgres.
 /// - `retry_policy_override`: honored IN FULL (issue #1069). The WHOLE policy
 ///   is serialized onto the task row (`retry_policy_json`). So the worker uses
 ///   its `max_attempts` over the registered [`ActivitySpec`] default. It also

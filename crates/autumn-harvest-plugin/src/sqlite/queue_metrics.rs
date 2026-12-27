@@ -7,8 +7,10 @@
 //!
 //! - The counts read the activity tasks only. A workflow on this backend
 //!   runs on the driver task, so it has no task row.
-//! - The driver is the one worker of each queue. So `active_workers` is `1`
-//!   for each listed queue while the driver runs.
+//! - `active_workers` is always `1` for each listed queue. The route reads
+//!   no worker registry. A driver with a queue list or a task market serves
+//!   only its polled queues. So a `1` does not prove that a process serves
+//!   the queue. `GET /admin/queues/scaling` counts the live workers (#3195).
 //!
 //! A task that the driver hands to the task market counts by its market
 //! row, as on `GET /admin/queues/scaling`. A task that waits is backlog. A
@@ -25,7 +27,7 @@ use axum::routing::get;
 
 use super::api::{ApiState, map_error};
 
-/// The workers that drain each queue of one file: its driver.
+/// The fixed `active_workers` value of each queue. It counts no live worker.
 const DRIVER_WORKERS: i64 = 1;
 
 /// The metrics route. It needs no admin, as on Postgres.

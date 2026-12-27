@@ -1870,7 +1870,7 @@ schedule and a retention override. `GET /admin/canary` answers the Postgres
 body, built by the same pure merge. It needs harvest admin. A plugin with no
 canary answers an empty, complete report.
 
-A SQLite file has one writer and no shard, so these things differ:
+The SQLite canary runs on the control file only, so these things differ:
 
 - Each probe schedule fires once per interval on the control file.
   Postgres fires one probe on each writable shard.
@@ -2048,8 +2048,13 @@ values differ:
 
 - The counts read the activity tasks only. A workflow runs on the driver,
   so it has no task row.
-- `harvest_queue_active_workers` is `1` for each listed queue, because the
-  driver is the one worker.
+- `harvest_queue_active_workers` is always `1` for each listed queue. The
+  route reads no worker registry. A driver with a queue list or a task
+  market serves only its polled queues. So a `1` does not prove that a
+  process serves the queue. `GET /admin/queues/scaling` counts the live
+  workers. Issue
+  [#3195](https://github.com/autumn-foundation/autumn-harvest/issues/3195)
+  tracks the gap.
 
 ### Queue admin routes
 
@@ -2088,8 +2093,8 @@ cannot drift on a field.
 - `GET /admin/queues/scaling` adds the task counts of each file. Its
   `active_workers` counts the healthy `Active` registry rows that name the
   queue, as on Postgres. `?format=prometheus` gives the text of
-  `GET /admin/metrics`, but `GET /admin/metrics` still counts the driver as
-  the one worker of each queue.
+  `GET /admin/metrics`, but `GET /admin/metrics` still reports a fixed `1`
+  for each queue.
 - Each file keeps its own fairness weights, as each Postgres shard does. A
   weight write reaches each file, a slot of another host through the
   inbox. A write that misses a file is a `207`. A new key on a queue at the cap of 1,000 overrides is a `409`.
