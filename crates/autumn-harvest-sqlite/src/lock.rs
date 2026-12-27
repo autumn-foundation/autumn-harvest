@@ -40,7 +40,8 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::Connection;
 
@@ -71,6 +72,45 @@ static HELD: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Mutex::def
 
 fn held() -> MutexGuard<'static, HashMap<PathBuf, usize>> {
     HELD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The counters of [`watch_lock_retries`], by lock path.
+static RETRY_WATCHES: Mutex<Vec<(PathBuf, Arc<AtomicUsize>)>> = Mutex::new(Vec::new());
+
+fn retry_watches() -> MutexGuard<'static, Vec<(PathBuf, Arc<AtomicUsize>)>> {
+    RETRY_WATCHES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A counter of the lock tries of this process that find the lock of the
+/// database file at `path` held.
+///
+/// Each such try of an open either sleeps for the next try or fails the
+/// open. A test reads the counter. So it proves that a read never waits in
+/// the lock retry, on any machine load, with no clock. With no watch, a
+/// held try only reads an empty list. The drop of the last clone of a
+/// counter ends its watch at the next call.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Io`] when `path` does not exist.
+#[doc(hidden)]
+pub fn watch_lock_retries(path: &Path) -> SqliteResult<Arc<AtomicUsize>> {
+    let lock = lock_path(&canonicalize(path)?);
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut watches = retry_watches();
+    watches.retain(|(_, watched)| Arc::strong_count(watched) > 1);
+    watches.push((lock, Arc::clone(&counter)));
+    drop(watches);
+    Ok(counter)
+}
+
+/// Count one held try of the lock file at `lock` on each of its watches.
+fn count_retry(lock: &Path) {
+    for (watched, counter) in retry_watches().iter() {
+        if watched == lock {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// An OS lock on a sidecar file that this process holds. Its drop
@@ -245,10 +285,14 @@ fn lock_file(db_path: &Path) -> SqliteResult<HeldFile> {
                 });
             }
             Ok(false) if attempt < LOCK_ATTEMPTS => {
+                count_retry(&path);
                 attempt += 1;
                 std::thread::sleep(LOCK_RETRY_DELAY);
             }
-            Ok(false) => return Err(SqliteError::DatabaseLocked { path }),
+            Ok(false) => {
+                count_retry(&path);
+                return Err(SqliteError::DatabaseLocked { path });
+            }
             Err(source) => return Err(SqliteError::Io { path, source }),
         }
     }
@@ -322,6 +366,29 @@ mod tests {
         );
         drop(held);
         drop(crate::SqliteRuntime::open(&path).unwrap());
+    }
+
+    /// A watch counts each held try of an open. A free lock counts none,
+    /// and a watch of another file counts none.
+    #[test]
+    fn a_watch_counts_each_held_try_of_an_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acme.harvest.db");
+        let other = dir.path().join("other.harvest.db");
+        drop(crate::SqliteRuntime::open(&path).unwrap());
+        drop(crate::SqliteRuntime::open(&other).unwrap());
+        let retries = watch_lock_retries(&path).unwrap();
+        let elsewhere = watch_lock_retries(&other).unwrap();
+        drop(crate::SqliteRuntime::open(&path).unwrap());
+        assert_eq!(retries.load(Ordering::Relaxed), 0);
+        let held = FileWriterLock::acquire(&path).unwrap();
+        assert!(crate::SqliteRuntime::open(&path).is_err());
+        drop(held);
+        assert_eq!(
+            retries.load(Ordering::Relaxed),
+            usize::try_from(LOCK_ATTEMPTS).unwrap()
+        );
+        assert_eq!(elsewhere.load(Ordering::Relaxed), 0);
     }
 
     /// A running runtime refuses a file lock.

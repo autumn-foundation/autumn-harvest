@@ -1199,6 +1199,8 @@ pub use crate::history_page::{
     StreamedEventRow,
 };
 pub use crate::llm_ledger::LlmLedgerRow;
+#[doc(hidden)]
+pub use crate::lock::watch_lock_retries;
 pub use crate::lock::{FileWriterLock, held_by_another_process};
 pub use crate::operator::{
     BufferedSignal, ChildRun, CountFilter, ExecutionCount, HeldChildRun, PendingChildStart,
