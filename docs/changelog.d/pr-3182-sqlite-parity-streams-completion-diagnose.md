@@ -3691,3 +3691,13 @@ SQLite file keeps its own fairness weights and build routing, so decision
 9 is only partly built. The SQLite metrics docs now say that
 `harvest_queue_active_workers` is a fixed `1`, not a count of live
 workers. The canary docs no longer say that a SQLite file has no shard.
+
+The SQLite test `a_sibling_probe_does_not_block_a_request` no longer reads
+a clock. It timed nine reads of a run that a sibling process drives, and
+failed on a loaded CI runner. Reads of 64 ms there took no lock retry,
+which waits 100 ms. A local count found no held try of the lock in the
+nine reads. The new `watch_lock_retries` in `autumn-harvest-sqlite` counts
+each try of this process that finds the lock of a file held. The test now
+asserts that the count stays at zero. It failed with 45 held tries when
+the fleet opened the file with no probe. The unit test
+`a_watch_counts_each_held_try_of_an_open` proves the counter.

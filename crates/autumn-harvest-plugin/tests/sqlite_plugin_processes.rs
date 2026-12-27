@@ -1944,6 +1944,11 @@ async fn a_shutdown_ends_the_wait_for_the_schedule_handoff() {
 
 /// A read of a file that the sibling drives uses a reader of this process
 /// at once. The probe never waits for the lock retry of an open.
+///
+/// The test counts each try of this process that finds the lock of the
+/// file held. A read that opened the file would find the sibling there and
+/// wait in the retry. A clock cannot tell that wait from the load of a busy
+/// machine, so the test reads the count, not the time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sibling_probe_does_not_block_a_request() {
     let dir = tempfile::tempdir().unwrap();
@@ -1951,25 +1956,22 @@ async fn a_sibling_probe_does_not_block_a_request() {
     let sibling = Sibling::spawn(dir.path(), "drive", &[slot]);
     let exec = sibling.execs[0].1.clone();
     let client = boot(dir.path(), false);
+    let retries = autumn_harvest_sqlite::watch_lock_retries(&slot_file(&client, slot))
+        .expect("a watch of the slot file");
 
-    let mut elapsed = Vec::new();
     for _ in 0..9 {
-        let began = Instant::now();
         let response = client
             .get(&format!("/harvest/workflows/{exec}"))
             .send()
             .await;
-        elapsed.push(began.elapsed());
         assert_eq!(response.status.as_u16(), 200);
         let body: Value = response.json();
         assert_eq!(body["execution"]["state"], "RUNNING", "{body}");
     }
-    // An open that waits for the lock retry sleeps four times 25 ms. So a
-    // request that waited takes 100 ms at least, on any load.
-    elapsed.sort();
-    assert!(
-        elapsed[elapsed.len() / 2] < Duration::from_millis(100),
-        "{elapsed:?}"
+    assert_eq!(
+        retries.load(Ordering::Relaxed),
+        0,
+        "a read waited in the lock retry of an open"
     );
     fleet_of(&client).database_fleet().close_all().await;
 }
