@@ -48,9 +48,11 @@ you need:
   operation and a runtime schedule still use the control file only. Some
   fleet reads, such as the run list, read only the slot files of their own
   host (#2949). Three task routes answer `501` (#2948).
-- **Load shedding, or the retry jitter of a dispatched activity.** The
-  `load_shed` option sheds no start, and a dispatched activity retries at
-  the base delay of its policy (#3195).
+- **Load shedding, the retry jitter of a dispatched activity, the retry
+  of a start-to-close timeout and the full preflight.** The `load_shed`
+  option sheds no start. A dispatched activity retries at the base delay
+  of its policy. A start-to-close timeout is terminal, and
+  `GET /admin/preflight` runs a subset of the Postgres checks (#3195).
 
 These are gaps, not non-goals: each has an issue under epic #2019 (see
 below).
@@ -251,8 +253,9 @@ ships, a gap is rejected by name:
   A `Distributed`, `Shard` or `ResidencyKey` child starts in the file of
   its slot through the relay.
 
-Two gaps are silent, not rejected: load shedding and the retry jitter of a
-dispatched activity (#3195). `docs/sqlite-backend.md` §12 states both.
+Some gaps are silent, not rejected: load shedding, the retry jitter of a
+dispatched activity, the terminal start-to-close timeout and the preflight
+subset (#3195). `docs/sqlite-backend.md` §12 states each one.
 
 A batch that breaks a solo rule is not a gap. Postgres refuses it too: a
 mutex acquire or an external activity beside another awaitable, or a local

@@ -3,13 +3,20 @@
 ## Status
 
 Proposed. Issues #2949 and #2948, epic #2019. It replaces the shared-file
-draft of the earlier plan for issue #2948. The commit-hook fence of
-decision 4 is built. Decisions 1, 2, 3 and 11 are built for tenant mode
-and slot mode. Slot mode routes each start surface, an exec id, a
-by-id lookup and a route of one schedule. Code schedules run on the slot
-files. Other routes still read the control file, and slot files
-have no replica yet. The later decisions land slice by slice, and each slice keeps
-this record true.
+draft of the earlier plan for issue #2948. Each decision below is built,
+in tenant mode and in slot mode.
+
+Slot mode places each start on a slot file, from each start surface. It
+routes an exec id, a by-id lookup and a route of one schedule to their
+file. Code schedules run on the slot files. A list, the count, the admin
+views and the reports read every file. A hold, the dead-letter routes and
+the admin writes reach every file. A search, a batch operation and a
+runtime schedule still use the control file only.
+
+`HarvestPlugin::sqlite_tenant_replica` ships the slot files and the tenant
+files, so a new owner restores a slot file from its replica. The control
+Harvest file has no takeover across hosts yet. Issue #2948 tracks it.
+`docs/sqlite-backend.md` lists each open gap with its issue.
 
 ## Context
 
@@ -182,5 +189,20 @@ this record true.
   `crates/autumn-harvest-plugin/tests/sqlite_plugin_slots.rs`.
 - The process election, the control standby and the crash takeover on one
   volume: `crates/autumn-harvest-plugin/tests/sqlite_plugin_processes.rs`.
-- The later decisions add their test files as they land: the relay, the
-  inbox, the remote decisions and the multi-host takeover.
+- The relay and the outbox across slot files:
+  `crates/autumn-harvest-plugin/tests/sqlite_plugin_slots/delivery.rs`,
+  `crates/autumn-harvest-plugin/tests/sqlite_plugin_slots/children.rs`
+  and `crates/autumn-harvest-sqlite/tests/integration/cross_slot_outbox.rs`.
+- The inbox of a front and of another host:
+  `crates/autumn-harvest-plugin/tests/sqlite_plugin_processes.rs` and
+  `crates/autumn-harvest-plugin/tests/sqlite_plugin_fleet_takeover/host_writes.rs`.
+- The task market and the remote decisions:
+  `crates/autumn-harvest-plugin/tests/sqlite_plugin_slots/queue_market_parity.rs`,
+  `crates/autumn-harvest-sqlite/tests/integration/remote_decisions.rs`,
+  `crates/autumn-harvest-sqlite/tests/integration/remote_decision_fence.rs`
+  and `crates/autumn-harvest-sqlite/tests/integration/remote_tasks.rs`.
+- The replica of a Harvest file:
+  `crates/autumn-harvest-plugin/tests/sqlite_plugin_fleet_replica.rs`.
+- The multi-host takeover of a slot file:
+  `crates/autumn-harvest-plugin/tests/sqlite_plugin_fleet_takeover.rs`
+  and its modules in `crates/autumn-harvest-plugin/tests/sqlite_plugin_fleet_takeover/`.

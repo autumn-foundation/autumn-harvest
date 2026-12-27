@@ -3640,6 +3640,16 @@ Each one failed on the old code. The tests
 and `remote_close_pause::a_silent_remote_attempt_records_on_the_serving_process`
 keep those timeouts on the serving process.
 
+A SQLite canary probe now starts its run on its probe queue, as on
+Postgres. The probe schedule of the SQLite plugin set no queue, so each
+probe run went to `default`. With the task market, a process that served
+only `default` then decided the probe of another queue. So the probe did
+not test the decision path of the queue that it names. Now each probe
+schedule stores its queue, and a SQLite file still fires it once per slot.
+The SQLite test `canary_parity::a_fired_probe_runs_on_its_probe_queue`
+failed on the old code. Its Postgres twin in `canary_integration.rs` has
+the same name.
+
 A `/workflows/{id}/children` page no longer loses a child that the relay
 created between its two reads. The page reads the child runs before the
 relay rows. On Postgres the page then dropped each relay row whose target

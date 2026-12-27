@@ -1858,7 +1858,9 @@ steps. Each body names the shard of each file that it reads.
   The Postgres checks of the catalog, the schedules, the retention
   visibility and the history ceiling do not run here yet. The Postgres
   write privilege probe, which covers `harvest_tls_policy`, has no SQLite
-  twin. A SQLite file has no grants.
+  twin. A SQLite file has no grants. This is a gap. Issue
+  [#3195](https://github.com/autumn-foundation/autumn-harvest/issues/3195)
+  ports the missing checks.
 
 ### Synthetic liveness canary
 
@@ -1868,17 +1870,22 @@ schedule and a retention override. `GET /admin/canary` answers the Postgres
 body, built by the same pure merge. It needs harvest admin. A plugin with no
 canary answers an empty, complete report.
 
-A SQLite file has one writer and no shard, so three things differ:
+A SQLite file has one writer and no shard, so these things differ:
 
-- Each probe schedule fires once per interval on the control file, on the
-  `default` queue. Postgres fires one probe on each writable shard, on the
-  probe queue. The probe input still names its queue.
+- Each probe schedule fires once per interval on the control file.
+  Postgres fires one probe on each writable shard. On each backend the
+  probe run starts on its probe queue, and the probe input names that
+  queue too.
 - The report has one probe for each configured queue, on the shard of the
   control file. Only the control router serves the route, and it reads the
   control file. A
   tenant file and a slot file run no probe yet.
-- The writer drains every queue. So a probe of any queue completes while
-  the driver runs. On Postgres a probe of a queue with no worker times out.
+
+A process decides the probe run only when it serves the probe queue, as a
+Postgres worker of that queue claims it. A driver with no task market and
+no queue list serves each queue. With a task market, the decision goes to
+a process that serves the probe queue. A probe of a queue that no process
+serves times out, as on Postgres.
 
 The run list hides the canary runs unless `workflow_name` names a probe, and
 `GET /workflows/count` never counts them, as on Postgres.
@@ -3434,7 +3441,7 @@ no-op would let an app believe a protection or a feature is on.
 | `harvest.sqlite.path`, `sqlite_per_tenant()` or `sqlite_slots` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_slots` together with `sqlite_per_tenant()` | both modes write slot keys to one wake table. See [Slot mode](#slot-mode) |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |
-| `harvest.worker_enabled = false` with no control database | a front sends its writes through the control database. A role that turns off `harvest.worker`, `web` included, does not stop the driver ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)): only `harvest.worker_enabled = false` makes a front |
+| `harvest.worker_enabled = false` with no control database (no `database.url`) | [#3195](https://github.com/autumn-foundation/autumn-harvest/issues/3195): the boot fails with an error that names `database.url`. A front sends each write through the inbox of the control database, so it cannot run without one. Postgres has no such refusal. A role that turns off `harvest.worker`, `web` included, does not stop the driver ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)): only `harvest.worker_enabled = false` makes a front |
 
 The `sqlite::parity` unit tests fail while the build refuses an option that
 `OPTION_GAPS` does not list with its issue. They cover the options of the
@@ -3464,6 +3471,11 @@ A dispatched activity retries with no jitter on SQLite. A `RetryPolicy`
 with a `JitterPolicy` waits the base delay of the policy, and Postgres
 applies the seeded jitter. Issue #3195 ports it too. See
 [Retry jitter](retry-jitter.md#sqlite).
+
+A start-to-close timeout of an activity is terminal on SQLite. Postgres
+retries it per the retry policy. This backend seals the activity with
+`ActivityTimedOut { StartToClose }` and makes no retry. Issue #3195 ports
+the retry.
 
 `ramp_guard` runs on SQLite. The guard reads and clears each Harvest file,
 and writes its audit row to the control store. A slot of another host

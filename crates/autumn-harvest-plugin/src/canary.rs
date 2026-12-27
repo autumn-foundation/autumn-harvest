@@ -467,9 +467,9 @@ pub enum ProbeSchedule {
     /// One fire on each writable shard, on the probe queue. Postgres stores
     /// this shape.
     PerWritableShard,
-    /// One fire on the `default` queue of the file. One SQLite writer
-    /// drains every queue, so the probe still dispatches its activity on
-    /// the probe queue.
+    /// One fire on the file that stores the schedule, on the probe queue.
+    /// The task market sends the decision of the probe run to a process
+    /// that serves that queue. A Postgres worker of the queue claims it so.
     SingleWriter,
 }
 
@@ -477,9 +477,9 @@ pub enum ProbeSchedule {
 ///
 /// The probe workflows, the activity and the retention overrides are the
 /// same on each backend. Only the schedule shape differs. A SQLite file
-/// stores both shapes, and each one fires once per slot on one file. The
-/// SQLite shape starts the probe on the `default` queue. The probe input
-/// still names the probe queue, so the probe dispatches its activity there.
+/// stores both shapes, and each one fires once per slot on one file. Each
+/// shape starts the probe run on the probe queue. The probe input names the
+/// queue too, so the probe dispatches its activity there.
 #[must_use]
 pub fn register_canary_on(
     mut builder: HarvestBuilder,
@@ -517,15 +517,17 @@ pub fn register_canary_on(
 
         // Schedule the probe so that it never piles up (AC6), with a per-run
         // deadline (AC6). The input carries the queue so the probe workflow
-        // dispatches its activity there. On Postgres the schedule fires on
-        // every writable shard (AC4), on the probe queue. A SQLite file is
+        // dispatches its activity there. Each shape starts the probe run on
+        // the probe queue, so a worker of that queue decides it. On Postgres
+        // the schedule fires on every writable shard (AC4). A SQLite file is
         // one writable shard, so each shape fires once there.
         let mut ws = WorkflowSchedule::new(wf_name.clone(), Schedule::Interval(cfg.interval()))
             .with_overlap_policy(OverlapPolicy::Skip)
             .with_execution_timeout(per_probe_timeout)
-            .with_input(serde_json::json!({ "queue": queue }));
+            .with_input(serde_json::json!({ "queue": queue }))
+            .with_queue_name(queue.clone());
         if schedule == ProbeSchedule::PerWritableShard {
-            ws = ws.with_queue_name(queue.clone()).with_all_writable_shards();
+            ws = ws.with_all_writable_shards();
         }
         builder = builder.workflow_schedule(ws);
 
@@ -1216,9 +1218,9 @@ mod tests {
         );
     }
 
-    /// The SQLite shape keeps one fire per probe on the `default` queue.
-    /// The input still names the probe queue, and the rest of the
-    /// registration is the Postgres one.
+    /// The SQLite shape keeps one fire per probe, on the probe queue. The
+    /// input names the probe queue too, and the rest of the registration is
+    /// the Postgres one.
     #[test]
     fn register_canary_single_writer_shape() {
         let cfg = CanaryConfig::new(Duration::from_secs(30))
@@ -1229,7 +1231,7 @@ mod tests {
             let name = format!("__harvest_canary_probe__{queue}");
             let s = canary_schedule(&builder, &name);
             assert!(!s.all_writable_shards, "{name}");
-            assert_eq!(s.queue_name, "default", "{name}");
+            assert_eq!(s.queue_name, queue, "{name}");
             assert!(matches!(s.overlap_policy, OverlapPolicy::Skip), "{name}");
             assert_eq!(s.execution_timeout, Some(cfg.per_probe_timeout()));
             assert_eq!(s.schedule, Schedule::Interval(cfg.interval()));
@@ -1341,9 +1343,8 @@ mod tests {
 
     /// A SQLite runtime stores the Postgres shape, which asks for every
     /// writable shard. One file is one writable shard, so the schedule
-    /// fires once per slot, as the SQLite shape does. The two shapes differ
-    /// in the queue of the stored row only: the Postgres shape keeps the
-    /// probe queue, and the SQLite shape keeps `default`.
+    /// fires once per slot, as the SQLite shape does. Each shape stores the
+    /// probe queue, and its run starts on that queue.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn each_probe_shape_fires_once_on_a_sqlite_file() {
@@ -1363,8 +1364,11 @@ mod tests {
             assert_eq!(row.input, serde_json::json!({ "queue": "email" }));
             assert!(matches!(row.overlap_policy, OverlapPolicy::Skip));
         }
-        assert_eq!(single_row.config.queue_name, "default");
+        assert_eq!(single_row.config.queue_name, "email");
         assert_eq!(postgres_row.config.queue_name, "email");
+        for run in single_runs.iter().chain(&postgres_runs) {
+            assert_eq!(run.queue_name.value().map(String::as_str), Some("email"));
+        }
     }
 
     // ── build_canary_report (pure read-model, no DB) ─────────────────────────

@@ -242,6 +242,11 @@ Missing migrations, unreachable shard, no worker for a required queue, stale
 workers, disabled scheduler path for registered schedules, DLQ read failure, or
 an admin API mounted without the expected auth boundary.
 
+On the SQLite backend, preflight runs a subset of these checks. The
+catalog, schedule, retention visibility and history ceiling checks do not
+run there, and the write privilege probe has no twin. Issue #3195 ports
+them. See [Admin reads](../sqlite-plugin.md#admin-reads).
+
 A `catalog_consistency` failure means the registration itself is inconsistent —
 a DAG or an opted-in workflow references an activity or child workflow that is
 not registered in this process. Read the named references out of
