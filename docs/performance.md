@@ -3197,6 +3197,10 @@ standalone note rather than part of the claim-path attribution table above:
   replayed node dropped the copy unread: 45.9% of the heap blocks of a cold
   24-layer graph. Only a dispatch builds the input now: -24.39% `Ir` and
   -42.42% heap blocks for that graph.
+* [`docs/performance-race-settle.md`](performance-race-settle.md)
+  — a run that waits for a signal or a child with a deadline, `N` times, on
+  `SqliteRuntime`. Each settled race read the history to its end, so a
+  replay was quadratic: 52.16% of all `Ir` of the signal inbox at N=400.
 * [`docs/performance-agent-model-turn.md`](performance-agent-model-turn.md)
   — `AgentHarness::model_turn`, the activity side of one agent model turn
   (issues #1973, #2264); baseline only. The delta form re-hashes the whole
