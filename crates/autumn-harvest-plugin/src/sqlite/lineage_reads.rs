@@ -179,7 +179,8 @@ impl Forward for ProbeLineage {
 /// The runs of `children` that one file holds.
 ///
 /// A tree level asks the target file of each relay row that it did not
-/// list. See [`crate::lineage::children_by_target`].
+/// list, when the window of that file came back full. See
+/// [`crate::lineage::cut_by_window`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeExecutions {
     /// The children to look for.
@@ -553,7 +554,11 @@ pub(super) async fn lineage_report(
         let mut rows = Vec::new();
         let mut pending = Vec::new();
         let mut saturated = false;
+        let mut full = BTreeSet::new();
         for (shard_id, level) in tally.absorb(each_file(state, &mut owners, &op).await) {
+            if window.is_full(level.children.len()) {
+                full.insert(shard_id);
+            }
             saturated |=
                 window.is_full(level.children.len()) || window.is_full(level.pending.len());
             rows.extend(
@@ -566,9 +571,10 @@ pub(super) async fn lineage_report(
         }
         let found: HashSet<ExecutionId> = rows.iter().map(|row| row.exec_id).collect();
         let unlisted = crate::lineage::unstarted(pending, |child| found.contains(&child));
-        // The window can leave out a child that the relay created already.
-        // So its target file says whether it holds the child.
-        let held = started_children(state, &mut tally, &mut owners, &unlisted).await;
+        // A full window can leave out a child that the relay created
+        // already. So its target file says whether it holds the child.
+        let cut = crate::lineage::cut_by_window(&unlisted, &full);
+        let held = started_children(state, &mut tally, &mut owners, &cut).await;
         rows.extend(
             crate::lineage::unstarted(unlisted, |child| held.contains(&child))
                 .into_iter()

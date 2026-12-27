@@ -986,6 +986,7 @@ impl PendingPage {
 /// A bounded read can leave such a child out of `found`, past its window.
 /// So a read asks the target shard of each row that is left, with
 /// [`children_by_target`], and drops each row whose child the shard holds.
+/// A tree level asks only for the rows of [`cut_by_window`].
 pub fn unstarted(
     pending: Vec<PendingStart>,
     found: impl Fn(ExecutionId) -> bool,
@@ -1015,6 +1016,26 @@ pub fn children_by_target(pending: &[PendingStart]) -> BTreeMap<i32, Vec<Executi
             .push(start.child);
     }
     by_target
+}
+
+/// The starts of `unlisted` whose target shard gave a full window of
+/// child runs at this tree level.
+///
+/// Only a full window can cut a child that the relay created already. So
+/// only such a row asks its target shard, with [`children_by_target`]. A
+/// level reads the child runs of a shard before the relay rows of another
+/// shard. The relay can create a child between those two reads. A target
+/// whose window is not full cut no child, so its row stays, and the level
+/// shows it as `PENDING_START`. That row is stale, but the child shows. A
+/// full window marks the level truncated, so a child that a drop hides
+/// there still counts as cut.
+#[must_use]
+pub fn cut_by_window(unlisted: &[PendingStart], full: &BTreeSet<i32>) -> Vec<PendingStart> {
+    unlisted
+        .iter()
+        .filter(|start| full.contains(&start.target_shard))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -1249,6 +1270,31 @@ mod tests {
             [(1, vec![id(3), id(5)]), (2, vec![id(4)])]
         );
         assert!(children_by_target(&[]).is_empty());
+    }
+
+    /// A tree level asks a target shard only when the window of that shard
+    /// came back full. A row whose target window is not full stays.
+    #[test]
+    fn only_a_full_target_window_checks_its_relay_rows() {
+        let root = id(1);
+        let mut away = start(id(4), root, 1);
+        away.target_shard = 2;
+        let unlisted = [start(id(3), root, 0), away, start(id(5), root, 2)];
+        let cut = cut_by_window(&unlisted, &BTreeSet::from([2]));
+        assert_eq!(
+            cut.iter().map(|start| start.child).collect::<Vec<_>>(),
+            [id(4)]
+        );
+        let cut = cut_by_window(&unlisted, &BTreeSet::from([1, 2]));
+        assert_eq!(
+            cut.iter().map(|start| start.child).collect::<Vec<_>>(),
+            [id(3), id(4), id(5)]
+        );
+        let cut = cut_by_window(&unlisted, &BTreeSet::new());
+        assert_eq!(
+            cut.iter().map(|start| start.child).collect::<Vec<_>>(),
+            [] as [ExecutionId; 0]
+        );
     }
 
     /// Children page filters of `limit` rows.

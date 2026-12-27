@@ -3602,3 +3602,17 @@ The test `a_tree_level_drops_a_relay_row_whose_child_is_past_its_window`
 on each backend proves it. The SQLite test failed on the old code. The
 unit tests are `the_unlisted_children_group_by_their_target_shard` and
 `the_existence_read_names_the_runs_that_the_file_holds`.
+
+A `/workflows/{id}/tree` level drops a relay row only when the window of
+its target shard or slot file came back full. A level reads the child
+runs before the relay rows, so the relay can create a child between those
+reads. The check then found that child and dropped its row, and the tree
+showed no node for it, with `truncated` false. A row whose target window
+is not full now stays as `PENDING_START`, as before the check. A full
+window marks the level truncated, so a child that a drop hides there
+still counts as cut. `cut_by_window` in the plugin lineage module holds
+the rule for both backends. The test
+`a_tree_level_keeps_a_relay_row_whose_target_window_is_not_full` on each
+backend proves it, with the unit test
+`only_a_full_target_window_checks_its_relay_rows`. The backend docs no
+longer say that the tree never shows a started child as `PENDING_START`.

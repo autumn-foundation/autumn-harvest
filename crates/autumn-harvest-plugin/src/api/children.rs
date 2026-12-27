@@ -727,7 +727,12 @@ async fn build_lineage_report(
 
         // A shard whose window came back full may have had rows cut by the
         // SQL LIMIT that the budget sentinel never got to observe.
-        let saturated = observations.iter().any(|o| window.is_full(o.rows.len()))
+        let full: BTreeSet<i32> = observations
+            .iter()
+            .filter(|o| window.is_full(o.rows.len()))
+            .map(|o| o.shard_id)
+            .collect();
+        let saturated = !full.is_empty()
             || pending_observations
                 .iter()
                 .any(|o| window.is_full(o.rows.len()));
@@ -736,10 +741,11 @@ async fn build_lineage_report(
             absorb_lineage_observations(pending_observations, &mut shard_errors, &mut observed);
         let found: HashSet<uuid::Uuid> = rows.iter().map(|row| row.exec_id.as_uuid()).collect();
         let unlisted = crate::lineage::unstarted(pending, |child| found.contains(&child.as_uuid()));
-        // The window can leave out a child that the relay created already.
-        // So its target shard says whether it holds the child.
+        // A full window can leave out a child that the relay created
+        // already. So its target shard says whether it holds the child.
+        let cut = crate::lineage::cut_by_window(&unlisted, &full);
         let held: HashSet<uuid::Uuid> = absorb_lineage_observations(
-            started_children_on_shards(&pools, &unlisted).await,
+            started_children_on_shards(&pools, &cut).await,
             &mut shard_errors,
             &mut observed,
         )

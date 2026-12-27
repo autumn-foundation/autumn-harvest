@@ -1258,6 +1258,72 @@ async fn a_tree_level_drops_a_relay_row_whose_child_is_past_its_window() {
     );
 }
 
+/// A tree level keeps a relay row whose target shard gave a window that
+/// is not full, also when that shard holds its child.
+///
+/// The level reads the child runs of each shard before the relay rows. So
+/// the relay can create a child between those reads. The child is then
+/// absent from the level, and its relay row still waits. A window that is
+/// not full cut no child, so the level shows the row as `PENDING_START`.
+/// The test makes that state: shard 1 holds a run with no parent, and
+/// shard 0 holds a relay row for it. Twin of the SQLite
+/// `a_tree_level_keeps_a_relay_row_whose_target_window_is_not_full`.
+#[tokio::test]
+async fn a_tree_level_keeps_a_relay_row_whose_target_window_is_not_full() {
+    let (admin, _guard) = setup_server().await;
+    let url0 = create_shard_db(&admin, &unique("lineage_w0")).await;
+    let url1 = create_shard_db(&admin, &unique("lineage_w1")).await;
+    let mut conn0 = AsyncPgConnection::establish(&url0).await.expect("shard 0");
+    let mut conn1 = AsyncPgConnection::establish(&url1).await.expect("shard 1");
+
+    let root = insert(&mut conn0, Spec::root("root")).await;
+    let listed = insert(
+        &mut conn1,
+        Spec::child(root, "listed", -20)
+            .on_shard(1)
+            .in_state("COMPLETED"),
+    )
+    .await;
+    // The relay created this child after the level read of shard 1. The
+    // run has no parent, so the level read leaves it out as the race does.
+    let late = insert(&mut conn1, Spec::root("late").on_shard(1)).await;
+    insert_pending_start_at(
+        &mut conn0,
+        root,
+        late.as_uuid(),
+        Timestamp::now() - SignedDuration::from_hours(1),
+    )
+    .await;
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url0));
+    pools.insert(ShardId::new(1), build_pool(&url1));
+    let app = build_app(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0, 1]),
+    );
+
+    let (status, tree) = get_json(&app, &format!("/workflows/{root}/tree")).await;
+    assert_eq!(status, StatusCode::OK, "{tree}");
+    wire_contract::tree_shape(&tree);
+    let below = children_of(&tree["root"]);
+    let state_of = |exec: ExecutionId| {
+        below
+            .iter()
+            .find(|node| node["execution_id"] == exec.to_string())
+            .map(|node| node["state"].clone())
+    };
+    assert_eq!(below.len(), 2, "{tree}");
+    assert_eq!(state_of(listed), Some(json!("COMPLETED")), "{tree}");
+    assert_eq!(
+        state_of(late),
+        Some(json!("PENDING_START")),
+        "a child that no window cut keeps its relay row: {tree}"
+    );
+    assert_eq!(tree["status"], "complete", "{tree}");
+    assert_eq!(tree["truncated"], false, "{tree}");
+}
+
 /// The execution id in the children cursor of `body`.
 fn cursor_id(body: &Value) -> Option<String> {
     body["next_cursor"]
