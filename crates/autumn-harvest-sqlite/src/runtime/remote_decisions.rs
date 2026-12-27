@@ -1329,6 +1329,7 @@ impl SqliteRuntime {
             activity_defaults: self.workflow_policies.run_defaults(),
             served_queues: None,
             worker_build: &self.worker_build,
+            task_outcomes: self.task_outcomes.as_deref(),
             shard_label: 0,
             // A local activity gets no progress sink on either backend, so
             // its live chunks drop. The inline drive passes none to a local

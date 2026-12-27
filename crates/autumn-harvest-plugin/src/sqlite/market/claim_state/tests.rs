@@ -23,6 +23,7 @@ fn row(task_id: &str, kind: &str, state: &str, claimant: Option<&str>, admitted:
         admitted: i32::from(admitted),
         queue: "remote".to_owned(),
         posted_at: 1_000,
+        builds: None,
     }
 }
 
@@ -187,6 +188,7 @@ fn poller(queues: &[&str], handlers: Option<Handlers>) -> Poller {
         queues: queues.iter().map(|queue| (*queue).to_owned()).collect(),
         labels: HashMap::from([("gpu".to_owned(), "true".to_owned())]),
         handlers,
+        build: "v1".to_owned(),
     }
 }
 
@@ -204,19 +206,61 @@ fn a_poller_runs_only_a_registered_type_of_a_listed_queue() {
             }),
         )],
     };
-    assert!(registered.run("remote", "step", None));
-    assert!(registered.run("remote", "step", Some("gpu = true")));
-    assert!(!registered.run("remote", "step", Some("gpu = false")));
-    assert!(!registered.run("remote", "other", None));
-    assert!(!registered.run("slow", "step", None));
-    assert!(registered.decide("remote", "flow"));
-    assert!(!registered.decide("remote", "other"));
+    assert!(registered.run("remote", "step", None, None));
+    assert!(registered.run("remote", "step", Some("gpu = true"), None));
+    assert!(!registered.run("remote", "step", Some("gpu = false"), None));
+    assert!(!registered.run("remote", "other", None, None));
+    assert!(!registered.run("slow", "step", None, None));
+    assert!(registered.decide("remote", "flow", None));
+    assert!(!registered.decide("remote", "other", None));
     let older = Pollers {
         rows: vec![poller(&["remote"], None)],
     };
-    assert!(older.run("remote", "other", None));
-    assert!(older.decide("remote", "other"));
-    assert!(!Pollers::default().decide("remote", "flow"));
+    assert!(older.run("remote", "other", None, None));
+    assert!(older.decide("remote", "other", None));
+    assert!(!Pollers::default().decide("remote", "flow", None));
+}
+
+/// A row with builds is claimable only by a process of one of its builds.
+/// A row with no builds is claimable by each build, as the claim rule reads
+/// it.
+#[test]
+fn a_poller_claims_only_a_row_of_its_own_build() {
+    let pollers = Pollers {
+        rows: vec![poller(&["remote"], None)],
+    };
+    let own = ["v1".to_owned()];
+    let compat = ["v2".to_owned(), "v1".to_owned()];
+    let other = ["v2".to_owned()];
+    assert!(pollers.run("remote", "step", None, Some(&own)));
+    assert!(pollers.run("remote", "step", None, Some(&compat)));
+    assert!(!pollers.run("remote", "step", None, Some(&other)));
+    assert!(pollers.decide("remote", "flow", Some(&compat)));
+    assert!(!pollers.decide("remote", "flow", Some(&other)));
+    assert!(!pollers.decide("remote", "flow", Some(&[])));
+}
+
+/// The builds of a row parse from its JSON array. A value that does not
+/// parse lets no build claim the row. The map keys each list by its first
+/// build.
+#[test]
+fn the_builds_of_a_row_parse_and_key_by_the_required_build() {
+    let mut pinned = row("t1", "activity", "PENDING", None, false);
+    pinned.builds = Some(r#"["v2","v1"]"#.to_owned());
+    assert_eq!(
+        pinned.builds(),
+        Some(vec!["v2".to_owned(), "v1".to_owned()])
+    );
+    let mut broken = row("t2", "activity", "PENDING", None, false);
+    broken.builds = Some("not json".to_owned());
+    assert_eq!(broken.builds(), Some(Vec::new()));
+    let open = row("t3", "activity", "PENDING", None, false);
+    assert_eq!(open.builds(), None);
+    let read = states(vec![pinned, broken, open], &[], &[]);
+    assert_eq!(
+        read.allowed_builds(),
+        HashMap::from([("v2".to_owned(), vec!["v2".to_owned(), "v1".to_owned()])])
+    );
 }
 
 /// A stored handler set parses, and a value that does not parse counts as

@@ -93,7 +93,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::api::ApiState;
 use super::fanout::{CONTROL_SHARD, FILE_SHARD};
-use super::registry::{Beat, Stored, WorkerRegistry};
+use super::registry::{Beat, PublishedStats, Stored, WorkerRegistry};
 use super::tenant_harvest_file;
 use crate::api::workers::{
     Capability, DrainWorkerRequest, capable_of, drain_deadline, fleet_health_json,
@@ -280,6 +280,9 @@ impl Workers {
             row.status != WorkerStatus::Stopped.as_str()
                 && self.health(row, threshold) == WorkerHealth::Healthy
         }) {
+            if row.serves_every_queue() {
+                return Ok(Vec::new());
+            }
             served.extend(serde_json::from_str::<Vec<String>>(&row.queues).unwrap_or_default());
         }
         Ok(declared
@@ -351,6 +354,8 @@ impl Workers {
                 owner: row.owner.clone(),
                 scheduler: row.fires_schedules(),
                 handlers: super::market::claim_state::Handlers::of_stored(row.handlers.as_deref()),
+                every_queue: row.serves_every_queue(),
+                stats: row.published_stats().map(|stats| (stats, row.beat)),
             })
             .collect())
     }
@@ -621,6 +626,11 @@ pub(super) struct OwnedRow {
     pub(super) scheduler: bool,
     /// The handler types of the process. `None` counts for each type.
     pub(super) handlers: Option<super::market::claim_state::Handlers>,
+    /// Whether the process claims each queue of the files that it drives.
+    pub(super) every_queue: bool,
+    /// The published task statistics of the process, with the beat that
+    /// wrote them. A row of an older build has none.
+    pub(super) stats: Option<(PublishedStats, i64)>,
 }
 
 /// How a claimant of the task market looks to this process.
@@ -780,6 +790,9 @@ pub struct Heartbeat {
     /// The task market of the process, if the fleet has one. A drain stops
     /// its claims.
     pub market: Option<Arc<super::market::Market>>,
+    /// The outlier window of the process. Each beat publishes a snapshot of
+    /// it with the cohort key of the process.
+    pub task_outcomes: Arc<autumn_harvest::worker_outlier::TaskOutcomeWindow>,
 }
 
 /// What the loop does after one beat.
@@ -827,6 +840,53 @@ impl Heartbeat {
         advertise_codec_capability(&operator, &codecs.registered_key_ids()).to_string()
     }
 
+    /// The cohort key of the process: what decides which activity attempts
+    /// it runs, and in which mix.
+    ///
+    /// It holds the served queues and the queue rule, the build, the
+    /// operator labels, the handler types, the slots, the window length and
+    /// the codec keys. The Postgres key holds more of the claim policy. This
+    /// backend has no fairness key, no weights and no dispatch channel, so
+    /// those parts do not apply. Each beat reads the codec keys again, so a
+    /// key change starts a new cohort, as on Postgres.
+    fn cohort(&self) -> String {
+        let mut queues: Vec<String> =
+            serde_json::from_str(&self.template.queues).unwrap_or_default();
+        queues.sort_unstable();
+        queues.dedup();
+        let labels: std::collections::BTreeMap<String, Value> =
+            serde_json::from_str(&self.template.labels).unwrap_or_default();
+        let handlers: Value = self
+            .template
+            .handlers
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or(Value::Null);
+        let mut codecs = self.state.flags.payload_codecs().registered_key_ids();
+        codecs.sort_unstable();
+        let window = autumn_harvest::worker_outlier::window_max_age(self.interval);
+        json!({
+            "queues": queues,
+            "every_queue": self.template.every_queue,
+            "build_id": self.template.build_id,
+            "labels": labels,
+            "handlers": handlers,
+            "slots": self.template.max_concurrency,
+            "sessions": self.template.max_concurrent_sessions,
+            "outcome_window_ms": u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
+            "codecs": codecs,
+        })
+        .to_string()
+    }
+
+    /// The `task_stats` value of the next beat: the cohort key and a
+    /// snapshot of the window in that cohort.
+    fn task_stats(&self) -> Option<String> {
+        let cohort = self.cohort();
+        let stats = self.task_outcomes.snapshot_in_cohort(&cohort);
+        serde_json::to_string(&PublishedStats { cohort, stats }).ok()
+    }
+
     /// Write one beat, and act on a drain of an operator.
     async fn tick(&self, drain_seen: &mut Option<i64>) -> Result<Flow, String> {
         let driven = driven(&self.state);
@@ -847,6 +907,7 @@ impl Heartbeat {
             driven_files: json!(files).to_string(),
             in_flight_count: in_flight,
             labels: self.labels(),
+            task_stats: self.task_stats(),
             ..self.template.clone()
         };
         let Some(row) = self.workers.registry.beat(&beat).await? else {
@@ -1070,7 +1131,10 @@ async fn stored_row(workers: &Workers, worker_id: &str) -> Result<Option<Stored>
 }
 
 /// `GET /workers/{worker_id}`. The row names the `RUNNING` tasks of each
-/// file that the worker still drives. A stale or stopped worker names none.
+/// file that the worker still drives. A stale or stopped worker names none
+/// of them. The row also names each market row that the worker holds, as a
+/// Postgres worker names each row that it claimed. The sweep returns the
+/// claims of a dead worker, so a stale worker names them only until then.
 async fn detail(
     State(state): State<ApiState>,
     UrlPath(worker_id): UrlPath<String>,
@@ -1092,6 +1156,10 @@ async fn detail(
     })
     .await
     .unwrap_or_default();
+    let held = super::market::claim_state::held_by(&workers, &worker_id, ACTIVE_TASK_LIMIT)
+        .await
+        .map_err(AutumnError::internal_server_error_msg)?;
+    ids.extend(held.iter().filter_map(|id| id.parse::<uuid::Uuid>().ok()));
     ids.sort_unstable();
     ids.dedup();
     row.active_task_ids = ids;
@@ -1313,6 +1381,8 @@ mod tests {
             driven_files: "[]".to_owned(),
             scheduler: 1,
             handlers: None,
+            every_queue: 0,
+            task_stats: None,
         }
     }
 

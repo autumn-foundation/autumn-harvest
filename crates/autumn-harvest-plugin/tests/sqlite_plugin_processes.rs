@@ -7237,6 +7237,132 @@ async fn a_remote_decided_run_with_no_decider_diagnoses_workflow_no_worker() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+/// The diagnosis of `exec` until `done` holds, or the last one after 30 s.
+async fn diagnosis_until(client: &TestClient, exec: &str, done: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let body = diagnosis_of(client, exec).await;
+        if done(&body) || Instant::now() >= deadline {
+            return body;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// A remote task pinned to the build `v1` waits while the one serving
+/// process runs `v2`. That process serves the queue, but its build may not
+/// claim the task, so the run has no live worker. A compat pair from `v2`
+/// to `v1` then counts as cover, and the run is healthy again. Twin of
+/// `stall_diagnosis_integration::task_requiring_an_absent_build_reports_no_worker_despite_queue_coverage`
+/// and `declared_build_compatibility_counts_as_coverage`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_activity_pinned_to_an_absent_build_diagnoses_no_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot_knobs(dir.path(), false, &build_v1());
+    pin_default_to_v1(&client).await;
+    drive_every_slot(&client).await;
+    let newer = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &[
+            (QUEUES_VAR, "default,remote"),
+            (BEAT_VAR, "1000"),
+            (SLEEP_VAR, "600000"),
+            (BUILD_VAR, "v2"),
+        ],
+    );
+    let (exec, file) = start_driven(&client, "remote_flow", 0, "absent", Value::Null).await;
+    published(dir.path(), "pid_step").await;
+    stays_waiting(&file, &exec, Duration::from_secs(2)).await;
+    ran_no_body(&newer, "PROBE:BODY");
+
+    let body = diagnosis_of(&client, &exec).await;
+    assert_eq!(body["blocked_on"]["type"], "activity_no_worker", "{body}");
+    assert_eq!(body["blocked_on"]["queue"], REMOTE, "{body}");
+    assert_eq!(body["health"], "stalled", "{body}");
+
+    let added = call(
+        &client,
+        "/harvest/admin/build-routing/compat",
+        &json!({ "build_id": "v2", "compatible_with": "v1" }),
+    )
+    .await;
+    assert!(added.0 < 300, "{added:?}");
+    let body = diagnosis_until(&client, &exec, |body| body["health"] == "healthy").await;
+    assert_eq!(body["health"], "healthy", "{body}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The decision of a run pinned to the build `new` waits in the market.
+/// The driver runs `old`. It serves the queue and registers the type, but
+/// its build may not claim the decision, so the run has no live worker.
+/// Twin of the build half of
+/// `stall_diagnosis_integration::claimed_workflow_task_on_a_dead_queue_reports_workflow_no_worker`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_decision_pinned_to_an_absent_build_diagnoses_workflow_no_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let knobs = Knobs {
+        build_id: Some("old".to_owned()),
+        ..Knobs::default()
+    };
+    let client = boot_knobs(dir.path(), false, &knobs);
+    let pinned = call(
+        &client,
+        "/harvest/admin/build-routing/policies",
+        &json!({ "queue_name": "default", "build_id": "new" }),
+    )
+    .await;
+    assert_eq!(pinned.0, 200, "{pinned:?}");
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let exec = start_with(
+        &client,
+        "mixed_built_flow",
+        &id_on("mixed_built_flow", slot, "absent"),
+        Value::Null,
+    )
+    .await;
+    eventually(Duration::from_secs(30), "a published decision", || {
+        decision_rows(dir.path(), "PENDING") == 1
+    })
+    .await;
+
+    let body = diagnosis_of(&client, &exec).await;
+    assert_eq!(body["blocked_on"]["type"], "workflow_no_worker", "{body}");
+    assert_eq!(body["blocked_on"]["queue"], "default", "{body}");
+    assert_eq!(body["health"], "stalled", "{body}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The worker detail of a serving process lists the market row that it
+/// claimed, as a Postgres worker lists each row that it claimed. The task
+/// runs on a file that the serving process does not drive, so only the
+/// market names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_worker_detail_of_a_serving_process_lists_its_market_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let server = Sibling::spawn_with(dir.path(), "drive", &[], &serving("200", "600000"));
+    let (_exec, _file) = start_driven(&client, "remote_flow", 0, "detail", Value::Null).await;
+    server.wait_for("PROBE:BODY", Duration::from_secs(30));
+    let (claimant, task_id): (String, String) = {
+        let conn = rusqlite::Connection::open(dir.path().join("control.db")).expect("control");
+        conn.query_row(
+            "SELECT claimant, task_id FROM harvest_fleet_tasks \
+             WHERE kind = 'activity' AND state = 'RUNNING'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("a claimed market row")
+    };
+
+    let (status, detail) = driver_get(&client, &format!("/harvest/workers/{claimant}")).await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["active_task_ids"], json!([task_id]), "{detail}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
 #[path = "sqlite_plugin_processes/tenant_triggers.rs"]
 mod tenant_triggers;
 

@@ -281,6 +281,10 @@ pub struct Registry {
     /// The `[harvest.worker] build_id` of this process. A driver claims and
     /// decides only the runs that this build may run. Empty by default.
     pub worker_build: String,
+    /// The outlier window of this process. Each driver, the decider and the
+    /// serving loops count each attempt that they run in it. The heartbeat
+    /// publishes a snapshot of it in the worker registry.
+    pub task_outcomes: Arc<autumn_harvest::worker_outlier::TaskOutcomeWindow>,
 }
 
 impl Registry {
@@ -330,6 +334,7 @@ impl Registry {
             relay: None,
             served_queues: None,
             worker_build: String::new(),
+            task_outcomes: Arc::default(),
         }
     }
 }
@@ -1266,6 +1271,7 @@ impl Driver {
             runtime.expect_decision_adoption();
         }
         runtime.set_worker_build(registry.worker_build.clone());
+        runtime.set_task_outcomes(Some(Arc::clone(&registry.task_outcomes)));
         runtime
             .set_worker_labels(registry.worker_labels.clone())
             .map_err(|error| format!("cannot set the worker labels: {error}"))?;
