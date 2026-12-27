@@ -4881,10 +4881,6 @@ backends, and each gap below has an issue under epic #2019. Most gaps are
 rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
-- The audit row of a webhook or connector start: #2947. The runtime keeps the run tenant, the management API binds
-  it, and retention honours the tenant ages. The cost hold runs, and each
-  workflow write route writes its Postgres audit rows. Each agent option
-  runs, also with a Harvest per tenant.
 - Several workers on one database, the forward of a request to the
   process that drives its file and the takeover of the control Harvest
   file across hosts: #2948.
