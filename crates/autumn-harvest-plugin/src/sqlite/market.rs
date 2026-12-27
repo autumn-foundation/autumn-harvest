@@ -2493,7 +2493,17 @@ impl Serving {
                         continue;
                     }
                     let claim = Arc::new(claim);
-                    let verdict = self.decide_beating(&mut decider, &claim, stop).await;
+                    // The decider runtime runs with no build, because the
+                    // claim already matched the build of this process. The
+                    // verdict names that build, so the settle can check it
+                    // against the compat pairs of now.
+                    let verdict =
+                        self.decide_beating(&mut decider, &claim, stop)
+                            .await
+                            .map(|verdict| RemoteVerdict {
+                                build: self.market.build.clone(),
+                                ..verdict
+                            });
                     let posted = match &verdict {
                         Some(verdict) => {
                             self.post_until_settled(stop, || {

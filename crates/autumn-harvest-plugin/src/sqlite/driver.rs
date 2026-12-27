@@ -1308,7 +1308,8 @@ impl Driver {
         )?;
         runtime.set_served_queues(None);
         runtime.set_decision_market(false);
-        // The market already matched the build of the claim.
+        // The market already matched the build of the claim. The serving
+        // loop names that build on each verdict.
         runtime.set_worker_build(String::new());
         Ok(runtime)
     }
