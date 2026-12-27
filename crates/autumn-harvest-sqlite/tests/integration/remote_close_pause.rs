@@ -932,3 +932,46 @@ async fn a_silent_remote_attempt_records_on_the_serving_process() {
     assert_eq!(spies.driver.of("attempt"), [] as [String; 0]);
     assert_eq!(spies.driver.of("failed"), [] as [String; 0]);
 }
+
+/// The driver times out a claim whose body still runs past the total
+/// deadline of a run that never paused. The expiry records one failed
+/// attempt and one `harvest.activity.failed`, with no build. The late
+/// result reads the deadline of the publish as passed, so the serving
+/// process records nothing. Its settle finds no current claim and records
+/// nothing either. So the attempt records once. Twin of the attempt metrics
+/// of the Postgres timeout enforcer, which
+/// `activity_timeout_retry_tests::late_result_of_a_timed_out_attempt_leaves_the_breaker_alone`
+/// checks.
+#[tokio::test]
+async fn an_expired_running_claim_records_one_timed_out_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    clock.advance(1_500);
+    assert!(rt.expire_remote_task(&task.key(), true).unwrap());
+    assert_eq!(outcomes(&rt, exec), (vec![TimeoutType::ScheduleToClose], 0));
+    let expired = format!(
+        "{:?}@{}/remote",
+        ActivityStatus::Failed,
+        autumn_harvest::telemetry::BUILD_ID_LABEL_NONE
+    );
+    assert_eq!(spies.driver.of("attempt"), std::slice::from_ref(&expired));
+    assert_eq!(
+        spies.driver.of("failed"),
+        [timed_out_failure(TimeoutType::ScheduleToClose)]
+    );
+
+    let result = spies.serve(&task).await;
+    assert!(result.past_publish_close, "{result:?}");
+    assert!(!rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(spies.server.of("attempt"), [] as [String; 0]);
+    assert_eq!(spies.server.of("failed"), [] as [String; 0]);
+    assert_eq!(
+        spies.driver.of("attempt"),
+        [expired],
+        "the attempt records once"
+    );
+    assert_eq!(spies.driver.of("failed").len(), 1);
+}

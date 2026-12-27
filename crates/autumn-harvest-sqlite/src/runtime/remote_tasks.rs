@@ -348,7 +348,9 @@ impl SqliteRuntime {
     ///
     /// The total deadline timeout of an admitted claim counts one failure on
     /// the breaker of this runtime. Its body started, and the serving process
-    /// cannot see the deadline in force.
+    /// cannot see the deadline in force. The timeout also records one failed
+    /// attempt on the recorder of this runtime, as the Postgres timeout
+    /// enforcer records it.
     ///
     /// # Errors
     ///
@@ -368,7 +370,11 @@ impl SqliteRuntime {
         let Some(bound) = worker::passed_bound(&task, now) else {
             return Ok(false);
         };
-        let started = claimed && crate::remote_task::started_at(&tx, &task.task_id)?.is_some();
+        let started_at = if claimed {
+            crate::remote_task::started_at(&tx, &task.task_id)?
+        } else {
+            None
+        };
         let total = bound == autumn_harvest::TimeoutType::ScheduleToClose;
         worker::finalize_timeout_within_tx(&tx, exec, &task, bound)?;
         tx.commit()?;
@@ -377,13 +383,20 @@ impl SqliteRuntime {
         // counts that timeout once, as the Postgres timeout enforcer counts
         // a timeout of a started handler. The late result of the claim then
         // changes nothing, and the serving process counts nothing for it.
-        if started && total {
+        // The timed-out attempt records here once, for the same reason.
+        if let (Some(started_at), true) = (started_at, total) {
             worker::DriverBreaker {
                 breakers: &self.breakers,
                 metrics: self.metrics.as_ref(),
                 name: &task.name,
             }
             .count_failure();
+            let ran = u64::try_from(now.saturating_sub(started_at)).unwrap_or(0);
+            worker::record_expired_attempt(
+                self.metrics.as_ref(),
+                &task,
+                std::time::Duration::from_millis(ran),
+            );
         }
         Ok(true)
     }

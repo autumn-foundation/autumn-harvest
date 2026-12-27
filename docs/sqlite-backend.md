@@ -4313,7 +4313,10 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   a pause moved then records a completed attempt and no
   `harvest.activity.failed`, as on Postgres. A success past the moved
   deadline records one failed attempt, as the Postgres timeout enforcer
-  does. A heartbeat and a start-to-close timeout still record on the
+  does. When the market times out a started claim before its result
+  lands, the driver records that failed attempt with no build, as the
+  Postgres timeout enforcer does. The late result then records nothing.
+  A heartbeat and a start-to-close timeout still record on the
   serving process.
 - **A remote attempt stages its write ledger entries.** The body stages
   its entries under the write ledger switch of the serving process. A

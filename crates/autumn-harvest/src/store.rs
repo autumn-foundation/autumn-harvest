@@ -2908,9 +2908,10 @@ pub async fn load_workflow_children_by_id(
 
 /// The ids of `exec_ids` that this shard holds a run of, in one query.
 ///
-/// A children page asks the target shard of each relay row on its page
-/// whether the relay created the child already. One query per target
-/// shard replaces one query per row.
+/// A lineage tree level asks the target shard of each relay row that its
+/// window does not list whether the relay created the child already. One
+/// query per target shard replaces one query per row. A children page reads
+/// whole rows with [`load_workflow_children_by_id`] instead.
 ///
 /// Returns an empty vector without a query when `exec_ids` is empty.
 ///

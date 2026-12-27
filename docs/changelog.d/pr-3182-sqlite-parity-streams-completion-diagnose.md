@@ -3669,6 +3669,16 @@ backend proves it, with the unit test
 the old code: Postgres lost the child, and SQLite showed it as
 `PendingStart`.
 
+A remote attempt that the market times out at its total deadline now
+records its failed attempt on SQLite. The market can expire a started claim
+before its result lands. Its serving process read the deadline of the
+publish as passed, so it recorded no attempt, and the late result found no
+current claim. So the attempt recorded nowhere. The expiry now records one
+failed attempt and one `harvest.activity.failed` on the driver, with no
+build, as the Postgres timeout enforcer does. The test
+`remote_close_pause::an_expired_running_claim_records_one_timed_out_attempt`
+failed on the old code.
+
 A SQLite settle that fails no longer counts a remote result twice. The
 market keeps a result whose settle fails, and it settles the same result
 again. A retryable failure past the deadline of its publish, in a pause,
