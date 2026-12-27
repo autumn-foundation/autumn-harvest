@@ -1159,7 +1159,7 @@ fn record_timed_out_attempt(
 ///
 /// `outcomes` is the outlier window of the process that ran the body. The
 /// inline drain and a serving process count each attempt there. A path
-/// that records on the driver for a serving process counts nothing, so an
+/// that records on the driver for a serving process counts nothing. So an
 /// attempt counts only on the process that ran it, as on Postgres.
 #[derive(Clone, Copy)]
 struct AttemptRecorder<'a> {

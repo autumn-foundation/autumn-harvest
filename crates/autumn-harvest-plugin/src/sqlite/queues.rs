@@ -27,8 +27,8 @@
 //! A driver with no task market whose queue list comes from the code serves
 //! each queue of its files. Its row names only the known queues, and its
 //! `every_queue` flag records the rule. So the coverage report counts that
-//! row as a cover of each queue of its files, and the scaling signal counts
-//! it for each queue with tasks.
+//! row as a cover of each queue of its files. The scaling signal counts it
+//! for each queue with tasks.
 //!
 //! Each file keeps its own fairness weights, as each Postgres shard does. A
 //! weight write reaches each file, and a write that misses a file is a
@@ -180,8 +180,9 @@ struct CoverageRead<'a> {
 impl CoverageRead<'_> {
     /// Whether a live registry row that covers this shard polls `queue`.
     ///
-    /// A row that claims each queue covers each queue of the files that its
-    /// process drives or may drive, also a queue that it does not list.
+    /// A row that claims each queue covers each queue of the files of its
+    /// process. Those are the files that it drives or may drive. The rule
+    /// also covers a queue that the row does not list.
     fn covers(&self, rows: &[OwnedRow], queue: &str) -> bool {
         let every = rows.iter().any(|row| {
             row.every_queue && worker_is_live(&row.row) && self.fleet.covers(row, self.shard_id)

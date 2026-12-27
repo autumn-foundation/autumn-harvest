@@ -843,9 +843,9 @@ impl Heartbeat {
     /// The cohort key of the process: what decides which activity attempts
     /// it runs, and in which mix.
     ///
-    /// It holds the served queues and the queue rule, the build, the
-    /// operator labels, the handler types, the slots, the window length and
-    /// the codec keys. The Postgres key holds more of the claim policy. This
+    /// It holds the served queues, the queue rule, the build and the
+    /// operator labels. It also holds the handler types, the slots, the
+    /// window length and the codec keys. The Postgres key holds more of the claim policy. This
     /// backend has no fairness key, no weights and no dispatch channel, so
     /// those parts do not apply. Each beat reads the codec keys again, so a
     /// key change starts a new cohort, as on Postgres.
