@@ -2,9 +2,10 @@
 
 ## Status
 
-Proposed. Issues #2949 and #2948, epic #2019. It replaces the shared-file
-draft of the earlier plan for issue #2948. Slot mode builds each decision
-below, with two limits. Decision 8 does not cover the control file across
+Accepted. The owner accepted it on 2026-12-27. Issues #2949 and #2948,
+epic #2019. It replaces the shared-file draft of the earlier plan for issue
+#2948. Acceptance sets the design, not the build. Slot mode builds each
+decision below, with two limits. Decision 8 does not cover the control file across
 hosts, as the last paragraph of this section states. Decision 9 is only
 partly built. The registry and the task market live on the control
 database. Each Harvest file keeps its own fairness weights and build
