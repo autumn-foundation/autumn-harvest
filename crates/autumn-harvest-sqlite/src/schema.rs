@@ -796,6 +796,10 @@ CREATE TABLE IF NOT EXISTS harvest_tasks (
     remote_started_at INTEGER,             -- When this file admitted the start of a remote
                                            -- task. NULL while the task waits in the market.
                                            -- Only an admitted task holds a rate token.
+    remote_attempt_recorded INTEGER NOT NULL DEFAULT 0, -- 1 = a driver recorded the attempt
+                                           -- metrics of the admitted remote claim. Each
+                                           -- admission sets it to 0. A later settle of the
+                                           -- same claim then records nothing.
     max_result_bytes INTEGER               -- The frozen result cap. A registered activity
                                            -- gives its own cap. A driver that does not
                                            -- register the activity reads this one. NULL =
@@ -1987,7 +1991,10 @@ use crate::error::SqliteResult;
 ///   task that another process runs, and `remote_started_at`, the time
 ///   that the file admitted its start. Both are nullable, so an old row
 ///   runs inline. `max_result_bytes` is the frozen result cap of a task. It
-///   is nullable, so an old row takes the cap of the registry. The partial index `idx_harvest_tasks_remote_running` holds
+///   is nullable, so an old row takes the cap of the registry.
+///   `remote_attempt_recorded` marks a remote claim whose attempt metrics a
+///   driver recorded. It defaults to 0, so a claim in flight in an old file
+///   records once. The partial index `idx_harvest_tasks_remote_running` holds
 ///   the remote tasks in flight. The claim and the publish seek the run
 ///   index, so a queue index has no use.
 ///
@@ -2148,9 +2155,10 @@ fn add_frozen_quota(conn: &Connection) -> SqliteResult<()> {
     Ok(())
 }
 
-/// Add the remote mark, the remote start and the frozen result cap of a
-/// task to an older file. Then add the partial index of the remote tasks
-/// in flight. An old row runs inline, and has no frozen result cap.
+/// Add the remote mark, the remote start, the frozen result cap and the
+/// recorded attempt mark of a task to an older file. Then add the partial
+/// index of the remote tasks in flight. An old row runs inline, and has no
+/// frozen result cap.
 fn add_remote_tasks(conn: &Connection) -> SqliteResult<()> {
     add_column_if_absent(
         conn,
@@ -2169,6 +2177,13 @@ fn add_remote_tasks(conn: &Connection) -> SqliteResult<()> {
         "harvest_tasks",
         "max_result_bytes",
         "ALTER TABLE harvest_tasks ADD COLUMN max_result_bytes INTEGER",
+    )?;
+    add_column_if_absent(
+        conn,
+        "harvest_tasks",
+        "remote_attempt_recorded",
+        "ALTER TABLE harvest_tasks \
+         ADD COLUMN remote_attempt_recorded INTEGER NOT NULL DEFAULT 0",
     )?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_harvest_tasks_remote_running \

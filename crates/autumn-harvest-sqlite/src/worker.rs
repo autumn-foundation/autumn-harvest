@@ -627,10 +627,12 @@ enum Opening<'a> {
     /// The claim must still be current. Nothing else is written.
     Inline,
     /// The remote claim of `result` must still be current. `now` is the
-    /// clock of the refund.
+    /// clock of the refund. `opened` turns `true` when the claim was
+    /// current, so the caller knows that the finalize took it.
     Remote {
         result: &'a crate::remote_task::RemoteResult,
         now: i64,
+        opened: &'a std::sync::atomic::AtomicBool,
     },
 }
 
@@ -639,7 +641,12 @@ impl Opening<'_> {
     /// first steps of the finalize. Returns `false` when the claim is no
     /// longer current. Then nothing is written.
     fn open(self, tx: &Connection, task: &ClaimedTask) -> SqliteResult<bool> {
-        let Self::Remote { result, now } = self else {
+        let Self::Remote {
+            result,
+            now,
+            opened,
+        } = self
+        else {
             return queue::claim_is_current(tx, &task.task_id, task.attempt);
         };
         let Some((exec_id, stored)) = crate::remote_task::fenced(tx, &result.key())? else {
@@ -652,6 +659,13 @@ impl Opening<'_> {
         if let Some(details) = &result.heartbeat {
             queue::record_heartbeat(tx, &stored.task_id, details)?;
         }
+        // The driver records this attempt after the commit, see
+        // `settle_deferred_attempt`. The mark keeps a later settle from
+        // recording it again.
+        if result.past_publish_close {
+            crate::remote_task::mark_attempt_recorded(tx, &stored.task_id)?;
+        }
+        opened.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(true)
     }
 }
@@ -675,8 +689,11 @@ impl Opening<'_> {
 /// `local` holds the recorder and the write ledger switch of the driver. A
 /// retry that the finalize writes records `harvest.activity.retries` on the
 /// recorder. The driver also records the attempt past the total deadline of
-/// its publish, see [`record_deferred_attempt`]. The serving process
-/// recorded each other metric of the attempt. The staged entries of a
+/// its publish, see [`record_deferred_attempt`]. A cancel, a reset, an
+/// operator fail-now or a close of the run can take that claim first. The
+/// driver then records the outcome of the body, once, see
+/// [`record_taken_attempt`]. The serving process recorded each other metric
+/// of the attempt. The staged entries of a
 /// completion are stored under the switch, after the check of
 /// [`crate::write_ledger::from_remote`].
 pub async fn apply_remote(
@@ -690,6 +707,7 @@ pub async fn apply_remote(
         return defer_remote(conn, result, until, failure_now());
     }
     let Some((exec_id, mut task)) = crate::remote_task::fenced(conn, &result.key())? else {
+        record_taken_attempt(conn, local.metrics, result)?;
         return Ok(None);
     };
     // The run can be paused while the body runs, since the fence accepts a
@@ -700,9 +718,11 @@ pub async fn apply_remote(
         metrics: local.metrics,
         name: &task.name,
     };
+    let opened = std::sync::atomic::AtomicBool::new(false);
     let opening = Opening::Remote {
         result,
         now: failure_now(),
+        opened: &opened,
     };
     // The serving process ran the body, so its cap wins, as inline.
     let registered = activities.get(&task.name).map(|spec| &spec.dispatch);
@@ -734,7 +754,13 @@ pub async fn apply_remote(
         if total && !serving_counted {
             breaker.count_failure();
         }
-        record_deferred_attempt(local.metrics, &task, result, Err(timeout));
+        settle_deferred_attempt(
+            conn,
+            local.metrics,
+            (&task, opened.load(std::sync::atomic::Ordering::Relaxed)),
+            result,
+            Err(timeout),
+        )?;
         return Ok(Some(exec_id));
     }
     let llm_calls: Vec<LlmCall> = result.llm_calls.iter().map(LlmCall::from).collect();
@@ -767,7 +793,13 @@ pub async fn apply_remote(
     if result.past_publish_close && body_failed && settled != Finalized::Quiet {
         breaker.count_failure();
     }
-    record_deferred_attempt(local.metrics, &task, result, Ok(&result.outcome));
+    settle_deferred_attempt(
+        conn,
+        local.metrics,
+        (&task, opened.load(std::sync::atomic::Ordering::Relaxed)),
+        result,
+        Ok(&result.outcome),
+    )?;
     record_retry(local.metrics, &task, settled);
     Ok(Some(exec_id))
 }
@@ -784,7 +816,9 @@ pub async fn apply_remote(
 /// inside a deadline that a pause moved records no failed attempt, as on
 /// Postgres. The metrics carry the build of the serving process, as each
 /// other metric of the attempt does. The caller records after the finalize,
-/// so a failed settle records nothing, and its retry records once.
+/// so a failed settle records nothing, and its retry records once. The
+/// finalize marks the claim, so a later settle of the same result records
+/// nothing, see [`record_taken_attempt`].
 fn record_deferred_attempt(
     metrics: &dyn MetricsRecorder,
     task: &ClaimedTask,
@@ -805,13 +839,76 @@ fn record_deferred_attempt(
     }
 }
 
+/// Record the attempt of a remote result past the total deadline of its
+/// publish once, after its finalize. Any other result records nothing here.
+///
+/// `opened` is `true` when the finalize took the claim. Its transaction then
+/// marked the claim, so the driver records the finalize outcome, see
+/// [`record_deferred_attempt`]. Else another path took the claim between
+/// the fence and the finalize, see [`record_taken_attempt`].
+fn settle_deferred_attempt(
+    conn: &Connection,
+    metrics: &dyn MetricsRecorder,
+    (task, opened): (&ClaimedTask, bool),
+    result: &crate::remote_task::RemoteResult,
+    finished: Result<&Result<Value, String>, TimeoutType>,
+) -> SqliteResult<()> {
+    if opened {
+        record_deferred_attempt(metrics, task, result, finished);
+        Ok(())
+    } else {
+        record_taken_attempt(conn, metrics, result)
+    }
+}
+
+/// Record the attempt of a remote result past the total deadline of its
+/// publish whose claim another path took, on the recorder of the driver.
+///
+/// A cancel, a reset, an operator fail-now or a close of the run takes the
+/// claim and records no attempt. The serving process read the deadline of
+/// the publish as passed, so it recorded nothing either. The Postgres worker
+/// records the outcome of the body when such a path takes its claim. So the
+/// driver records the outcome of the body, with the build of the serving
+/// process.
+///
+/// The market settles a result again when its delete fails. A durable mark
+/// on the claim makes the attempt record once, see
+/// [`take_unrecorded_attempt`](crate::remote_task::take_unrecorded_attempt).
+/// A finalize and a market expiry set that mark when they take the claim,
+/// so a late result of such a claim records nothing here.
+fn record_taken_attempt(
+    conn: &Connection,
+    metrics: &dyn MetricsRecorder,
+    result: &crate::remote_task::RemoteResult,
+) -> SqliteResult<()> {
+    if !result.past_publish_close {
+        return Ok(());
+    }
+    let Some((name, queue)) = crate::remote_task::take_unrecorded_attempt(conn, &result.key())?
+    else {
+        return Ok(());
+    };
+    let recorder = AttemptRecorder {
+        metrics,
+        build: &result.served_build,
+    };
+    let elapsed = std::time::Duration::from_millis(result.elapsed_ms);
+    let failure = result.outcome.as_ref().err().map(|error| {
+        let (error_type, non_retryable, _) = autumn_harvest::failure::parse_error_payload(error);
+        (error_type, non_retryable)
+    });
+    emit_attempt_of(recorder, (&name, &queue), elapsed, failure.as_ref());
+    Ok(())
+}
+
 /// Record the timed-out attempt of a started remote claim that the market
 /// expired past its total deadline, on the recorder of the driver.
 ///
 /// The Postgres timeout enforcer records such an attempt with no build. The
-/// late result of the claim finds no current claim, so its settle records
-/// nothing. Its serving process read the deadline of the publish as passed,
-/// so it recorded nothing either, see [`record_deferred_attempt`].
+/// expiry marks the claim, so the settle of the late result records
+/// nothing, see [`record_taken_attempt`]. Its serving process read the
+/// deadline of the publish as passed, so it recorded nothing either, see
+/// [`record_deferred_attempt`].
 pub fn record_expired_attempt(
     metrics: &dyn MetricsRecorder,
     task: &ClaimedTask,
@@ -1037,7 +1134,15 @@ fn record_timed_out_attempt(
 /// deadline of the publish, with the build of the serving process, see
 /// [`record_deferred_attempt`]. A market expiry of a started claim records
 /// its timed-out attempt on the driver with no build, see
-/// [`record_expired_attempt`].
+/// [`record_expired_attempt`]. A cancel, a reset, an operator fail-now or a
+/// close of the run takes a claim and records nothing. The settle of the
+/// late result then records the outcome of the body on the driver, with the
+/// build of the serving process, see [`record_taken_attempt`].
+///
+/// The market can settle one result twice. So each path that records on the
+/// driver marks the claim in the transaction that takes it, see
+/// [`take_unrecorded_attempt`](crate::remote_task::take_unrecorded_attempt).
+/// Each attempt then records once.
 #[derive(Clone, Copy)]
 struct AttemptRecorder<'a> {
     metrics: &'a dyn MetricsRecorder,
@@ -1062,6 +1167,17 @@ fn emit_attempt(
     elapsed: std::time::Duration,
     failure: Option<&(String, bool)>,
 ) {
+    emit_attempt_of(recorder, (&task.name, &task.queue), elapsed, failure);
+}
+
+/// Record one attempt of the activity `name` on `queue`, on `recorder`,
+/// with its build label.
+fn emit_attempt_of(
+    recorder: AttemptRecorder<'_>,
+    (name, queue): (&str, &str),
+    elapsed: std::time::Duration,
+    failure: Option<&(String, bool)>,
+) {
     use autumn_harvest::telemetry::ActivityStatus;
     let status = if failure.is_some() {
         ActivityStatus::Failed
@@ -1071,8 +1187,8 @@ fn emit_attempt(
     let build = autumn_harvest::telemetry::build_id_label(recorder.build);
     autumn_harvest::telemetry::emit_activity_attempt(
         recorder.metrics,
-        &task.name,
-        &task.queue,
+        name,
+        queue,
         build.as_ref(),
         elapsed.as_secs_f64(),
         status,

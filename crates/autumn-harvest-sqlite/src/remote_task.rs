@@ -599,14 +599,68 @@ pub(crate) fn started_at(conn: &Connection, task_id: &str) -> SqliteResult<Optio
 
 /// Record that the file admitted the start of the remote task `task_id`
 /// at `now`. A short circuit of the task then gives back its rate token.
+/// The new claim has no recorded attempt yet, see [`take_unrecorded_attempt`].
 ///
 /// # Errors
 ///
 /// Returns a persistence error.
 pub(crate) fn mark_started(conn: &Connection, task_id: &str, now: i64) -> SqliteResult<()> {
-    conn.prepare_cached("UPDATE harvest_tasks SET remote_started_at = ?2 WHERE task_id = ?1")?
-        .execute(params![task_id, now])?;
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET remote_started_at = ?2, remote_attempt_recorded = 0 \
+         WHERE task_id = ?1",
+    )?
+    .execute(params![task_id, now])?;
     Ok(())
+}
+
+/// Mark that a driver records the attempt metrics of the current remote
+/// claim of `task_id`, inside the transaction that takes the claim.
+///
+/// The finalize of a result past the total deadline of its publish calls
+/// it, and so does a market expiry of a started claim. A later settle of
+/// the same result then finds the mark, and records nothing.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn mark_attempt_recorded(conn: &Connection, task_id: &str) -> SqliteResult<()> {
+    conn.prepare_cached("UPDATE harvest_tasks SET remote_attempt_recorded = 1 WHERE task_id = ?1")?
+        .execute(params![task_id])?;
+    Ok(())
+}
+
+/// Take the attempt of the remote claim `key` that another path took, if no
+/// driver recorded it yet. Returns the activity name and the queue of the
+/// task. The caller then records the attempt.
+///
+/// A cancel, a reset, an operator fail-now or a close of the run takes a
+/// claim and records no attempt. The claim had started, and its row is no
+/// longer `RUNNING`. The statement marks the claim, so a second settle of
+/// the same result takes nothing. A claim that the market gave back has a
+/// new reclaim count, so its late result takes nothing. A Postgres orphan
+/// reclaim counts no attempt either. The mark commits before the caller
+/// records. A crash between the two loses the attempt, and never records it
+/// twice.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn take_unrecorded_attempt(
+    conn: &Connection,
+    key: &RemoteKey,
+) -> SqliteResult<Option<(String, String)>> {
+    Ok(conn
+        .prepare_cached(
+            "UPDATE harvest_tasks SET remote_attempt_recorded = 1 \
+             WHERE task_id = ?1 AND attempt = ?2 AND reclaims = ?3 \
+             AND remote_started_at IS NOT NULL AND remote_attempt_recorded = 0 \
+             AND state <> 'RUNNING' \
+             RETURNING name, queue",
+        )?
+        .query_row(params![key.task_id, key.attempt, key.reclaims], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?)
 }
 
 /// Put the remote task `task_id` back to `PENDING` in its file, with no

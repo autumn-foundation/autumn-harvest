@@ -286,6 +286,10 @@ impl SqliteRuntime {
     /// the claim of the result is no longer current. A return, a reset, an
     /// operator fail-now or a close of the run can take the task.
     ///
+    /// A result past the total deadline of its publish records its attempt
+    /// on the recorder of this runtime, also when another path took its
+    /// claim. Each such attempt records once, see [`worker::apply_remote`].
+    ///
     /// The runtime opens the result with its codecs first. A result that
     /// does not open fails the attempt with `PayloadDecodeFailed`.
     ///
@@ -350,7 +354,8 @@ impl SqliteRuntime {
     /// the breaker of this runtime. Its body started, and the serving process
     /// cannot see the deadline in force. The timeout also records one failed
     /// attempt on the recorder of this runtime, as the Postgres timeout
-    /// enforcer records it.
+    /// enforcer records it. Its transaction marks the claim, so the late
+    /// result of the claim records no second attempt.
     ///
     /// # Errors
     ///
@@ -376,6 +381,11 @@ impl SqliteRuntime {
             None
         };
         let total = bound == autumn_harvest::TimeoutType::ScheduleToClose;
+        // The expiry records the attempt of a started claim below. The mark
+        // keeps the late result of the claim from recording it again.
+        if started_at.is_some() && total {
+            remote_task::mark_attempt_recorded(&tx, &task.task_id)?;
+        }
         worker::finalize_timeout_within_tx(&tx, exec, &task, bound)?;
         tx.commit()?;
         self.history_cache.forget(exec);

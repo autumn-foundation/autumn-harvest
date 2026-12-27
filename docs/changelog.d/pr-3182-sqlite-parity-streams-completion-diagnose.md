@@ -3701,3 +3701,19 @@ SQLite file keeps its own fairness weights and build routing, so decision
 9 is only partly built. The SQLite metrics docs now say that
 `harvest_queue_active_workers` is a fixed `1`, not a count of live
 workers. The canary docs no longer say that a SQLite file has no shard.
+
+A remote attempt whose claim a cancel, a reset or an operator fail-now
+takes now records its attempt on SQLite. The serving process records no
+attempt for a result past the deadline of its publish, and leaves it to
+the driver. When such a path took the claim first, the settle found no
+current claim, so the attempt recorded nowhere. The driver now records the
+outcome of the body, with the build of the serving process, as the
+Postgres worker does when such a path takes its claim. The market can
+settle one result twice. So the finalize, the market expiry and this
+settle each mark the claim in the new column
+`harvest_tasks.remote_attempt_recorded`, and the attempt records once. The
+SQLite tests `a_cancel_that_takes_a_remote_claim_records_one_attempt`,
+`a_reset_that_takes_a_remote_claim_records_one_attempt` and
+`a_fail_now_that_takes_a_remote_claim_records_one_attempt` failed on the
+old code. The new Postgres suite `lost_claim_attempt_metrics_tests` holds
+their twins.

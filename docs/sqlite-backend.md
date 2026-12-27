@@ -4316,8 +4316,13 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   does. When the market times out a started claim before its result
   lands, the driver records that failed attempt with no build, as the
   Postgres timeout enforcer does. The late result then records nothing.
-  A heartbeat and a start-to-close timeout still record on the
-  serving process.
+  A cancel, a reset, an operator fail-now or a close of the run can take
+  the claim first. The driver then records the outcome of the body, with
+  the build of the serving process, as a Postgres worker does when such a
+  path takes its claim. Each path that records on the driver marks the
+  claim in `harvest_tasks.remote_attempt_recorded`. So a second settle of
+  the same result records nothing. A heartbeat and a start-to-close
+  timeout still record on the serving process.
 - **A remote attempt stages its write ledger entries.** The body stages
   its entries under the write ledger switch of the serving process. A
   completed result carries them, with each value sealed under the event
