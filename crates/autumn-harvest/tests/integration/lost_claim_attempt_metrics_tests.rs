@@ -150,7 +150,7 @@ impl Running {
         ));
         let mut config = runtime_config(&format!("{queue}-w"), 2, 2, Duration::from_secs(10));
         config.queues = vec![queue.to_owned()];
-        config.build_id = BUILD.to_owned();
+        BUILD.clone_into(&mut config.build_id);
         config.cancellation_grace_period = Duration::from_secs(5);
         config.worker_heartbeat_interval = Duration::from_secs(15);
         let worker = Arc::new(Worker::new(config, registry).expect("worker builds"));
