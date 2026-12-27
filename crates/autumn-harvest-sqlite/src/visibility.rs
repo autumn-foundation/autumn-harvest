@@ -1376,6 +1376,22 @@ impl SqliteReader {
         crate::operator::existing_executions(&self.conn, exec_ids)
     }
 
+    /// The child runs of `exec_ids` that this file holds, in one query.
+    ///
+    /// A children page reads the run of each unlisted relay row from the
+    /// target file of its child. The relay can create a child after the
+    /// child read of its file, as on Postgres.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`children`](Self::children).
+    pub fn child_runs_by_id(
+        &self,
+        exec_ids: &[ExecutionId],
+    ) -> SqliteResult<Vec<crate::HeldChildRun>> {
+        crate::operator::child_runs_by_id(&self.conn, exec_ids)
+    }
+
     /// The runs of `parents` that have at least one child that waits for
     /// its start in another file. Each parent shows once.
     ///

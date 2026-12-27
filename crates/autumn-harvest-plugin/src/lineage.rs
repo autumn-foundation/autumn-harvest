@@ -985,8 +985,10 @@ impl PendingPage {
 ///
 /// A bounded read can leave such a child out of `found`, past its window.
 /// So a read asks the target shard of each row that is left, with
-/// [`children_by_target`], and drops each row whose child the shard holds.
-/// A tree level asks only for the rows of [`cut_by_window`].
+/// [`children_by_target`]. A tree level asks only for the rows of
+/// [`cut_by_window`], and drops each row whose child the shard holds. A
+/// children page shows the run of that child in place of the row, with
+/// [`split_held`].
 pub fn unstarted(
     pending: Vec<PendingStart>,
     found: impl Fn(ExecutionId) -> bool,
@@ -1004,8 +1006,8 @@ pub fn unstarted(
 /// that it did not list, in one bounded batch. The batch holds at most the
 /// relay rows of one window from each shard. A shard that holds a child shows
 /// that the relay started it, so its relay row drops. A shard that cannot
-/// answer keeps the row and makes the read partial. The tree read of each
-/// backend and the Postgres children page use this rule.
+/// answer keeps the row and makes the read partial. The tree read and the
+/// children page of each backend use this rule.
 #[must_use]
 pub fn children_by_target(pending: &[PendingStart]) -> BTreeMap<i32, Vec<ExecutionId>> {
     let mut by_target: BTreeMap<i32, Vec<ExecutionId>> = BTreeMap::new();
@@ -1036,6 +1038,58 @@ pub fn cut_by_window(unlisted: &[PendingStart], full: &BTreeSet<i32>) -> Vec<Pen
         .filter(|start| full.contains(&start.target_shard))
         .cloned()
         .collect()
+}
+
+/// What a children page shows for the relay rows of one window that no
+/// child read of the page listed. See [`split_held`].
+#[derive(Debug, Clone, Default)]
+pub struct HeldSplit {
+    /// The relay rows whose child no target shard holds yet. Each shows as
+    /// [`PENDING_START`] and counts toward the window of the page.
+    pub pending: Vec<PendingStart>,
+    /// The runs that show in place of a relay row.
+    pub started: Vec<WorkflowChildRow>,
+}
+
+/// Split `unlisted` by `held`. `unlisted` holds the relay rows of one
+/// window of a children page that no child read of the page listed.
+/// `held` holds the runs of those children that their target shards hold.
+///
+/// A page reads the child runs before the relay rows. So the relay can
+/// create a child between those reads, while its relay row still waits. A
+/// filter, the cursor or the window of a child read can also leave out a
+/// child that the relay created earlier. The page cannot tell these cases
+/// apart, so it reads the run of each such child from its target shard,
+/// with [`children_by_target`].
+///
+/// A relay row with a held run drops. The run joins the page when it
+/// passes the filters and the cursor of the page. The sort of the page
+/// puts it in its place. A run that a filter or the cursor left out stays
+/// out. A run that a full window left out sorts after each row of that
+/// window, so the page and its next cursor stay the same. So no child goes
+/// missing, and no child shows twice. A relay row with no held run stays
+/// as [`PENDING_START`]. The page mode of each backend uses this rule.
+#[must_use]
+pub fn split_held(
+    unlisted: Vec<PendingStart>,
+    held: Vec<WorkflowChildRow>,
+    filters: &crate::api::WorkflowChildrenFilters,
+) -> HeldSplit {
+    let mut held: HashMap<ExecutionId, WorkflowChildRow> =
+        held.into_iter().map(|run| (run.exec_id, run)).collect();
+    let mut split = HeldSplit::default();
+    for start in unlisted {
+        let Some(run) = held.remove(&start.child) else {
+            split.pending.push(start);
+            continue;
+        };
+        if crate::api::workflow_child_matches_filters(&run, filters)
+            && crate::api::workflow_child_is_after_cursor(&run, filters.cursor.as_ref())
+        {
+            split.started.push(run);
+        }
+    }
+    split
 }
 
 #[cfg(test)]
@@ -1293,6 +1347,73 @@ mod tests {
         let cut = cut_by_window(&unlisted, &BTreeSet::new());
         assert_eq!(
             cut.iter().map(|start| start.child).collect::<Vec<_>>(),
+            [] as [ExecutionId; 0]
+        );
+    }
+
+    /// A held run takes the place of its relay row, past the filters and
+    /// the cursor of the page. A row with no held run stays.
+    #[test]
+    fn a_held_run_takes_the_place_of_its_relay_row() {
+        let root = id(1);
+        let run = |child: ExecutionId, status: &str, offset: i64| {
+            let mut run = start(child, root, 0).child_row(0);
+            run.status = status.to_owned();
+            run.started_at = t(offset);
+            run
+        };
+        let mut filters = page_filters(10);
+        filters.statuses = vec!["RUNNING".to_owned(), PENDING_START.to_owned()];
+        filters.cursor = Some(crate::api::WorkflowChildrenCursor {
+            started_at: t(10),
+            exec_id: id(9).as_uuid(),
+        });
+        let unlisted = vec![
+            start(id(2), root, 1),
+            start(id(3), root, 2),
+            start(id(4), root, 3),
+            start(id(5), root, 4),
+        ];
+        let held = vec![
+            run(id(2), "RUNNING", 5),
+            run(id(3), "COMPLETED", 5),
+            run(id(4), "RUNNING", 20),
+            run(id(6), "RUNNING", 5),
+        ];
+        let split = split_held(unlisted, held, &filters);
+        assert_eq!(
+            split
+                .started
+                .iter()
+                .map(|run| run.exec_id)
+                .collect::<Vec<_>>(),
+            [id(2)],
+            "the status filter and the cursor apply to each held run"
+        );
+        assert_eq!(
+            split
+                .pending
+                .iter()
+                .map(|start| start.child)
+                .collect::<Vec<_>>(),
+            [id(5)],
+            "only a row with no held run stays"
+        );
+        let split = split_held(vec![start(id(7), root, 1)], Vec::new(), &filters);
+        assert_eq!(
+            split
+                .pending
+                .iter()
+                .map(|start| start.child)
+                .collect::<Vec<_>>(),
+            [id(7)]
+        );
+        assert_eq!(
+            split
+                .started
+                .iter()
+                .map(|run| run.exec_id)
+                .collect::<Vec<_>>(),
             [] as [ExecutionId; 0]
         );
     }

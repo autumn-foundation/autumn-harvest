@@ -90,6 +90,58 @@ type WorkflowChildProjection = (
     Option<String>,
 );
 
+/// The columns of a [`WorkflowChildRow`], in the order of
+/// [`WorkflowChildProjection`]. Each child read selects them.
+const WORKFLOW_CHILD_COLUMNS: (
+    harvest_workflow_executions::id,
+    harvest_workflow_executions::workflow_name,
+    harvest_workflow_executions::state,
+    harvest_workflow_executions::started_at,
+    harvest_workflow_executions::completed_at,
+    harvest_workflow_executions::error,
+    harvest_workflow_executions::shard_id,
+    harvest_workflow_executions::parent_close_policy,
+) = (
+    harvest_workflow_executions::id,
+    harvest_workflow_executions::workflow_name,
+    harvest_workflow_executions::state,
+    harvest_workflow_executions::started_at,
+    harvest_workflow_executions::completed_at,
+    harvest_workflow_executions::error,
+    harvest_workflow_executions::shard_id,
+    harvest_workflow_executions::parent_close_policy,
+);
+
+/// The child rows of `rows`, each at `depth`.
+fn workflow_child_rows(rows: Vec<WorkflowChildProjection>, depth: u8) -> Vec<WorkflowChildRow> {
+    rows.into_iter()
+        .map(
+            |(
+                id,
+                workflow_name,
+                state,
+                started_at,
+                completed_at,
+                error,
+                shard_id,
+                parent_close_policy,
+            )| {
+                workflow_child_row_from_parts(
+                    id,
+                    workflow_name,
+                    state,
+                    started_at.to_jiff(),
+                    completed_at.map(crate::time::sql::SqlTimestamp::to_jiff),
+                    error,
+                    shard_id,
+                    depth,
+                    parent_close_policy.as_deref(),
+                )
+            },
+        )
+        .collect()
+}
+
 /// The identity codec registry used by every non-codec-aware call site.
 ///
 /// A `PayloadCodecs::default()` allocates an `Arc<RwLock<_>>` and a `String`
@@ -2214,14 +2266,16 @@ pub async fn load_history_page(
 /// Callers that need cross-shard discovery should call this once per shard and
 /// merge the rows after applying any global ordering/pagination.
 ///
-/// Clone-class note: the filter chain, the `.select(...)` list, and the row
-/// mapping below repeat verbatim in [`load_workflow_children_multi`]. Apply
-/// any change to the status, name, cursor, or limit filter to both
-/// functions.
+/// Clone-class note: the filter chain below repeats verbatim in
+/// [`load_workflow_children_multi`]. Apply any change to the status, name,
+/// cursor, or limit filter to both functions. Each child read shares
+/// [`WORKFLOW_CHILD_COLUMNS`] and [`workflow_child_rows`], since
+/// [`load_workflow_children_by_id`] made a third copy of them.
 ///
-/// Two instances only, introduced together in PR #1183. No missed-fix has
-/// occurred on either copy since. The merge-evidence bar (rule of three, or
-/// a missed-fix) is not met yet, so the duplication stays.
+/// The filter chain has two instances only, introduced together in PR
+/// #1183. No missed-fix has occurred on either copy since. The
+/// merge-evidence bar (rule of three, or a missed-fix) is not met yet, so
+/// that duplication stays.
 ///
 /// # Errors
 ///
@@ -2260,47 +2314,11 @@ pub async fn load_workflow_children(
     }
 
     query
-        .select((
-            harvest_workflow_executions::id,
-            harvest_workflow_executions::workflow_name,
-            harvest_workflow_executions::state,
-            harvest_workflow_executions::started_at,
-            harvest_workflow_executions::completed_at,
-            harvest_workflow_executions::error,
-            harvest_workflow_executions::shard_id,
-            harvest_workflow_executions::parent_close_policy,
-        ))
+        .select(WORKFLOW_CHILD_COLUMNS)
         .load::<WorkflowChildProjection>(conn)
         .await
         .map_err(crate::error::database_error)
-        .map(|rows| {
-            rows.into_iter()
-                .map(
-                    |(
-                        id,
-                        workflow_name,
-                        state,
-                        started_at,
-                        completed_at,
-                        error,
-                        shard_id,
-                        parent_close_policy,
-                    )| {
-                        workflow_child_row_from_parts(
-                            id,
-                            workflow_name,
-                            state,
-                            started_at.to_jiff(),
-                            completed_at.map(crate::time::sql::SqlTimestamp::to_jiff),
-                            error,
-                            shard_id,
-                            depth,
-                            parent_close_policy.as_deref(),
-                        )
-                    },
-                )
-                .collect()
-        })
+        .map(|rows| workflow_child_rows(rows, depth))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2356,11 +2374,11 @@ fn workflow_child_row_from_parts(
 ///
 /// Returns an empty vec without querying when `parent_ids` is empty.
 ///
-/// Clone-class note: the filter chain, the `.select(...)` list, and the row
-/// mapping below repeat verbatim in [`load_workflow_children`]. Apply any
-/// change to the status, name, cursor, or limit filter to both functions.
-/// Two instances only, introduced together in PR #1183, so the
-/// merge-evidence bar is not met yet. See the note on `load_workflow_children`.
+/// Clone-class note: the filter chain below repeats verbatim in
+/// [`load_workflow_children`]. Apply any change to the status, name,
+/// cursor, or limit filter to both functions. Two instances only,
+/// introduced together in PR #1183, so the merge-evidence bar is not met
+/// yet. See the note on `load_workflow_children`.
 ///
 /// # Errors
 ///
@@ -2404,47 +2422,11 @@ pub async fn load_workflow_children_multi(
     }
 
     query
-        .select((
-            harvest_workflow_executions::id,
-            harvest_workflow_executions::workflow_name,
-            harvest_workflow_executions::state,
-            harvest_workflow_executions::started_at,
-            harvest_workflow_executions::completed_at,
-            harvest_workflow_executions::error,
-            harvest_workflow_executions::shard_id,
-            harvest_workflow_executions::parent_close_policy,
-        ))
+        .select(WORKFLOW_CHILD_COLUMNS)
         .load::<WorkflowChildProjection>(conn)
         .await
         .map_err(crate::error::database_error)
-        .map(|rows| {
-            rows.into_iter()
-                .map(
-                    |(
-                        id,
-                        workflow_name,
-                        state,
-                        started_at,
-                        completed_at,
-                        error,
-                        shard_id,
-                        parent_close_policy,
-                    )| {
-                        workflow_child_row_from_parts(
-                            id,
-                            workflow_name,
-                            state,
-                            started_at.to_jiff(),
-                            completed_at.map(crate::time::sql::SqlTimestamp::to_jiff),
-                            error,
-                            shard_id,
-                            depth,
-                            parent_close_policy.as_deref(),
-                        )
-                    },
-                )
-                .collect()
-        })
+        .map(|rows| workflow_child_rows(rows, depth))
 }
 
 // ── Cross-shard lineage tree loaders (issue #621) ────────────────────────────
@@ -2894,6 +2876,34 @@ fn pending_cross_shard_start(
         parent_close_policy,
         created_at: created_at.to_jiff(),
     }
+}
+
+/// The child rows of the runs of `exec_ids` that this shard holds, in one
+/// query, at depth 0.
+///
+/// A children page reads the run of each unlisted relay row from the
+/// target shard of its child. The relay can create a child after the
+/// child read of its shard.
+///
+/// Returns an empty vector without a query when `exec_ids` is empty.
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] on query failure.
+pub async fn load_workflow_children_by_id(
+    conn: &mut AsyncPgConnection,
+    exec_ids: &[uuid::Uuid],
+) -> HarvestResult<Vec<WorkflowChildRow>> {
+    if exec_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    harvest_workflow_executions::table
+        .filter(harvest_workflow_executions::id.eq_any(exec_ids.to_vec()))
+        .select(WORKFLOW_CHILD_COLUMNS)
+        .load::<WorkflowChildProjection>(conn)
+        .await
+        .map_err(crate::error::database_error)
+        .map(|rows| workflow_child_rows(rows, 0))
 }
 
 /// The ids of `exec_ids` that this shard holds a run of, in one query.

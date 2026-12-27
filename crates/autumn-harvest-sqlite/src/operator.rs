@@ -122,6 +122,29 @@ pub struct ChildRun {
     pub parent_close_policy: Option<String>,
 }
 
+/// The run of a child, read by its id.
+///
+/// A children page reads it for a relay row whose child no child read of
+/// the page listed. The relay can create a child after the child read of
+/// its file. See [`SqliteReader::child_runs_by_id`](crate::SqliteReader::child_runs_by_id).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeldChildRun {
+    /// The child's execution id.
+    pub exec_id: ExecutionId,
+    /// The child's workflow name.
+    pub workflow_name: String,
+    /// The child's state.
+    pub state: String,
+    /// When the child started. A row from before issue #2027 has none.
+    pub started_at: Option<Timestamp>,
+    /// When the child closed. An open child has none.
+    pub closed_at: Option<Timestamp>,
+    /// The failure, cancel or terminate reason.
+    pub error: Option<String>,
+    /// The parent-close policy of a detached child, such as `abandon`.
+    pub parent_close_policy: Option<String>,
+}
+
 /// A child that a parent of this file placed in another file, whose start
 /// the relay has not run yet.
 ///
@@ -627,6 +650,48 @@ pub fn parents_with_children(
     .collect()
 }
 
+/// See [`SqliteReader::child_runs_by_id`](crate::SqliteReader::child_runs_by_id).
+pub fn child_runs_by_id(
+    conn: &Connection,
+    exec_ids: &[ExecutionId],
+) -> SqliteResult<Vec<HeldChildRun>> {
+    if exec_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT exec_id, workflow_name, state, started_at, closed_at, error, \
+                parent_close_policy \
+         FROM harvest_executions \
+         WHERE exec_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let rows = statement.query_map([id_array(exec_ids)?], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<i64>>(3)?,
+            row.get::<_, Option<i64>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (exec, workflow_name, state, started, closed, error, policy) = row?;
+        Ok(HeldChildRun {
+            exec_id: exec
+                .parse()
+                .map_err(|_| SqliteError::corrupt("harvest_executions.exec_id"))?,
+            workflow_name,
+            state,
+            started_at: micros(started),
+            closed_at: micros(closed),
+            error,
+            parent_close_policy: policy,
+        })
+    })
+    .collect()
+}
+
 /// See [`SqliteReader::existing_executions`](crate::SqliteReader::existing_executions).
 pub fn existing_executions(
     conn: &Connection,
@@ -817,10 +882,10 @@ mod tests {
     use rusqlite::Connection;
 
     use super::{
-        COUNT_SQL, ExecutionId, PendingChildStart, PendingChildStartPage, QUEUE_TASK_COUNTS_SQL,
-        QueueTaskCounts, REMOTE_TASKS_SQL, existing_executions, parents_with_pending_child_starts,
-        pending_child_starts, pending_child_starts_page, queue_task_counts, remote_tasks,
-        running_task_ids,
+        COUNT_SQL, ExecutionId, HeldChildRun, PendingChildStart, PendingChildStartPage,
+        QUEUE_TASK_COUNTS_SQL, QueueTaskCounts, REMOTE_TASKS_SQL, child_runs_by_id,
+        existing_executions, parents_with_pending_child_starts, pending_child_starts,
+        pending_child_starts_page, queue_task_counts, remote_tasks, running_task_ids,
     };
     use crate::schema::SCHEMA;
 
@@ -922,7 +987,8 @@ mod tests {
     }
 
     /// The existence read names the runs of its ids that the file holds,
-    /// each once. Twin of the existence read in the Postgres
+    /// each once, and the row read gives those runs. Twin of the existence
+    /// read and the row read in the Postgres
     /// `the_pending_start_page_read_stops_at_its_window`.
     #[test]
     fn the_existence_read_names_the_runs_that_the_file_holds() {
@@ -947,6 +1013,25 @@ mod tests {
         assert_eq!(
             existing_executions(&conn, &[]).unwrap(),
             [] as [ExecutionId; 0]
+        );
+
+        // The row read of a children page gives the run of each held id
+        // once, whatever its parent.
+        let mut runs = child_runs_by_id(&conn, &[held[1], absent, held[0], held[1]]).unwrap();
+        runs.sort_by_key(|run| run.exec_id.as_uuid());
+        assert_eq!(
+            runs.iter().map(|run| run.exec_id).collect::<Vec<_>>(),
+            expected,
+            "only the runs that the file holds"
+        );
+        assert!(
+            runs.iter()
+                .all(|run| run.workflow_name == "child" && run.state == "RUNNING"),
+            "{runs:?}"
+        );
+        assert_eq!(
+            child_runs_by_id(&conn, &[]).unwrap(),
+            [] as [HeldChildRun; 0]
         );
     }
 
