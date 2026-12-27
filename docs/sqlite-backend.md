@@ -3384,7 +3384,11 @@ of the Postgres `cross_shard_child` module:
   other status value leaves them out. Each level of the tree read reads
   at most one row past the remaining `max_nodes` budget of these rows
   from each file, as Postgres reads each shard. A full window makes the
-  tree `truncated` with the reason `max_nodes`.
+  tree `truncated` with the reason `max_nodes`. A children page reads
+  these rows newest record first, past its cursor, with its status and
+  name filters, at most one row past the page size from each file. A row
+  whose child a file holds already drops, and only then does the page
+  read the next window of that file.
 - A child that ends while no relay runs leaves the row in place. The next
   relay pulls the terminal from the file of the child, so no wake is lost.
 - A failed step waits five seconds for each failure, up to thirty seconds,

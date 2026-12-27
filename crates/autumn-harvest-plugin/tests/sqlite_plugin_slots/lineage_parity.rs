@@ -477,6 +477,117 @@ async fn the_relay_rows_of_a_level_stop_at_the_fetch_window() {
     host.close_all().await;
 }
 
+/// Add a relay row of `id` in `home` as a copy of the row of `child`,
+/// recorded `shift` milliseconds after it. A row with `held` waits in a
+/// long retry backoff, so the relay never tries it.
+fn copy_relay_row(home: &rusqlite::Connection, child: &str, id: &str, shift: i64, held: bool) {
+    let (attempts, retry_at) = if held {
+        (1, Some(i64::MAX / 2))
+    } else {
+        (0, None)
+    };
+    home.execute(
+        "INSERT INTO harvest_cross_shard_children (child_exec_id, parent_exec_id, \
+         target_shard, status, parent_close_policy, workflow_name, child_spec, created_at, \
+         attempts, last_attempt_at) \
+         SELECT ?1, parent_exec_id, target_shard, status, parent_close_policy, \
+                workflow_name, child_spec, created_at + ?3, ?4, ?5 \
+         FROM harvest_cross_shard_children WHERE child_exec_id = ?2",
+        rusqlite::params![id, child, shift, attempts, retry_at],
+    )
+    .expect("add a relay row");
+}
+
+/// The execution id in the children cursor of `body`.
+fn cursor_id(body: &Value) -> Option<String> {
+    body["next_cursor"]
+        .as_str()
+        .and_then(|cursor| cursor.split_once('|'))
+        .map(|(_, id)| id.to_owned())
+}
+
+/// A children page reads one window of relay rows past its cursor, newest
+/// first, with its status and name filters in the query. The oldest relay
+/// row has an id that does not parse, so a read that reaches it makes the
+/// file fail. A page that reads only its window stays complete. The newest
+/// row is a cycle row that the read drops, so the page reads one more
+/// window to fill itself. Twin of the Postgres
+/// `a_children_page_reads_one_window_of_relay_rows`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_children_page_reads_one_window_of_relay_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let away = 8192;
+    let away_file = refuse_leaves_on(&host, away).await;
+    let id = id_on(2, "xlineage_pinned", slot(0), "page");
+    let parent = start(&host.client, "xlineage_pinned", &id, json!(away)).await;
+    let home_file = host.slot_file(slot(0));
+    let child = recorded_pending_child(&host.client, &parent, &home_file).await;
+    let newer = ExecutionId::new_for_shard(slot(away)).to_string();
+    let newest = ExecutionId::new_for_shard(slot(away)).to_string();
+    let home = open(&home_file);
+    copy_relay_row(&home, &child, &newer, 1, false);
+    copy_relay_row(&home, &child, &newest, 2, false);
+    copy_relay_row(&home, &child, &parent, 3, true);
+    copy_relay_row(&home, &child, "corrupt-relay-row", -1_000, true);
+    for row in [&newer, &newest] {
+        assert!(!holds(&away_file, row), "the target file holds no child");
+    }
+    let base = format!("/workflows/{parent}/children");
+
+    // The control: a read that reaches the corrupt row fails the file.
+    let control = read(&host.client, &format!("{base}?limit=10")).await;
+    assert_eq!(control["status"], "partial", "{control}");
+
+    for depth in ["", "&depth=1"] {
+        let first = read(&host.client, &format!("{base}?limit=1{depth}")).await;
+        wire_contract::children_shape(&first);
+        assert_eq!(first["status"], "complete", "{depth}: {first}");
+        assert_eq!(item_ids(&first), sorted(&[&newest]), "{depth}: {first}");
+        assert_eq!(
+            item(&first, &newest)["status"],
+            "PendingStart",
+            "{depth}: {first}"
+        );
+        assert_eq!(
+            cursor_id(&first).as_deref(),
+            Some(newest.as_str()),
+            "the dropped cycle row leaves the page a next cursor: {depth}: {first}"
+        );
+        let cursor = first["next_cursor"].as_str().unwrap().replace('|', "%7C");
+        let second = read(
+            &host.client,
+            &format!("{base}?limit=1&cursor={cursor}{depth}"),
+        )
+        .await;
+        assert_eq!(second["status"], "complete", "{depth}: {second}");
+        assert_eq!(item_ids(&second), sorted(&[&newer]), "{depth}: {second}");
+        assert_eq!(
+            cursor_id(&second).as_deref(),
+            Some(newer.as_str()),
+            "{depth}: {second}"
+        );
+
+        for filter in ["status=Running", "workflow_name=xlineage_other"] {
+            let none = read(&host.client, &format!("{base}?{filter}{depth}")).await;
+            assert_eq!(none["status"], "complete", "{filter}{depth}: {none}");
+            assert_eq!(
+                item_ids(&none),
+                [] as [String; 0],
+                "{filter}{depth}: {none}"
+            );
+        }
+    }
+    for row in [&child, &newer, &newest, &parent] {
+        assert_eq!(
+            relay_status(&home_file, row).as_deref(),
+            Some("PENDING_START"),
+            "each relay row of the page test still waits: {row}"
+        );
+    }
+    host.close_all().await;
+}
+
 /// The child ids of a children answer, sorted.
 fn item_ids(body: &Value) -> Vec<String> {
     let mut ids: Vec<String> = body["items"]

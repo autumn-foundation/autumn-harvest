@@ -54,6 +54,13 @@ kind = ["read"]
 tables = ["harvest_cross_shard_children"]
 measured = "unmeasured"
 
+["pending_child_starts_page"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
+
 ["pending_queue_demand"]
 driver = "per_request"
 backend = ["sqlite"]

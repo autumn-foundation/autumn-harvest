@@ -22,8 +22,10 @@
 
 use autumn_harvest::models::NewWorkflowExecution;
 use autumn_harvest::store::{
-    AwaitMode, load_parents_with_children, load_parents_with_pending_cross_shard_starts,
-    load_pending_cross_shard_starts, load_workflow_children_batch,
+    AwaitMode, PendingCrossShardStartPage, WorkflowChildCursor, load_existing_execution_ids,
+    load_parents_with_children, load_parents_with_pending_cross_shard_starts,
+    load_pending_cross_shard_starts, load_pending_cross_shard_starts_page,
+    load_workflow_children_batch,
 };
 use autumn_harvest::types::{ExecutionId, ShardId};
 use diesel::{ExpressionMethods, QueryDsl};
@@ -400,4 +402,110 @@ async fn the_pending_start_read_stops_at_its_window() {
     let mut expected = parents.to_vec();
     expected.sort();
     assert_eq!(named, expected, "each parent once");
+}
+
+/// Add one relay row of `parent` that waits for its start, recorded at
+/// `created_at`.
+async fn relay_row_at(
+    conn: &mut AsyncPgConnection,
+    parent: ExecutionId,
+    created_at: Timestamp,
+) -> uuid::Uuid {
+    use autumn_harvest::schema::harvest_cross_shard_children as x;
+
+    let child = ExecutionId::new_for_shard(ShardId::new(1)).as_uuid();
+    diesel::insert_into(x::table)
+        .values((
+            x::child_exec_id.eq(child),
+            x::parent_exec_id.eq(parent.as_uuid()),
+            x::target_shard.eq(1),
+            x::status.eq("PENDING_START"),
+            x::workflow_name.eq("child_wf"),
+            x::child_spec.eq(json!({})),
+            x::created_at.eq(created_at.to_diesel()),
+        ))
+        .execute(conn)
+        .await
+        .expect("insert the relay row");
+    child
+}
+
+/// The child ids of one window of the children page relay read.
+async fn page_ids(
+    conn: &mut AsyncPgConnection,
+    parent: ExecutionId,
+    workflow_name: Option<&str>,
+    before: Option<(Timestamp, uuid::Uuid)>,
+    limit: i64,
+) -> Vec<uuid::Uuid> {
+    let page = PendingCrossShardStartPage {
+        workflow_name: workflow_name.map(str::to_owned),
+        before: before.map(|(started_at, exec_id)| WorkflowChildCursor {
+            started_at,
+            exec_id,
+        }),
+        limit,
+    };
+    load_pending_cross_shard_starts_page(conn, &[parent.as_uuid()], &page)
+        .await
+        .expect("page window")
+        .into_iter()
+        .map(|start| start.child_exec_id)
+        .collect()
+}
+
+/// A children page reads one window of relay rows, newest record first,
+/// then by child id, past its key, with its name filter. The existence
+/// read names the held runs in one query. Twin of the SQLite
+/// `the_pending_start_page_read_stops_at_its_window`.
+#[tokio::test]
+async fn the_pending_start_page_read_stops_at_its_window() {
+    let (url, _guard) = setup_db().await;
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+
+    let suffix = uuid::Uuid::new_v4();
+    let parent = insert(&mut conn, root_spec(&format!("pp-{suffix}"))).await;
+    let other = insert(&mut conn, root_spec(&format!("po-{suffix}"))).await;
+    // Postgres keeps microseconds, so the keys here have no finer part.
+    let base = Timestamp::from_microsecond(
+        (Timestamp::now() - SignedDuration::from_mins(1)).as_microsecond(),
+    )
+    .unwrap();
+    let at = |secs: i64| base + SignedDuration::from_secs(secs);
+    let mut backlog = Vec::new();
+    for secs in 0..4 {
+        backlog.push(relay_row_at(&mut conn, parent, at(secs)).await);
+    }
+    let mut tied = [
+        relay_row_at(&mut conn, parent, at(10)).await,
+        relay_row_at(&mut conn, parent, at(10)).await,
+    ];
+    tied.sort();
+    relay_row_at(&mut conn, other, at(100)).await;
+
+    let first = page_ids(&mut conn, parent, None, None, 3).await;
+    assert_eq!(first, [tied[1], tied[0], backlog[3]], "newest first, by id");
+    let tie = page_ids(&mut conn, parent, None, Some((at(10), tied[1])), 3).await;
+    assert_eq!(tie, [tied[0], backlog[3], backlog[2]], "past the tied key");
+    let past = page_ids(&mut conn, parent, None, Some((at(3), backlog[3])), 2).await;
+    assert_eq!(past, [backlog[2], backlog[1]]);
+    let named = page_ids(&mut conn, parent, Some("child_wf"), None, 10).await;
+    assert_eq!(named.len(), 6);
+    let none = page_ids(&mut conn, parent, Some("other_wf"), None, 10).await;
+    assert_eq!(none, [] as [uuid::Uuid; 0]);
+    let empty = page_ids(&mut conn, parent, None, None, 0).await;
+    assert_eq!(empty, [] as [uuid::Uuid; 0]);
+
+    let mut held =
+        load_existing_execution_ids(&mut conn, &[parent.as_uuid(), other.as_uuid(), backlog[0]])
+            .await
+            .expect("existence read");
+    held.sort();
+    let mut expected = [parent.as_uuid(), other.as_uuid()];
+    expected.sort();
+    assert_eq!(held, expected, "only the runs that the shard holds");
+    let nothing = load_existing_execution_ids(&mut conn, &[])
+        .await
+        .expect("empty existence read");
+    assert_eq!(nothing, [] as [uuid::Uuid; 0]);
 }

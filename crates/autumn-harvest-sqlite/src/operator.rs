@@ -493,32 +493,97 @@ pub fn pending_child_starts(
          ORDER BY created_at, child_exec_id LIMIT ?2",
     )?;
     let limit = limit.map_or(-1, i64::from);
-    let rows = statement.query_map(params![id_array(parents)?, limit], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, i32>(3)?,
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, i64>(5)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (child, parent, workflow_name, target_shard, policy, created_at) = row?;
-        Ok(PendingChildStart {
-            child: child
-                .parse()
-                .map_err(|_| SqliteError::corrupt("harvest_cross_shard_children.child_exec_id"))?,
-            parent: parent
-                .parse()
-                .map_err(|_| SqliteError::corrupt("harvest_cross_shard_children.parent_exec_id"))?,
-            workflow_name,
-            target_shard,
-            parent_close_policy: policy,
-            recorded_at: autumn_harvest::time::from_millisecond_clamped(created_at),
-        })
+    let rows = statement.query_map(
+        params![id_array(parents)?, limit],
+        pending_child_start_columns,
+    )?;
+    rows.map(|row| pending_child_start(row?)).collect()
+}
+
+/// One window of the children that wait for their start in another file,
+/// for a children page. See [`SqliteReader::pending_child_starts_page`](crate::SqliteReader::pending_child_starts_page).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingChildStartPage {
+    /// The workflow type of each row, if the page filters by type.
+    pub workflow_name: Option<String>,
+    /// Each row comes before this key: an earlier record time, or the same
+    /// time and a lower child id.
+    pub before: Option<(Timestamp, ExecutionId)>,
+    /// The most rows of the window.
+    pub limit: u32,
+}
+
+/// See [`SqliteReader::pending_child_starts_page`](crate::SqliteReader::pending_child_starts_page).
+pub fn pending_child_starts_page(
+    conn: &Connection,
+    parents: &[ExecutionId],
+    page: &PendingChildStartPage,
+) -> SqliteResult<Vec<PendingChildStart>> {
+    if parents.is_empty() || page.limit == 0 {
+        return Ok(Vec::new());
+    }
+    // A row keeps its record time in milliseconds. A cursor has
+    // microseconds, so the read compares in microseconds.
+    let mut statement = conn.prepare_cached(
+        "SELECT child_exec_id, parent_exec_id, workflow_name, target_shard, \
+                parent_close_policy, created_at \
+         FROM harvest_cross_shard_children \
+         WHERE status = 'PENDING_START' \
+           AND parent_exec_id IN (SELECT value FROM json_each(?1)) \
+           AND (?2 IS NULL OR workflow_name = ?2) \
+           AND (?3 IS NULL OR created_at * 1000 < ?3 \
+                OR (created_at * 1000 = ?3 AND child_exec_id < ?4)) \
+         ORDER BY created_at DESC, child_exec_id DESC LIMIT ?5",
+    )?;
+    let (before_at, before_child) = page.before.map_or((None, None), |(at, child)| {
+        (Some(at.as_microsecond()), Some(child.to_string()))
+    });
+    let rows = statement.query_map(
+        params![
+            id_array(parents)?,
+            page.workflow_name,
+            before_at,
+            before_child,
+            i64::from(page.limit)
+        ],
+        pending_child_start_columns,
+    )?;
+    rows.map(|row| pending_child_start(row?)).collect()
+}
+
+/// The columns of one relay row of [`PendingChildStart`].
+type PendingChildStartColumns = (String, String, String, i32, Option<String>, i64);
+
+/// Read the columns of one relay row.
+fn pending_child_start_columns(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<PendingChildStartColumns> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
+}
+
+/// A [`PendingChildStart`] from the columns of its relay row.
+fn pending_child_start(
+    (child, parent, workflow_name, target_shard, policy, created_at): PendingChildStartColumns,
+) -> SqliteResult<PendingChildStart> {
+    Ok(PendingChildStart {
+        child: child
+            .parse()
+            .map_err(|_| SqliteError::corrupt("harvest_cross_shard_children.child_exec_id"))?,
+        parent: parent
+            .parse()
+            .map_err(|_| SqliteError::corrupt("harvest_cross_shard_children.parent_exec_id"))?,
+        workflow_name,
+        target_shard,
+        parent_close_policy: policy,
+        recorded_at: autumn_harvest::time::from_millisecond_clamped(created_at),
     })
-    .collect()
 }
 
 /// See [`SqliteReader::parents_with_pending_child_starts`](crate::SqliteReader::parents_with_pending_child_starts).
@@ -732,9 +797,9 @@ mod tests {
     use rusqlite::Connection;
 
     use super::{
-        COUNT_SQL, ExecutionId, PendingChildStart, QUEUE_TASK_COUNTS_SQL, QueueTaskCounts,
-        REMOTE_TASKS_SQL, parents_with_pending_child_starts, pending_child_starts,
-        queue_task_counts, remote_tasks, running_task_ids,
+        COUNT_SQL, ExecutionId, PendingChildStart, PendingChildStartPage, QUEUE_TASK_COUNTS_SQL,
+        QueueTaskCounts, REMOTE_TASKS_SQL, parents_with_pending_child_starts, pending_child_starts,
+        pending_child_starts_page, queue_task_counts, remote_tasks, running_task_ids,
     };
     use crate::schema::SCHEMA;
 
@@ -781,6 +846,58 @@ mod tests {
         let parents = parents_with_pending_child_starts(&conn, &[parent, other]).unwrap();
         assert_eq!(parents.len(), 2, "{parents:?}");
         assert!(parents.contains(&parent) && parents.contains(&other));
+    }
+
+    /// The child ids of one window of the children page relay read.
+    fn page_ids(
+        conn: &Connection,
+        parent: ExecutionId,
+        workflow_name: Option<&str>,
+        before: Option<(i64, ExecutionId)>,
+        limit: u32,
+    ) -> Vec<ExecutionId> {
+        let page = PendingChildStartPage {
+            workflow_name: workflow_name.map(str::to_owned),
+            before: before
+                .map(|(millis, child)| (Timestamp::from_millisecond(millis).unwrap(), child)),
+            limit,
+        };
+        pending_child_starts_page(conn, &[parent], &page)
+            .unwrap()
+            .into_iter()
+            .map(|start| start.child)
+            .collect()
+    }
+
+    /// A children page reads one window of relay rows, newest record first,
+    /// then by child id, past its key, with its name filter. Twin of the
+    /// Postgres `the_pending_start_page_read_stops_at_its_window`.
+    #[test]
+    fn the_pending_start_page_read_stops_at_its_window() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let parent = ExecutionId::new();
+        let other = ExecutionId::new();
+        let backlog: Vec<ExecutionId> = (0..4).map(|n| relay_row(&conn, parent, n)).collect();
+        let mut tied = [relay_row(&conn, parent, 10), relay_row(&conn, parent, 10)];
+        tied.sort_by_key(ExecutionId::as_uuid);
+        relay_row(&conn, other, 100);
+
+        let first = page_ids(&conn, parent, None, None, 3);
+        assert_eq!(first, [tied[1], tied[0], backlog[3]], "newest first, by id");
+        let tie = page_ids(&conn, parent, None, Some((10, tied[1])), 3);
+        assert_eq!(tie, [tied[0], backlog[3], backlog[2]], "past the tied key");
+        let past = page_ids(&conn, parent, None, Some((3, backlog[3])), 2);
+        assert_eq!(past, [backlog[2], backlog[1]]);
+        assert_eq!(page_ids(&conn, parent, Some("child"), None, 10).len(), 6);
+        assert_eq!(
+            page_ids(&conn, parent, Some("other"), None, 10),
+            [] as [ExecutionId; 0]
+        );
+        assert_eq!(
+            page_ids(&conn, parent, None, None, 0),
+            [] as [ExecutionId; 0]
+        );
     }
 
     /// Add one task of `queue` in `state`, due at `run_at`.

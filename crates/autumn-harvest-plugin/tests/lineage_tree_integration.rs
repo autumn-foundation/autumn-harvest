@@ -1159,6 +1159,109 @@ async fn the_relay_rows_of_a_level_stop_at_the_fetch_window() {
     assert_eq!(below[0]["state"], "PENDING_START", "{tree}");
 }
 
+/// The execution id in the children cursor of `body`.
+fn cursor_id(body: &Value) -> Option<String> {
+    body["next_cursor"]
+        .as_str()
+        .and_then(|cursor| cursor.split_once('|'))
+        .map(|(_, id)| id.to_owned())
+}
+
+/// A children page reads one window of relay rows past its cursor, newest
+/// first, with its status and name filters in the query. The newest row
+/// belongs to a child that its target shard holds already, so the read
+/// drops it. The page then reads one more window to fill itself. The
+/// SQLite twin `a_children_page_reads_one_window_of_relay_rows` proves the
+/// bound with a corrupt row past the window. A Postgres row cannot be
+/// corrupt in that way, so the query shape test
+/// `the_pending_start_page_read_carries_its_cursor_filter_and_window`
+/// proves the bound here.
+#[tokio::test]
+async fn a_children_page_reads_one_window_of_relay_rows() {
+    let (admin, _guard) = setup_server().await;
+    let url0 = create_shard_db(&admin, &unique("lineage_p0")).await;
+    let url1 = create_shard_db(&admin, &unique("lineage_p1")).await;
+    let mut conn0 = AsyncPgConnection::establish(&url0).await.expect("shard 0");
+    let mut conn1 = AsyncPgConnection::establish(&url1).await.expect("shard 1");
+
+    let root = insert(&mut conn0, Spec::root("root")).await;
+    let held = ExecutionId::new_for_shard(ShardId::new(1));
+    let newest = ExecutionId::new_for_shard(ShardId::new(1));
+    let newer = ExecutionId::new_for_shard(ShardId::new(1));
+    let child = ExecutionId::new_for_shard(ShardId::new(1));
+    let old = ExecutionId::new_for_shard(ShardId::new(1));
+    let base = Timestamp::now() - SignedDuration::from_mins(1);
+    for (row, at) in [
+        (held, base + SignedDuration::from_secs(3)),
+        (newest, base + SignedDuration::from_secs(2)),
+        (newer, base + SignedDuration::from_secs(1)),
+        (child, base),
+        (old, base - SignedDuration::from_secs(1_000)),
+    ] {
+        insert_pending_start_at(&mut conn0, root, row.as_uuid(), at).await;
+    }
+    // The relay created this child on its target shard, and its relay row
+    // still waits.
+    insert_as(
+        &mut conn1,
+        held,
+        Spec::child(root, "held", -3_600).on_shard(1),
+    )
+    .await;
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url0));
+    pools.insert(ShardId::new(1), build_pool(&url1));
+    let app = build_app(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0, 1]),
+    );
+    let base_uri = format!("/workflows/{root}/children");
+
+    for depth in ["", "&depth=1"] {
+        let query = format!("status=PendingStart&limit=1{depth}");
+        let (status, first) = get_json(&app, &format!("{base_uri}?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {first}");
+        wire_contract::children_shape(&first);
+        assert_eq!(first["status"], "complete", "{query}: {first}");
+        assert_eq!(item_ids(&first), sorted_ids(&[newest]), "{query}: {first}");
+        assert_eq!(
+            cursor_id(&first),
+            Some(newest.to_string()),
+            "the dropped row leaves the page a next cursor: {query}: {first}"
+        );
+        let cursor = first["next_cursor"].as_str().unwrap().replace('|', "%7C");
+        let (status, second) = get_json(&app, &format!("{base_uri}?{query}&cursor={cursor}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {second}");
+        assert_eq!(second["status"], "complete", "{query}: {second}");
+        assert_eq!(item_ids(&second), sorted_ids(&[newer]), "{query}: {second}");
+        assert_eq!(
+            cursor_id(&second),
+            Some(newer.to_string()),
+            "{query}: {second}"
+        );
+
+        for filter in ["status=Running", "workflow_name=other_wf"] {
+            let (status, none) = get_json(&app, &format!("{base_uri}?{filter}{depth}")).await;
+            assert_eq!(status, StatusCode::OK, "{filter}{depth}: {none}");
+            assert_eq!(none["status"], "complete", "{filter}{depth}: {none}");
+            assert_eq!(
+                item_ids(&none),
+                [] as [String; 0],
+                "{filter}{depth}: {none}"
+            );
+        }
+        let (status, all) = get_json(&app, &format!("{base_uri}?limit=10{depth}")).await;
+        assert_eq!(status, StatusCode::OK, "{depth}: {all}");
+        assert_eq!(
+            item_ids(&all),
+            sorted_ids(&[held, newest, newer, child, old]),
+            "each child shows once: {depth}: {all}"
+        );
+        assert_eq!(item(&all, held)["status"], "Running", "{depth}: {all}");
+    }
+}
+
 /// A shard that the children read cannot reach makes it partial. The answer
 /// names the shard and keeps the rows of each other shard. Twin of the
 /// SQLite `an_unreadable_slot_file_gives_a_partial_lineage`.

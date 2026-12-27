@@ -379,6 +379,13 @@ impl FetchWindow {
     pub const fn is_full(self, read: usize) -> bool {
         read >= self.0
     }
+
+    /// The window of a children page of `limit` rows: one row past the
+    /// page. The extra row tells the page that a next page exists.
+    #[must_use]
+    pub const fn for_page(limit: usize) -> Self {
+        Self(limit.saturating_add(1))
+    }
 }
 
 /// Bounded, cycle-safe frontier walk over `parent_id` edges.
@@ -887,6 +894,89 @@ impl PendingStart {
     }
 }
 
+/// The relay read of one children page from one shard or slot file.
+///
+/// A children page lists its rows newest start first, then by id. A relay
+/// row stands in with its record time and the id of its child. So each
+/// backend reads the relay rows in that order, past the cursor of the page.
+/// The read applies the name filter and reads one [`FetchWindow`] of the
+/// page size plus one.
+/// A status filter without [`PENDING_START`] reads no relay row.
+///
+/// A read drops each relay row whose child a shard gives already. A full
+/// window with a dropped row can leave the page short of its window. Only
+/// then does the read take the next window, past the last row that it
+/// read. So the page keeps the order, the next cursor and the filter
+/// results of a read of every relay row. A page with no dropped row reads
+/// one window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPage {
+    window: FetchWindow,
+    workflow_name: Option<String>,
+    before: Option<(Timestamp, uuid::Uuid)>,
+}
+
+impl PendingPage {
+    /// The relay read of the page that `filters` asks for. `None` is a
+    /// status filter that selects no relay row, so the page reads none.
+    #[must_use]
+    pub fn of(filters: &crate::api::WorkflowChildrenFilters) -> Option<Self> {
+        if !filters.statuses.is_empty()
+            && !filters
+                .statuses
+                .iter()
+                .any(|status| status == PENDING_START)
+        {
+            return None;
+        }
+        Some(Self {
+            window: FetchWindow::for_page(filters.limit),
+            workflow_name: filters.workflow_name.clone(),
+            before: filters
+                .cursor
+                .as_ref()
+                .map(|cursor| (cursor.started_at, cursor.exec_id)),
+        })
+    }
+
+    /// The window of each read. It is the SQL `LIMIT`.
+    #[must_use]
+    pub const fn window(&self) -> FetchWindow {
+        self.window
+    }
+
+    /// The workflow type that each relay row of the page has, if the page
+    /// filters by type.
+    #[must_use]
+    pub fn workflow_name(&self) -> Option<&str> {
+        self.workflow_name.as_deref()
+    }
+
+    /// The key that each relay row of the page comes before: a record time
+    /// and a child id. A row with an earlier time, or with the same time
+    /// and a lower id, is past the key.
+    #[must_use]
+    pub const fn before(&self) -> Option<(Timestamp, uuid::Uuid)> {
+        self.before
+    }
+
+    /// The window to read after `read`, the rows of one window of this
+    /// page. `kept` is the count of rows that the page kept over all its
+    /// windows. `None` means that the read is whole: the window was not
+    /// full, or the kept rows fill the window.
+    #[must_use]
+    pub fn next(&self, read: &[PendingStart], kept: usize) -> Option<Self> {
+        if !self.window.is_full(read.len()) || kept >= self.window.rows() {
+            return None;
+        }
+        let last = read.last()?;
+        Some(Self {
+            before: Some((last.recorded_at, last.child.as_uuid())),
+            ..self.clone()
+        })
+    }
+}
+
 /// The starts of `pending` whose child no shard gave yet.
 ///
 /// The relay creates a child before it marks its relay row. In that window
@@ -1106,6 +1196,126 @@ mod tests {
         assert_eq!(walk.node_count(), 3, "the root and two pending starts");
         assert_eq!(walk.truncation_reason(), Some(TruncationReason::MaxNodes));
         assert_eq!(walk.dropped_parent_ids(), [root.as_uuid()]);
+    }
+
+    /// A relay row of `parent` for `child`, recorded at `offset`.
+    fn start(child: ExecutionId, parent: ExecutionId, offset: i64) -> PendingStart {
+        PendingStart {
+            child,
+            parent,
+            workflow_name: "child".to_owned(),
+            target_shard: 1,
+            parent_close_policy: None,
+            recorded_at: t(offset),
+        }
+    }
+
+    /// Children page filters of `limit` rows.
+    fn page_filters(limit: usize) -> crate::api::WorkflowChildrenFilters {
+        crate::api::WorkflowChildrenFilters {
+            limit,
+            ..crate::api::WorkflowChildrenFilters::default()
+        }
+    }
+
+    /// A status filter without `PendingStart` reads no relay row. A page
+    /// reads one row past its size, past its cursor, with its name filter.
+    #[test]
+    fn a_children_page_pushes_its_filters_into_the_relay_read() {
+        let mut filters = page_filters(1);
+        filters.statuses = vec!["RUNNING".to_owned()];
+        assert_eq!(PendingPage::of(&filters), None);
+        filters.statuses.push(PENDING_START.to_owned());
+        filters.workflow_name = Some("child".to_owned());
+        filters.cursor = Some(crate::api::WorkflowChildrenCursor {
+            started_at: t(5),
+            exec_id: id(7).as_uuid(),
+        });
+        let page = PendingPage::of(&filters).expect("a pending start can match");
+        assert_eq!(page.window().rows(), 2, "one row past the page");
+        assert_eq!(page.window().sql_limit(), 2);
+        assert_eq!(page.window().sqlite_limit(), 2);
+        assert_eq!(page.workflow_name(), Some("child"));
+        assert_eq!(page.before(), Some((t(5), id(7).as_uuid())));
+        assert!(PendingPage::of(&page_filters(1)).is_some());
+    }
+
+    /// The read takes a next window only after a full window that left the
+    /// page short. The next window starts past the last row read.
+    #[test]
+    fn a_children_page_reads_the_next_window_only_after_a_dropped_row() {
+        let root = id(1);
+        let page = PendingPage::of(&page_filters(1)).unwrap();
+        let full = [start(id(3), root, 3), start(id(2), root, 2)];
+        assert_eq!(page.next(&full, 2), None, "the window fills the page");
+        assert_eq!(page.next(&full[..1], 0), None, "the window was not full");
+        let next = page
+            .next(&full, 1)
+            .expect("a dropped row leaves the page short");
+        assert_eq!(next.before(), Some((t(2), id(2).as_uuid())));
+        assert_eq!(next.window(), page.window());
+    }
+
+    /// Read `backlog` window by window as a backend does: newest first,
+    /// past the key of the page, at most one window. Returns the kept rows
+    /// and the count of rows read.
+    fn read_page(
+        backlog: &[PendingStart],
+        first: PendingPage,
+        drop: &HashSet<ExecutionId>,
+    ) -> (Vec<PendingStart>, usize) {
+        let mut sorted = backlog.to_vec();
+        sorted.sort_by(|a, b| {
+            b.recorded_at
+                .cmp(&a.recorded_at)
+                .then_with(|| b.child.as_uuid().cmp(&a.child.as_uuid()))
+        });
+        let mut kept = Vec::new();
+        let mut read = 0;
+        let mut page = Some(first);
+        while let Some(current) = page {
+            let window: Vec<PendingStart> = sorted
+                .iter()
+                .filter(|row| {
+                    current.before().is_none_or(|(at, child)| {
+                        row.recorded_at < at
+                            || (row.recorded_at == at && row.child.as_uuid() < child)
+                    })
+                })
+                .take(current.window().rows())
+                .cloned()
+                .collect();
+            read += window.len();
+            kept.extend(
+                window
+                    .iter()
+                    .filter(|row| !drop.contains(&row.child))
+                    .cloned(),
+            );
+            page = current.next(&window, kept.len());
+        }
+        (kept, read)
+    }
+
+    /// A page of a large relay backlog reads one window, and keeps the
+    /// rows that a read of the whole backlog puts first. A dropped row
+    /// costs one more window, and the page still gets its rows.
+    #[test]
+    fn a_children_page_of_a_large_backlog_reads_one_window() {
+        let root = id(1);
+        let backlog: Vec<PendingStart> = (0..1_000)
+            .map(|n| start(id(100 + u128::try_from(n).unwrap()), root, n))
+            .collect();
+        let page = PendingPage::of(&page_filters(3)).unwrap();
+        let (kept, read) = read_page(&backlog, page.clone(), &HashSet::new());
+        assert_eq!(read, 4, "one window of the page size plus one");
+        let ids: Vec<ExecutionId> = kept.iter().map(|row| row.child).collect();
+        assert_eq!(ids, [id(1_099), id(1_098), id(1_097), id(1_096)]);
+
+        let (kept, read) = read_page(&backlog, page, &HashSet::from([id(1_098)]));
+        assert_eq!(read, 8, "a dropped row costs one more window");
+        let ids: Vec<ExecutionId> = kept.iter().take(4).map(|row| row.child).collect();
+        assert_eq!(ids, [id(1_099), id(1_097), id(1_096), id(1_095)]);
     }
 
     #[test]

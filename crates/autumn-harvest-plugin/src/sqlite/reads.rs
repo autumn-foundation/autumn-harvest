@@ -422,7 +422,9 @@ async fn children_page(
         .read(move |reader| reader.describe(exec).map(drop))
         .await
         .map_err(map_error)?;
-    let walk = super::lineage_reads::descendants(state, exec, filters.max_depth).await;
+    let page = crate::lineage::PendingPage::of(&filters);
+    let walk =
+        super::lineage_reads::descendants(state, exec, filters.max_depth, page.as_ref()).await;
     let mut rows: Vec<WorkflowChildRow> = walk
         .rows
         .into_iter()

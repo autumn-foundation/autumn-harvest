@@ -1343,6 +1343,26 @@ impl SqliteReader {
         crate::operator::pending_child_starts(&self.conn, parents, limit)
     }
 
+    /// One window of the children of `parents` that wait for their start
+    /// in another file, for a children page. The order is newest record
+    /// first, then highest child id. The rows come past the key of `page`,
+    /// with its name filter.
+    ///
+    /// A children page lists its rows in this order, and a relay row stands
+    /// in with its record time. So a page reads one window of a large relay
+    /// backlog, as on Postgres.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`children`](Self::children).
+    pub fn pending_child_starts_page(
+        &self,
+        parents: &[ExecutionId],
+        page: &crate::PendingChildStartPage,
+    ) -> SqliteResult<Vec<crate::PendingChildStart>> {
+        crate::operator::pending_child_starts_page(&self.conn, parents, page)
+    }
+
     /// The runs of `parents` that have at least one child that waits for
     /// its start in another file. Each parent shows once.
     ///

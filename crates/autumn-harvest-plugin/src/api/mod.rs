@@ -218,8 +218,12 @@ pub(crate) use lifecycle::cancel_workflow;
 pub(crate) use lifecycle::metrics_recorder_or_noop;
 #[cfg(feature = "sqlite")]
 pub(crate) use list_filters::DeadLetterListQuery;
+#[cfg(test)]
+pub(crate) use list_filters::WorkflowChildrenCursor;
 pub use list_filters::WorkflowListPage;
-pub(crate) use list_filters::{CmpOp, KNOWN_WORKFLOW_STATES, SearchAttrPredicate, WorkflowFilters};
+pub(crate) use list_filters::{
+    CmpOp, KNOWN_WORKFLOW_STATES, SearchAttrPredicate, WorkflowChildrenFilters, WorkflowFilters,
+};
 #[cfg(feature = "sqlite")]
 pub(crate) use list_filters::{
     DEFAULT_WORKFLOW_LIMIT, MAX_WORKFLOW_LIMIT, WorkflowChildResponse, WorkflowChildrenResponse,

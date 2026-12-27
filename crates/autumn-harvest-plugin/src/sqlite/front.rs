@@ -656,6 +656,8 @@ front_writes! {
     ReadLineageLevel(super::lineage_reads::ReadLineageLevel),
     /// The probe of the unexpanded leaves of a tree read, in each file.
     ProbeLineage(super::lineage_reads::ProbeLineage),
+    /// One more window of the relay rows of a children page, in one file.
+    ReadPendingStarts(super::lineage_reads::ReadPendingStarts),
     /// `POST /admin/schedules/workflow`.
     CreateSchedule(super::ops::CreateSchedule),
     /// `PATCH /admin/schedules/{id}`.

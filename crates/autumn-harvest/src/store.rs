@@ -2777,27 +2777,149 @@ pub async fn load_pending_cross_shard_starts(
         )>(conn)
         .await
         .map_err(crate::error::database_error)
-        .map(|rows| {
-            rows.into_iter()
-                .map(
-                    |(
-                        child_exec_id,
-                        parent_exec_id,
-                        workflow_name,
-                        target_shard,
-                        parent_close_policy,
-                        created_at,
-                    )| PendingCrossShardStart {
-                        child_exec_id,
-                        parent_exec_id,
-                        workflow_name,
-                        target_shard,
-                        parent_close_policy,
-                        created_at: created_at.to_jiff(),
-                    },
-                )
-                .collect()
-        })
+        .map(|rows| rows.into_iter().map(pending_cross_shard_start).collect())
+}
+
+/// One window of the relay rows of a children page.
+///
+/// A children page lists its rows newest start first. A relay row stands in
+/// with its record time and its child id. The plugin lineage module sets
+/// these fields from the page, as it does for SQLite.
+#[derive(Debug, Clone)]
+pub struct PendingCrossShardStartPage {
+    /// The workflow type of each row, if the page filters by type.
+    pub workflow_name: Option<String>,
+    /// Each row comes before this key: an earlier record time, or the same
+    /// time and a lower child id.
+    pub before: Option<WorkflowChildCursor>,
+    /// The most rows of the window.
+    pub limit: i64,
+}
+
+/// The read of [`load_pending_cross_shard_starts_page`], unsent.
+///
+/// The order is the order of a children page, and it is total. So the key
+/// of the last row starts the next window.
+fn pending_cross_shard_starts_page_query(
+    parents: Vec<uuid::Uuid>,
+    page: &PendingCrossShardStartPage,
+) -> crate::schema::harvest_cross_shard_children::BoxedQuery<
+    'static,
+    diesel::pg::Pg,
+    PendingCrossShardStartSql,
+> {
+    use crate::schema::harvest_cross_shard_children as relay;
+
+    let mut query = relay::table
+        .filter(relay::status.eq(crate::shard::CrossShardChildStatus::PendingStart.as_db_str()))
+        .filter(relay::parent_exec_id.eq_any(parents))
+        .order((relay::created_at.desc(), relay::child_exec_id.desc()))
+        .select((
+            relay::child_exec_id,
+            relay::parent_exec_id,
+            relay::workflow_name,
+            relay::target_shard,
+            relay::parent_close_policy,
+            relay::created_at,
+        ))
+        .limit(page.limit)
+        .into_boxed();
+    if let Some(name) = &page.workflow_name {
+        query = query.filter(relay::workflow_name.eq(name.clone()));
+    }
+    if let Some(before) = &page.before {
+        query = query.filter(
+            relay::created_at
+                .lt(before.started_at.to_diesel())
+                .or(relay::created_at
+                    .eq(before.started_at.to_diesel())
+                    .and(relay::child_exec_id.lt(before.exec_id))),
+        );
+    }
+    query
+}
+
+/// Load one window of the cross-shard children of `parent_ids` on this
+/// shard whose start the relay has not run yet. The order is the order of
+/// a children page. See [`PendingCrossShardStartPage`].
+///
+/// A parent with a large relay backlog costs a children page one window
+/// of rows, not the whole backlog.
+///
+/// Returns an empty vector without a query when `parent_ids` is empty or
+/// the limit is not positive.
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] on query failure.
+pub async fn load_pending_cross_shard_starts_page(
+    conn: &mut AsyncPgConnection,
+    parent_ids: &[uuid::Uuid],
+    page: &PendingCrossShardStartPage,
+) -> HarvestResult<Vec<PendingCrossShardStart>> {
+    if parent_ids.is_empty() || page.limit <= 0 {
+        return Ok(Vec::new());
+    }
+
+    pending_cross_shard_starts_page_query(parent_ids.to_vec(), page)
+        .load::<(
+            uuid::Uuid,
+            uuid::Uuid,
+            String,
+            i32,
+            Option<String>,
+            crate::time::sql::SqlTimestamp,
+        )>(conn)
+        .await
+        .map_err(crate::error::database_error)
+        .map(|rows| rows.into_iter().map(pending_cross_shard_start).collect())
+}
+
+/// A [`PendingCrossShardStart`] from the columns of its row.
+fn pending_cross_shard_start(
+    (child_exec_id, parent_exec_id, workflow_name, target_shard, parent_close_policy, created_at): (
+        uuid::Uuid,
+        uuid::Uuid,
+        String,
+        i32,
+        Option<String>,
+        crate::time::sql::SqlTimestamp,
+    ),
+) -> PendingCrossShardStart {
+    PendingCrossShardStart {
+        child_exec_id,
+        parent_exec_id,
+        workflow_name,
+        target_shard,
+        parent_close_policy,
+        created_at: created_at.to_jiff(),
+    }
+}
+
+/// The ids of `exec_ids` that this shard holds a run of, in one query.
+///
+/// A children page asks the target shard of each relay row on its page
+/// whether the relay created the child already. One query per target
+/// shard replaces one query per row.
+///
+/// Returns an empty vector without a query when `exec_ids` is empty.
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] on query failure.
+pub async fn load_existing_execution_ids(
+    conn: &mut AsyncPgConnection,
+    exec_ids: &[uuid::Uuid],
+) -> HarvestResult<Vec<uuid::Uuid>> {
+    if exec_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    harvest_workflow_executions::table
+        .filter(harvest_workflow_executions::id.eq_any(exec_ids.to_vec()))
+        .select(harvest_workflow_executions::id)
+        .load::<uuid::Uuid>(conn)
+        .await
+        .map_err(crate::error::database_error)
 }
 
 /// The parents of `parent_ids` with at least one cross-shard child on this
@@ -3555,6 +3677,57 @@ mod tests {
         )
         .to_string();
         assert!(!unbounded.contains("LIMIT"), "{unbounded}");
+    }
+
+    /// A children page reads its relay rows newest first, past its cursor,
+    /// with its name filter and its window as the limit.
+    #[test]
+    fn the_pending_start_page_read_carries_its_cursor_filter_and_window() {
+        let parents = vec![uuid::Uuid::nil()];
+        let page = PendingCrossShardStartPage {
+            workflow_name: Some("child_wf".to_owned()),
+            before: Some(WorkflowChildCursor {
+                started_at: jiff::Timestamp::UNIX_EPOCH,
+                exec_id: uuid::Uuid::max(),
+            }),
+            limit: 2,
+        };
+        let sql = diesel::debug_query::<diesel::pg::Pg, _>(&pending_cross_shard_starts_page_query(
+            parents.clone(),
+            &page,
+        ))
+        .to_string();
+        assert!(
+            sql.contains(
+                r#"ORDER BY "harvest_cross_shard_children"."created_at" DESC, "harvest_cross_shard_children"."child_exec_id" DESC LIMIT $"#
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(r#""harvest_cross_shard_children"."workflow_name" = $"#),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(r#"("harvest_cross_shard_children"."created_at" < $"#)
+                && sql.contains(r#""harvest_cross_shard_children"."child_exec_id" < $"#),
+            "{sql}"
+        );
+        assert!(sql.contains("\"child_wf\""), "the name is a bind: {sql}");
+        assert!(sql.ends_with("2]"), "the window is the last bind: {sql}");
+
+        let plain =
+            diesel::debug_query::<diesel::pg::Pg, _>(&pending_cross_shard_starts_page_query(
+                parents,
+                &PendingCrossShardStartPage {
+                    workflow_name: None,
+                    before: None,
+                    limit: 3,
+                },
+            ))
+            .to_string();
+        assert!(!plain.contains(r#""workflow_name" ="#), "{plain}");
+        assert!(!plain.contains(r#""created_at" <"#), "{plain}");
+        assert!(plain.contains("LIMIT $"), "{plain}");
     }
 
     #[test]

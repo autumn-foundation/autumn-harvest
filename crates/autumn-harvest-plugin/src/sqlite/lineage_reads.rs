@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use autumn_harvest::ExecutionId;
 use autumn_harvest::store::{AwaitMode, LineageChildRow, WorkflowChildRow};
-use autumn_harvest_sqlite::{ChildRun, PendingChildStart};
+use autumn_harvest_sqlite::{ChildRun, PendingChildStart, PendingChildStartPage};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -35,7 +35,7 @@ use super::fanout::{OwnerWatch, ShardFile};
 use super::front::Forward;
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::lineage::{
-    LineageLimits, LineageTreeReport, LineageWalk, PendingStart, lineage_root_node,
+    LineageLimits, LineageTreeReport, LineageWalk, PendingPage, PendingStart, lineage_root_node,
 };
 use crate::shard_fanout::{FanoutStatus, UnavailableShard};
 
@@ -45,8 +45,62 @@ pub struct ReadLineageLevel {
     /// The parents of the level.
     pub parents: Vec<ExecutionId>,
     /// The most child runs that the file gives, over all parents. The relay
-    /// rows that wait for their start have the same cap.
+    /// rows that wait for their start have the same cap, unless `pending`
+    /// reads them for a children page.
     pub limit: Option<u32>,
+    /// How the level reads the relay rows that wait for their start.
+    #[serde(default)]
+    pub pending: PendingRead,
+}
+
+/// How one level of a lineage walk reads the relay rows that wait for
+/// their start.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub enum PendingRead {
+    /// The oldest rows first, at most the `limit` of the level.
+    #[default]
+    Limit,
+    /// One window of a children page. See [`PendingPage`].
+    Page(PendingChildStartPage),
+    /// No row, for a page whose status filter selects no relay row.
+    Skip,
+}
+
+/// One more window of the relay rows of a children page in one file. See
+/// [`PendingPage`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadPendingStarts {
+    /// The parents of the level.
+    pub parents: Vec<ExecutionId>,
+    /// The window.
+    pub page: PendingChildStartPage,
+}
+
+impl Forward for ReadPendingStarts {
+    type Output = Vec<PendingChildStart>;
+    const READ: bool = true;
+
+    /// A missing slot file holds no relay row.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { parents, page } = self;
+        file.read(move |reader| reader.pending_child_starts_page(&parents, &page))
+            .await
+    }
+}
+
+/// The SQLite form of the relay read of `page`.
+fn sqlite_page(page: &PendingPage) -> PendingChildStartPage {
+    PendingChildStartPage {
+        workflow_name: page.workflow_name().map(str::to_owned),
+        before: page
+            .before()
+            .map(|(at, child)| (at, ExecutionId::from_uuid(child))),
+        limit: page.window().sqlite_limit(),
+    }
 }
 
 /// What one file holds of one level of a lineage walk.
@@ -68,11 +122,20 @@ impl Forward for ReadLineageLevel {
     }
 
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
-        let Self { parents, limit } = self;
+        let Self {
+            parents,
+            limit,
+            pending,
+        } = self;
         file.read(move |reader| {
+            let pending = match pending {
+                PendingRead::Limit => reader.pending_child_starts(&parents, limit)?,
+                PendingRead::Page(page) => reader.pending_child_starts_page(&parents, &page)?,
+                PendingRead::Skip => Vec::new(),
+            };
             Ok(LineageLevel {
                 children: reader.children(&parents, limit)?,
-                pending: reader.pending_child_starts(&parents, limit)?,
+                pending,
             })
         })
         .await
@@ -125,12 +188,25 @@ async fn each_file<W: Forward + Clone + Sync>(
     owners: &mut OwnerWatch,
     op: &W,
 ) -> Vec<(i32, Result<W::Output, String>)> {
+    each_file_with(state, owners, |_| Some(op.clone())).await
+}
+
+/// Send the op that `op_of` gives for the shard of each file, as
+/// [`each_file`] does. A file with no op gets no answer.
+async fn each_file_with<W: Forward + Sync>(
+    state: &ApiState,
+    owners: &mut OwnerWatch,
+    op_of: impl Fn(i32) -> Option<W>,
+) -> Vec<(i32, Result<W::Output, String>)> {
     let mut answers = Vec::new();
     let watch = std::mem::replace(owners, OwnerWatch::new());
     let mut files = super::fanout::lineage_files(state, watch);
     while let Some(ShardFile { shard_id, file }) = files.next().await {
+        let Some(op) = op_of(shard_id) else {
+            continue;
+        };
         let answer = match file {
-            Ok(Some(handle)) => handle.forward(op.clone()).await,
+            Ok(Some(handle)) => handle.forward(op).await,
             Ok(None) => op.absent(),
             Err(error) => Err(error),
         };
@@ -277,7 +353,15 @@ pub(super) struct Descendants {
 }
 
 /// Walk the descendants of `root`. See [`Descendants`].
-pub(super) async fn descendants(state: &ApiState, root: ExecutionId, max_depth: u8) -> Descendants {
+///
+/// `page` is the relay read of the children page, as on Postgres. `None`
+/// is a page whose status filter selects no relay row.
+pub(super) async fn descendants(
+    state: &ApiState,
+    root: ExecutionId,
+    max_depth: u8,
+    page: Option<&PendingPage>,
+) -> Descendants {
     let mut tally = Tally::default();
     let mut owners = OwnerWatch::new();
     let mut rows = Vec::new();
@@ -290,9 +374,12 @@ pub(super) async fn descendants(state: &ApiState, root: ExecutionId, max_depth: 
         let op = ReadLineageLevel {
             parents: frontier,
             limit: None,
+            pending: page.map_or(PendingRead::Skip, |page| {
+                PendingRead::Page(sqlite_page(page))
+            }),
         };
         let mut next = Vec::new();
-        let mut pending = Vec::new();
+        let mut windows = Vec::new();
         for (shard_id, level) in tally.absorb(each_file(state, &mut owners, &op).await) {
             for child in level.children {
                 // A corrupt parent link can form a cycle. Each run counts once.
@@ -301,11 +388,23 @@ pub(super) async fn descendants(state: &ApiState, root: ExecutionId, max_depth: 
                     rows.push(child_row(child, depth, shard_id));
                 }
             }
-            pending.extend(level.pending.into_iter().map(pending_start));
+            windows.push((shard_id, level.pending));
         }
-        for start in crate::lineage::unstarted(pending, |child| seen.contains(&child)) {
-            seen.insert(start.child);
-            rows.push(start.child_row(depth));
+        if let Some(page) = page {
+            let pending = pending_page(
+                state,
+                &mut tally,
+                &mut owners,
+                &op.parents,
+                page,
+                windows,
+                &seen,
+            )
+            .await;
+            for start in pending {
+                seen.insert(start.child);
+                rows.push(start.child_row(depth));
+            }
         }
         frontier = next;
     }
@@ -314,6 +413,64 @@ pub(super) async fn descendants(state: &ApiState, root: ExecutionId, max_depth: 
         status: tally.children_status(),
         unavailable_shards: tally.unavailable(),
     }
+}
+
+/// The relay rows of `parents` on one children page, from the first window
+/// of each file in `windows`. See [`PendingPage`].
+///
+/// A row whose child is in `seen` drops. A file whose full window left the
+/// page short gives its next window, until each file fills the page or
+/// runs out. A file that fails a next window counts as unavailable, and
+/// its rows drop, as on Postgres.
+async fn pending_page(
+    state: &ApiState,
+    tally: &mut Tally,
+    owners: &mut OwnerWatch,
+    parents: &[ExecutionId],
+    first: &PendingPage,
+    windows: Vec<(i32, Vec<PendingChildStart>)>,
+    seen: &HashSet<ExecutionId>,
+) -> Vec<PendingStart> {
+    let mut kept: BTreeMap<i32, Vec<PendingStart>> = BTreeMap::new();
+    let mut pages: BTreeMap<i32, PendingPage> = windows
+        .iter()
+        .map(|(shard_id, _)| (*shard_id, first.clone()))
+        .collect();
+    let mut answers = windows;
+    loop {
+        let mut more = BTreeMap::new();
+        for (shard_id, read) in answers {
+            let Some(page) = pages.remove(&shard_id) else {
+                continue;
+            };
+            let read: Vec<PendingStart> = read.into_iter().map(pending_start).collect();
+            let rows = kept.entry(shard_id).or_default();
+            rows.extend(crate::lineage::unstarted(read.clone(), |child| {
+                seen.contains(&child)
+            }));
+            if let Some(next) = page.next(&read, rows.len()) {
+                more.insert(shard_id, next);
+            }
+        }
+        if more.is_empty() {
+            break;
+        }
+        let replies = each_file_with(state, owners, |shard_id| {
+            more.get(&shard_id).map(|page| ReadPendingStarts {
+                parents: parents.to_vec(),
+                page: sqlite_page(page),
+            })
+        })
+        .await;
+        answers = tally.absorb(replies);
+        for shard_id in more.keys() {
+            if !answers.iter().any(|(answered, _)| answered == shard_id) {
+                kept.remove(shard_id);
+            }
+        }
+        pages = more;
+    }
+    kept.into_values().flatten().collect()
 }
 
 /// The lineage report of `root`, by the walk of the Postgres tree route,
@@ -337,6 +494,7 @@ pub(super) async fn lineage_report(
         let op = ReadLineageLevel {
             parents: frontier.into_iter().map(ExecutionId::from_uuid).collect(),
             limit: Some(window.sqlite_limit()),
+            pending: PendingRead::Limit,
         };
         let mut rows = Vec::new();
         let mut pending = Vec::new();
