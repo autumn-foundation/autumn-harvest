@@ -2,8 +2,8 @@
 //!
 //! A Postgres read that spans the shards reads every shard, whatever node
 //! serves it. Each host of a slot fleet keeps its slot files on its own
-//! volume. So a read on one host sends a read-only op for each slot of
-//! another host through the inbox, and the owner of the slot answers it.
+//! volume. So a read on one host sends a read-only op through the inbox
+//! for each slot of another host. The owner of the slot answers it.
 //! The read then answers `complete`, as it does on one host.
 
 use super::*;

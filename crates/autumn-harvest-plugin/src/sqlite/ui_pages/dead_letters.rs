@@ -117,9 +117,9 @@ pub struct UiDeadLetter {
     pub events: Vec<HarvestEvent>,
 }
 
-/// The rows of one file that the page reads: each match up to `limit`,
-/// with the workflow name and the last events of its run, and the count of
-/// the selection.
+/// The rows of one file that the page reads, and the count of the
+/// selection. The rows are each match up to `limit`. Each row has the
+/// workflow name and the last events of its run.
 ///
 /// # Errors
 ///
