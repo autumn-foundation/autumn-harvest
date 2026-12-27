@@ -3407,8 +3407,10 @@ of the Postgres `cross_shard_child` module:
   the runs of the rows that no child read listed. A run takes the place
   of its row when it passes the filters and the cursor of the page, as on
   Postgres. So a child that the relay creates between two reads of the
-  page shows with its own status. A `?depth` read keeps such a row as
-  `PendingStart`, as a tree level does.
+  page shows with its own status. Such a run counts toward the window of
+  its file, and the page keeps at most one window of these runs from each
+  file. A `?depth` read keeps such a row as `PendingStart`, as a tree
+  level does.
 - A child that ends while no relay runs leaves the row in place. The next
   relay pulls the terminal from the file of the child, so no wake is lost.
 - A failed step waits five seconds for each failure, up to thirty seconds,

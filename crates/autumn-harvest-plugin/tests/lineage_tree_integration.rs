@@ -1537,6 +1537,120 @@ async fn a_children_page_reads_one_window_of_relay_rows() {
     }
 }
 
+/// The child ids of every page of the children read `base`, one child a
+/// page, in page order. Each page must be complete.
+async fn ordered_page_ids(app: &HarvestApiApp, base: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..20 {
+        let page = cursor.as_ref().map_or_else(
+            || format!("{base}?limit=1"),
+            |cursor| format!("{base}?limit=1&cursor={cursor}"),
+        );
+        let (status, body) = get_json(app, &page).await;
+        assert_eq!(status, StatusCode::OK, "{page}: {body}");
+        assert_eq!(body["status"], "complete", "{page}: {body}");
+        ids.extend(item_ids(&body));
+        match body["next_cursor"].as_str() {
+            Some(next) => cursor = Some(next.replace('|', "%7C")),
+            None => break,
+        }
+    }
+    ids
+}
+
+/// A children page counts each held run toward its window.
+///
+/// Each relay row here belongs to a child that its target shard holds. The
+/// runs have no parent, so no child read lists them. Each run shows in
+/// place of its relay row. A page of one child reads one window of relay
+/// rows, as a page of waiting rows does. The oldest relay row is past that
+/// window, and a read that reaches it fails. See [`refuse_relay_reads_of`].
+/// So a page that reads each window of the backlog while its held runs pile
+/// up turns partial. Twin of the SQLite
+/// `a_children_page_counts_its_held_runs_toward_its_window`.
+#[tokio::test]
+async fn a_children_page_counts_its_held_runs_toward_its_window() {
+    let (admin, _guard) = setup_server().await;
+    let url0 = create_shard_db(&admin, &unique("lineage_h0")).await;
+    let url1 = create_shard_db(&admin, &unique("lineage_h1")).await;
+    let mut conn0 = AsyncPgConnection::establish(&url0).await.expect("shard 0");
+    let mut conn1 = AsyncPgConnection::establish(&url1).await.expect("shard 1");
+
+    let root = insert(&mut conn0, Spec::root("root")).await;
+    let base = Timestamp::now() - SignedDuration::from_hours(1);
+    let names: Vec<String> = (0..8).map(|n| format!("held{n}")).collect();
+    let mut held = Vec::new();
+    for (n, name) in (0_i64..).zip(&names) {
+        let child = ExecutionId::new_for_shard(ShardId::new(1));
+        insert_pending_start_at(
+            &mut conn0,
+            root,
+            child.as_uuid(),
+            base + SignedDuration::from_secs(n),
+        )
+        .await;
+        // The relay created this child, and its relay row still waits.
+        insert_as(
+            &mut conn1,
+            child,
+            Spec {
+                parent: None,
+                ..Spec::child(root, name, n - 100).on_shard(1)
+            },
+        )
+        .await;
+        held.push(child);
+    }
+    let old = ExecutionId::new_for_shard(ShardId::new(1));
+    insert_pending_start_at(
+        &mut conn0,
+        root,
+        old.as_uuid(),
+        base - SignedDuration::from_hours(1),
+    )
+    .await;
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url0));
+    pools.insert(ShardId::new(1), build_pool(&url1));
+    let app = build_app(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0, 1]),
+    );
+    let base_uri = format!("/workflows/{root}/children");
+
+    // The cursor reaches each child once, newest start first.
+    let mut expected: Vec<String> = held.iter().rev().map(ToString::to_string).collect();
+    expected.push(old.to_string());
+    assert_eq!(ordered_page_ids(&app, &base_uri).await, expected);
+
+    refuse_relay_reads_of(&mut conn0, old).await;
+    // The control: a read that reaches the oldest relay row fails shard 0.
+    let (status, control) = get_json(&app, &format!("{base_uri}?limit=10")).await;
+    assert_eq!(status, StatusCode::OK, "{control}");
+    assert_eq!(control["status"], "partial", "{control}");
+
+    let newest = held[held.len() - 1];
+    let (status, first) = get_json(&app, &format!("{base_uri}?limit=1")).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    wire_contract::children_shape(&first);
+    assert_eq!(
+        first["status"], "complete",
+        "the held runs fill the window: {first}"
+    );
+    assert_eq!(item_ids(&first), sorted_ids(&[newest]), "{first}");
+    assert_ne!(item(&first, newest)["status"], "PendingStart", "{first}");
+    assert_eq!(cursor_id(&first), Some(newest.to_string()), "{first}");
+    let cursor = first["next_cursor"].as_str().unwrap().replace('|', "%7C");
+    let (status, second) = get_json(&app, &format!("{base_uri}?limit=1&cursor={cursor}")).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["status"], "complete", "{second}");
+    let next = held[held.len() - 2];
+    assert_eq!(item_ids(&second), sorted_ids(&[next]), "{second}");
+    assert_eq!(cursor_id(&second), Some(next.to_string()), "{second}");
+}
+
 /// Makes each read of the relay row of `child` on `conn` fail.
 ///
 /// A view takes the name of the relay table. Its `target_shard` column

@@ -1249,3 +1249,133 @@ async fn a_children_page_shows_a_child_that_its_child_read_did_not_list() {
     assert_eq!(item_ids(&deep), sorted(&[listed, &late]), "{deep}");
     host.close_all().await;
 }
+
+/// The child ids of every page of the children read `base`, one child a
+/// page, in page order. Each page must be complete.
+async fn ordered_page_ids(client: &TestClient, base: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..20 {
+        let page = cursor.as_ref().map_or_else(
+            || format!("{base}?limit=1"),
+            |cursor| format!("{base}?limit=1&cursor={cursor}"),
+        );
+        let body = read(client, &page).await;
+        assert_eq!(body["status"], "complete", "{page}: {body}");
+        ids.extend(item_ids(&body));
+        match body["next_cursor"].as_str() {
+            Some(next) => cursor = Some(next.replace('|', "%7C")),
+            None => break,
+        }
+    }
+    ids
+}
+
+/// A children page counts each held run toward its window.
+///
+/// Each relay row here belongs to a child that its target file holds. The
+/// runs have no parent, so no child read lists them. Each run shows in
+/// place of its relay row. A page of one child reads one window of relay
+/// rows, as a page of waiting rows does. The oldest relay row has an id
+/// that does not parse, so a read that reaches it makes the file fail. So
+/// a page that reads each window of the backlog while its held runs pile up
+/// turns partial. Twin of the Postgres
+/// `a_children_page_counts_its_held_runs_toward_its_window`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_children_page_counts_its_held_runs_toward_its_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let away = 8192;
+    let id = id_on(2, "xlineage_pair", slot(0), "held_window");
+    let parent = start(&host.client, "xlineage_pair", &id, json!([away])).await;
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{parent}"),
+        |body| {
+            assert_ne!(body["execution"]["state"], "FAILED", "{body}");
+            body["execution"]["state"] == "COMPLETED"
+        },
+    )
+    .await;
+    let children = started_children(&host.client, &parent).await;
+    let [listed] = children.as_slice() else {
+        panic!("the parent started one child: {children:?}");
+    };
+    let home_file = host.slot_file(slot(0));
+    let away_file = host.slot_file(slot(away));
+    let started_at = jiff::Timestamp::now().as_microsecond();
+    let recorded_at = jiff::Timestamp::now().as_millisecond() - 3_600_000;
+    let mut held = Vec::new();
+    for n in 0..8_i64 {
+        // The relay created this child, and its relay row still waits.
+        let child = autumn_harvest::types::ExecutionId::new().to_string();
+        open(&away_file)
+            .execute(
+                "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state, \
+                 started_at) VALUES (?1, 'xlineage_leaf', 'null', 'RUNNING', ?2)",
+                rusqlite::params![child.as_str(), started_at + n],
+            )
+            .expect("add a held child");
+        open(&home_file)
+            .execute(
+                "INSERT INTO harvest_cross_shard_children (child_exec_id, parent_exec_id, \
+                 target_shard, status, workflow_name, child_spec, created_at, attempts, \
+                 last_attempt_at) \
+                 VALUES (?1, ?2, ?3, 'PENDING_START', 'xlineage_leaf', '{}', ?4, 1, ?5)",
+                rusqlite::params![
+                    child.as_str(),
+                    parent.as_str(),
+                    away,
+                    recorded_at + n,
+                    i64::MAX / 2
+                ],
+            )
+            .expect("hold the relay row");
+        held.push(child);
+    }
+    let base = format!("/workflows/{parent}/children");
+
+    // The cursor reaches each child once, newest start first.
+    let mut expected: Vec<String> = held.iter().rev().cloned().collect();
+    expected.push(listed.clone());
+    assert_eq!(ordered_page_ids(&host.client, &base).await, expected);
+
+    let newest = held[held.len() - 1].clone();
+    copy_relay_row(
+        &open(&home_file),
+        &newest,
+        "corrupt-relay-row",
+        -3_600_000,
+        true,
+    );
+    // The control: a read that reaches the corrupt row fails the file.
+    let control = read(&host.client, &format!("{base}?limit=10")).await;
+    assert_eq!(control["status"], "partial", "{control}");
+
+    let first = read(&host.client, &format!("{base}?limit=1")).await;
+    wire_contract::children_shape(&first);
+    assert_eq!(
+        first["status"], "complete",
+        "the held runs fill the window: {first}"
+    );
+    assert_eq!(item_ids(&first), sorted(&[&newest]), "{first}");
+    // The engine may run the held child, so its status can change. It
+    // shows as a run, not as its relay row.
+    assert_ne!(item(&first, &newest)["status"], "PendingStart", "{first}");
+    assert_eq!(
+        cursor_id(&first).as_deref(),
+        Some(newest.as_str()),
+        "{first}"
+    );
+    let cursor = first["next_cursor"].as_str().unwrap().replace('|', "%7C");
+    let second = read(&host.client, &format!("{base}?limit=1&cursor={cursor}")).await;
+    assert_eq!(second["status"], "complete", "{second}");
+    let next = &held[held.len() - 2];
+    assert_eq!(item_ids(&second), sorted(&[next]), "{second}");
+    assert_eq!(
+        cursor_id(&second).as_deref(),
+        Some(next.as_str()),
+        "{second}"
+    );
+    host.close_all().await;
+}

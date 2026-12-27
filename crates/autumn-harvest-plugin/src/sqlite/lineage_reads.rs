@@ -35,7 +35,8 @@ use super::fanout::{OwnerWatch, ShardFile};
 use super::front::Forward;
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::lineage::{
-    LineageLimits, LineageTreeReport, LineageWalk, PendingPage, PendingStart, lineage_root_node,
+    HeldSplit, LineageLimits, LineageTreeReport, LineageWalk, PendingPage, PendingPageRows,
+    PendingStart, lineage_root_node,
 };
 use crate::shard_fanout::{FanoutStatus, UnavailableShard};
 
@@ -580,7 +581,8 @@ struct PageLevel<'a> {
 /// A row whose child is in `seen` drops. With the filters of a page, the
 /// read asks the target file of each row left for the run of its child.
 /// See [`crate::lineage::split_held`]. The second value holds
-/// the runs that show in place of a relay row. A file whose full window
+/// the runs that show in place of a relay row. Each such run counts toward
+/// the window, as [`PendingPageRows`] says. A file whose full window
 /// left the page short gives its next window, until each file fills the
 /// page or runs out. A file that fails a next window counts as
 /// unavailable, and its rows drop, as on Postgres.
@@ -597,8 +599,7 @@ async fn pending_page(
         first,
         held,
     } = level;
-    let mut kept: BTreeMap<i32, Vec<PendingStart>> = BTreeMap::new();
-    let mut started = Vec::new();
+    let mut kept: BTreeMap<i32, PendingPageRows> = BTreeMap::new();
     let mut pages: BTreeMap<i32, PendingPage> = windows
         .iter()
         .map(|(shard_id, _)| (*shard_id, first.clone()))
@@ -624,15 +625,13 @@ async fn pending_page(
             Vec::new()
         };
         let mut more = BTreeMap::new();
-        for (shard_id, page, read, mut left) in reads {
-            if let Some(filters) = held {
-                let split = crate::lineage::split_held(left, runs.clone(), filters);
-                started.extend(split.started);
-                left = split.pending;
-            }
+        for (shard_id, page, read, left) in reads {
+            let split = match held {
+                Some(filters) => crate::lineage::split_held(left, runs.clone(), filters),
+                None => HeldSplit::unsplit(left),
+            };
             let rows = kept.entry(shard_id).or_default();
-            rows.extend(left);
-            if let Some(next) = page.next(&read, rows.len()) {
+            if let Some(next) = rows.absorb(&page, &read, split) {
                 more.insert(shard_id, next);
             }
         }
@@ -648,13 +647,21 @@ async fn pending_page(
         .await;
         answers = tally.absorb(replies);
         for shard_id in more.keys() {
-            if !answers.iter().any(|(answered, _)| answered == shard_id) {
-                kept.remove(shard_id);
+            if !answers.iter().any(|(answered, _)| answered == shard_id)
+                && let Some(rows) = kept.get_mut(shard_id)
+            {
+                rows.pending.clear();
             }
         }
         pages = more;
     }
-    (kept.into_values().flatten().collect(), started)
+    let mut pending = Vec::new();
+    let mut started = Vec::new();
+    for rows in kept.into_values() {
+        pending.extend(rows.pending);
+        started.extend(rows.started);
+    }
+    (pending, started)
 }
 
 /// The lineage report of `root`, by the walk of the Postgres tree route,

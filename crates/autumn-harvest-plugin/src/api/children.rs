@@ -9,8 +9,8 @@ use super::list_filters::{
 use super::parsing::parse_execution_id;
 use super::state::HarvestApiState;
 use crate::lineage::{
-    LineageLimits, LineageTreeReport, LineageWalk, PendingPage, PendingStart, lineage_root_node,
-    root_row_from_execution,
+    HeldSplit, LineageLimits, LineageTreeReport, LineageWalk, PendingPage, PendingPageRows,
+    PendingStart, lineage_root_node, root_row_from_execution,
 };
 use crate::shard_fanout::{FanoutStatus, ShardObservation, UnavailableShard};
 use autumn_harvest::error::HarvestError;
@@ -235,7 +235,8 @@ struct PendingPageRead {
 ///
 /// A row whose child is in `found` drops. `held` holds the filters of the
 /// page. With them, the read asks the target shard of each row left for
-/// the run of its child. See [`crate::lineage::split_held`]. A target that
+/// the run of its child. See [`crate::lineage::split_held`]. Each such run
+/// counts toward the window, as [`PendingPageRows`] says. A target that
 /// cannot answer keeps its rows and makes the read partial. The read takes no
 /// connection across a target read.
 async fn pending_page_on_shard(
@@ -246,8 +247,7 @@ async fn pending_page_on_shard(
     found: &HashSet<uuid::Uuid>,
     held: Option<&WorkflowChildrenFilters>,
 ) -> PendingPageRead {
-    let mut kept = Vec::new();
-    let mut started = Vec::new();
+    let mut kept = PendingPageRows::default();
     let mut target_errors = Vec::new();
     let mut page = Some(first);
     while let Some(current) = page {
@@ -256,35 +256,35 @@ async fn pending_page_on_shard(
             Err(error) => {
                 return PendingPageRead {
                     observation: lineage_shard_unavailable(shard_id, error),
-                    started,
+                    started: kept.started,
                     target_errors,
                 };
             }
         };
-        let mut left =
+        let left =
             crate::lineage::unstarted(read.clone(), |child| found.contains(&child.as_uuid()));
-        if let Some(filters) = held {
-            let mut runs = Vec::new();
-            for observation in held_children_on_shards(pools, &left).await {
-                match observation.error {
-                    Some(error) => target_errors.push((observation.shard_id, error)),
-                    None => runs.extend(observation.rows),
+        let split = match held {
+            Some(filters) => {
+                let mut runs = Vec::new();
+                for observation in held_children_on_shards(pools, &left).await {
+                    match observation.error {
+                        Some(error) => target_errors.push((observation.shard_id, error)),
+                        None => runs.extend(observation.rows),
+                    }
                 }
+                crate::lineage::split_held(left, runs, filters)
             }
-            let split = crate::lineage::split_held(left, runs, filters);
-            started.extend(split.started);
-            left = split.pending;
-        }
-        kept.extend(left);
-        page = current.next(&read, kept.len());
+            None => HeldSplit::unsplit(left),
+        };
+        page = kept.absorb(&current, &read, split);
     }
     PendingPageRead {
         observation: ShardObservation {
             shard_id,
-            rows: kept,
+            rows: kept.pending,
             error: None,
         },
-        started,
+        started: kept.started,
         target_errors,
     }
 }

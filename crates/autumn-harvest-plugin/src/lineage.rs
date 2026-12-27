@@ -908,7 +908,8 @@ impl PendingStart {
 /// then does the read take the next window, past the last row that it
 /// read. So the page keeps the order, the next cursor and the filter
 /// results of a read of every relay row. A page with no dropped row reads
-/// one window.
+/// one window. A run that shows in place of a relay row counts as a row of
+/// the page. See [`PendingPageRows`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingPage {
     window: FetchWindow,
@@ -962,8 +963,9 @@ impl PendingPage {
 
     /// The window to read after `read`, the rows of one window of this
     /// page. `kept` is the count of rows that the page kept over all its
-    /// windows. `None` means that the read is whole: the window was not
-    /// full, or the kept rows fill the window.
+    /// windows and that sort at or before the last row of `read`. `None`
+    /// means that the read is whole: the window was not full, or the kept
+    /// rows fill the window.
     #[must_use]
     pub fn next(&self, read: &[PendingStart], kept: usize) -> Option<Self> {
         if !self.window.is_full(read.len()) || kept >= self.window.rows() {
@@ -1047,8 +1049,71 @@ pub struct HeldSplit {
     /// The relay rows whose child no target shard holds yet. Each shows as
     /// [`PENDING_START`] and counts toward the window of the page.
     pub pending: Vec<PendingStart>,
-    /// The runs that show in place of a relay row.
+    /// The runs that show in place of a relay row. Each one counts toward
+    /// the window of the page too. See [`PendingPageRows`].
     pub started: Vec<WorkflowChildRow>,
+}
+
+impl HeldSplit {
+    /// The split of a read that asks for no run: each row of `pending`
+    /// stays. A children read with `?depth` keeps each such row.
+    #[must_use]
+    pub const fn unsplit(pending: Vec<PendingStart>) -> Self {
+        Self {
+            pending,
+            started: Vec::new(),
+        }
+    }
+}
+
+/// What one shard or slot file gives of the relay rows of one children
+/// page, over all its windows. See [`PendingPage`].
+///
+/// A run that shows in place of a relay row is a row of the page, as a
+/// waiting row is. So it counts toward the window when it sorts at or
+/// before the last row read. Each relay row of a later window sorts after
+/// that row. The run of such a row can sort earlier only when no child read
+/// listed it. A filter or the cursor then leaves the run out. A full child
+/// window puts it past the page. The relay can also create it after the
+/// child read, and a page that stops at its window never read that relay
+/// row anyway.
+///
+/// Without that count, a backlog of relay rows whose runs exist already
+/// makes a page of one child read each window of the backlog.
+///
+/// The page keeps at most one window of runs, in page order. Each run past
+/// that cut has a full window of runs before it. So it sorts past the page
+/// and its next cursor, and the cut changes neither.
+#[derive(Debug, Clone, Default)]
+pub struct PendingPageRows {
+    /// The relay rows that show as [`PENDING_START`].
+    pub pending: Vec<PendingStart>,
+    /// The runs that show in place of a relay row, in page order.
+    pub started: Vec<WorkflowChildRow>,
+}
+
+impl PendingPageRows {
+    /// Add `split`, the split of `read`, which is one window of `page`.
+    /// Returns the window to read next, or `None` when the read is whole.
+    pub fn absorb(
+        &mut self,
+        page: &PendingPage,
+        read: &[PendingStart],
+        split: HeldSplit,
+    ) -> Option<PendingPage> {
+        self.pending.extend(split.pending);
+        self.started.extend(split.started);
+        crate::api::sort_workflow_child_rows(&mut self.started);
+        self.started.truncate(page.window().rows());
+        let last = read.last()?;
+        let key = (last.recorded_at, last.child.as_uuid());
+        let held = self
+            .started
+            .iter()
+            .filter(|run| (run.started_at, run.exec_id.as_uuid()) >= key)
+            .count();
+        page.next(read, self.pending.len().saturating_add(held))
+    }
 }
 
 /// Split `unlisted` by `held`. `unlisted` holds the relay rows of one
@@ -1524,6 +1589,90 @@ mod tests {
         assert_eq!(read, 8, "a dropped row costs one more window");
         let ids: Vec<ExecutionId> = kept.iter().take(4).map(|row| row.child).collect();
         assert_eq!(ids, [id(1_099), id(1_097), id(1_096), id(1_095)]);
+    }
+
+    /// Read `backlog` window by window as a page does, and show the run of
+    /// each relay row in its place. `shift` moves each run start from the
+    /// record time of its relay row. Returns the rows of the page and the
+    /// count of relay rows read.
+    fn read_held_page(
+        backlog: &[PendingStart],
+        first: &PendingPage,
+        shift: i64,
+    ) -> (PendingPageRows, usize) {
+        let mut sorted = backlog.to_vec();
+        sorted.sort_by(|a, b| {
+            b.recorded_at
+                .cmp(&a.recorded_at)
+                .then_with(|| b.child.as_uuid().cmp(&a.child.as_uuid()))
+        });
+        let filters = page_filters(first.window().rows() - 1);
+        let mut rows = PendingPageRows::default();
+        let mut read = 0;
+        let mut page = Some(first.clone());
+        while let Some(current) = page {
+            let window: Vec<PendingStart> = sorted
+                .iter()
+                .filter(|row| {
+                    current.before().is_none_or(|(at, child)| {
+                        row.recorded_at < at
+                            || (row.recorded_at == at && row.child.as_uuid() < child)
+                    })
+                })
+                .take(current.window().rows())
+                .cloned()
+                .collect();
+            read += window.len();
+            let held = window
+                .iter()
+                .map(|row| {
+                    let mut run = row.clone().child_row(0);
+                    run.status = "RUNNING".to_owned();
+                    run.started_at = row.recorded_at + SignedDuration::from_secs(shift);
+                    run
+                })
+                .collect();
+            let split = split_held(window.clone(), held, &filters);
+            page = rows.absorb(&current, &window, split);
+        }
+        (rows, read)
+    }
+
+    /// A held run counts toward the window of the page. So a page of one
+    /// child over a large backlog of held runs reads one window. The runs
+    /// it keeps are the newest, in page order.
+    #[test]
+    fn a_children_page_counts_its_held_runs_toward_its_window() {
+        let root = id(1);
+        let backlog: Vec<PendingStart> = (0..1_000)
+            .map(|n| start(id(100 + u128::try_from(n).unwrap()), root, n))
+            .collect();
+        let page = PendingPage::of(&page_filters(1)).unwrap();
+        let (rows, read) = read_held_page(&backlog, &page, 5);
+        assert_eq!(read, 2, "one window of the page size plus one");
+        assert_eq!(
+            rows.pending,
+            [] as [PendingStart; 0],
+            "each relay row has a held run"
+        );
+        let ids: Vec<ExecutionId> = rows.started.iter().map(|run| run.exec_id).collect();
+        assert_eq!(ids, [id(1_099), id(1_098)]);
+    }
+
+    /// A run that sorts after the last relay row read does not count yet,
+    /// so the page reads on. The page still keeps at most one window of
+    /// runs, and they are the newest.
+    #[test]
+    fn a_held_run_past_the_last_relay_row_does_not_fill_the_window() {
+        let root = id(1);
+        let backlog: Vec<PendingStart> = (0..1_000)
+            .map(|n| start(id(100 + u128::try_from(n).unwrap()), root, n * 10))
+            .collect();
+        let page = PendingPage::of(&page_filters(1)).unwrap();
+        let (rows, read) = read_held_page(&backlog, &page, -15);
+        assert_eq!(read, 4, "the runs of the first window count after one more");
+        let ids: Vec<ExecutionId> = rows.started.iter().map(|run| run.exec_id).collect();
+        assert_eq!(ids, [id(1_099), id(1_098)], "the cut keeps one window");
     }
 
     #[test]

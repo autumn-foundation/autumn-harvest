@@ -3727,3 +3727,18 @@ each try of this process that finds the lock of a file held. The test now
 asserts that the count stays at zero. It failed with 45 held tries when
 the fleet opened the file with no probe. The unit test
 `a_watch_counts_each_held_try_of_an_open` proves the counter.
+
+A `/children` page now counts each held run toward its relay window, on
+both backends. A held run is the run of a child whose relay row still
+waits. A page showed such a run in place of its row, but counted only the
+waiting rows. So a backlog of these rows made a page of one child read
+each window of the backlog and keep each run in memory. `PendingPageRows`
+in the plugin lineage module now holds the rule for both backends. A run
+counts when it sorts at or before the last relay row read. The page keeps
+at most one window of runs, so the order and the next cursor stay the
+same. The tests `a_children_page_counts_its_held_runs_toward_its_window`
+(Postgres and SQLite) failed on the old code: the page read a refused
+relay row past its window and turned `partial`. The lineage unit tests
+of the same name and
+`a_held_run_past_the_last_relay_row_does_not_fill_the_window` prove the
+count and the cut.
