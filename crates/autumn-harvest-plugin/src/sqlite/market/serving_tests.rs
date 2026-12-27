@@ -92,9 +92,37 @@ async fn beat_to(ctx: &ActivityContext, _input: Value) -> Result<Value, String> 
     }
 }
 
-/// Never answers.
+/// The bodies of [`stall`] that started. Only one test runs it.
+static STALL_STARTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Never answers. It counts each start of its body first.
 #[activity(queue = "remote")]
 async fn stall(_ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
+    STALL_STARTS.fetch_add(1, Ordering::SeqCst);
+    std::future::pending::<()>().await;
+    Ok(Value::Null)
+}
+
+/// The bodies of [`orphaned`] that started, and those that stopped. Only
+/// one test runs it.
+static ORPHANED_STARTS: AtomicUsize = AtomicUsize::new(0);
+static ORPHANED_STOPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts a stop of an [`orphaned`] body when the body drops.
+struct CountStop;
+
+impl Drop for CountStop {
+    fn drop(&mut self) {
+        ORPHANED_STOPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Never answers. It counts its starts, and its stops when the serving
+/// process drops it.
+#[activity(queue = "remote")]
+async fn orphaned(_ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
+    ORPHANED_STARTS.fetch_add(1, Ordering::SeqCst);
+    let _stop = CountStop;
     std::future::pending::<()>().await;
     Ok(Value::Null)
 }
@@ -170,6 +198,7 @@ async fn serving(market: &Arc<Market>, dir: &std::path::Path) -> Serving {
             ("late".to_owned(), late_info().handler),
             ("closed".to_owned(), closed_info().handler),
             ("stall".to_owned(), stall_info().handler),
+            ("orphaned".to_owned(), orphaned_info().handler),
             ("unadmitted".to_owned(), unadmitted_info().handler),
             ("raced".to_owned(), raced_info().handler),
             ("beat_once".to_owned(), beat_once_info().handler),
@@ -231,6 +260,15 @@ async fn wait_for(market: &Market, state: &str, within: Duration) {
     }
 }
 
+/// Wait up to `within` for `done` to answer `true`.
+async fn wait_until(within: Duration, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < within, "the condition stays false");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A drained process claims no new task, as a draining Postgres worker
 /// stops its poll. Twin of
 /// `drain_release_tests::release_unstarted_claim_restores_the_claim_and_is_fenced`.
@@ -263,7 +301,13 @@ async fn a_drain_deadline_releases_a_market_claim_without_a_strike() {
     let admit = admit_claims(&market);
     let stop = CancellationToken::new();
     let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
-    wait_for(&market, "RUNNING", Duration::from_secs(10)).await;
+    // A claim goes `RUNNING` before its admission. A drain in the admission
+    // wait puts the claim back to `PENDING`, because no body ran. So the
+    // drain waits for the body.
+    wait_until(Duration::from_secs(10), || {
+        STALL_STARTS.load(Ordering::SeqCst) == 1
+    })
+    .await;
     assert_eq!(market.in_flight(), 1, "the claim counts as in flight");
 
     market.drain();
@@ -625,4 +669,129 @@ async fn a_stop_during_a_heartbeat_write_exits_cleanly() {
         "the give back carries the last beat, not the step of the write in flight"
     );
     admit.abort();
+}
+
+/// The unrun reason of the one row of `slot-0`.
+async fn unrun_of(market: &Market) -> Option<String> {
+    market.rows_of("slot-0").await.unwrap().remove(0).unrun
+}
+
+/// A body whose claim is gone stops at its next flush. The driver deletes
+/// the row of a task that an expiry, a cancel or a reset took. The serving
+/// loop runs one claim at a time, so the next task then runs. A Postgres
+/// worker cancels a body whose claim it lost the same way. Twin of
+/// `activity_claim_epoch_tests::heartbeat_flusher_cancels_the_token_when_the_lease_is_lost`.
+#[tokio::test]
+async fn a_body_whose_claim_is_gone_stops_and_frees_the_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = market(dir.path());
+    market.ready().await.unwrap();
+    market.publish("slot-0", &task("orphaned")).await.unwrap();
+    let admit = admit_claims(&market);
+    let stop = CancellationToken::new();
+    let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
+    wait_until(Duration::from_secs(10), || {
+        ORPHANED_STARTS.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    market.publish("slot-1", &task("quick")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let later = market.rows_of("slot-1").await.unwrap().remove(0);
+    assert_eq!(later.state, "PENDING", "the loop is busy with one claim");
+
+    let row = market.rows_of("slot-0").await.unwrap().remove(0);
+    market.delete(&row).await.unwrap();
+    wait_until(Duration::from_secs(10), || {
+        ORPHANED_STOPS.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let start = Instant::now();
+    loop {
+        let later = market.rows_of("slot-1").await.unwrap().remove(0);
+        if later.state == "DONE" {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{later:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(ORPHANED_STARTS.load(Ordering::SeqCst), 1, "no second start");
+    stop.cancel();
+    loops.await.unwrap();
+    admit.abort();
+}
+
+/// A claim whose admission does not parse goes back unrun as a release.
+/// No body ran, and the claimant read no deadline. So the driver keeps the
+/// start deadline of the task, as a Postgres `release_unstarted_claim`
+/// keeps it.
+#[tokio::test]
+async fn a_damaged_admission_gives_the_claim_back_as_a_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = market(dir.path());
+    market.ready().await.unwrap();
+    market.publish("slot-0", &task("unadmitted")).await.unwrap();
+    let damage = {
+        let market = Arc::clone(&market);
+        tokio::spawn(async move {
+            loop {
+                if let Ok(mut conn) = market.conn().await {
+                    let _ = conn
+                        .batch_execute(
+                            "UPDATE harvest_fleet_tasks SET admission = 'not json' \
+                             WHERE state = 'RUNNING' AND admission IS NULL",
+                        )
+                        .await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    let stop = CancellationToken::new();
+    let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
+    wait_for(&market, "RETURNED", Duration::from_secs(10)).await;
+    assert_eq!(unrun_of(&market).await.as_deref(), Some("released"));
+    assert_eq!(UNADMITTED_RUNS.load(Ordering::SeqCst), 0, "no body ran");
+    stop.cancel();
+    loops.await.unwrap();
+    damage.abort();
+}
+
+/// A claim of a task past its start deadline goes back unrun as late. The
+/// driver judges the deadlines again with its own clock.
+#[tokio::test]
+async fn a_claim_past_its_deadline_gives_the_claim_back_as_late() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = market(dir.path());
+    market.ready().await.unwrap();
+    let mut late = task("unadmitted");
+    late.schedule_to_start_at = Some(1);
+    market.publish("slot-0", &late).await.unwrap();
+    let stop = CancellationToken::new();
+    let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
+    wait_for(&market, "RETURNED", Duration::from_secs(10)).await;
+    assert_eq!(unrun_of(&market).await.as_deref(), Some("late"));
+    assert_eq!(UNADMITTED_RUNS.load(Ordering::SeqCst), 0, "no body ran");
+    stop.cancel();
+    loops.await.unwrap();
+}
+
+/// A new publish of a returned task clears its unrun reason, so the next
+/// claim starts with none.
+#[tokio::test]
+async fn a_new_publish_clears_the_unrun_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = market(dir.path());
+    market.ready().await.unwrap();
+    let published = task("quick");
+    market.publish("slot-0", &published).await.unwrap();
+    let mut conn = market.conn().await.unwrap();
+    conn.batch_execute("UPDATE harvest_fleet_tasks SET state = 'RETURNED', unrun = 'released'")
+        .await
+        .unwrap();
+    assert_eq!(unrun_of(&market).await.as_deref(), Some("released"));
+
+    let mut again = published;
+    again.reclaims = 1;
+    market.publish("slot-0", &again).await.unwrap();
+    assert_eq!(unrun_of(&market).await, None);
 }

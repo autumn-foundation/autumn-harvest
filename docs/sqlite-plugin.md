@@ -2172,8 +2172,8 @@ reads merge the files and name the diverged queues and pairs.
   waiter. That covers a mutex release for the first waiter of the key, the
   close of an awaited run, and a task that the driver can claim again after
   a backoff, a rate limit refill or an operator resume. A task that a
-  concurrency cap or a cost hold skips stays ready, so its run publishes on
-  each pass. A settle that rolls back, such as a child over its quota,
+  concurrency cap or a cost hold skips does not end the wait, so its run
+  publishes again only when the gate lets a task go. A settle that rolls back, such as a child over its quota,
   parks nothing, so the run tries again after its backoff.
 - A run has one decision at a time. Input that arrives while it is out
   waits for its verdict. A verdict whose local activity ran settles with

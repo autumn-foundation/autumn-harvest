@@ -12,6 +12,9 @@
 //!   running run;
 //! - the start or close deadline of a parked activity task;
 //! - the close deadline of an activity task that an operator hold covers;
+//! - the start or close deadline of a remote task of the task market that
+//!   no serving process started, and the close deadline of one that
+//!   started. The market expiry runs at the next drive;
 //! - the deadline and the chain deadline of a running run;
 //! - the SLA deadline of a running run that has not breached. A run breaches
 //!   strictly after its deadline, so it is due one millisecond later;
@@ -74,6 +77,15 @@ use crate::error::SqliteResult;
 /// host again at once, with no work to do. `MAX` with a `NULL` argument is
 /// `NULL`, so a task with no deadline stays no deadline.
 ///
+/// A remote task is `RUNNING` with a `remote_at` mark. It waits in the task
+/// market, where no inline claim reads its deadlines. The market expiry of
+/// a drive times it out, as the Postgres timeout scanner does. A task that
+/// its file did not admit can still time out at its start deadline. A
+/// claim can hold it past that deadline, and then only its close deadline
+/// counts. So a start deadline counts only while it is after the bound of
+/// the read. An admitted task started, so only its close deadline counts. A paused run
+/// times out no remote task, and the `running` read holds no paused run.
+///
 /// A held task waits for a resume, not for a time. Its start budget does not
 /// apply while it is held. So only its close deadline counts, and a held
 /// task with none is no deadline. Its due time is in the past, so a read
@@ -109,6 +121,13 @@ SELECT MIN(at) FROM (
                          COALESCE(k.schedule_to_close_at, k.schedule_to_start_at)) END)
       FROM running r CROSS JOIN harvest_tasks k ON k.exec_id = r.exec_id
      WHERE k.state = 'PENDING'
+    UNION ALL
+    SELECT CASE WHEN k.remote_started_at IS NULL AND k.schedule_to_start_at > ?3
+                THEN MIN(k.schedule_to_start_at,
+                         COALESCE(k.schedule_to_close_at, k.schedule_to_start_at))
+                ELSE k.schedule_to_close_at END
+      FROM running r CROSS JOIN harvest_tasks k ON k.exec_id = r.exec_id
+     WHERE k.state = 'RUNNING' AND k.remote_at IS NOT NULL
     UNION ALL
     SELECT deadline_at FROM running
     UNION ALL

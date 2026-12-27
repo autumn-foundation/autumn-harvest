@@ -18,9 +18,10 @@ use crate::remote_wire;
 use crate::{store, worker};
 
 use super::SqliteRuntime;
+use super::cycle::{DeadLetter, FailSeal};
 
-/// The error type of the `ActivityFailed` of a quarantined remote task. It
-/// is the name of the Postgres poison-pill dead-letter reason.
+/// The error type of the failed attempt of a quarantined remote task. It is
+/// the name of the Postgres poison-pill dead-letter reason.
 const POISON_PILL_ERROR_TYPE: &str = "PoisonPill";
 
 impl SqliteRuntime {
@@ -417,11 +418,46 @@ impl SqliteRuntime {
     /// The market calls it when the claimant died, or when the task has no
     /// market row after a grace. The next publish hands it out again.
     ///
+    /// A claim that this file admitted started its body, and no result of
+    /// it comes. The Postgres timeout enforcer records such an attempt at a
+    /// heartbeat or start-to-close timeout. So the reclaim records it here
+    /// once, on the recorder of this runtime, see
+    /// [`worker::record_reclaimed_attempt`]. Its transaction marks the
+    /// claim. The late result of a claimant that comes back then records no
+    /// second attempt.
+    ///
     /// # Errors
     ///
     /// Returns a persistence error.
     pub fn return_remote_task(&mut self, key: &RemoteKey) -> SqliteResult<bool> {
-        remote_task::give_back(&self.conn, key)
+        let now = (self.now_fn)().as_millisecond();
+        let tx = self.conn.transaction()?;
+        let Some((_, task)) = remote_task::fenced(&tx, key)? else {
+            return Ok(false);
+        };
+        // A claim that another path recorded already records nothing here.
+        let record = match remote_task::started_at(&tx, &task.task_id)? {
+            Some(started_at)
+                if worker::reclaimed_timeout(&task).is_some()
+                    && remote_task::mark_unrecorded_attempt(&tx, &task.task_id)? =>
+            {
+                Some(started_at)
+            }
+            _ => None,
+        };
+        if !remote_task::give_back(&tx, key)? {
+            return Ok(false);
+        }
+        tx.commit()?;
+        if let Some(started_at) = record {
+            let ran = u64::try_from(now.saturating_sub(started_at)).unwrap_or(0);
+            worker::record_reclaimed_attempt(
+                self.metrics.as_ref(),
+                &task,
+                std::time::Duration::from_millis(ran),
+            );
+        }
+        Ok(true)
     }
 
     /// Put the remote task of `key` back to `PENDING` with one more reclaim,
@@ -453,6 +489,32 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error.
     pub fn return_unrun_remote_task(&mut self, key: &RemoteKey) -> SqliteResult<bool> {
+        self.return_unrun(key, false)
+    }
+
+    /// Put the remote task of `key` back to `PENDING` as
+    /// [`return_unrun_remote_task`](Self::return_unrun_remote_task) does,
+    /// but keep its start deadline. Returns `false` when the claim is no
+    /// longer current.
+    ///
+    /// The market calls it for a returned row whose claimant released the
+    /// claim unrun at a stop or a drain, or could not run it. No body ran.
+    /// The Postgres `release_unstarted_claim` keeps the start deadline of
+    /// such a task too. So a task that nobody starts in time still times out
+    /// with `ScheduleToStart` at the next publish. The token of an admission
+    /// goes back, and a passed total deadline times the task out here.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn release_unstarted_remote_task(&mut self, key: &RemoteKey) -> SqliteResult<bool> {
+        self.return_unrun(key, true)
+    }
+
+    /// The body of [`return_unrun_remote_task`](Self::return_unrun_remote_task)
+    /// and [`release_unstarted_remote_task`](Self::release_unstarted_remote_task).
+    /// `keep_start` keeps the start deadline of an admitted task.
+    fn return_unrun(&mut self, key: &RemoteKey, keep_start: bool) -> SqliteResult<bool> {
         let now = (self.now_fn)().as_millisecond();
         let tx = queue::begin_claim(&mut self.conn)?;
         let Some((exec, mut task)) = remote_task::fenced(&tx, key)? else {
@@ -473,7 +535,7 @@ impl SqliteRuntime {
         if !remote_task::give_back(&tx, key)? {
             return Ok(false);
         }
-        if admitted {
+        if admitted && !keep_start {
             remote_task::clear_start_deadline(&tx, &task.task_id)?;
         }
         tx.commit()?;
@@ -514,46 +576,61 @@ impl SqliteRuntime {
         Ok(true)
     }
 
-    /// Fail the remote task of `key` as a poison pill. Returns `false` when
-    /// the claim is no longer current.
+    /// Fail the remote task of `key` as a poison pill, and fail its run.
+    /// Returns `false` when the claim is no longer current.
     ///
-    /// One transaction does four writes. It writes an activity dead letter
-    /// with `error`, and records the failed attempt. It appends a
-    /// non-retryable `ActivityFailed` with the `PoisonPill` error type, and
-    /// marks the task `FAILED`. The workflow then sees the failure of its
-    /// activity.
+    /// The Postgres reclaimer quarantines an orphan the same way. One
+    /// transaction writes an activity dead letter with `error` and records
+    /// the failed attempt. It marks the task `FAILED`, and seals the run
+    /// `FAILED` with `WorkflowFailed`. So the workflow code cannot catch the
+    /// failure and go on. The seal writes no second dead letter, as the
+    /// Postgres reclaimer writes one row. The commit records the
+    /// `harvest.task.quarantined` counter. The seal records the terminal of
+    /// the run.
+    ///
+    /// The dead letter keeps one envelope layer of the input, under the
+    /// shared `dead_letter_input` rule.
     ///
     /// # Errors
     ///
     /// Returns a persistence error.
     pub fn quarantine_remote_task(&mut self, key: &RemoteKey, error: &str) -> SqliteResult<bool> {
-        let failed_at = (self.now_fn)().as_microsecond();
-        let tx = self.conn.transaction()?;
-        let Some((exec, task)) = remote_task::fenced(&tx, key)? else {
+        let now = (self.now_fn)();
+        let Some((exec, task)) = remote_task::fenced(&self.conn, key)? else {
             return Ok(false);
         };
-        remote_task::dead_letter(&tx, &task.task_id, error, failed_at)?;
-        let envelope = failure::ActivityFailure::non_retryable(POISON_PILL_ERROR_TYPE, error)
-            .into_error_payload();
-        let attempt = task.attempt.saturating_add(1);
-        store::record_attempt(&tx, exec, &task.name, attempt, &Err(envelope.clone()))?;
-        let parsed = failure::parse_error_payload_full(&envelope);
-        store::append_event(
-            &tx,
+        let event = WorkflowEvent::workflow_failed(error.to_owned());
+        let seal = FailSeal {
             exec,
-            &WorkflowEvent::ActivityFailed {
-                activity_id: task.activity_id,
-                error: parsed.message,
-                attempt,
-                error_type: parsed.error_type,
-                non_retryable: parsed.non_retryable,
-                details: parsed.details,
-            },
-        )?;
-        queue::fail_remote(&tx, &task.task_id, &envelope)?;
-        tx.commit()?;
-        self.history_cache.forget(exec);
-        Ok(true)
+            event: &event,
+            error,
+            now: now.as_millisecond(),
+            closed_at: now.as_millisecond(),
+            dead_letter: DeadLetter::Skip,
+        };
+        let codecs = self.payload_codecs.clone();
+        let failed_at = now.as_microsecond();
+        let sealed = self.seal_failed_after(&seal, |tx| {
+            let Some((_, task)) = remote_task::fenced(tx, key)? else {
+                return Ok(false);
+            };
+            remote_task::dead_letter(tx, &codecs, &task.task_id, error, failed_at)?;
+            let envelope = failure::ActivityFailure::non_retryable(POISON_PILL_ERROR_TYPE, error)
+                .into_error_payload();
+            let attempt = task.attempt.saturating_add(1);
+            store::record_attempt(tx, exec, &task.name, attempt, &Err(envelope.clone()))?;
+            queue::fail_remote(tx, &task.task_id, &envelope)?;
+            Ok(true)
+        })?;
+        if sealed {
+            tracing::warn!(%exec, %error, "a remote task crashed its claimants; failing the run");
+            self.history_cache.forget(exec);
+            self.metrics.record_task_quarantined(
+                &task.queue,
+                autumn_harvest::poison_pill::QUARANTINE_REASON,
+            );
+        }
+        Ok(sealed)
     }
 }
 

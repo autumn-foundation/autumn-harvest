@@ -70,6 +70,15 @@ async fn flaky_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Runs [`far`] on the market, and goes on after its failure.
+#[workflow]
+async fn forgiving_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    Ok(ctx
+        .execute_activity::<_, i64>(&far_info(), n)
+        .await
+        .unwrap_or(-1))
+}
+
 /// A runtime that serves only `default`.
 fn served(dir: &tempfile::TempDir) -> (SqliteRuntime, std::path::PathBuf) {
     let (mut rt, path) = file_runtime(dir);
@@ -81,6 +90,7 @@ fn served(dir: &tempfile::TempDir) -> (SqliteRuntime, std::path::PathBuf) {
 fn register(rt: &mut SqliteRuntime) {
     rt.register_workflow(&market_flow_info());
     rt.register_workflow(&flaky_flow_info());
+    rt.register_workflow(&forgiving_flow_info());
     rt.register_activity(&near_info());
     rt.register_activity(&far_info());
     rt.register_activity(&flaky_info());
@@ -366,6 +376,59 @@ async fn a_session_task_is_never_published() {
         "a session task goes only to its session worker"
     );
     assert_eq!(task_states(&path, exec), vec!["DONE", "PENDING"]);
+}
+
+/// A quarantined remote task fails its run, as the Postgres reclaimer fails
+/// the owning workflow of a poison pill. The workflow code catches activity
+/// failures, but it never sees this one. One dead letter names the task.
+/// Twin of `poison_pill_tests::orphan_at_threshold_is_quarantined`.
+#[tokio::test]
+async fn a_quarantined_remote_task_fails_its_run_even_when_the_workflow_catches_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = served(&dir);
+    let metrics = std::sync::Arc::new(Quarantines::default());
+    rt.set_metrics(metrics.clone());
+    let exec = rt.start_workflow("forgiving_flow", json!(1)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+
+    let error = "poison pill: crashed 3 workers";
+    assert!(rt.quarantine_remote_task(&task.key(), error).unwrap());
+    assert_eq!(task_states(&path, exec), vec!["FAILED"]);
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Failed(ref e) if e == error),
+        "{state:?}"
+    );
+    let letters = rt.list_dead_letters(10, None).unwrap();
+    assert_eq!(letters.len(), 1, "{letters:?}");
+    assert_eq!(letters[0].task_type, "activity");
+    assert_eq!(letters[0].activity_name.as_deref(), Some("far"));
+    assert_eq!(
+        metrics.seen.lock().unwrap().as_slice(),
+        [("remote".to_owned(), "poison_pill".to_owned())]
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert!(
+        matches!(history.last(), Some(WorkflowEvent::WorkflowFailed { .. })),
+        "{history:?}"
+    );
+    assert_replays("forgiving_flow", forgiving_flow_info().handler, history).await;
+}
+
+/// Records each `harvest.task.quarantined` call.
+#[derive(Default)]
+struct Quarantines {
+    seen: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl autumn_harvest::telemetry::MetricsRecorder for Quarantines {
+    fn record_task_quarantined(&self, queue: &str, reason: &str) {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((queue.to_owned(), reason.to_owned()));
+    }
 }
 
 #[tokio::test]
@@ -691,6 +754,101 @@ async fn an_unclaimed_remote_task_times_out_at_its_schedule_to_start() {
         (vec![TimeoutType::ScheduleToStart], false)
     );
     ends_with(&mut rt, exec, "timed out ScheduleToStart").await;
+}
+
+/// An admitted claim that its claimant released unrun at a stop or a drain
+/// keeps its start deadline. No body ran, so the task did not start. The
+/// next publish hands it out with the same start deadline, and a task that
+/// nobody starts in time times out with `ScheduleToStart`. Twin of
+/// `drain_release_tests::release_unstarted_claim_restores_the_claim_and_is_fenced`.
+#[tokio::test]
+async fn a_released_admitted_claim_keeps_its_start_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = published(&mut rt, "prompt_bounded").await;
+    let admitted = rt.admit_remote_start(&task.key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+
+    assert!(rt.release_unstarted_remote_task(&task.key()).unwrap());
+    assert!(
+        !rt.release_unstarted_remote_task(&task.key()).unwrap(),
+        "a stale release changes nothing"
+    );
+    let again = rt.publish_remote_tasks(16).unwrap().remove(0);
+    assert_eq!(again.schedule_to_start_at, Some(T0 + 1_000));
+    assert_eq!((again.attempt, again.reclaims), (0, 1));
+    assert!(rt.release_unstarted_remote_task(&again.key()).unwrap());
+
+    clock.advance(1_000);
+    assert_eq!(rt.publish_remote_tasks(16).unwrap(), [] as [RemoteTask; 0]);
+    let history = rt.load_history(exec).unwrap();
+    assert_eq!(
+        timeouts(&history),
+        (vec![TimeoutType::ScheduleToStart], false)
+    );
+    ends_with(&mut rt, exec, "timed out ScheduleToStart").await;
+}
+
+/// A late claim of an admitted task, which the claimant read past a
+/// deadline, keeps no start deadline. The claimant clock can be wrong, and
+/// the task started at its admission.
+#[tokio::test]
+async fn a_late_unrun_admitted_claim_keeps_no_start_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock) = clocked(&dir);
+    let (_exec, task) = published(&mut rt, "prompt_bounded").await;
+    let admitted = rt.admit_remote_start(&task.key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+
+    assert!(rt.return_unrun_remote_task(&task.key()).unwrap());
+    let again = rt.publish_remote_tasks(16).unwrap().remove(0);
+    assert_eq!(again.schedule_to_start_at, None);
+    assert_eq!(again.schedule_to_close_at, Some(T0 + 2_000));
+}
+
+/// The file wakes at the start deadline of a published remote task that it
+/// did not admit. The market expiry of that drive then times the task out
+/// on time, as the Postgres timeout scanner times out a `PENDING` row. The
+/// idle poll of the driver no longer sets the delay.
+#[tokio::test]
+async fn the_file_wakes_at_the_start_deadline_of_a_published_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (_exec, task) = published(&mut rt, "prompt_bounded").await;
+    assert_eq!(task.schedule_to_start_at, Some(T0 + 1_000));
+    assert_eq!(rt.next_wake_after(T0).unwrap(), Some(T0 + 1_000));
+
+    clock.advance(1_000);
+    assert_eq!(
+        rt.next_wake_after(T0 + 1_000).unwrap(),
+        Some(T0 + 2_000),
+        "after the start deadline, the total deadline is next"
+    );
+}
+
+/// An admitted remote task started. So the file wakes only at its total
+/// deadline, as the Postgres scanner times out a `RUNNING` row only then.
+#[tokio::test]
+async fn the_file_wakes_at_the_total_deadline_of_an_admitted_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock) = clocked(&dir);
+    let (_exec, task) = published(&mut rt, "prompt_bounded").await;
+    let admitted = rt.admit_remote_start(&task.key(), "").unwrap();
+    assert!(matches!(admitted, RemoteAdmit::Admitted(_)), "{admitted:?}");
+    assert_eq!(rt.next_wake_after(T0).unwrap(), Some(T0 + 2_000));
+}
+
+/// A remote task with no deadline adds no wake.
+#[tokio::test]
+async fn a_published_task_with_no_deadline_adds_no_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock) = clocked(&dir);
+    let (_exec, task) = published(&mut rt, "capped").await;
+    assert_eq!(
+        (task.schedule_to_start_at, task.schedule_to_close_at),
+        (None, None)
+    );
+    assert_eq!(rt.next_wake_after(T0).unwrap(), None);
 }
 
 /// A claim that comes after the start deadline runs no body. The serving

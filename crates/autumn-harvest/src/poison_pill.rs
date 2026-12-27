@@ -33,6 +33,11 @@
 //! Those locks still wait, up to the session `lock_timeout`. A timeout or a
 //! deadlock on one row skips that row, not the pass.
 
+/// Reason label emitted on the `harvest.task.quarantined` metric and stored
+/// in the dead-letter reason discriminator. The `SQLite` task market records
+/// it too.
+pub const QUARANTINE_REASON: &str = "poison_pill";
+
 /// What to do with an orphaned `RUNNING` task whose claiming worker has died.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReclaimAction {
@@ -366,9 +371,7 @@ mod scanner {
     use crate::telemetry::MetricsRecorder;
     use crate::types::ExecutionId;
 
-    /// Reason label emitted on the `harvest.task.quarantined` metric and stored
-    /// in the dead-letter reason discriminator.
-    pub const QUARANTINE_REASON: &str = "poison_pill";
+    use super::QUARANTINE_REASON;
 
     /// How a worker looks to the reclaimer (issue #1879).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1598,8 +1601,8 @@ mod scanner_tests {
 
 #[cfg(feature = "db")]
 pub use scanner::{
-    QUARANTINE_REASON, reclaim_orphaned_tasks, reclaim_orphaned_tasks_witnessed,
-    spawn_poison_pill_reclaimer, spawn_poison_pill_reclaimer_for_shard,
+    reclaim_orphaned_tasks, reclaim_orphaned_tasks_witnessed, spawn_poison_pill_reclaimer,
+    spawn_poison_pill_reclaimer_for_shard,
 };
 
 #[cfg(test)]

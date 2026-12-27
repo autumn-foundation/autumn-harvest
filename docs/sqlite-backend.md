@@ -1274,8 +1274,9 @@ publishes again. A mutex release wakes the first waiter of the free key
 only, so the FIFO order holds. The close of a run that an open await
 names wakes the waiter. A task that the driver can claim again wakes its
 run: a retry after its backoff, a rate limit token, or an operator resume.
-A task that a concurrency cap or a cost hold skips stays ready, so its run
-publishes on each pass, as an inline run replays on each pass. A settle
+A task that a concurrency cap or a cost hold skips does not end the wait.
+The run publishes again when the gate lets a task go, such as after the
+key frees. A settle
 that rolls back, such as a child over its quota, parks nothing. The run
 publishes again after its backoff. A child type still needs a
 registration on the driver. A session of a run that the driver may not run
@@ -4375,10 +4376,15 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   driver puts its task back to `PENDING`, with one more reclaim and the
   last heartbeat of the claim. At the threshold, the claim is quarantined
   only when two sweeps in a row saw it dead, as on Postgres.
-- **A quarantine fails the activity.** The driver writes an activity dead
-  letter and appends a non-retryable `ActivityFailed` with the error type
-  `PoisonPill`. Postgres fails the whole run at this point. On SQLite,
-  the workflow decides.
+- **A quarantine fails the run.** In one transaction, the driver writes
+  an activity dead letter, records the attempt, marks the task failed and
+  seals the run `FAILED`, as Postgres does. It then records the
+  quarantine metric. The workflow cannot catch it.
+- **A reclaimed attempt counts once.** A claim of a dead claimant whose
+  body started records one attempt that timed out, with the heartbeat
+  timeout, else the start-to-close timeout, as the Postgres timeout
+  enforcer does. A mark on the task stops a second count. A claim with no
+  started body, or a task with no attempt timeout, records none.
 - **A lost row returns.** A remote task with no market row after twice the
   stale window, ten seconds at least, returns to `PENDING`.
 - **A deadline holds while a task waits in the market.** Each sync times
@@ -4389,8 +4395,10 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   times out only at its total deadline. A remote task carries its start
   deadline, and a serving process reads both deadlines before the body. A
   late claim runs no body: it goes back, and the publish times it out
-  with `ScheduleToStart` or `ScheduleToClose`. The driver passes at least
-  once every five seconds, so a timeout can come that much late.
+  with `ScheduleToStart` or `ScheduleToClose`. The next wake of the file
+  includes the start deadline of a published task and the total deadline
+  of each remote task. So the driver passes at the deadline, and does not
+  wait for its five-second pass.
 - **The total deadline holds after the admission wait.** A poll or a slow
   read of the market can bring an admission to its claimant after the
   total deadline. The serving process reads that deadline again after the
@@ -4420,6 +4428,17 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   write could not give back waits for the sweep, as after a crash. A
   Postgres drain also stops its claims, and releases each claim that it
   joins at its deadline.
+- **An unrun claim keeps its start deadline when it goes back.** The
+  claimant writes the reason in the `unrun` column of the market row. A
+  stop, a drain, a missing handler or a damaged admission writes
+  `released`, and the driver keeps the start deadline of the task, as the
+  Postgres `release_unstarted_claim` does. A claim past a deadline writes
+  `late`, and the driver drops the start deadline, so the publish times
+  the task out. A new publish clears the column.
+- **A body whose claim is gone stops.** Each heartbeat flush checks the
+  fence of the claim, also with no new details. When a sweep, a close or
+  an expiry took the claim, the body stops, and the serving loop takes the
+  next claim. A Postgres worker cancels the body when its lease is lost.
 - **Each payload is sealed.** A market row holds the envelopes that the
   file holds. The driver seals the input, the history, the planned events
   and the context headers with the codecs of its file. The serving process

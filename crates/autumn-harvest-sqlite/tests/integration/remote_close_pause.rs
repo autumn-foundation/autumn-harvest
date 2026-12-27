@@ -1126,3 +1126,86 @@ async fn an_expired_remote_claim_records_nothing_on_a_later_settle() {
     assert_eq!(spies.driver.of("attempt").len(), 1);
     assert_eq!(spies.driver.of("failed").len(), 1);
 }
+
+// ── Attempt metrics of a reclaimed claim ─────────────────────────────────────
+
+/// The detail of one attempt that a driver records, with no build.
+fn driver_attempt() -> String {
+    format!(
+        "{:?}@{}/remote",
+        ActivityStatus::Failed,
+        autumn_harvest::telemetry::BUILD_ID_LABEL_NONE
+    )
+}
+
+/// A started claim whose claimant died sends no result. The reclaim records
+/// one timed-out attempt on the driver, with the heartbeat timeout that the
+/// Postgres enforcer fires on such a task. The late result of the claim
+/// records nothing more. Twin of
+/// `activity_timeout_retry_tests::timeout_duration_counts_from_the_handler_start`,
+/// whose enforcer records one failed attempt for a handler that never
+/// answers.
+#[tokio::test]
+async fn a_reclaimed_started_claim_records_one_timed_out_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (_exec, task) = admitted(&mut rt, "paused_beat").await;
+
+    clock.advance(300);
+    assert!(rt.return_remote_task(&task.key()).unwrap());
+    assert_eq!(spies.driver.of("attempt"), [driver_attempt()]);
+    let failed = timed_out_failure(TimeoutType::Heartbeat);
+    assert_eq!(spies.driver.of("failed"), std::slice::from_ref(&failed));
+
+    let late = result_of(&task, Ok(json!(1)), 300);
+    settled_twice(&mut rt, &late).await;
+    assert!(!rt.return_remote_task(&task.key()).unwrap());
+    assert_eq!(spies.driver.of("attempt"), [driver_attempt()], "once");
+    assert_eq!(spies.driver.of("failed"), [failed]);
+}
+
+/// With no heartbeat timeout, the reclaim of a started claim records the
+/// start-to-close timeout that the Postgres enforcer fires.
+#[tokio::test]
+async fn a_reclaimed_claim_with_a_start_to_close_records_that_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (_exec, task) = admitted(&mut rt, "paused_attempt").await;
+
+    assert!(rt.return_remote_task(&task.key()).unwrap());
+    assert_eq!(spies.driver.of("attempt"), [driver_attempt()]);
+    assert_eq!(
+        spies.driver.of("failed"),
+        [timed_out_failure(TimeoutType::StartToClose)]
+    );
+}
+
+/// A reclaim records nothing for a claim that the Postgres enforcer never
+/// times out, or for a claim whose body never started. A Postgres orphan
+/// reclaim records nothing either. Twin of
+/// `poison_pill_tests::orphan_under_threshold_is_requeued`.
+#[tokio::test]
+async fn a_reclaim_with_no_attempt_timeout_or_no_start_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (_exec, task) = admitted(&mut rt, "paused_close").await;
+    assert!(rt.return_remote_task(&task.key()).unwrap());
+
+    let exec = rt
+        .start_workflow("paused_flow", json!("paused_beat"))
+        .unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let unstarted = rt
+        .publish_remote_tasks(16)
+        .unwrap()
+        .into_iter()
+        .find(|task| task.name == "paused_beat")
+        .expect("the beat task is published");
+    assert!(rt.return_remote_task(&unstarted.key()).unwrap());
+
+    assert_eq!(spies.driver.of("attempt"), [] as [String; 0]);
+    assert_eq!(spies.driver.of("failed"), [] as [String; 0]);
+}

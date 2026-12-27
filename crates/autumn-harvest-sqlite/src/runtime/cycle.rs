@@ -26,9 +26,23 @@ use super::terminal::{
     CycleClock, CycleFailure, TerminalCycle, TerminalDrain, persist_terminal_pending_commands,
 };
 
+/// One failure seal of a run: `event` closes `exec` `FAILED` with `error`.
+///
+/// `now` is the cycle clock, which the signal plan uses. `closed_at` is the
+/// instant of the close.
+#[derive(Clone, Copy)]
+pub(super) struct FailSeal<'a> {
+    pub(super) exec: ExecutionId,
+    pub(super) event: &'a WorkflowEvent,
+    pub(super) error: &'a str,
+    pub(super) now: i64,
+    pub(super) closed_at: i64,
+    pub(super) dead_letter: DeadLetter,
+}
+
 /// Whether a failure seal writes the dead letter of the run.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DeadLetter {
+pub(super) enum DeadLetter {
     /// A history cap: the seal writes one row.
     Write,
     /// Any other failure: the seal writes none.
@@ -561,7 +575,37 @@ impl SqliteRuntime {
         closed_at: i64,
         dead_letter: DeadLetter,
     ) -> SqliteResult<()> {
+        let seal = FailSeal {
+            exec,
+            event,
+            error,
+            now,
+            closed_at,
+            dead_letter,
+        };
+        self.seal_failed_after(&seal, |_| Ok(true)).map(|_| ())
+    }
+
+    /// The seal of `seal`, after the fenced writes of `before` in the same
+    /// transaction. `before` answers `false` when its fence failed. Then
+    /// nothing commits, and the answer is `false`.
+    pub(super) fn seal_failed_after(
+        &mut self,
+        seal: &FailSeal<'_>,
+        before: impl FnOnce(&rusqlite::Transaction<'_>) -> SqliteResult<bool>,
+    ) -> SqliteResult<bool> {
+        let FailSeal {
+            exec,
+            event,
+            error,
+            now,
+            closed_at,
+            dead_letter,
+        } = *seal;
         let tx = self.conn.transaction()?;
+        if !before(&tx)? {
+            return Ok(false);
+        }
         // The failed cycle replayed the staged signals, and its transaction
         // rolled back. A new plan at the same `now` gives the same events, so
         // the terminal history holds the input that the cycle saw (#2020).
@@ -588,7 +632,7 @@ impl SqliteRuntime {
         tx.commit()?;
         self.workflow_panic_strikes.remove(&exec);
         self.workflow_task_timeout_strikes.remove(&exec);
-        Ok(())
+        Ok(true)
     }
 
     /// The run settings of a cross-type successor, from its own type. A

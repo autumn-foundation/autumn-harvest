@@ -918,6 +918,44 @@ pub fn record_expired_attempt(
     record_timed_out_attempt(recorder, task, elapsed, TimeoutType::ScheduleToClose);
 }
 
+/// Record the timed-out attempt of a started remote claim whose claimant
+/// died, on the recorder of the driver. Returns `false` when the task has
+/// no timeout that the Postgres enforcer would fire.
+///
+/// No result of that claim comes. The Postgres timeout enforcer times out
+/// such a task at its heartbeat or start-to-close deadline, and records the
+/// attempt with no build. The market reclaims the claim first, so the
+/// driver records it at the reclaim with the same timeout type. A heartbeat
+/// timeout wins, because a heartbeat deadline comes first. A task with
+/// neither timeout records nothing, as a Postgres orphan reclaim records
+/// nothing. The reclaim marks the claim, so a late result of a claimant
+/// that comes back records nothing more, see [`record_taken_attempt`].
+pub fn record_reclaimed_attempt(
+    metrics: &dyn MetricsRecorder,
+    task: &ClaimedTask,
+    elapsed: std::time::Duration,
+) -> bool {
+    let Some(timeout) = reclaimed_timeout(task) else {
+        return false;
+    };
+    let recorder = AttemptRecorder { metrics, build: "" };
+    record_timed_out_attempt(recorder, task, elapsed, timeout);
+    true
+}
+
+/// The timeout that the Postgres enforcer fires on a started `task` whose
+/// worker died, see [`record_reclaimed_attempt`].
+#[must_use]
+pub const fn reclaimed_timeout(task: &ClaimedTask) -> Option<TimeoutType> {
+    if matches!(task.dispatch.heartbeat_timeout_ms, Some(ms) if ms > 0) {
+        Some(TimeoutType::Heartbeat)
+    } else if matches!(task.start_to_close_ms, Some(ms) if ms > 0) {
+        Some(TimeoutType::StartToClose)
+    } else {
+        None
+    }
+}
+
 /// Ask the breakers of the serving process before a remote body.
 ///
 /// An open `Defer` breaker sends the task back with no attempt spent, and
