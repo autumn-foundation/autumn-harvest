@@ -34,7 +34,7 @@ use autumn_harvest::{HarvestError, TimeoutType, WorkflowEvent};
 use autumn_harvest_sqlite::{RemoteAdmit, RemoteResult, RemoteTask, RunState, SqliteRuntime};
 use serde_json::{Value, json};
 
-use super::dispatch_support::{T0, TestClock, assert_replays, file_runtime};
+use super::dispatch_support::{T0, TestClock, assert_replays, fail_inserts_of, file_runtime, heal};
 
 /// The build of the serving process.
 const SERVING_BUILD: &str = "serving-9";
@@ -606,6 +606,47 @@ async fn a_failure_in_a_pause_past_the_publish_deadline_counts_at_the_driver() {
     assert_eq!(
         driver.state, "open",
         "the failure trips the breaker of the driver: {driver:?}"
+    );
+}
+
+/// A settle of a failure in a pause, past the publish deadline, fails once
+/// and then lands. The failed settle commits nothing, so the breaker of the
+/// driver counts the failure once, at the settle that lands. The breaker
+/// trips at two failures, so a count on each try opens it. The breaker of
+/// a Postgres worker counts a failure only after its write applies.
+#[tokio::test]
+async fn a_failed_settle_of_a_paused_failure_counts_the_driver_breaker_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let path = dir.path().join("dispatch.db");
+    let (exec, task) = admitted(&mut rt, "paused_counted").await;
+
+    clock.advance(200);
+    pause(&mut rt, exec);
+    clock.advance(2_000);
+    let result = RemoteResult {
+        past_publish_close: true,
+        ..result_of(&task, Err("downstream refused".to_owned()), 2_000)
+    };
+    fail_inserts_of(&path, "ActivityFailed");
+    assert!(
+        rt.apply_remote_result(&result).await.is_err(),
+        "the fault fails the settle"
+    );
+    let driver = driver_breaker(&rt, &task.name);
+    assert_eq!(
+        (driver.state, driver.rolling_failure_count),
+        ("closed", 0),
+        "a failed settle counts nothing: {driver:?}"
+    );
+    heal(&path);
+    assert!(rt.apply_remote_result(&result).await.unwrap());
+
+    let driver = driver_breaker(&rt, &task.name);
+    assert_eq!(
+        (driver.state, driver.rolling_failure_count),
+        ("closed", 1),
+        "one body failure counts once: {driver:?}"
     );
 }
 

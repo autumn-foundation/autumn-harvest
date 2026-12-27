@@ -85,6 +85,28 @@ pub fn file_runtime(dir: &tempfile::TempDir) -> (SqliteRuntime, std::path::PathB
     (SqliteRuntime::open(&path).unwrap(), path)
 }
 
+/// Make each insert of an event of type `kind` into the file `path` fail,
+/// until [`heal`] drops the trigger. The trigger stands for a transient
+/// failure of a settle.
+pub fn fail_inserts_of(path: &Path, kind: &str) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER transient_fault BEFORE INSERT ON harvest_events \
+             WHEN json_extract(NEW.event_json, '$.type') = '{kind}' \
+             BEGIN SELECT RAISE(ABORT, 'transient fault'); END;"
+        ))
+        .unwrap();
+}
+
+/// End the failure of [`fail_inserts_of`].
+pub fn heal(path: &Path) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER transient_fault;")
+        .unwrap();
+}
+
 /// Assert that `state` waits for a time.
 #[track_caller]
 pub fn assert_waiting(state: &autumn_harvest_sqlite::RunState, why: &str) {

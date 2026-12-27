@@ -3668,3 +3668,20 @@ backend proves it, with the unit test
 `a_held_run_takes_the_place_of_its_relay_row`. Both route tests failed on
 the old code: Postgres lost the child, and SQLite showed it as
 `PendingStart`.
+
+A SQLite settle that fails no longer counts a remote result twice. The
+market keeps a result whose settle fails, and it settles the same result
+again. A retryable failure past the deadline of its publish, in a pause,
+counted on the breaker of the driver before the finalize. So each failed
+settle counted one more failure, and could open the breaker. Now the count
+follows the commit of the finalize, as the attempt metrics already did. A
+lost claim counts nothing, as on Postgres. The same rule now holds for a
+remote cut decision at the threshold. A failed seal of that cut kept the
+decision, and its retry added a second strike and a second
+`harvest.workflow.task_timeout`. Now the retry seals at the strikes of the
+first try. The SQLite tests
+`a_failed_settle_of_a_paused_failure_counts_the_driver_breaker_once` and
+`a_failed_threshold_seal_counts_the_remote_cut_once` failed on the old
+code. A Postgres worker counts its breaker once, after its result write
+applies, and a Postgres cut counts one timeout of a decision. So Postgres
+needs no change.
