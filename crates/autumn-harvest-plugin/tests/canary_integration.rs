@@ -351,3 +351,62 @@ async fn admin_canary_disabled_returns_empty_report() {
         "disabled canary reports no probes: {body}"
     );
 }
+
+// ── (e) the probe queue ─────────────────────────────────────────────────────
+
+/// A fired probe of the `email` queue starts its run on `email`, so a
+/// worker that serves `email` decides it. The SQLite twin has the same name.
+#[tokio::test]
+async fn a_fired_probe_runs_on_its_probe_queue() {
+    use autumn_harvest::prelude::HarvestBuilder;
+    use autumn_harvest::scheduler::{
+        DagCatalog, SchedulerMonitor, register_workflow_schedules, tick_once,
+    };
+    use autumn_harvest::schema::harvest_workflow_executions::dsl;
+    use autumn_harvest::worker::HandlerRegistry;
+    use autumn_harvest_plugin::canary::{canary_activity_info, register_canary};
+    use std::sync::Arc;
+
+    let (url, _c) = setup_single_shard().await;
+    let probe = "__harvest_canary_probe__email";
+    let cfg = CanaryConfig::new(Duration::from_secs(30)).with_queues(vec!["email".to_owned()]);
+    let builder = register_canary(HarvestBuilder::default(), &cfg);
+    let schedules = builder.workflow_schedules().to_vec();
+    let registry = Arc::new(HandlerRegistry::new(
+        builder.workflow_infos().to_vec(),
+        vec![canary_activity_info()],
+    ));
+
+    let mut conn = <AsyncPgConnection as AsyncConnection>::establish(&url)
+        .await
+        .expect("connect");
+    register_workflow_schedules(&mut conn, &schedules)
+        .await
+        .expect("register the probe schedule");
+    diesel::sql_query(
+        "UPDATE harvest_schedules SET next_run_at = NOW() - INTERVAL '1 second' \
+         WHERE workflow_name = $1",
+    )
+    .bind::<diesel::sql_types::Text, _>(probe)
+    .execute(&mut conn)
+    .await
+    .expect("make the probe due");
+
+    tick_once(
+        build_pool(&url),
+        registry,
+        Arc::new(DagCatalog::default()),
+        Arc::new(schedules),
+        SchedulerMonitor::offline(),
+    )
+    .await
+    .expect("tick");
+
+    let queues: Vec<String> = dsl::harvest_workflow_executions
+        .filter(dsl::workflow_name.eq(probe))
+        .select(dsl::queue_name)
+        .load(&mut conn)
+        .await
+        .expect("read the probe runs");
+    assert_eq!(queues, ["email"], "one probe run, on the probe queue");
+}

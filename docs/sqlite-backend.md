@@ -4599,7 +4599,8 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
   store of the control file, as a standby does.
 - **It needs a control database.** The inbox lives there. With no control
   database, the boot refuses `harvest.worker_enabled = false`, because the
-  process could not write at all.
+  process could not write at all. Postgres has no such refusal, so this is
+  a gap. Issue #3195 tracks it.
 - **The writes are start, signal, signal by workflow id, cancel, terminate
   and update.** Each one runs on the driver through the same call as a
   request there. A signal by workflow id resolves its key on the driver, in
@@ -4881,7 +4882,7 @@ implementation does not ship. The silent gaps follow the list.
   slot. A search, a batch operation and a runtime schedule
   still use the control file only.
 
-The silent gaps have issues too. Two of them have a port issue, #3195:
+The silent gaps have issues too. Each one has a port issue, #3195:
 
 - **Load shedding does not run.** The plugin accepts the `load_shed`
   option and stores its config, but no sampler reads the backlog of a
@@ -4895,11 +4896,13 @@ The silent gaps have issues too. Two of them have a port issue, #3195:
   Several plugin processes can share the tasks of one queue, so many
   failed tasks can retry at one time. See
   [Retry jitter](retry-jitter.md#sqlite).
-
-The other silent gaps have no child issue yet, so they cite the epic.
-Postgres retries a start-to-close timeout per the retry policy, and this
-backend seals it. `GET /admin/preflight` runs a subset of the Postgres
-checks.
+- **A start-to-close timeout is terminal.** Postgres retries a
+  start-to-close timeout per the retry policy. This backend seals the
+  activity with `ActivityTimedOut { StartToClose }` and makes no retry.
+- **`GET /admin/preflight` runs a subset of the Postgres checks.** The
+  checks of the catalog, the schedules, the retention visibility and the
+  history ceiling do not run. The write privilege probe has no twin. See
+  [Admin reads](sqlite-plugin.md#admin-reads).
 
 ### The parity guard (issue #2942)
 

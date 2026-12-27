@@ -4,14 +4,15 @@
 //! runs of the control file, and the pure merge of the Postgres route builds
 //! the report. So the two backends cannot drift on a field.
 //!
-//! A SQLite file has one writer. The probe schedules run on the control
-//! file only, so the route reads that file, as the shard of that file. Each
-//! configured queue has one probe, on that shard. One writer drains every
-//! queue, so a probe of any queue completes while the writer runs.
+//! The probe schedules run on the control file only, so the route reads
+//! that file, as the shard of that file. Each configured queue has one
+//! probe, on that shard. Each probe run starts on its probe queue. A
+//! process that serves that queue decides it, through the task market.
 //!
-//! A single-writer probe schedule sets no queue, so each probe run is on
-//! the `default` queue. The probe queue is the part of the workflow name
-//! after the reserved prefix, as `register_canary_on` names the probe.
+//! The probe queue is the part of the workflow name after the reserved
+//! prefix, as `register_canary_on` names the probe. A run of an older file
+//! can be on the `default` queue, so the route reads the name, not the
+//! queue column.
 
 use autumn_harvest::canary::probe_queue;
 use autumn_harvest_sqlite::CanaryRun;
