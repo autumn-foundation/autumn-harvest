@@ -98,7 +98,7 @@ impl SqliteRuntime {
         let Some(Some(budget)) = outstanding.decision.task_budget() else {
             return Ok(false);
         };
-        self.settle_remote_cut(&outstanding.decision, budget)
+        self.settle_remote_cut(&outstanding.decision, budget, &mut false)
     }
 
     /// Settle a cut of `decision` at `budget`, with the rule of an inline
@@ -110,6 +110,12 @@ impl SqliteRuntime {
     /// canary, and no duration, as an inline quarantine does. A run that is
     /// no longer `RUNNING` counts no cut.
     ///
+    /// `counted` says whether an earlier try of the same verdict counted
+    /// the cut. Such a try failed its seal, and the market gives the verdict
+    /// again. The retry then seals at the strikes of that try, and counts
+    /// nothing. So one cut adds one strike and one metric, as on Postgres.
+    /// The call sets `counted` once it counts the cut.
+    ///
     /// # Errors
     ///
     /// Returns [`SqliteError::WorkflowTaskTimedOut`](crate::SqliteError::WorkflowTaskTimedOut)
@@ -118,6 +124,7 @@ impl SqliteRuntime {
         &mut self,
         decision: &RemoteDecision,
         budget: Duration,
+        counted: &mut bool,
     ) -> SqliteResult<bool> {
         let exec = decision.exec_id;
         if store::execution_state(&self.conn, exec)? != "RUNNING" {
@@ -126,7 +133,16 @@ impl SqliteRuntime {
         let now = (self.now_fn)().as_millisecond();
         let run = (decision.workflow_name.as_str(), decision.queue.as_str());
         self.quarantined_run = None;
-        let result = self.cut_decision(exec, run, budget, now);
+        let earlier = if *counted {
+            self.workflow_task_timeout_strikes.get(&exec).copied()
+        } else {
+            None
+        };
+        let strikes = earlier.unwrap_or_else(|| {
+            *counted = true;
+            self.count_cut(exec, run, budget)
+        });
+        let result = self.seal_cut(exec, strikes, budget, now);
         if self.quarantined_run.take() == Some(exec) {
             let end = CycleEnd {
                 elapsed: Duration::ZERO,

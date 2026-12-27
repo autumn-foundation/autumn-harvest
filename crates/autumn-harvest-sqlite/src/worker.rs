@@ -737,11 +737,6 @@ pub async fn apply_remote(
         record_deferred_attempt(local.metrics, &task, result, Err(timeout));
         return Ok(Some(exec_id));
     }
-    // A pause moved the deadline, and the result lands. A retryable failure
-    // still counts once, as the breaker of a Postgres worker counts it.
-    if result.past_publish_close && body_failed {
-        breaker.count_failure();
-    }
     let llm_calls: Vec<LlmCall> = result.llm_calls.iter().map(LlmCall::from).collect();
     let staged_writes = crate::write_ledger::from_remote(
         local.write_ledger,
@@ -765,6 +760,13 @@ pub async fn apply_remote(
         (staged_writes, opening),
     )
     .await?;
+    // A pause moved the deadline, and the result lands. A retryable failure
+    // still counts once, as the breaker of a Postgres worker counts it. The
+    // count follows the commit, so a failed settle counts nothing, and its
+    // retry counts once. A lost claim counts nothing, as on Postgres.
+    if result.past_publish_close && body_failed && settled != Finalized::Quiet {
+        breaker.count_failure();
+    }
     record_deferred_attempt(local.metrics, &task, result, Ok(&result.outcome));
     record_retry(local.metrics, &task, settled);
     Ok(Some(exec_id))

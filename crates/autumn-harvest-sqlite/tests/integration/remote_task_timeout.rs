@@ -35,6 +35,8 @@ use autumn_harvest_sqlite::{
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
+use super::dispatch_support::{fail_inserts_of, heal};
+
 /// The queue that only the decider serves.
 const FAR: &str = "far";
 
@@ -219,6 +221,17 @@ fn driver() -> (SqliteRuntime, Arc<Spy>) {
     (rt, spy)
 }
 
+/// The driver of [`driver`] on the file `path`.
+fn file_driver(path: &std::path::Path) -> (SqliteRuntime, Arc<Spy>) {
+    let mut rt = SqliteRuntime::open(path).unwrap();
+    let spy = Arc::new(Spy::default());
+    rt.set_metrics(Arc::clone(&spy) as Arc<dyn MetricsRecorder>);
+    register(&mut rt);
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+    rt.set_decision_market(true);
+    (rt, spy)
+}
+
 /// A serving process with no file of its own, and a spy recorder.
 fn decider() -> (SqliteRuntime, Arc<Spy>) {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
@@ -393,6 +406,49 @@ async fn the_threshold_remote_cut_fails_the_run_with_a_typed_dead_letter() {
         !calls.iter().any(|call| matches!(call, Call::Completed(..))),
         "a quarantine records no duration: {calls:?}"
     );
+}
+
+/// The seal of a threshold cut fails once, and the driver keeps the
+/// decision. The market then gives the same verdict again. The retry seals
+/// the run with the strikes of the first try. One cut records one
+/// `harvest.workflow.task_timeout`, as on Postgres, where each count is one
+/// timeout of a decision.
+#[tokio::test(start_paused = true)]
+async fn a_failed_threshold_seal_counts_the_remote_cut_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cut.db");
+    let (mut rt, spy) = file_driver(&path);
+    let (mut far, _far_spy) = decider();
+    let exec = start_far(&mut rt, "rtt_slow");
+    for strike in 1..=2 {
+        let result = decide_once(&mut rt, &mut far, exec).await;
+        assert_eq!(strikes_of(result, exec).0, strike);
+    }
+    let decision = published(&mut rt, exec).await;
+    let verdict = far.decide_remote(&decision).await;
+
+    fail_inserts_of(&path, "WorkflowFailed");
+    let failed = rt.apply_remote_decision(verdict.clone()).await;
+    assert!(
+        matches!(&failed, Err(error) if !matches!(error, SqliteError::WorkflowTaskTimedOut { .. })),
+        "the fault fails the seal: {failed:?}"
+    );
+    assert!(rt.remote_decision_waits(&verdict.decision_id));
+    heal(&path);
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+
+    assert_eq!(state_of(&rt, exec), "FAILED");
+    let letters = rt.list_dead_letters(10, None).unwrap();
+    assert_eq!(letters.len(), 1, "{letters:?}");
+    let stored: DeadLetterReason = serde_json::from_str(&letters[0].error).unwrap();
+    assert_eq!(
+        stored,
+        DeadLetterReason::WorkflowTaskTimeout {
+            task_timeout_strikes: 3,
+            timeout_secs: BUDGET.as_secs(),
+        }
+    );
+    assert_eq!(spy.task_timeouts(), 3, "{:?}", spy.calls());
 }
 
 /// A threshold of zero never fails the run, as on Postgres.

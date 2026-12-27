@@ -1873,17 +1873,15 @@ canary answers an empty, complete report.
 A SQLite file has one writer and no shard, so these things differ:
 
 - Each probe schedule fires once per interval on the control file.
-  Postgres fires one probe on each writable shard. On each backend the
-  probe run starts on its probe queue, and the probe input names that
-  queue too.
+  Postgres fires one probe on each writable shard.
 - The report has one probe for each configured queue, on the shard of the
   control file. Only the control router serves the route, and it reads the
-  control file. A
-  tenant file and a slot file run no probe yet.
+  control file. A tenant file and a slot file run no probe yet (#3195).
 
-A process decides the probe run only when it serves the probe queue, as a
-Postgres worker of that queue claims it. A driver with no task market and
-no queue list serves each queue. With a task market, the decision goes to
+On each backend the probe run starts on its probe queue, and the probe
+input names that queue too. A process decides the probe run only when it
+serves the probe queue, as a Postgres worker of that queue claims it. A
+driver with no task market and no queue list serves each queue. With a task market, the decision goes to
 a process that serves the probe queue. A probe of a queue that no process
 serves times out, as on Postgres.
 

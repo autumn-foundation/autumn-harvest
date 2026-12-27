@@ -106,6 +106,18 @@ impl SqliteRuntime {
         budget: Duration,
         now: i64,
     ) -> SqliteResult<RunState> {
+        let strikes = self.count_cut(exec, (workflow_name, queue), budget);
+        self.seal_cut(exec, strikes, budget, now)
+    }
+
+    /// Count one cut decision of `exec`: add one strike, and record the
+    /// metric with the name and the queue of the run. Returns the strikes.
+    pub(super) fn count_cut(
+        &mut self,
+        exec: ExecutionId,
+        (workflow_name, queue): (&str, &str),
+        budget: Duration,
+    ) -> i32 {
         let strikes = {
             let count = self.workflow_task_timeout_strikes.entry(exec).or_insert(0);
             *count = count.saturating_add(1);
@@ -122,6 +134,20 @@ impl SqliteRuntime {
             queue = %queue,
             "workflow task timed out; the decision was cut off"
         );
+        strikes
+    }
+
+    /// Settle a counted cut of `exec` at `strikes`. Under the threshold it
+    /// returns [`SqliteError::WorkflowTaskTimedOut`]. At the threshold it
+    /// fails the run with its dead letter. A seal that does not commit
+    /// keeps the strikes.
+    pub(super) fn seal_cut(
+        &mut self,
+        exec: ExecutionId,
+        strikes: i32,
+        budget: Duration,
+        now: i64,
+    ) -> SqliteResult<RunState> {
         match on_timeout(strikes, self.poison_pill_threshold) {
             ReclaimAction::Requeue => Err(SqliteError::WorkflowTaskTimedOut {
                 execution_id: exec,

@@ -23,7 +23,7 @@ use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{RemoteAdmit, RemoteResult, RemoteTask, RunState, SqliteRuntime};
 use serde_json::{Value, json};
 
-use super::dispatch_support::{T0, TestClock, assert_replays, file_runtime};
+use super::dispatch_support::{T0, TestClock, assert_replays, fail_inserts_of, file_runtime, heal};
 
 /// A paced activity on the `remote` queue. The bucket holds three tokens
 /// and refills too slowly to matter on a fixed clock.
@@ -88,27 +88,6 @@ fn result_of(task: &RemoteTask, outcome: Result<Value, String>) -> RemoteResult 
         past_publish_close: false,
         served_build: String::new(),
     }
-}
-
-/// Make each insert of an event of type `kind` into the file `path` fail,
-/// until [`heal`] drops the trigger.
-fn fail_inserts_of(path: &Path, kind: &str) {
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .execute_batch(&format!(
-            "CREATE TRIGGER transient_fault BEFORE INSERT ON harvest_events \
-             WHEN json_extract(NEW.event_json, '$.type') = '{kind}' \
-             BEGIN SELECT RAISE(ABORT, 'transient fault'); END;"
-        ))
-        .unwrap();
-}
-
-/// End the failure of [`fail_inserts_of`].
-fn heal(path: &Path) {
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .execute_batch("DROP TRIGGER transient_fault;")
-        .unwrap();
 }
 
 /// The tokens of the one rate bucket of the file `path`.

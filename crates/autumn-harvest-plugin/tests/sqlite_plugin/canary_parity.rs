@@ -350,8 +350,9 @@ async fn a_booted_canary_probe_completes_and_reports_fresh() {
 }
 
 /// Mirrors `a_fired_probe_runs_on_its_probe_queue`. The probe of the
-/// `email` queue starts its run on `email`, so a process that serves
-/// `email` decides it. No process serves `email` here, so the run waits.
+/// `email` queue starts its run on `email`. This app sets no worker queue
+/// list and no task market, so its driver serves each queue. The test
+/// reads only the queue of the stored run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fired_probe_runs_on_its_probe_queue() {
     let dir = tempfile::tempdir().unwrap();

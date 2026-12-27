@@ -24,7 +24,7 @@ use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{RemoteDecision, RemoteVerdict, RunState, SqliteRuntime, StartOptions};
 use serde_json::json;
 
-use super::dispatch_support::{T0, TestClock, assert_replays};
+use super::dispatch_support::{T0, TestClock, assert_replays, fail_inserts_of, heal};
 
 /// The queue that only the decider serves.
 const FAR: &str = "far";
@@ -253,27 +253,6 @@ async fn decided(
     let verdict = far.decide_remote(&decision).await;
     assert!(verdict.cycle.ran_a_local_body(), "{verdict:?}");
     (decision, verdict)
-}
-
-/// Make each insert of an event of type `kind` into the file `path` fail,
-/// until [`heal`] drops the trigger.
-fn fail_inserts_of(path: &Path, kind: &str) {
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .execute_batch(&format!(
-            "CREATE TRIGGER transient_fault BEFORE INSERT ON harvest_events \
-             WHEN json_extract(NEW.event_json, '$.type') = '{kind}' \
-             BEGIN SELECT RAISE(ABORT, 'transient fault'); END;"
-        ))
-        .unwrap();
-}
-
-/// End the failure of [`fail_inserts_of`].
-fn heal(path: &Path) {
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .execute_batch("DROP TRIGGER transient_fault;")
-        .unwrap();
 }
 
 /// The count of the events of type `kind` that `exec` stores.

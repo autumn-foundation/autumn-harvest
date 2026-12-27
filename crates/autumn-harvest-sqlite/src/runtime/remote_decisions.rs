@@ -346,6 +346,9 @@ pub(super) struct Outstanding {
     /// Whether the decision holds a slot of the concurrency key of its run,
     /// see [`Decisions::slot_holders`].
     slot: bool,
+    /// Whether a cut verdict of the decision counted its strike, and then
+    /// failed its seal. The retry of the verdict counts nothing again.
+    cut_counted: bool,
 }
 
 impl Outstanding {
@@ -732,6 +735,7 @@ impl SqliteRuntime {
                 resume: None,
                 held: false,
                 slot: true,
+                cut_counted: false,
             },
         );
         Ok(RunState::WaitingDelivery)
@@ -1376,13 +1380,18 @@ impl SqliteRuntime {
             let mut cycle = verdict.cycle;
             self.remote_decisions.frozen =
                 Some(typed_only(&outstanding.decision, cycle.take_target_types()));
-            let cut = self.settle_remote_cut(&outstanding.decision, budget);
+            let mut counted = outstanding.cut_counted;
+            let cut = self.settle_remote_cut(&outstanding.decision, budget, &mut counted);
             self.remote_decisions.frozen = None;
-            // A cut that counted its strike returns `WorkflowTaskTimedOut`.
-            // Any other error counted nothing, so the same verdict comes again.
+            // A cut under the threshold returns `WorkflowTaskTimedOut`. Any
+            // other error sealed nothing, so the same verdict comes again.
+            // The retry keeps the strike that this try counted.
             if matches!(&cut, Err(error) if !matches!(error, SqliteError::WorkflowTaskTimedOut { .. }))
             {
-                self.remote_decisions.keep(outstanding);
+                self.remote_decisions.keep(Outstanding {
+                    cut_counted: counted,
+                    ..outstanding
+                });
             }
             return cut;
         }
@@ -2057,6 +2066,7 @@ impl SqliteRuntime {
             resume: None,
             held: false,
             slot: holds_slot,
+            cut_counted: false,
         });
         Ok(true)
     }

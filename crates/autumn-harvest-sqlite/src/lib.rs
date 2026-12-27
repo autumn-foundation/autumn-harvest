@@ -349,8 +349,9 @@
 //! [`SqliteRuntime::lift_admission_gate`] ends it, as on Postgres (issue
 //! #377). Each start producer reads the active gates in its start
 //! transaction. A matching gate refuses a new run with
-//! [`SqliteError::AdmissionBlocked`]. An attach to a live run passes. A run
-//! here has the queue `default` and the shard 0.
+//! [`SqliteError::AdmissionBlocked`]. An attach to a live run passes. A gate
+//! matches the queue of the run. It matches the slot of a slot file as the
+//! shard, and the shard 0 for any other file.
 //! [`admission_producer_contract`] lists the producers of this backend.
 //!
 //! # Gaps (epic #2019)

@@ -536,8 +536,7 @@ impl SqliteRuntime {
 const CANARY_SHARD: u16 = 0;
 
 /// The `queue` label of a canary metric: the probe queue in the workflow
-/// name. The writer drains every queue, so the label names the queue that
-/// the probe was configured for.
+/// name. The probe run starts on that queue, so the label names it.
 fn canary_queue(workflow_name: &str) -> &str {
     probe_queue(workflow_name).unwrap_or(CANARY_FALLBACK_QUEUE)
 }

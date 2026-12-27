@@ -53,15 +53,22 @@ would write, so it replays unchanged on the core `WorkflowReplayer`.
 
 - You want a durable workflow engine **embedded in your binary** — edge devices,
   desktop/CLI apps, local-first tools — with nothing external to deploy.
-- You run a **single server** (one writer process for each database file).
-  Plugin processes on one volume elect that writer for each file. See
+- You run a **single server**, or a plugin fleet with **one writer process
+  for each database file**. Plugin processes on one volume elect that writer
+  for each file. See
   [Two processes on one volume](#two-processes-on-one-volume-issue-2948).
+  Fleet hosts split the tenant and slot files by ownership. See
+  [The write fence of a fleet file](#the-write-fence-of-a-fleet-file).
 - You want a full runtime in **tests and demos** with zero setup (in-memory).
 
 **Reach for the Postgres core ([`autumn-harvest`](../crates/autumn-harvest)) today
-when** you need distributed / multi-worker execution, multi-server crash
-recovery, high throughput,
-sharding, or a management route that this backend does not serve yet.
+when** you need many writers on one database, a crash takeover across servers
+that loses no acknowledged write, high throughput on one data set, or a
+management route that this backend does not serve yet. The SQLite plugin
+shards runs over slot files, and its task market shares queues across
+processes. Its takeover across hosts can lose up to `rpo_secs` of
+acknowledged writes. The control Harvest file has no takeover across hosts
+(#2948).
 `HarvestPlugin` serves the core management routes on this backend: see
 [`sqlite-plugin.md`](sqlite-plugin.md) (epic #2466).
 
@@ -72,9 +79,9 @@ them.
 | | SQLite backend | Postgres core |
 | --- | --- | --- |
 | Deployment | Embedded, no server | Postgres server(s) |
-| Writers | **One** (single process) | Many (a fleet) |
+| Writers | **One** process for each database file | Many (a fleet) |
 | Wake-ups | Deadlines, and a watcher of the control database across processes | `LISTEN`/`NOTIFY` push |
-| Crash recovery | Single-process reopen | Multi-server heartbeat/reclaim |
+| Crash recovery | Reopen; a sibling on one volume takes over; a fleet host restores a tenant or slot file from its replica | Multi-server heartbeat/reclaim |
 | Throughput | Modest, single-writer | High, horizontally scaled |
 | Schedules, retention | Yes (issue #2031) | Yes |
 | DAGs | Yes (issue #2934) | Yes |
@@ -4096,7 +4103,7 @@ a runtime runs: a second process could then lock a new file. On Unix the lock
 file takes the database file's read and write bits. Any user who can open the
 lock file can hold it, so this keeps that set to the users who reach the data.
 
-**Do not** use this backend as a shared multi-server queue. The lock is an
+**Do not** share one database file between servers. The lock is an
 advisory lock on the local file system. A network file system may not honour
 it. The only residual crash window is *mid
 activity body* — a crash while a body is executing leaves the task `RUNNING` and
