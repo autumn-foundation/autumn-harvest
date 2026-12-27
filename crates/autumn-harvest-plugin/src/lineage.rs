@@ -1081,6 +1081,13 @@ impl HeldSplit {
 /// Without that count, a backlog of relay rows whose runs exist already
 /// makes a page of one child read each window of the backlog.
 ///
+/// The count does not bound every page. A run that the cursor or a status
+/// filter leaves out is not a row of the page, so it does not count. A
+/// waiting row past such a run can still be a row of the page. So a page
+/// with a cursor, or with `?status=PendingStart`, can still read many
+/// windows of such a backlog. Each window costs one relay query and one
+/// target query. The memory bound below holds for each page.
+///
 /// The page keeps at most one window of runs, in page order. Each run past
 /// that cut has a full window of runs before it. So it sorts past the page
 /// and its next cursor, and the cut changes neither.
@@ -1591,13 +1598,15 @@ mod tests {
         assert_eq!(ids, [id(1_099), id(1_097), id(1_096), id(1_095)]);
     }
 
-    /// Read `backlog` window by window as a page does, and show the run of
-    /// each relay row in its place. `shift` moves each run start from the
-    /// record time of its relay row. Returns the rows of the page and the
-    /// count of relay rows read.
+    /// Read `backlog` window by window as the page of `filters` does, and
+    /// show the run of each relay row in its place. A child in `unheld` has
+    /// no run. `shift` moves each run start from the record time of its
+    /// relay row. Returns the rows of the page and the count of relay rows
+    /// read.
     fn read_held_page(
         backlog: &[PendingStart],
-        first: &PendingPage,
+        filters: &crate::api::WorkflowChildrenFilters,
+        unheld: &[ExecutionId],
         shift: i64,
     ) -> (PendingPageRows, usize) {
         let mut sorted = backlog.to_vec();
@@ -1606,10 +1615,9 @@ mod tests {
                 .cmp(&a.recorded_at)
                 .then_with(|| b.child.as_uuid().cmp(&a.child.as_uuid()))
         });
-        let filters = page_filters(first.window().rows() - 1);
         let mut rows = PendingPageRows::default();
         let mut read = 0;
-        let mut page = Some(first.clone());
+        let mut page = PendingPage::of(filters);
         while let Some(current) = page {
             let window: Vec<PendingStart> = sorted
                 .iter()
@@ -1625,6 +1633,7 @@ mod tests {
             read += window.len();
             let held = window
                 .iter()
+                .filter(|row| !unheld.contains(&row.child))
                 .map(|row| {
                     let mut run = row.clone().child_row(0);
                     run.status = "RUNNING".to_owned();
@@ -1632,7 +1641,7 @@ mod tests {
                     run
                 })
                 .collect();
-            let split = split_held(window.clone(), held, &filters);
+            let split = split_held(window.clone(), held, filters);
             page = rows.absorb(&current, &window, split);
         }
         (rows, read)
@@ -1647,8 +1656,7 @@ mod tests {
         let backlog: Vec<PendingStart> = (0..1_000)
             .map(|n| start(id(100 + u128::try_from(n).unwrap()), root, n))
             .collect();
-        let page = PendingPage::of(&page_filters(1)).unwrap();
-        let (rows, read) = read_held_page(&backlog, &page, 5);
+        let (rows, read) = read_held_page(&backlog, &page_filters(1), &[], 5);
         assert_eq!(read, 2, "one window of the page size plus one");
         assert_eq!(
             rows.pending,
@@ -1668,11 +1676,65 @@ mod tests {
         let backlog: Vec<PendingStart> = (0..1_000)
             .map(|n| start(id(100 + u128::try_from(n).unwrap()), root, n * 10))
             .collect();
-        let page = PendingPage::of(&page_filters(1)).unwrap();
-        let (rows, read) = read_held_page(&backlog, &page, -15);
+        let (rows, read) = read_held_page(&backlog, &page_filters(1), &[], -15);
         assert_eq!(read, 4, "the runs of the first window count after one more");
         let ids: Vec<ExecutionId> = rows.started.iter().map(|run| run.exec_id).collect();
         assert_eq!(ids, [id(1_099), id(1_098)], "the cut keeps one window");
+    }
+
+    /// A run that the cursor leaves out is not a row of the page, so it
+    /// does not count toward the window. The waiting row past each such
+    /// run still shows. The page reads each window of the backlog to reach
+    /// it, as a read of every relay row would.
+    #[test]
+    fn a_run_before_the_cursor_does_not_fill_the_window() {
+        let root = id(1);
+        let mut backlog: Vec<PendingStart> = (1..=100)
+            .map(|n| start(id(100 + u128::try_from(n).unwrap()), root, n))
+            .collect();
+        let waiting = start(id(50), root, 0);
+        backlog.push(waiting.clone());
+        let mut filters = page_filters(1);
+        filters.cursor = Some(crate::api::WorkflowChildrenCursor {
+            started_at: t(1_001),
+            exec_id: id(101).as_uuid(),
+        });
+        let (rows, read) = read_held_page(&backlog, &filters, &[waiting.child], 1_000);
+        let ids: Vec<ExecutionId> = rows.started.iter().map(|run| run.exec_id).collect();
+        assert_eq!(ids, [] as [ExecutionId; 0], "each run is before the cursor");
+        assert_eq!(
+            rows.pending,
+            [waiting],
+            "the waiting row past the runs shows"
+        );
+        assert_eq!(read, 101, "the page reads each relay row");
+    }
+
+    /// A status filter that leaves out each run counts no run toward the
+    /// window. The waiting row past the runs still shows.
+    #[test]
+    fn a_run_that_the_status_filter_leaves_out_does_not_fill_the_window() {
+        let root = id(1);
+        let mut backlog: Vec<PendingStart> = (1..=100)
+            .map(|n| start(id(100 + u128::try_from(n).unwrap()), root, n))
+            .collect();
+        let waiting = start(id(50), root, 0);
+        backlog.push(waiting.clone());
+        let mut filters = page_filters(1);
+        filters.statuses = vec![PENDING_START.to_owned()];
+        let (rows, read) = read_held_page(&backlog, &filters, &[waiting.child], 5);
+        let ids: Vec<ExecutionId> = rows.started.iter().map(|run| run.exec_id).collect();
+        assert_eq!(
+            ids,
+            [] as [ExecutionId; 0],
+            "the filter leaves out each run"
+        );
+        assert_eq!(
+            rows.pending,
+            [waiting],
+            "the waiting row past the runs shows"
+        );
+        assert_eq!(read, 101, "the page reads each relay row");
     }
 
     #[test]

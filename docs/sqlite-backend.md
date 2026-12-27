@@ -3409,7 +3409,10 @@ of the Postgres `cross_shard_child` module:
   Postgres. So a child that the relay creates between two reads of the
   page shows with its own status. Such a run counts toward the window of
   its file, and the page keeps at most one window of these runs from each
-  file. A `?depth` read keeps such a row as `PendingStart`, as a tree
+  file. A run that the cursor or a status filter leaves out does not
+  count, as on Postgres. So a page with a cursor, or with
+  `?status=PendingStart`, can read many windows of a backlog of rows whose
+  runs exist. A `?depth` read keeps such a row as `PendingStart`, as a tree
   level does.
 - A child that ends while no relay runs leaves the row in place. The next
   relay pulls the terminal from the file of the child, so no wake is lost.

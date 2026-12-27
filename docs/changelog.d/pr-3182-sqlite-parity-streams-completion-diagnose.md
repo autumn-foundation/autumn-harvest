@@ -3742,3 +3742,20 @@ relay row past its window and turned `partial`. The lineage unit tests
 of the same name and
 `a_held_run_past_the_last_relay_row_does_not_fill_the_window` prove the
 count and the cut.
+
+The `/children` held-run count bounds fewer pages than the paragraph above
+says. A run that the cursor or a status filter leaves out is not a row of
+the page, so it does not count. A waiting row past it can still be a row of
+the page. So with a backlog of relay rows whose runs exist, a page with a
+cursor, or with `?status=PendingStart`, can still read many windows. Each
+window costs one relay query and one target query. The page result and the
+memory bound of one window of runs hold on both backends. The docs of
+`PendingPageRows`, `docs/sharding.md` and `docs/sqlite-backend.md` now say
+so. The lineage unit tests `a_run_before_the_cursor_does_not_fill_the_window`
+and `a_run_that_the_status_filter_leaves_out_does_not_fill_the_window` prove
+that such a run does not hide the waiting row past it.
+
+The SQLite test `a_children_page_shows_a_child_that_its_child_read_did_not_list`
+failed now and then under load. The drive pass drives each `RUNNING` run,
+so a slow pass completed the fixture run of the test mid-test. The fixture
+run now has a far retry backoff, so it stays `RUNNING`.

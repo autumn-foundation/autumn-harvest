@@ -1179,13 +1179,16 @@ async fn a_children_page_shows_a_child_that_its_child_read_did_not_list() {
     let away_file = host.slot_file(slot(away));
     // The relay created this child after the child read of its file. The
     // run has no parent, so the child read leaves it out as the race does.
+    // The drive pass drives each RUNNING run, and a slow pass can complete
+    // this one mid-test. A far retry backoff keeps it RUNNING.
     let late = autumn_harvest::types::ExecutionId::new().to_string();
     let started_at = jiff::Timestamp::now().as_microsecond();
     open(&away_file)
         .execute(
             "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state, \
-             started_at) VALUES (?1, 'xlineage_leaf', 'null', 'RUNNING', ?2)",
-            rusqlite::params![late.as_str(), started_at],
+             started_at, local_retry_at) \
+             VALUES (?1, 'xlineage_leaf', 'null', 'RUNNING', ?2, ?3)",
+            rusqlite::params![late.as_str(), started_at, i64::MAX / 2],
         )
         .expect("add the late child");
     assert!(holds(&away_file, &late), "the target file holds the child");
