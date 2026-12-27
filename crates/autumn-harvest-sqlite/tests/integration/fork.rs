@@ -449,6 +449,56 @@ async fn override_replaces_a_recorded_result() {
     assert_replays(rt.load_history(forked).unwrap()).await;
 }
 
+/// An activity with a result cap of 3 MiB, over the default cap of 2 MiB.
+#[activity(max_result_bytes = "3MiB")]
+async fn fork_capped(_ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// Mirrors `fork::tests::an_override_output_passes_the_declared_result_cap`.
+///
+/// The `max_result_bytes` of an activity raises the cap of its override
+/// output, as it raises the cap of a real result. An activity that this
+/// process does not register gets the default cap, also when another build
+/// declares a larger one.
+#[tokio::test]
+async fn an_override_output_passes_the_declared_result_cap() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _calls) = runtime(&path);
+    rt.register_activity(&fork_capped_info());
+    let source = completed_source(&mut rt, json!({ "tag": "cap", "amount": 1 })).await;
+    let with = |activity_name: &str, bytes: usize| {
+        let mut capped = request(ForkEffects::Recorded);
+        capped.activity_overrides = vec![ForkActivityOverride {
+            activity_name: activity_name.to_string(),
+            occurrence: 1,
+            output: json!("X".repeat(bytes)),
+        }];
+        capped
+    };
+    let refusal = |result: Result<_, SqliteError>| match result.map(|_| ()) {
+        Err(error) => match fork_error(error) {
+            WorkflowForkError::InvalidOverride { message } => message,
+            other => panic!("expected an override refusal, got {other:?}"),
+        },
+        Ok(()) => panic!("expected an override refusal"),
+    };
+    // Over the default cap, under the declared cap.
+    let mid = 2_500_000;
+    rt.fork(source, with("fork_capped", mid))
+        .expect("an output under the declared cap passes");
+    let message = refusal(rt.fork(source, with("fork_capped", 3_200_000)));
+    assert!(message.contains("over the cap of 3145728"), "{message}");
+    // No declared cap, and no registration: the default cap applies.
+    for name in ["fork_receipt", "fork_unregistered"] {
+        let message = refusal(rt.fork(source, with(name, mid)));
+        assert!(
+            message.contains("over the cap of 2097152"),
+            "{name}: {message}"
+        );
+    }
+}
+
 // ── Refusals ─────────────────────────────────────────────────────────────────
 
 /// Mirrors `fork_refuses_an_erased_source`.

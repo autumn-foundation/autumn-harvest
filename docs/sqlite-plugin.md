@@ -2181,8 +2181,8 @@ reads merge the files and name the diverged queues and pairs.
   settles after an event of another writer: an update and its result, a
   remote activity result, an operator activity failure, a child result or
   an outbox outcome. So no foreign event runs the body twice. Postgres
-  re-drives a task when a foreign append takes the event id of a local
-  attempt, and the re-drive runs the body again. That is a Postgres gap.
+  appends a local attempt after the foreign events that took its event
+  id, so the body runs once there too.
 - A verdict row goes once its decision no longer waits. A settle of a
   verdict whose local body ran keeps the decision when it fails, and the
   row stays `DONE`. The next sync gives the same verdict again, so the
@@ -2200,9 +2200,11 @@ reads merge the files and name the diverged queues and pairs.
   claim runs the body, and the posted verdict settles. A tail that only
   foreign appends moved since the publish does not stop the adoption. A run with more than one
   row adopts the last one that its driver published, and the older rows
-  go. A row of a closed run goes. Postgres differs: a failed commit of a
-  workflow task completion leaves the task to its lease, and the next
-  claim runs the local body again.
+  go. A row of a closed run goes. Postgres retries a failed commit
+  of a local result in place. A worker keeps a result that outlasts those
+  retries for 10 minutes, and its next claim of the task commits that
+  result and runs no body. A claim of another worker process, or a claim
+  after a restart, runs the body again. That is a Postgres gap.
 - The claim of a decision of a run with a concurrency key waits for the
   driver of its file. The driver admits it while the key has a free slot,
   as a Postgres claim counts the claimed workflow tasks of the key. At a

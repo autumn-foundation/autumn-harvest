@@ -7,6 +7,7 @@ use super::extract::{
     LocalActivityCommandBatch, LocalActivityInlineOutcome, local_activity_history_cap_reached,
 };
 use super::history_cap::HistoryCapBreach;
+use super::kept_local::KeptLocalAttempt;
 use super::registry::HandlerRegistry;
 use super::retry_timing::{local_policy_delay, local_retry_delay};
 use super::side_effects::emit_update_result_metrics;
@@ -16,6 +17,7 @@ use crate::context::{ActivityContext, ActivityIdentity};
 use crate::error::{CapabilityMissPhase, HarvestError, HarvestResult};
 use crate::event::WorkflowEvent;
 use crate::failure::parse_typed_payload;
+use crate::telemetry::MetricsRecorder;
 use crate::types::{ExecutionId, IdempotencyKey};
 use crate::{queue, store};
 use diesel_async::{AsyncConnection, AsyncPgConnection};
@@ -169,7 +171,7 @@ struct CompletionLedgers<'a> {
     /// The LLM calls of the attempt (issue #1996).
     llm_calls: &'a [crate::llm_ledger::LlmCall],
     /// The write ledger entries that the attempt staged (issue #3073).
-    staged_writes: Option<crate::write_ledger::StagedWrites>,
+    staged_writes: Option<&'a crate::write_ledger::StagedWrites>,
 }
 
 /// Append a local activity's **frontier-resolving** events and clear the
@@ -220,6 +222,7 @@ struct CompletionLedgers<'a> {
 /// continuation ([`crate::queue::CleanContinuationChangeset`]). It fires when
 /// the body carries forward to a suspension, not when it stalls at a later
 /// frontier.
+#[allow(clippy::too_many_arguments)]
 async fn append_frontier_resolution(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
@@ -232,32 +235,40 @@ async fn append_frontier_resolution(
     // Issue #1996: the ledger rows that the first event, a
     // `LocalActivityCompleted`, writes. `None` writes no ledger row.
     ledger: Option<CompletionLedgers<'_>>,
+    metrics: &(dyn MetricsRecorder + Send + Sync),
 ) -> HarvestResult<Vec<WorkflowEvent>> {
-    let first = write_frontier_resolution(
-        conn,
-        exec_id,
-        events,
-        event_start,
-        frontier,
-        codecs,
-        ledger.as_ref(),
-        false,
-    )
+    let ledger = ledger.as_ref();
+    let first = commit_retrying(conn, metrics, async |conn| {
+        write_frontier_resolution(
+            conn,
+            exec_id,
+            events,
+            event_start,
+            frontier,
+            codecs,
+            ledger,
+            false,
+        )
+        .await
+    })
     .await;
-    // A pause can take the event id while the body runs. The second write
-    // appends past its marker. See `pause_markers_since`.
-    let markers = match first {
+    // Another writer can take the event id while the body runs. The second
+    // write appends past its events. See `foreign_tail_since`.
+    let tail = match first {
         Err(e) if e.is_event_id_unique_violation() => {
-            write_frontier_resolution(
-                conn,
-                exec_id,
-                events,
-                event_start,
-                frontier,
-                codecs,
-                ledger.as_ref(),
-                true,
-            )
+            commit_retrying(conn, metrics, async |conn| {
+                write_frontier_resolution(
+                    conn,
+                    exec_id,
+                    events,
+                    event_start,
+                    frontier,
+                    codecs,
+                    ledger,
+                    true,
+                )
+                .await
+            })
             .await?
         }
         other => other?,
@@ -268,13 +279,40 @@ async fn append_frontier_resolution(
     frontier
         .reset_committed
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    Ok(markers)
+    Ok(tail)
+}
+
+/// Run one commit of a local attempt, and run it again after Postgres
+/// aborts it to break a deadlock or a serialization conflict.
+///
+/// The body already ran, so a failed commit must not reach the dispatcher.
+/// The dispatcher resets the task, and the next claim runs the body again.
+/// See [`crate::tx_retry`].
+async fn commit_retrying<T, F>(
+    conn: &mut AsyncPgConnection,
+    metrics: &(dyn MetricsRecorder + Send + Sync),
+    attempt: F,
+) -> HarvestResult<T>
+where
+    for<'r> F: AsyncFnMut(&'r mut AsyncPgConnection) -> HarvestResult<T>
+        + crate::tx_retry::TxAttempt<&'r mut AsyncPgConnection, HarvestResult<T>, Fut: Send>
+        + Send,
+    T: Send,
+{
+    Box::pin(crate::tx_retry::run_with_conflict_retry(
+        conn,
+        crate::tx_retry::SITE_PERSIST,
+        metrics,
+        crate::tx_retry::TxRetryPolicy::DEFAULT,
+        attempt,
+    ))
+    .await
 }
 
 /// One transaction of [`append_frontier_resolution`].
 ///
-/// With `past_pause`, the events go after the pause markers that took
-/// `event_start`. Returns those markers, in order.
+/// With `past_tail`, the events go after the foreign events that took
+/// `event_start`. Returns those events, in order.
 #[allow(clippy::too_many_arguments)]
 async fn write_frontier_resolution(
     conn: &mut AsyncPgConnection,
@@ -284,19 +322,19 @@ async fn write_frontier_resolution(
     frontier: FrontierAccounting<'_>,
     codecs: &crate::payload_codec::PayloadCodecs,
     ledger: Option<&CompletionLedgers<'_>>,
-    past_pause: bool,
+    past_tail: bool,
 ) -> HarvestResult<Vec<WorkflowEvent>> {
     let owned: Vec<WorkflowEvent> = events.to_vec();
     Box::pin(
         conn.transaction::<Vec<WorkflowEvent>, HarvestError, _>(async |conn| {
             // Issue #2251: the owner fence comes first.
             crate::replication::assert_decision_fence(conn).await?;
-            let markers = if past_pause {
-                pause_markers_since(conn, exec_id, event_start, codecs).await?
+            let tail = if past_tail {
+                foreign_tail_since(conn, exec_id, event_start, codecs).await?
             } else {
                 Vec::new()
             };
-            let start = start_past(event_start, &markers)?;
+            let start = start_past(event_start, &tail)?;
             store::append_events_with_codecs(conn, exec_id, &owned, start, codecs).await?;
             if let Some(ledger) = ledger {
                 crate::llm_ledger::insert_ledger_rows(
@@ -308,8 +346,8 @@ async fn write_frontier_resolution(
                 )
                 .await?;
                 // Issue #3073: the write ledger rows commit with the event too.
-                if let Some(staged) = ledger.staged_writes.clone() {
-                    crate::write_ledger::pg::insert_staged(conn, staged).await?;
+                if let Some(staged) = ledger.staged_writes {
+                    crate::write_ledger::pg::insert_staged(conn, staged.clone()).await?;
                 }
             }
             queue::reset_capability_misses_after_inline_progress(
@@ -318,7 +356,7 @@ async fn write_frontier_resolution(
                 frontier.worker_id,
             )
             .await?;
-            Ok(markers)
+            Ok(tail)
         }),
     )
     .await
@@ -326,55 +364,70 @@ async fn write_frontier_resolution(
 
 /// Append the events of a finished attempt that retire no frontier.
 ///
-/// A pause can take `start` while the body runs. The append then goes
-/// after its marker. Returns the pause markers that it passed, in order.
+/// Another writer can take `start` while the body runs. The append then
+/// goes after its events. Returns the foreign events that it passed, in
+/// order.
 async fn append_attempt_events(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
     events: &[WorkflowEvent],
     start: i32,
     codecs: &crate::payload_codec::PayloadCodecs,
+    metrics: &(dyn MetricsRecorder + Send + Sync),
 ) -> HarvestResult<Vec<WorkflowEvent>> {
-    match store::append_events_with_codecs(conn, exec_id, events, start, codecs).await {
-        Ok(_) => Ok(Vec::new()),
+    let first = commit_retrying(conn, metrics, async |conn| {
+        store::append_events_with_codecs(conn, exec_id, events, start, codecs)
+            .await
+            .map(|_| Vec::new())
+    })
+    .await;
+    match first {
         Err(e) if e.is_event_id_unique_violation() => {
-            Box::pin(
-                conn.transaction::<Vec<WorkflowEvent>, HarvestError, _>(async |conn| {
-                    // Issue #2251: the owner fence comes before the row lock.
-                    crate::replication::assert_decision_fence(conn).await?;
-                    let markers = pause_markers_since(conn, exec_id, start, codecs).await?;
-                    let past = start_past(start, &markers)?;
-                    store::append_events_with_codecs(conn, exec_id, events, past, codecs).await?;
-                    Ok(markers)
-                }),
-            )
+            commit_retrying(conn, metrics, async |conn| {
+                Box::pin(
+                    conn.transaction::<Vec<WorkflowEvent>, HarvestError, _>(async |conn| {
+                        // Issue #2251: the owner fence comes before the row lock.
+                        crate::replication::assert_decision_fence(conn).await?;
+                        let tail = foreign_tail_since(conn, exec_id, start, codecs).await?;
+                        let past = start_past(start, &tail)?;
+                        store::append_events_with_codecs(conn, exec_id, events, past, codecs)
+                            .await?;
+                        Ok(tail)
+                    }),
+                )
+                .await
+            })
             .await
         }
-        Err(e) => Err(e),
+        other => other,
     }
 }
 
-/// The pause markers at `expected` and later in the history of `exec_id`.
+/// The foreign events at `expected` and later in the history of `exec_id`.
 ///
-/// A local body runs outside a transaction. An operator can pause the run
-/// meanwhile. The pause appends its marker at the next free event id, which
-/// is the id that the attempt expects. The append of the attempt then
-/// conflicts on that id. Without this read, the cycle re-drives, the attempt
-/// is lost, and the body runs again after the resume.
+/// A local body runs outside a transaction. Another writer can append to
+/// the run meanwhile: an operator pause or resume, or the outbox outcome of
+/// a signal that the cycle sent. That append takes the next free event id,
+/// which is the id that the attempt expects. The append of the attempt then
+/// conflicts on that id. Without this read, the cycle re-drives, the
+/// attempt is lost, and the body runs again.
 ///
-/// Replay passes over a pause marker, so the attempt can follow it. The
-/// paused run then keeps its attempt, as the `SQLite` decider does. When
-/// the run is still paused, the cycle stops after that attempt. See
-/// [`ends_paused`].
+/// The attempt can follow such events. A re-drive appends the result of
+/// the second body after the same events, so a cold replay reads the same
+/// history in both cases. Replay passes over a pause marker, and finds
+/// each other event of [`lands_beside_a_local_body`] by its own id. The
+/// `SQLite` settle keeps the attempts after the same events. When the run
+/// is still paused, the cycle stops after the attempt. See [`ends_paused`].
 ///
 /// [`store::next_event_id_for`] takes the `FOR UPDATE` lock of the run row.
-/// A pause and a resume take the same lock, so no marker lands after this
-/// read in the transaction.
+/// A pause, a resume and the external outbox take the same lock, so no
+/// such event lands after this read in the transaction.
 ///
 /// Returns an empty list when the history ends before `expected`, or when
-/// another kind of event took the id. The append then conflicts as before,
-/// and the caller re-drives the cycle.
-async fn pause_markers_since(
+/// an event of another kind took the id. That covers a terminal event, a
+/// command event of another claim and an event of this local activity. The
+/// append then conflicts as before, and the caller re-drives the cycle.
+async fn foreign_tail_since(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
     expected: i32,
@@ -386,19 +439,52 @@ async fn pause_markers_since(
     let tail = store::load_history_since_inflated(conn, exec_id, expected, codecs, None)
         .await?
         .events;
-    Ok(markers_only(tail))
+    Ok(foreign_only(tail))
 }
 
-/// `tail` when it holds pause markers only, else an empty list.
-fn markers_only(tail: Vec<WorkflowEvent>) -> Vec<WorkflowEvent> {
-    if tail.iter().all(WorkflowEvent::is_pause_lifecycle) {
+/// Whether another writer can append `event` while a local body of the run
+/// runs, and the attempt can then follow it.
+///
+/// The list is the foreign appends of the `SQLite` settle, less the
+/// timer fire. A Postgres timer fires through the ingest of a decision, so
+/// a fire in the body comes from another claim. A local activity never
+/// shares a batch with a durable await. So the activity, child and update
+/// events come only from a race loser or an operator.
+const fn lands_beside_a_local_body(event: &WorkflowEvent) -> bool {
+    matches!(
+        event,
+        WorkflowEvent::WorkflowExecutionPaused { .. }
+            | WorkflowEvent::WorkflowExecutionResumed { .. }
+            | WorkflowEvent::UpdateAdmitted { .. }
+            | WorkflowEvent::UpdateCompleted { .. }
+            | WorkflowEvent::UpdateFailed { .. }
+            | WorkflowEvent::ActivityStarted { .. }
+            | WorkflowEvent::ActivityHeartbeat { .. }
+            | WorkflowEvent::ActivityCompleted { .. }
+            | WorkflowEvent::ActivityFailed { .. }
+            | WorkflowEvent::ActivityTimedOut { .. }
+            | WorkflowEvent::ChildWorkflowCompleted { .. }
+            | WorkflowEvent::ChildWorkflowFailed { .. }
+            | WorkflowEvent::ExternalSignalDelivered { .. }
+            | WorkflowEvent::ExternalSignalFailed { .. }
+            | WorkflowEvent::ExternalCancelDelivered { .. }
+            | WorkflowEvent::ExternalCancelFailed { .. }
+            | WorkflowEvent::ExternalAwaitResolved { .. }
+            | WorkflowEvent::ExternalAwaitFailed { .. }
+    )
+}
+
+/// `tail` when each event [`lands_beside_a_local_body`], else an empty
+/// list.
+fn foreign_only(tail: Vec<WorkflowEvent>) -> Vec<WorkflowEvent> {
+    if tail.iter().all(lands_beside_a_local_body) {
         tail
     } else {
         Vec::new()
     }
 }
 
-/// Whether `markers` leave the run paused: the last one is a pause.
+/// Whether `tail` leaves the run paused: its last pause marker is a pause.
 ///
 /// A cycle that goes on after such an attempt would run another body in
 /// the pause. A retry would run, or a re-drive would start the next local
@@ -406,16 +492,16 @@ fn markers_only(tail: Vec<WorkflowEvent>) -> Vec<WorkflowEvent> {
 /// and the caller parks the run. The `SQLite` decider runs one attempt per
 /// decision, and the settle of a paused run holds the verdict. So no other
 /// body runs there in the pause either.
-const fn ends_paused(markers: &[WorkflowEvent]) -> bool {
+fn ends_paused(tail: &[WorkflowEvent]) -> bool {
     matches!(
-        markers.last(),
+        tail.iter().rev().find(|event| event.is_pause_lifecycle()),
         Some(WorkflowEvent::WorkflowExecutionPaused { .. })
     )
 }
 
-/// The event id after `markers`, which start at `start`.
-fn start_past(start: i32, markers: &[WorkflowEvent]) -> HarvestResult<i32> {
-    i32::try_from(markers.len())
+/// The event id after `tail`, which starts at `start`.
+fn start_past(start: i32, tail: &[WorkflowEvent]) -> HarvestResult<i32> {
+    i32::try_from(tail.len())
         .ok()
         .and_then(|n| start.checked_add(n))
         .ok_or_else(|| HarvestError::Config("event count overflow".into()))
@@ -724,6 +810,7 @@ pub(super) async fn run_local_activity_inline(
     // below, so interceptor time counts against the effective start_to_close.
     let interceptors = registry.activity_interceptors();
     let invocation = crate::interceptor::ActivityInvocation::new(&run.name, true, queue_name);
+    let metrics = registry.telemetry().metrics.as_ref();
 
     for attempt in start_attempt..=max_attempts {
         // Issue #783: the earlier of two budgets. One is this attempt's own
@@ -733,93 +820,131 @@ pub(super) async fn run_local_activity_inline(
         // the top of the decision cycle, not here. `local_attempt_deadline`
         // says why the activity must see the minimum, not the per-attempt
         // budget alone.
-        let attempt_deadline = local_attempt_deadline(
-            jiff::Timestamp::now(),
-            per_attempt_timeout,
-            workflow_task_deadline,
-        );
-        let ctx = ActivityContext::new_local_activity(
-            registry.shared_state(),
-            CancellationToken::new(),
-            ActivityIdentity::new(
-                exec_id,
-                owner.workflow_id,
-                owner.workflow_type,
-                run.name.clone(),
-                run.activity_id,
-            ),
-        )
-        .with_queue_name(queue_name.to_string())
-        .with_deadline(attempt_deadline)
-        .with_context_headers(std::sync::Arc::clone(&context_headers))
-        .with_metrics(registry.telemetry().metrics.clone())
-        .with_write_ledger(registry.write_ledger())
-        .with_idempotency_key(local_idempotency_key.clone())
-        .with_attempt(attempt)
-        .with_max_attempts(max_attempts)
-        .with_previous_failure(previous_failure.clone());
-        // Issue #782: contain a local-activity handler panic. Local activities
-        // run inline in the workflow task, so an uncaught panic here would
-        // unwind the whole workflow-task dispatch. Catch it and flatten it into
-        // a retryable typed HandlerPanic Err. It then flows through the
-        // existing Err branch (LocalActivityFailed retry path), and honours the
-        // retry policy exactly like `Err(String)`.
-        // Issue #782 (PR #1012): contain a panic during future *construction*
-        // too. A hand-written local-activity handler may do synchronous work
-        // before it returns its boxed future. That work would escape the
-        // poll-time `catch_unwind` below. A construction panic and a poll panic
-        // both converge on the same retryable typed HandlerPanic Err. Each
-        // emits `record_activity_panic` exactly once per panicking attempt.
-        let result = match crate::error::catch_construct(|| {
-            crate::interceptor::dispatch_with_interceptors(
-                interceptors,
-                &invocation,
-                &ctx,
-                run.input.clone(),
-                |input| (handler)(&ctx, input),
+        // A body of this attempt can have run in an earlier claim of this
+        // process, with a commit that failed. Its kept result lands now, and
+        // the body does not run again. See `kept_local`.
+        let kept =
+            registry
+                .kept_local_attempts()
+                .take(exec_id, run.activity_id, attempt, &run.name);
+        let (result, llm_calls, staged_writes) = if let Some(kept) = kept {
+            (kept.result, kept.llm_calls, kept.staged_writes)
+        } else {
+            let attempt_deadline = local_attempt_deadline(
+                jiff::Timestamp::now(),
+                per_attempt_timeout,
+                workflow_task_deadline,
+            );
+            let ctx = ActivityContext::new_local_activity(
+                registry.shared_state(),
+                CancellationToken::new(),
+                ActivityIdentity::new(
+                    exec_id,
+                    owner.workflow_id,
+                    owner.workflow_type,
+                    run.name.clone(),
+                    run.activity_id,
+                ),
             )
-        }) {
-            Err(message) => {
-                registry
-                    .telemetry()
-                    .metrics
-                    .record_activity_panic(&run.name, queue_name);
-                Err(handler_panic_activity_envelope(message))
-            }
-            Ok(fut) => {
-                use futures::FutureExt as _;
-                // Issue #2251: the handler is user code. It runs in a decision
-                // scope of its own that pins nothing, so its own writes are
-                // foreign writes and take no owner row.
-                let caught = tokio::time::timeout(
-                    per_attempt_timeout,
-                    crate::decision_owner::scope_decision(
-                        std::panic::AssertUnwindSafe(fut).catch_unwind(),
-                    ),
+            .with_queue_name(queue_name.to_string())
+            .with_deadline(attempt_deadline)
+            .with_context_headers(std::sync::Arc::clone(&context_headers))
+            .with_metrics(registry.telemetry().metrics.clone())
+            .with_write_ledger(registry.write_ledger())
+            .with_idempotency_key(local_idempotency_key.clone())
+            .with_attempt(attempt)
+            .with_max_attempts(max_attempts)
+            .with_previous_failure(previous_failure.clone());
+            // Issue #782: contain a local-activity handler panic. Local activities
+            // run inline in the workflow task, so an uncaught panic here would
+            // unwind the whole workflow-task dispatch. Catch it and flatten it into
+            // a retryable typed HandlerPanic Err. It then flows through the
+            // existing Err branch (LocalActivityFailed retry path), and honours the
+            // retry policy exactly like `Err(String)`.
+            // Issue #782 (PR #1012): contain a panic during future *construction*
+            // too. A hand-written local-activity handler may do synchronous work
+            // before it returns its boxed future. That work would escape the
+            // poll-time `catch_unwind` below. A construction panic and a poll panic
+            // both converge on the same retryable typed HandlerPanic Err. Each
+            // emits `record_activity_panic` exactly once per panicking attempt.
+            let result = match crate::error::catch_construct(|| {
+                crate::interceptor::dispatch_with_interceptors(
+                    interceptors,
+                    &invocation,
+                    &ctx,
+                    run.input.clone(),
+                    |input| (handler)(&ctx, input),
                 )
-                .await;
-                match caught {
-                    Ok(Ok(inner)) => inner,
-                    Ok(Err(panic_payload)) => {
-                        registry
-                            .telemetry()
-                            .metrics
-                            .record_activity_panic(&run.name, queue_name);
-                        Err(handler_panic_activity_envelope(
-                            crate::error::panic_message(panic_payload),
-                        ))
-                    }
-                    Err(_elapsed) => Err(format!(
-                        "local activity '{}' timed out after {:?}",
-                        run.name, per_attempt_timeout
-                    )),
+            }) {
+                Err(message) => {
+                    registry
+                        .telemetry()
+                        .metrics
+                        .record_activity_panic(&run.name, queue_name);
+                    Err(handler_panic_activity_envelope(message))
                 }
+                Ok(fut) => {
+                    use futures::FutureExt as _;
+                    // Issue #2251: the handler is user code. It runs in a decision
+                    // scope of its own that pins nothing, so its own writes are
+                    // foreign writes and take no owner row.
+                    let caught = tokio::time::timeout(
+                        per_attempt_timeout,
+                        crate::decision_owner::scope_decision(
+                            std::panic::AssertUnwindSafe(fut).catch_unwind(),
+                        ),
+                    )
+                    .await;
+                    match caught {
+                        Ok(Ok(inner)) => inner,
+                        Ok(Err(panic_payload)) => {
+                            registry
+                                .telemetry()
+                                .metrics
+                                .record_activity_panic(&run.name, queue_name);
+                            Err(handler_panic_activity_envelope(
+                                crate::error::panic_message(panic_payload),
+                            ))
+                        }
+                        Err(_elapsed) => Err(format!(
+                            "local activity '{}' timed out after {:?}",
+                            run.name, per_attempt_timeout
+                        )),
+                    }
+                }
+            };
+
+            // A result nested past the depth cap takes the `Err` branch below (issue
+            // #2225). The typed failure is non-retryable, so the activity ends on
+            // this attempt, as it does for a regular activity.
+
+            // A result nested past the depth cap takes the `Err` branch below
+            // (issue #2225). The typed failure is non-retryable, so the
+            // activity ends on this attempt, as it does for a regular activity.
+            let result = crate::payload_depth::refuse_deep_result(&run.name, result);
+            // Only a success writes ledger rows. A failed attempt drops them.
+            if result.is_ok() {
+                (result, ctx.take_llm_calls(), ctx.take_staged_writes())
+            } else {
+                (result, Vec::new(), None)
             }
         };
+        let keep = |result: Result<serde_json::Value, String>,
+                    llm_calls: Vec<crate::llm_ledger::LlmCall>,
+                    staged_writes: Option<crate::write_ledger::StagedWrites>| {
+            registry.kept_local_attempts().keep(
+                exec_id,
+                run.activity_id,
+                attempt,
+                KeptLocalAttempt {
+                    activity_name: run.name.clone(),
+                    result,
+                    llm_calls,
+                    staged_writes,
+                },
+            );
+        };
 
-        // A result nested past the depth cap takes the `Err` branch below (issue
-        // #2225). The typed failure is non-retryable, so the activity ends on
-        // this attempt, as it does for a regular activity.
         match crate::payload_depth::refuse_deep_result(&run.name, result) {
             Ok(output) => {
                 let completed_event = WorkflowEvent::LocalActivityCompleted {
@@ -828,7 +953,7 @@ pub(super) async fn run_local_activity_inline(
                 };
                 // The success append retires this frontier, so it carries the
                 // capability-miss reset in its own transaction (issue #804).
-                let markers = append_frontier_resolution(
+                let appended = append_frontier_resolution(
                     conn,
                     exec_id,
                     std::slice::from_ref(&completed_event),
@@ -837,14 +962,26 @@ pub(super) async fn run_local_activity_inline(
                     registry.payload_codecs(),
                     Some(CompletionLedgers {
                         activity_name: run.name.as_str(),
-                        llm_calls: ctx.take_llm_calls().as_slice(),
-                        staged_writes: ctx.take_staged_writes(),
+                        llm_calls: llm_calls.as_slice(),
+                        staged_writes: staged_writes.as_ref(),
                     }),
+                    metrics,
                 )
-                .await?;
-                *next_event_id = start_past(*next_event_id, &markers)? + 1;
-                let paused = ends_paused(&markers);
-                all_new_events.extend(markers);
+                .await;
+                let tail = match appended {
+                    Ok(tail) => tail,
+                    Err(e) => {
+                        if let WorkflowEvent::LocalActivityCompleted { output, .. } =
+                            completed_event
+                        {
+                            keep(Ok(output), llm_calls, staged_writes);
+                        }
+                        return Err(e);
+                    }
+                };
+                *next_event_id = start_past(*next_event_id, &tail)? + 1;
+                let paused = ends_paused(&tail);
+                all_new_events.extend(tail);
                 all_new_events.push(completed_event);
                 if let Some(breach) =
                     local_activity_history_cap_reached(*next_event_id, history_event_hard_cap)
@@ -894,16 +1031,18 @@ pub(super) async fn run_local_activity_inline(
                     let final_pair_cap =
                         history_event_hard_cap.filter(|cap| current_count.saturating_add(2) > *cap);
                     if let Some(cap) = final_pair_cap {
-                        let markers = append_attempt_events(
+                        let tail = append_attempt_events(
                             conn,
                             exec_id,
                             std::slice::from_ref(&failed_event),
                             *next_event_id,
                             registry.payload_codecs(),
+                            metrics,
                         )
-                        .await?;
-                        *next_event_id = start_past(*next_event_id, &markers)? + 1;
-                        all_new_events.extend(markers);
+                        .await
+                        .inspect_err(|_| keep(Err(error.clone()), Vec::new(), None))?;
+                        *next_event_id = start_past(*next_event_id, &tail)? + 1;
+                        all_new_events.extend(tail);
                         all_new_events.push(failed_event);
                         let count = u64::try_from(*next_event_id).unwrap_or(u64::MAX);
                         return Ok(LocalActivityInlineOutcome::HistoryCapReached {
@@ -926,7 +1065,7 @@ pub(super) async fn run_local_activity_inline(
                     // Retry exhaustion retires this frontier just as decisively
                     // as success, so it too carries the capability-miss reset in
                     // its own transaction (issue #804).
-                    let markers = append_frontier_resolution(
+                    let tail = append_frontier_resolution(
                         conn,
                         exec_id,
                         &terminal_pair,
@@ -934,13 +1073,15 @@ pub(super) async fn run_local_activity_inline(
                         frontier,
                         registry.payload_codecs(),
                         None,
+                        metrics,
                     )
-                    .await?;
-                    *next_event_id = start_past(*next_event_id, &markers)?
+                    .await
+                    .inspect_err(|_| keep(Err(error.clone()), Vec::new(), None))?;
+                    *next_event_id = start_past(*next_event_id, &tail)?
                         + i32::try_from(terminal_pair.len())
                             .map_err(|_| HarvestError::Config("event count overflow".into()))?;
-                    let paused = ends_paused(&markers);
-                    all_new_events.extend(markers);
+                    let paused = ends_paused(&tail);
+                    all_new_events.extend(tail);
                     all_new_events.extend(terminal_pair);
                     if let Some(breach) =
                         local_activity_history_cap_reached(*next_event_id, history_event_hard_cap)
@@ -960,17 +1101,19 @@ pub(super) async fn run_local_activity_inline(
 
                 // Non-terminal attempt: record the failure, optionally sleep,
                 // and loop to the next attempt.
-                let markers = append_attempt_events(
+                let tail = append_attempt_events(
                     conn,
                     exec_id,
                     std::slice::from_ref(&failed_event),
                     *next_event_id,
                     registry.payload_codecs(),
+                    metrics,
                 )
-                .await?;
-                *next_event_id = start_past(*next_event_id, &markers)? + 1;
-                let paused = ends_paused(&markers);
-                all_new_events.extend(markers);
+                .await
+                .inspect_err(|_| keep(Err(error.clone()), Vec::new(), None))?;
+                *next_event_id = start_past(*next_event_id, &tail)? + 1;
+                let paused = ends_paused(&tail);
+                all_new_events.extend(tail);
                 all_new_events.push(failed_event);
                 // Capture error for previous_failure() on the next attempt.
                 previous_failure = Some(stored_error.clone());
@@ -1019,7 +1162,7 @@ pub(super) async fn run_local_activity_inline(
 
 #[cfg(test)]
 mod pause_marker_tests {
-    use super::{ends_paused, markers_only, start_past};
+    use super::{ends_paused, foreign_only, start_past};
     use crate::event::WorkflowEvent;
     use crate::types::ActivityExecId;
 
@@ -1040,7 +1183,7 @@ mod pause_marker_tests {
 
     #[test]
     fn an_attempt_goes_after_the_pause_markers() {
-        let markers = markers_only(vec![paused(), resumed(), paused()]);
+        let markers = foreign_only(vec![paused(), resumed(), paused()]);
         assert_eq!(
             markers
                 .iter()
@@ -1071,7 +1214,7 @@ mod pause_marker_tests {
             output: serde_json::json!(1),
         };
         assert_eq!(
-            markers_only(vec![paused(), other])
+            foreign_only(vec![paused(), other])
                 .iter()
                 .map(WorkflowEvent::type_name)
                 .collect::<Vec<_>>(),
