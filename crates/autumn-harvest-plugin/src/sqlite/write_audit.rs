@@ -157,8 +157,9 @@ impl WriteAudit<'_> {
         row: &Row,
     ) -> Result<(), AutumnError> {
         let outcome = self.outcome(row, trigger.shard);
+        let audit = self.audit(row);
         let written =
-            insert_audit(trigger.flags, trigger.headers, &self.audit(row), &outcome).await;
+            super::ops::insert_audit(trigger.flags, trigger.headers, &audit, &outcome).await;
         self.settle(row, written)
     }
 
