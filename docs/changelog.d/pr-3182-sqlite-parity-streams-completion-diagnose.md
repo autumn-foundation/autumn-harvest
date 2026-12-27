@@ -3695,3 +3695,9 @@ first try. The SQLite tests
 code. A Postgres worker counts its breaker once, after its result write
 applies, and a Postgres cut counts one timeout of a decision. So Postgres
 needs no change.
+
+The Status of ADR 0026 now names the second limit of slot mode. Each
+SQLite file keeps its own fairness weights and build routing, so decision
+9 is only partly built. The SQLite metrics docs now say that
+`harvest_queue_active_workers` is a fixed `1`, not a count of live
+workers. The canary docs no longer say that a SQLite file has no shard.
