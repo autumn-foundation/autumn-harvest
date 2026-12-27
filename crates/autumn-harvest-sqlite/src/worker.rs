@@ -803,6 +803,22 @@ fn record_deferred_attempt(
     }
 }
 
+/// Record the timed-out attempt of a started remote claim that the market
+/// expired past its total deadline, on the recorder of the driver.
+///
+/// The Postgres timeout enforcer records such an attempt with no build. The
+/// late result of the claim finds no current claim, so its settle records
+/// nothing. Its serving process read the deadline of the publish as passed,
+/// so it recorded nothing either, see [`record_deferred_attempt`].
+pub(crate) fn record_expired_attempt(
+    metrics: &dyn MetricsRecorder,
+    task: &ClaimedTask,
+    elapsed: std::time::Duration,
+) {
+    let recorder = AttemptRecorder { metrics, build: "" };
+    record_timed_out_attempt(recorder, task, elapsed, TimeoutType::ScheduleToClose);
+}
+
 /// Ask the breakers of the serving process before a remote body.
 ///
 /// An open `Defer` breaker sends the task back with no attempt spent, and
@@ -1014,8 +1030,12 @@ fn record_timed_out_attempt(
 ///
 /// The inline drain records on its own runtime. A serving process of the
 /// task market records on its own recorder, as the Postgres worker that
-/// runs a body does. The driver of the file records only the retry,
-/// because its finalize puts the task back.
+/// runs a body does. The driver of the file records the retry, because its
+/// finalize puts the task back. It also records an attempt past the total
+/// deadline of the publish, with the build of the serving process, see
+/// [`record_deferred_attempt`]. A market expiry of a started claim records
+/// its timed-out attempt on the driver with no build, see
+/// [`record_expired_attempt`].
 #[derive(Clone, Copy)]
 struct AttemptRecorder<'a> {
     metrics: &'a dyn MetricsRecorder,
