@@ -513,3 +513,113 @@ async fn all_three_fairness_routes_require_admin() {
     let (status, _) = get(&client, "/admin/queue-coverage").await;
     assert_eq!(status, 401);
 }
+
+// ── Task priority ────────────────────────────────────────────────────────────
+
+/// The priority of the task row `task_id` in the Harvest file.
+fn stored_priority(dir: &Path, task_id: &str) -> i64 {
+    open(dir, "app.harvest.db")
+        .query_row(
+            "SELECT priority FROM harvest_tasks WHERE task_id = ?1",
+            [task_id],
+            |r| r.get(0),
+        )
+        .expect("read the priority")
+}
+
+/// Twin of `task_priority_integration::a_pending_task_takes_the_new_priority_with_audit`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_task_takes_the_new_priority_with_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    // The queue has no poller, so the task stays `PENDING`.
+    let (task_id, _) = seed_task(dir.path(), "unpolled", "PENDING");
+
+    let path = format!("/tasks/{task_id}");
+    let (status, body) = send(&client, "PATCH", &path, Some(json!({ "priority": "high" }))).await;
+
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({ "task_id": task_id, "priority": "high", "updated": true })
+    );
+    assert_eq!(stored_priority(dir.path(), &task_id), 1);
+    let rows = audit_rows(&client, "task.reprioritize").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["actor"], ACTOR);
+    assert_eq!(rows[0]["target_type"], "task");
+    assert_eq!(rows[0]["target_id"], task_id);
+    assert_eq!(rows[0]["route_or_command"], "PATCH /tasks/{id}");
+}
+
+/// Twin of `task_priority_integration::a_terminal_task_answers_not_updated_without_audit`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_task_answers_not_updated_without_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let (task_id, _) = seed_task(dir.path(), "unpolled", "COMPLETED");
+
+    let path = format!("/tasks/{task_id}");
+    let (status, body) = send(
+        &client,
+        "PATCH",
+        &path,
+        Some(json!({ "priority": "critical" })),
+    )
+    .await;
+
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["updated"], false);
+    assert_eq!(body["priority"], "critical");
+    assert_eq!(stored_priority(dir.path(), &task_id), 0);
+    assert!(audit_rows(&client, "task.reprioritize").await.is_empty());
+}
+
+/// Twin of `task_priority_integration::an_unknown_task_is_404_and_a_bad_request_is_400`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_task_is_404_and_a_bad_request_is_400() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let unknown = format!("/tasks/{}", uuid::Uuid::new_v4());
+
+    let (status, _) = send(
+        &client,
+        "PATCH",
+        &unknown,
+        Some(json!({ "priority": "low" })),
+    )
+    .await;
+    assert_eq!(status, 404);
+    let (status, _) = send(
+        &client,
+        "PATCH",
+        "/tasks/not-a-uuid",
+        Some(json!({ "priority": "low" })),
+    )
+    .await;
+    assert_eq!(status, 400);
+    let (status, _) = send(
+        &client,
+        "PATCH",
+        &unknown,
+        Some(json!({ "priority": "urgent" })),
+    )
+    .await;
+    assert!((400..500).contains(&status), "a bad priority: {status}");
+    let (status, _) = send(&client, "PATCH", &unknown, None).await;
+    assert!((400..500).contains(&status), "no body: {status}");
+}
+
+/// Twin of `task_priority_integration::the_route_requires_admin`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_task_priority_route_requires_admin() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app_with(dir.path(), "test", &["default"]);
+    let (task_id, _) = seed_task(dir.path(), "unpolled", "PENDING");
+
+    let path = format!("/tasks/{task_id}");
+    let (status, _) = send(&client, "PATCH", &path, Some(json!({ "priority": "high" }))).await;
+
+    assert_eq!(status, 401);
+    assert_eq!(stored_priority(dir.path(), &task_id), 0);
+}

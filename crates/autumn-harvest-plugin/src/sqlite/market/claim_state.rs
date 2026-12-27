@@ -455,3 +455,37 @@ pub(in crate::sqlite) fn polled(rows: &[OwnedRow], queue: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// Set the priority of the waiting market row of the task `task_id`, so a
+/// `PATCH /tasks/{id}` reaches a task that the market holds. A claimed row
+/// keeps its claim, as a running Postgres task does. Returns whether a row
+/// changed. A control database with no market table holds no row.
+///
+/// # Errors
+///
+/// Returns the text of a failed write.
+pub(in crate::sqlite) async fn set_waiting_priority(
+    workers: &Workers,
+    task_id: &str,
+    priority: i32,
+) -> Result<bool, String> {
+    let mut conn = workers
+        .registry()
+        .pool()
+        .get()
+        .await
+        .map_err(|error| format!("task market: no connection: {error}"))?;
+    let changed = diesel::sql_query(
+        "UPDATE harvest_fleet_tasks SET priority = ? \
+         WHERE task_id = ? AND kind = 'activity' AND state = 'PENDING'",
+    )
+    .bind::<BigInt, _>(i64::from(priority))
+    .bind::<Text, _>(task_id.to_owned())
+    .execute(&mut conn)
+    .await;
+    match changed {
+        Ok(changed) => Ok(changed > 0),
+        Err(error) if error.to_string().contains("no such table") => Ok(false),
+        Err(error) => Err(format!("task market write: {error}")),
+    }
+}

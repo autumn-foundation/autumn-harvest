@@ -297,6 +297,9 @@ pub fn start_child(
     config.tenant = parent_config.tenant;
     config.queue_name = parent_config.queue_name;
     config.build = parent_config.build;
+    // A child keeps the fairness key that its parent resolves, as the
+    // Postgres child task does. It starts at the default priority.
+    config.fairness_key = parent_config.fairness_key;
     if cross_slot {
         // The parent transaction writes its own file only. The relay
         // creates the child in its file from this row.

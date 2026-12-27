@@ -698,6 +698,8 @@ impl SqliteRuntime {
         // The decider freezes the type of each target that a terminal
         // outcome fires, so it needs the triggers of the type.
         let triggers = crate::completion_trigger::load_by_source(&self.conn, &row.workflow_name)?;
+        let claim_order =
+            crate::fairness::run_claim_order(&self.conn, &exec.to_string(), row.config.queue())?;
         let decision = RemoteDecision {
             decision_id: RemoteDecision::id_of(exec, key.tail_seq),
             exec_id: exec,
@@ -724,6 +726,7 @@ impl SqliteRuntime {
             admitted_local,
             triggers,
             slot_admission,
+            claim_order,
         };
         self.remote_decisions.outbox.push(decision.clone());
         self.remote_decisions.outstanding.insert(

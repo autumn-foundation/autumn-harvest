@@ -102,6 +102,10 @@ pub(super) struct RunFields<'a> {
     /// The run or the key that the run started from, as the Postgres
     /// `start_source_ref` column records it.
     pub(super) start_source_ref: Option<&'a str>,
+    /// The claim priority of a caller start, as `Priority::as_i32` gives it.
+    pub(super) priority: i32,
+    /// The fairness key of a caller start. `None` reads the quota key.
+    pub(super) fairness_key: Option<&'a str>,
 }
 
 /// Insert a `RUNNING` row for `exec` and its `WorkflowStarted` event. A
@@ -214,6 +218,8 @@ pub(super) fn successor_config(
         chain_deadline_at,
         queue_name: config.queue_name,
         build: config.build,
+        priority: 0,
+        fairness_key: config.fairness_key,
     }
 }
 

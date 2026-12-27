@@ -633,6 +633,12 @@ pub enum SqliteError {
     #[error("{0}")]
     InvalidTenant(String),
 
+    /// The fairness key of a start breaks a rule of
+    /// [`validate_fairness_key`](autumn_harvest::queue_fairness::validate_fairness_key).
+    /// The text is the text of the Postgres `HarvestError::Config`.
+    #[error("{0}")]
+    InvalidFairnessKey(String),
+
     /// No run exists for this `(workflow_name, workflow_id)` key (issue
     /// #2028). [`send_signal_by_workflow_id`](crate::SqliteRuntime::send_signal_by_workflow_id)
     /// returns it.

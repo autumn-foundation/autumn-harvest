@@ -26,6 +26,7 @@ mod cancel_terminate;
 mod cancellable_timers;
 mod chain_timeout;
 mod change_notes;
+mod claim_order;
 mod codec_keys;
 mod codec_rotation;
 mod completion_callback;

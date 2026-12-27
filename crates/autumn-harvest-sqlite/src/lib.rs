@@ -1185,6 +1185,7 @@ pub use crate::external_task::{
     DEFAULT_HANDOFF_LIMIT, ExternalHandoff, ExternalHandoffFilter, ExternalTaskState,
     MAX_HANDOFF_LIMIT,
 };
+pub use crate::fairness::{ClaimOrder, TaskPriorityWrite};
 pub use crate::filter_expr::{FilterCmp, FilterColumn, FilterExpr, FilterValue};
 pub use crate::fleet_occupancy::{
     FleetOccupancy, ProbeScope, RemoteScheduleQueue, SlotFileOccupancy,

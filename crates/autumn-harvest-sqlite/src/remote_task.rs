@@ -127,6 +127,11 @@ pub struct RemoteTask {
     /// of the inline claim. A publish from an older process has none.
     #[serde(default)]
     pub required_capabilities: Option<String>,
+    /// The priority, the fairness key and its weight, from the file of the
+    /// task. The market claims by them. A publish from an older process has
+    /// the default order.
+    #[serde(default)]
+    pub claim_order: crate::fairness::ClaimOrder,
 }
 
 impl RemoteTask {

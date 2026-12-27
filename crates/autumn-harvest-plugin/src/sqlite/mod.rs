@@ -98,6 +98,7 @@ mod slots;
 mod status;
 mod stream_hub;
 mod streams;
+mod task_priority;
 mod tls_policy;
 mod triage;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]

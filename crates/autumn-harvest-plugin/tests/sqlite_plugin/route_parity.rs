@@ -19,7 +19,6 @@ use serde_json::json;
 pub const ROUTE_GAPS: &[(&str, u32)] = &[
     ("GET /admin/queues/{queue_name}/eligibility", 2948),
     ("GET /admin/tasks/{id}/eligibility", 2948),
-    ("PATCH /tasks/{id}", 2948),
 ];
 
 /// Each route whose probe never ends, because it serves a stream. A probe of

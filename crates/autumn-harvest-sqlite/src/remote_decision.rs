@@ -172,6 +172,11 @@ pub struct RemoteDecision {
     /// with an admitted local body waits too, see [`Self::needs_admission`].
     #[serde(default)]
     pub slot_admission: bool,
+    /// The priority, the fairness key and its weight of the run, from its
+    /// file. The market claims by them, as a Postgres claim orders workflow
+    /// tasks. A publish from an older process has the default order.
+    #[serde(default)]
+    pub claim_order: crate::fairness::ClaimOrder,
 }
 
 /// The answer of the driver to a claim of a decision that waits for its
