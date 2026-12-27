@@ -27,7 +27,7 @@ use autumn_harvest::payload_codec::{LossyDecodeOutcome, PayloadCodecs};
 use autumn_harvest::version_gate_retirement::{RetirementCheckShardRow, SAMPLE_BLOCKER_LIMIT};
 use autumn_harvest::version_usage::{VersionExecutionStateGroup, VersionUsageShardRow};
 use autumn_harvest::{ExecutionId, HarvestError, WorkflowEvent};
-use autumn_harvest_sqlite::{MarkerVersion, SqliteError, VersionMarkerRow};
+use autumn_harvest_sqlite::{MarkerVersion, VersionMarkerRow};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use autumn_web::session::Session;
@@ -42,6 +42,7 @@ use serde::Deserialize;
 
 use super::HarvestSqlite;
 use super::api::{ApiState, map_error, parse_exec};
+use super::owned_reads::FileRead;
 use crate::api::HarvestApiState;
 use crate::replay_diagnosis::ReplayDiagnosisResponse;
 use crate::shard_fanout::ShardObservation;
@@ -94,27 +95,29 @@ const fn in_group(group: VersionExecutionStateGroup, terminal: bool) -> bool {
     }
 }
 
-/// Run `read` on each file, by its shard. A `shard_id` filter keeps the
-/// observation of that shard only. A filter that names no file gives one
-/// unavailable shard, as a shard with no pool does on Postgres.
-async fn observe<R, F>(
+/// Read each file with `read`, and map each answer of a file with its
+/// shard. A slot of another host answers through its owner, as Postgres
+/// reads each shard.
+///
+/// `shard_filter` keeps one shard only. A filter that names no shard of
+/// the request reads as an unavailable shard, as a Postgres pool with no
+/// such shard does.
+async fn observe<W, R>(
     state: &ApiState,
     shard_filter: Option<i32>,
-    read: F,
+    read: FileRead,
+    map: impl Fn(W, i32) -> Vec<R>,
 ) -> Vec<ShardObservation<R>>
 where
-    R: Send + 'static,
-    F: Fn(&autumn_harvest_sqlite::SqliteReader, i32) -> Result<Vec<R>, SqliteError>
-        + Clone
-        + Send
-        + Sync
-        + 'static,
+    W: serde::de::DeserializeOwned,
 {
-    let observations = super::fanout::observe(state, |shard, handle| {
-        let read = read.clone();
-        async move { handle.read(move |reader| read(reader, shard)).await }
+    let answers: Vec<ShardObservation<W>> = super::fanout::observe_read_some(state, |shard| {
+        shard_filter
+            .is_none_or(|wanted| wanted == shard)
+            .then(|| read.clone())
     })
     .await;
+    let observations = super::fanout::flat_rows(answers, |shard, answer| map(answer, shard));
     let Some(shard_id) = shard_filter else {
         return observations;
     };
@@ -143,10 +146,18 @@ async fn version_usage(
     let group = state_group(query.state_group.as_deref())?;
     let (workflow_name, change_id) = (query.workflow_name.clone(), query.change_id.clone());
     let recorded_version = query.recorded_version;
-    let observations = observe(&state, query.shard_id, move |reader, shard| {
-        let markers = reader.version_markers(workflow_name.as_deref(), change_id.as_deref())?;
-        Ok(usage_rows(&markers, recorded_version, group, shard))
-    })
+    let read = FileRead::VersionMarkers {
+        workflow_name,
+        change_id,
+    };
+    let observations = observe(
+        &state,
+        query.shard_id,
+        read,
+        |markers: Vec<VersionMarkerRow>, shard| {
+            usage_rows(&markers, recorded_version, group, shard)
+        },
+    )
     .await;
     Ok(Json(crate::version_usage::build_report_from_observations(
         observed_at,
@@ -275,31 +286,33 @@ async fn retirement_check(
     let group = state_group(query.state_group.as_deref())?;
     let (workflow_name, change_id) = (query.workflow_name.clone(), query.change_id.clone());
     let min_safe_version = query.min_safe_version;
-    let observations = observe(&state, query.shard_id, move |reader, shard| {
-        let markers = reader.version_markers(workflow_name.as_deref(), Some(&change_id))?;
-        let pre_gate = match workflow_name.as_deref() {
-            Some(name) => reader.runs_without_marker(name, &change_id)?,
-            None => Vec::new(),
-        };
-        let pre_gate = pre_gate
-            .into_iter()
-            .map(|run| VersionMarkerRow {
-                exec_id: run.exec_id,
-                workflow_name: workflow_name.clone().unwrap_or_default(),
-                terminal: run.terminal,
-                started_at: run.started_at,
-                change_id: change_id.clone(),
-                version: MarkerVersion::Plain(0),
-            })
-            .collect::<Vec<_>>();
-        Ok(retirement_rows(
-            &markers,
-            &pre_gate,
-            min_safe_version,
-            group,
-            shard,
-        ))
-    })
+    let read = FileRead::MarkersAndPreGate {
+        workflow_name: workflow_name.clone(),
+        change_id: change_id.clone(),
+    };
+    let observations = observe(
+        &state,
+        query.shard_id,
+        read,
+        |(markers, pre_gate): (
+            Vec<VersionMarkerRow>,
+            Vec<autumn_harvest_sqlite::RunStartRow>,
+        ),
+         shard| {
+            let pre_gate = pre_gate
+                .into_iter()
+                .map(|run| VersionMarkerRow {
+                    exec_id: run.exec_id,
+                    workflow_name: workflow_name.clone().unwrap_or_default(),
+                    terminal: run.terminal,
+                    started_at: run.started_at,
+                    change_id: change_id.clone(),
+                    version: MarkerVersion::Plain(0),
+                })
+                .collect::<Vec<_>>();
+            retirement_rows(&markers, &pre_gate, min_safe_version, group, shard)
+        },
+    )
     .await;
     Ok(Json(
         crate::version_gate_retirement::build_report_from_observations(
@@ -398,10 +411,11 @@ async fn reachability(
         .chain(catalog.dags.iter().map(|dag| dag.name.to_owned()))
         .collect();
     let filter = query.workflow_type.clone();
-    let observations = observe(&state, None, move |reader, _| {
-        reader.open_runs_by_workflow(filter.as_deref(), REACHABILITY_SAMPLE_CAP)
-    })
-    .await;
+    let read = FileRead::OpenRunsByWorkflow {
+        workflow_type: filter,
+        sample_cap: REACHABILITY_SAMPLE_CAP,
+    };
+    let observations = observe(&state, None, read, |row, _| vec![row]).await;
     Ok(Json(
         crate::workflow_reachability::build_report_from_observations(
             observed_at,

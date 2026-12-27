@@ -21,7 +21,7 @@ const DEFAULT_STATES: [&str; 2] = ["RUNNING", "SUSPENDED"];
 const OPEN_STATES: [&str; 3] = ["RUNNING", "SUSPENDED", "PAUSED"];
 
 /// The question of one stalled read.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StalledQuery {
     /// The other filters of the list. Its cursor and its page size are
     /// ignored: the read returns every match.
@@ -35,7 +35,7 @@ pub struct StalledQuery {
 }
 
 /// One run that made no progress.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StalledRun {
     /// The run, as the list returns it.
     pub summary: ExecutionSummary,

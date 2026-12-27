@@ -475,3 +475,64 @@ async fn a_fan_out_over_the_slots_of_a_down_host_waits_one_deadline() {
     );
     a.close_all().await;
 }
+
+/// Hosts `b` and `c` are down: each lease row stands, and no process
+/// drains the inbox rows of their slots. A fan-out write on host `a` checks
+/// both hosts at once. So the call fails in about one deadline, not one
+/// for each host that is down.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fan_out_over_two_down_hosts_waits_one_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot_with(
+        dir.path(),
+        &Options::replicated("host-a").owning("0-8191"),
+        |plugin| plugin.sqlite_slots(MANY),
+    );
+    let far: Vec<i32> = fleet_slot_shards(MANY)
+        .expect("a slot count")
+        .into_iter()
+        .map(ShardId::as_i32)
+        .filter(|slot| *slot >= 8192)
+        .collect();
+    assert_eq!(far.len(), 4, "hosts b and c own two slots each");
+    let lease = jiff::Timestamp::now().as_millisecond() + 600_000;
+    let control =
+        rusqlite::Connection::open(dir.path().join("control.db")).expect("the control database");
+    let rows = [
+        (8192, 12287, "host-b", 1000),
+        (12288, 16383, "host-c", 1001),
+    ];
+    for (start, end, owner, epoch) in rows {
+        control
+            .execute(
+                "INSERT INTO _autumn_fleet_slot_owners \
+                 (range_start, range_end, owner_id, epoch, lease_expires_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![start, end, owner, epoch, lease],
+            )
+            .expect("the lease row of a down host");
+    }
+
+    let began = Instant::now();
+    let (status, body) = send(
+        &a.client,
+        "POST",
+        "/harvest/calendars",
+        &json!({ "name": "unreached" }),
+    )
+    .await;
+    let took = began.elapsed();
+    assert_eq!(status, 503, "{body}");
+    let message = body.to_string();
+    for slot in &far {
+        assert!(
+            message.contains(&format!("shard {slot}: ")),
+            "{slot}: {message}"
+        );
+    }
+    assert!(
+        took < DEADLINE + DEADLINE / 2,
+        "the fan-out took {took:?}, more than one deadline for two down hosts"
+    );
+    a.close_all().await;
+}

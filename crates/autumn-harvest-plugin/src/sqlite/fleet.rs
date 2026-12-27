@@ -537,6 +537,25 @@ impl HarvestFleet {
         self.front_of(&key, false)
     }
 
+    /// A front handle of the slot `slot` of another host, for a liveness
+    /// ping of its owner. A missing file there still answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of a fleet with no inbox or no registry.
+    pub(crate) fn front_of_slot(&self, slot: u16) -> Result<HarvestSqlite, HarvestSqliteError> {
+        let key = FleetDbKey::slot(slot)
+            .map_err(|error| HarvestSqliteError::Tenant(error.to_string()))?;
+        self.front_of(&key, false)
+    }
+
+    /// Whether this host holds the lease of the routing slot `slot`.
+    pub(crate) fn holds_slot(&self, slot: u16) -> bool {
+        self.database_fleet()
+            .ownership()
+            .is_some_and(|ownership| ownership.epoch_for(slot).is_some())
+    }
+
     /// Let the slot probe read the schedule queue of the default slot when
     /// another host owns that slot.
     ///

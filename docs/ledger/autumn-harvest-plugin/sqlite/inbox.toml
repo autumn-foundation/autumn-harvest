@@ -27,7 +27,7 @@ measured = "unmeasured"
 driver = "setup"
 backend = ["postgres", "sqlite"]
 kind = ["ddl"]
-tables = ["harvest_fleet_inbox", "harvest_fleet_inbox_erased"]
+tables = ["harvest_fleet_change_marks", "harvest_fleet_inbox", "harvest_fleet_inbox_erased"]
 measured = "unmeasured"
 
 ["Inbox::outcome"]
@@ -133,4 +133,18 @@ driver = "setup"
 backend = ["postgres", "sqlite"]
 kind = ["ddl"]
 tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::change_marks"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_change_marks"]
+measured = "unmeasured"
+
+["Inbox::mark_changes"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_change_marks"]
 measured = "unmeasured"

@@ -542,6 +542,8 @@ front_writes! {
     AbortBuildRamp(forwarded::AbortBuildRamp),
     /// The ramp guard read of the ramp steps, for each file.
     ReadRampSteps(super::ramp_guard::ReadRampSteps),
+    /// A fleet read of one file, for a slot of another host.
+    ReadFile(super::owned_reads::ReadFile),
     /// `POST /admin/build-routing/compat`, for each file.
     DeclareBuildCompat(forwarded::DeclareBuildCompat),
     /// `DELETE /admin/build-routing/compat/{build_id}/{compat_with}`, for

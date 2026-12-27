@@ -84,7 +84,7 @@ const PAYLOAD_COLUMNS: [&str; 16] = [
 ];
 
 /// One stored field, read without failing its row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Stored<T> {
     /// The field holds a value of the expected type.
     Value(T),
@@ -125,7 +125,9 @@ impl<T> Stored<T> {
 ///
 /// [`ExecutionFilter::before`] takes it to read the next page. It is the
 /// table `rowid`, which grows in insert order. A `VACUUM` can renumber it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct ListCursor(i64);
 
 impl ListCursor {
@@ -143,7 +145,9 @@ impl ListCursor {
 }
 
 /// The order of a listing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum ListOrder {
     /// The newest row first.
     #[default]
@@ -159,7 +163,7 @@ pub enum ListOrder {
 // Each bool is one opt-in filter, as in the Postgres `WorkflowFilters`. An
 // enum would hide the map from a list key to a field.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ExecutionFilter {
     /// Only runs of this workflow.
     pub workflow_name: Option<String>,
@@ -396,7 +400,7 @@ impl ExecutionFilter {
 }
 
 /// One execution as a listing shows it. It carries no payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExecutionSummary {
     /// The position of this row. Pass it to [`ExecutionFilter::before`].
     pub cursor: ListCursor,
@@ -488,7 +492,7 @@ pub struct ExecutionDescription {
 }
 
 /// One page of a listing, newest first.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExecutionPage {
     /// The rows of this page.
     pub executions: Vec<ExecutionSummary>,

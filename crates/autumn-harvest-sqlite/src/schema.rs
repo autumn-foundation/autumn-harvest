@@ -2110,8 +2110,37 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_inbox_applied_target(conn)?;
     add_remote_tasks(conn)?;
     add_frozen_columns(conn)?;
+    conn.execute_batch(ROW_MARKS)?;
     widen_ledger_model_check(conn)
 }
+
+/// The count of the run row changes that append no event.
+///
+/// A triage change and a search attribute upsert append no event. The
+/// `TEMP` notes of the writer reach its own process only. So these
+/// triggers add one to `harvest_row_marks.seq` at each such change, and a
+/// change stream of a sibling process reads the count. The triggers fire on
+/// the changes that the `TEMP` notes record, with the same conditions. The
+/// table has one row, so a read costs one lookup.
+const ROW_MARKS: &str = "\
+CREATE TABLE IF NOT EXISTS harvest_row_marks (
+    id  INTEGER PRIMARY KEY CHECK (id = 1),
+    seq INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO harvest_row_marks (id, seq) VALUES (1, 0);
+CREATE TRIGGER IF NOT EXISTS harvest_row_marks_triage_trg
+AFTER UPDATE OF owner, severity, triage_note ON harvest_executions
+WHEN OLD.owner IS NOT NEW.owner
+    OR OLD.severity IS NOT NEW.severity
+    OR OLD.triage_note IS NOT NEW.triage_note
+BEGIN
+    UPDATE harvest_row_marks SET seq = seq + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS harvest_row_marks_attrs_trg
+AFTER UPDATE OF search_attrs ON harvest_executions
+BEGIN
+    UPDATE harvest_row_marks SET seq = seq + 1 WHERE id = 1;
+END;";
 
 /// Add each column of a frozen remote value to an older file.
 fn add_frozen_columns(conn: &Connection) -> SqliteResult<()> {

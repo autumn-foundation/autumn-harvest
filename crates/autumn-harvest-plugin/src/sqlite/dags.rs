@@ -120,12 +120,15 @@ pub(super) fn registered(
 /// file that cannot be read gives the `partial` envelope.
 async fn list(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
     let handle = state.handle()?;
-    let observations = super::fanout::observe(&state, |_, handle| async move {
-        handle
-            .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
-            .await
+    // A slot of another host answers through its owner.
+    let files = super::fanout::observe_read(&state, |_| super::owned_reads::FileRead::Schedules {
+        recent_decisions: 0,
     })
     .await;
+    let observations =
+        super::fanout::flat_rows(files, |_, file: super::owned_reads::ScheduleFile| {
+            file.schedules
+        });
     let collected = crate::shard_fanout::collect_fanout_rows(observations);
     let rows = collected.rows;
     let mut dags: Vec<DagSummary> = handle

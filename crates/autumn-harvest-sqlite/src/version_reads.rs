@@ -25,7 +25,7 @@ const TERMINAL_STATES: &str =
 const VERSION_PREFIX: &str = "version:";
 
 /// The version that one `version:` marker records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MarkerVersion {
     /// A version number. Postgres reads the decimal text of the details, of
     /// at most 19 digits, up to `u32::MAX`. This read does the same.
@@ -37,7 +37,7 @@ pub enum MarkerVersion {
 }
 
 /// One `version:` marker of one run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VersionMarkerRow {
     /// The run.
     pub exec_id: String,
@@ -54,7 +54,7 @@ pub struct VersionMarkerRow {
 }
 
 /// One run, with its state and its start.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RunStartRow {
     /// The run.
     pub exec_id: String,
@@ -65,7 +65,7 @@ pub struct RunStartRow {
 }
 
 /// The open runs of one workflow type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OpenRunCount {
     /// The workflow name.
     pub workflow_name: String,

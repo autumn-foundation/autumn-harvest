@@ -829,23 +829,26 @@ Each file is one shard, and each row names the shard of its file:
   admission views (`/admin/debounce`, `/batches/pending`,
   `/admin/start-throttle`, `/admin/concurrency` and `/admin/quotas`),
   `GET {api}/admin/queues/paused`, `GET {api}/dead-letters`, the fleet
-  decision log and the ramp guard.
+  decision log and the ramp guard. The run list, the Vantage pages, the
+  stalled and bloat lists, the dead-letter aggregate, the schedule and DAG
+  lists, the herd forecast, the schedule overrides, the usage and codec
+  rotation reports, the version gate reports, the hold and handoff lists,
+  the queue coverage and fairness reports, the shard health report and the
+  status summary do so too.
+- **A by-id schedule route reaches a slot of another host.** The run
+  history, the decision log and the forecast of one schedule forward
+  their read to the owner of its slot. So each answers `200` on each host.
 - **A slot that this process cannot open is unavailable.** A file that
   cannot open, or a host that does not answer, is one. A soft read then
   answers `partial` and names the slot in `unavailable_shards`, never an
   empty list. A hard read, such as the summaries and the held starts,
   fails the request with `503`, as on Postgres.
-- **Some fleet reads still miss a slot of another host.** The run list,
-  the Vantage run list, the stalled and bloat lists, the dead-letter
-  aggregate, the schedule and DAG lists, the herd forecast, the schedule
-  overrides, the usage and codec rotation reports, the version gate
-  reports, the hold and handoff lists, the queue coverage and fairness
-  reports, the shard health report, the status summary, the replay
-  canary, the history exports and the Vantage pages read only the files
-  that this host can open. Each treats a slot of another host as a down
-  shard. Postgres reads every shard, so this is a gap of the SQLite
-  backend. A by-id schedule route on a slot of another host answers
-  `503`.
+- **Two fleet reads still miss a slot of another host.** The replay
+  canary and the history exports read only the files that this host can
+  open. Each treats a slot of another host as a down shard. Postgres reads
+  every shard, so this is a gap of the SQLite backend. Issue
+  [#3195](https://github.com/autumn-foundation/autumn-harvest/issues/3195)
+  tracks it.
 - **A fan-out write reaches a slot of another host through the inbox.**
   This covers each admin write over the slot files: a hold, a calendar
   write, a pacing write and its clear, a build routing write, a
@@ -855,9 +858,11 @@ Each file is one shard, and each row names the shard of its file:
   file with nothing to change. So each route answers as it does on one
   host. An owner that does not answer in ten seconds makes the slot a
   failed shard. Each later slot of that owner host in the same call then
-  fails at once, with no forward. So a host that is down costs one wait
-  of ten seconds, not one for each of its slots. A retry sends each
-  forward again.
+  fails at once, with no forward. The first forward of a call also pings
+  each other owner host of the call, all at once. A host that does not
+  answer its ping in ten seconds fails its slots at once. So any number of
+  hosts that are down cost one wait of ten seconds together, not one for
+  each host or each slot. A retry sends each forward again.
 - **A lineage read reaches every file at each level.** The children read
   and the tree read of a slot run read each slot file and the control
   file. A slot of another host answers through its owner. One owner watch
@@ -996,8 +1001,8 @@ thresholds of `HarvestPlugin::with_status_thresholds`.
   at the critical threshold plus one, as on Postgres.
 - **Workers.** The block reads the worker registry on the control file.
   A failed read of the registry makes the control shard unavailable.
-- **An unavailable file.** A file that this process cannot read, such as
-  a slot of another host, is in `unavailable_shards`. Each block except
+- **An unavailable file.** A file that no owner can read, such as a slot
+  of a host that is down, is in `unavailable_shards`. Each block except
   `shards` is then at least `degraded` with `shard_unreachable`.
 
 The workers block lists no outliers. The SQLite worker registry records
@@ -1813,13 +1818,17 @@ status codes. Both backends run `run_change_stream` of `stream_core`. See
   within 500 ms plus the one-second frame gap. A tenant file that a
   sibling creates joins the poll within 5 s. The control file of a
   sibling joins it too, so a standby process serves the stream.
-- A row change of another process, such as a triage change or a search
-  attribute upsert, appends no event. No poll counts it. The list shows it
-  at its next safety fetch. A Postgres stream hears it.
-- A slot of another host is not on this volume, so no poll reads it, and
-  its runs send no frame here. The list on this host reports that slot as
-  an unavailable shard, so it cannot show those runs either. A Postgres
-  stream hears every node.
+- A row change, such as a triage change or a search attribute upsert,
+  appends no event. A trigger of the file adds one to the count in
+  `harvest_row_marks` at each such change. A poll reads that count too.
+  So a row change of a sibling process sends a frame, as on Postgres.
+- A slot of another host is not on this volume, so no poll reads it. Each
+  host with slot ownership adds the changes of the files that it drives to
+  its own row of `harvest_fleet_change_marks` on the control database. It
+  writes at most about five times each second. A poll reads the rows of
+  the other hosts, and counts the growth of each row. So a run on another
+  host sends a frame here within about one second plus the frame gap, as a
+  Postgres stream hears every node.
 - A file that moves between this process and a sibling can count one
   change twice. A frame is a hint to fetch the list again.
 
@@ -3246,8 +3255,9 @@ it under `{path}/tenants/{key}/ui`:
 - `ui/workflows`: the runs, newest first, with the state, workflow and
   workflow id prefix filters, and a next-page link. A bad filter shows
   inline and is not applied. In slot mode the page merges the runs of each
-  slot file and the control file. A file that it cannot read shows the
-  partial banner of the Postgres page, with the shard of that file.
+  slot file and the control file. The owner of a slot of another host
+  reads that slot. A file that no owner can read shows the partial banner
+  of the Postgres page, with the shard of that file.
 - `ui/workflows/{id}`: the run, its input, output and error, its first 50
   children, and its history in pages of 100 events. It links to the JSON
   routes and to the timeline. When an archiver is set, the `404` page of a
@@ -3296,8 +3306,10 @@ it under `{path}/tenants/{key}/ui`:
   and goes back to the page.
 
 The pages render with the Postgres render functions, so the two backends
-show the same markup. A list reads every file of a slot fleet, and a page
-of one run or one schedule reads the file that holds it. A form post
+show the same markup. A list reads every file of a slot fleet. A slot of
+another host answers through its owner, by the inbox. A page of one run
+or one schedule reads the file that holds it. A slot that no host answers
+for shows as a shard that the page cannot read. A form post
 passes the same-origin check and the #1802 mutation gate, as on Postgres.
 `maud` escapes every stored value.
 

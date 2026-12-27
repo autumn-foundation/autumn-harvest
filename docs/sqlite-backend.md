@@ -3485,9 +3485,12 @@ a retry posts the same row.
   states. Its owner answers a missing file as a file with nothing to
   change. A front row that no driver claims in ten seconds marks its slot
   as silent. The same write then fails each later slot of that owner host
-  at once, with no post. So a host that is down costs one wait, not one
-  for each of its slots. The write reads the owner of each slot from the
-  lease rows of `[database.fleet.ownership]`.
+  at once, with no post. The first post of a write also pings each other
+  owner host of the write, all at once. A host that does not answer its
+  ping fails its slots at once. So any number of hosts that are down cost
+  one wait together, not one for each host or each slot. The write reads
+  the owner of each slot from the lease rows of
+  `[database.fleet.ownership]`.
 - DONE rows stay for `rpo_secs + lease_secs`, from `[replication]` and
   `[database.fleet.ownership]`. A takeover can restore a copy of a slot file
   that lacks the last applies. The first open of the file under a new epoch
@@ -5061,6 +5064,11 @@ notes with `take_change_notes`.
   `rowid` of `harvest_events`. A highest `rowid` below the cursor, after a
   `VACUUM` or a delete of the newest rows, sets `rewound`. A triage change
   or a search attribute upsert appends no event, so that read misses it.
+- So two persistent triggers of the file count those changes in the one
+  row of `harvest_row_marks`. They fire on the same changes as the `TEMP`
+  triggers, with the same conditions. `SqliteReader::row_mark` reads the
+  count, and a reader of another process compares two reads. A file that
+  the writer did not migrate yet reads 0.
 
 The plugin driver turns it on, and gives the notes to its stream hub after
 each command, each pass and each retention step. See

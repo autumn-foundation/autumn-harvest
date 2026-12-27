@@ -79,6 +79,11 @@ use super::handle::{HarvestSqlite, HarvestSqliteError};
 /// erased, with the time in epoch milliseconds. A DONE write reads it, so a
 /// drain that applied an op before the erasure writes no payload back. The
 /// prune removes a record after the keep window.
+///
+/// `harvest_fleet_change_marks` holds one change count for each owner host.
+/// A host adds the changes of the files that it drives to its own row. A
+/// change stream on another host reads the rows, so it hears a run on a
+/// slot that is not on its volume. See [`super::change_feed`].
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS harvest_fleet_inbox (
     delivery_id  TEXT   PRIMARY KEY,
@@ -102,6 +107,11 @@ CREATE INDEX IF NOT EXISTS idx_harvest_fleet_inbox_done
 CREATE TABLE IF NOT EXISTS harvest_fleet_inbox_erased (
     target_exec  TEXT   PRIMARY KEY,
     erased_at    BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS harvest_fleet_change_marks (
+    owner_id     TEXT   PRIMARY KEY,
+    seq          BIGINT NOT NULL,
+    marked_at    BIGINT NOT NULL
 );";
 
 /// Whether the inbox table has a column. A table of an older build lacks
@@ -208,6 +218,14 @@ const DISCARD_SQL: &str =
     "DELETE FROM harvest_fleet_inbox WHERE delivery_id = ? AND state = 'DONE'";
 
 /// Remove the DONE rows older than a time.
+/// Add changes to the change count of one owner host.
+const MARK_CHANGES_SQL: &str = "INSERT INTO harvest_fleet_change_marks (owner_id, seq, marked_at) \
+     VALUES (?, ?, ?) \
+     ON CONFLICT (owner_id) DO UPDATE SET seq = seq + excluded.seq, marked_at = excluded.marked_at";
+
+/// The change count of each owner host.
+const CHANGE_MARKS_SQL: &str = "SELECT owner_id, seq FROM harvest_fleet_change_marks";
+
 const PRUNE_SQL: &str = "DELETE FROM harvest_fleet_inbox WHERE state = 'DONE' AND done_at < ?";
 
 /// The files with PENDING rows after a cursor, in key order. With `ranges`
@@ -1118,6 +1136,52 @@ impl Inbox {
         Ok(pruned)
     }
 
+    /// Add `count` changes to the change count of the owner host `owner`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the write fails.
+    pub(crate) async fn mark_changes(&self, owner: &str, count: u64) -> Result<(), String> {
+        let count = i64::try_from(count).unwrap_or(i64::MAX);
+        self.write(
+            diesel::sql_query(MARK_CHANGES_SQL)
+                .into_boxed::<autumn_web::db::RuntimeBackend>()
+                .bind::<Text, _>(owner.to_owned())
+                .bind::<BigInt, _>(count)
+                .bind::<BigInt, _>(now_ms()),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// The change count of each owner host.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the read fails.
+    pub(crate) async fn change_marks(&self) -> Result<HashMap<String, i64>, String> {
+        #[derive(diesel::QueryableByName)]
+        struct Row {
+            #[diesel(sql_type = Text)]
+            owner_id: String,
+            #[diesel(sql_type = BigInt)]
+            seq: i64,
+        }
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|error| format!("change marks: no connection: {error}"))?;
+        let rows: Vec<Row> = diesel::sql_query(CHANGE_MARKS_SQL)
+            .load(&mut *conn)
+            .await
+            .map_err(|error| format!("change marks: {error}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.owner_id, row.seq))
+            .collect())
+    }
+
     /// Prune the DONE rows older than `keep`, and log a failure.
     ///
     /// Each loop that drains the inbox calls it at the head of each pass.
@@ -1416,6 +1480,7 @@ impl InboxSweep {
     /// database, until `stop`.
     pub fn spawn(self, every: Duration, stop: CancellationToken) -> JoinHandle<()> {
         tokio::spawn(async move {
+            let marks = super::change_feed::ChangeMarks::spawn(&self.fleet, &self.inbox);
             let mut wake = self.inbox.wake();
             loop {
                 self.sweep_once().await;
@@ -1424,6 +1489,9 @@ impl InboxSweep {
                     () = tokio::time::sleep(every) => {}
                     () = wake.changed() => {}
                 }
+            }
+            if let Some(marks) = marks {
+                marks.abort();
             }
         })
     }

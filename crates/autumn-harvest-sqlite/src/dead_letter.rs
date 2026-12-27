@@ -332,7 +332,7 @@ const WORKFLOW_NAME_TERM: &str =
 ///
 /// The shared filter holds most criteria. A route can also select one row
 /// by id, and the rows of one task type, as the Postgres selector does.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct DeadLetterSelection {
     /// The shared bulk filter.
     pub filter: BulkDlqFilter,

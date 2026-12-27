@@ -43,7 +43,7 @@ pub const MAX_HANDOFF_LIMIT: u32 = 1000;
 /// The state of one external activity handoff.
 ///
 /// The names match the Postgres `harvest_external_tasks.state` values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ExternalTaskState {
     /// The run waits for a result.
     Pending,
@@ -104,7 +104,7 @@ impl ExternalTaskState {
 /// [`DEFAULT_HANDOFF_LIMIT`] rows. [`Self::pending`] reads the `PENDING`
 /// rows, which is the dispatcher read. The struct is `#[non_exhaustive]`, so
 /// build it with these functions.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct ExternalHandoffFilter {
     /// Only rows in one of these states. An empty list reads every state.
@@ -211,7 +211,7 @@ impl ExternalHandoffFilter {
 /// A dispatcher sends `input` to the external system, and settles `token`
 /// with the reply. Unlike the Postgres operator row, this row carries the
 /// input, because a dispatcher on one file has no other read of it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct ExternalHandoff {
     /// The single-use token that settles the activity.

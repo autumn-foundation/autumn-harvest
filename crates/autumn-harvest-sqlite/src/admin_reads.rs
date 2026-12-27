@@ -23,7 +23,7 @@ pub const UNATTRIBUTED_GROUP: &str = "(unattributed)";
 ///
 /// The row is not decoded, so an unreadable row is listed too. An operator
 /// can then find it and clear it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScheduleOverrideRow {
     /// The workflow name of the schedule.
     pub workflow_name: String,
@@ -42,7 +42,7 @@ pub struct ScheduleOverrideRow {
 }
 
 /// The window and the grouping of one usage report.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UsageQuery {
     /// The `search_attrs` key that groups the runs. `None` groups them by
     /// workflow name.
@@ -56,7 +56,7 @@ pub struct UsageQuery {
 }
 
 /// One usage group, with the metrics of the Postgres `UsageShardRow`.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UsageRow {
     /// The group name.
     pub group: String,

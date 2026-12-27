@@ -26,7 +26,7 @@ use crate::error::{SqliteError, SqliteResult};
 use crate::visibility::{Param, bind};
 
 /// A comparison operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FilterCmp {
     /// `>`
     Gt,
@@ -50,7 +50,7 @@ impl FilterCmp {
 }
 
 /// A text column that a filter tests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FilterColumn {
     /// The state of the run.
     State,
@@ -80,7 +80,7 @@ impl FilterColumn {
 }
 
 /// A scalar that a search attribute test compares with.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FilterValue {
     /// JSON `null`.
     Null,
@@ -108,7 +108,7 @@ impl FilterValue {
 }
 
 /// One filter expression.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FilterExpr {
     /// Each child holds.
     And(Vec<Self>),

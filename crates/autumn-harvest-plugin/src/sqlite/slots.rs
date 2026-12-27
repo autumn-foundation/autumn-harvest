@@ -488,7 +488,9 @@ pub async fn locate(
 ///
 /// The control file goes first, then each slot file. The ids of a slot
 /// file name its slot off the default slot, so one file at most holds the
-/// id. A slot with no file holds no schedule. A slot that cannot be read
+/// id. A slot with no file holds no schedule. The owner of a slot of
+/// another host answers the read through the inbox, and the route then
+/// serves that slot through a front handle. A slot that cannot be read
 /// leaves the answer open, so the route answers `503`, never a false `404`.
 /// With no hit, the control file serves the route, and its handler answers
 /// the `404`.
@@ -514,7 +516,14 @@ pub async fn locate_schedule(
         let Some(key) = key_of(slots, *slot) else {
             continue;
         };
-        match fleet.open_existing(&key).await {
+        // A slot of another host answers through its owner, by the inbox.
+        let opened = match fleet.open_existing(&key).await {
+            Err(refusal @ HarvestSqliteError::Fleet(FleetError::NotOwner { .. })) => {
+                fleet.forward_to_owner(refusal)
+            }
+            opened => opened,
+        };
+        match opened {
             Ok(handle) => match holds_schedule(&handle, id).await {
                 Ok(true) => return Ok(handle),
                 Ok(false) => {}
@@ -635,12 +644,11 @@ async fn holds_schedule(
     handle: &HarvestSqlite,
     id: uuid::Uuid,
 ) -> Result<bool, HarvestSqliteError> {
-    let rows = handle
-        .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
-        .await?;
-    Ok(rows
-        .iter()
-        .any(|row| handle.schedule_id(&row.workflow_name) == id))
+    // A front handle sends the read to the driver of the file.
+    Ok(super::owned_reads::schedule_file(handle)
+        .await?
+        .find(id)
+        .is_some())
 }
 
 /// The winning run of a by-id key and its file, after the fan-out of
