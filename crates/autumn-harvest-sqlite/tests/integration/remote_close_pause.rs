@@ -916,7 +916,7 @@ async fn an_expired_running_claim_records_one_timed_out_attempt() {
         ActivityStatus::Failed,
         autumn_harvest::telemetry::BUILD_ID_LABEL_NONE
     );
-    assert_eq!(spies.driver.of("attempt"), [expired.clone()]);
+    assert_eq!(spies.driver.of("attempt"), std::slice::from_ref(&expired));
     assert_eq!(
         spies.driver.of("failed"),
         [timed_out_failure(TimeoutType::ScheduleToClose)]

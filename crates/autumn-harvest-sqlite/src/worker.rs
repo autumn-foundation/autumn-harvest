@@ -810,7 +810,7 @@ fn record_deferred_attempt(
 /// late result of the claim finds no current claim, so its settle records
 /// nothing. Its serving process read the deadline of the publish as passed,
 /// so it recorded nothing either, see [`record_deferred_attempt`].
-pub(crate) fn record_expired_attempt(
+pub fn record_expired_attempt(
     metrics: &dyn MetricsRecorder,
     task: &ClaimedTask,
     elapsed: std::time::Duration,
