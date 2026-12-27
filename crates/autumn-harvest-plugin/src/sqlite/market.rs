@@ -2381,7 +2381,7 @@ async fn flush_progress(
 ///
 /// An expiry, a cancel, a reset, a sweep or an erasure can take the claim
 /// while its body runs. The body then has no use, and the serving loop runs
-/// one claim at a time. So each flush of a body reads the fence, and a lost
+/// one claim at a time. So each flush of a body reads the fence. A lost
 /// claim stops the body, as a Postgres worker cancels a body whose claim it
 /// lost.
 async fn claim_alive(market: &Market, claim: &Claim) -> bool {

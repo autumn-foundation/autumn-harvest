@@ -12,9 +12,9 @@
 //!   running run;
 //! - the start or close deadline of a parked activity task;
 //! - the close deadline of an activity task that an operator hold covers;
-//! - the start or close deadline of a remote task of the task market that
-//!   no serving process started, and the close deadline of one that
-//!   started. The market expiry runs at the next drive;
+//! - the start or close deadline of an unstarted remote task of the task
+//!   market, and the close deadline of a started one. The market expiry
+//!   runs at the next drive;
 //! - the deadline and the chain deadline of a running run;
 //! - the SLA deadline of a running run that has not breached. A run breaches
 //!   strictly after its deadline, so it is due one millisecond later;
