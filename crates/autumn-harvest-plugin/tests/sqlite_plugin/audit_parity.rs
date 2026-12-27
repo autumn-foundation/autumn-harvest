@@ -546,9 +546,8 @@ async fn an_update_with_start_writes_its_rows() {
 
 // ── A succeeded row that fails to write ──────────────────────────────────────
 //
-// These tests mirror the Postgres handlers. A start, a signal, a
-// signal-with-start, an update-with-start, a cancel and a terminate answer
-// `503` when their `succeeded` row fails to write, although the write took
+// These tests mirror the Postgres handlers. Each workflow write below answers
+// `503` when its `succeeded` row fails to write. The write still took
 // effect. A refusal row and the row of a keyed replay stay best effort.
 
 /// Make the Harvest file refuse each `succeeded` row of `operation`.
