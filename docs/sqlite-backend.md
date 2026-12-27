@@ -3384,7 +3384,11 @@ of the Postgres `cross_shard_child` module:
   other status value leaves them out. Each level of the tree read reads
   at most one row past the remaining `max_nodes` budget of these rows
   from each file, as Postgres reads each shard. A full window makes the
-  tree `truncated` with the reason `max_nodes`. A children page reads
+  tree `truncated` with the reason `max_nodes`. Each level asks the
+  target file of each row that it does not list for its child, with one
+  read for each file. A row whose child the file holds drops, as on
+  Postgres. So the tree never shows a started child as `PENDING_START`.
+  A children page reads
   these rows newest record first, past its cursor, with its status and
   name filters, at most one row past the page size from each file. A row
   whose child a file holds already drops, and only then does the page

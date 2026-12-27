@@ -32,6 +32,13 @@ tables = ["harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/operator.md"
 
+["existing_executions"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
 ["buffered_signals"]
 driver = "per_request"
 backend = ["sqlite"]

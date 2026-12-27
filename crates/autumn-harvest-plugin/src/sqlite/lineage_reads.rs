@@ -176,6 +176,60 @@ impl Forward for ProbeLineage {
     }
 }
 
+/// The runs of `children` that one file holds.
+///
+/// A tree level asks the target file of each relay row that it did not
+/// list. See [`crate::lineage::children_by_target`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeExecutions {
+    /// The children to look for.
+    pub children: Vec<ExecutionId>,
+}
+
+impl Forward for ProbeExecutions {
+    type Output = Vec<ExecutionId>;
+    const READ: bool = true;
+
+    /// A missing slot file holds no run.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { children } = self;
+        file.read(move |reader| reader.existing_executions(&children))
+            .await
+    }
+}
+
+/// The children of `pending` that their target file holds already.
+///
+/// The relay creates a child in its target file before it marks the relay
+/// row. Each target file gets one read for all its children. A file that
+/// fails counts as unavailable, and the relay row stays.
+async fn started_children(
+    state: &ApiState,
+    tally: &mut Tally,
+    owners: &mut OwnerWatch,
+    pending: &[PendingStart],
+) -> HashSet<ExecutionId> {
+    let by_target = crate::lineage::children_by_target(pending);
+    if by_target.is_empty() {
+        return HashSet::new();
+    }
+    let answers = each_file_with(state, owners, |shard_id| {
+        by_target.get(&shard_id).map(|children| ProbeExecutions {
+            children: children.clone(),
+        })
+    })
+    .await;
+    tally
+        .absorb(answers)
+        .into_iter()
+        .flat_map(|(_, held)| held)
+        .collect()
+}
+
 /// Send `op` to each file of the lineage fan-out, in ascending shard order.
 /// Each answer carries the shard of its file. A slot with no file gives the
 /// answer of a missing file.
@@ -511,8 +565,12 @@ pub(super) async fn lineage_report(
             pending.extend(level.pending.into_iter().map(pending_start));
         }
         let found: HashSet<ExecutionId> = rows.iter().map(|row| row.exec_id).collect();
+        let unlisted = crate::lineage::unstarted(pending, |child| found.contains(&child));
+        // The window can leave out a child that the relay created already.
+        // So its target file says whether it holds the child.
+        let held = started_children(state, &mut tally, &mut owners, &unlisted).await;
         rows.extend(
-            crate::lineage::unstarted(pending, |child| found.contains(&child))
+            crate::lineage::unstarted(unlisted, |child| held.contains(&child))
                 .into_iter()
                 .map(PendingStart::lineage_row),
         );

@@ -935,3 +935,126 @@ async fn the_leaf_probe_counts_a_pending_cross_slot_start() {
     .await;
     host.close_all().await;
 }
+
+/// The child ids that the history of `exec` records as started, in the
+/// order of their start.
+async fn started_children(client: &TestClient, exec: &str) -> Vec<String> {
+    let body = read(client, &format!("/workflows/{exec}/history")).await;
+    body["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|event| event["type"] == "ChildWorkflowStarted")
+        .filter_map(|event| event["data"]["child_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// A tree level drops a relay row whose child its target file holds,
+/// also when that child lies past the fetch window of the level.
+/// The relay row of the newest child still waits here, and it holds an
+/// older record time than each real child. A read that shows it lists the
+/// child as `PENDING_START`, and the row takes the node of the oldest real
+/// child. Twin of the Postgres
+/// `a_tree_level_drops_a_relay_row_whose_child_is_past_its_window`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tree_level_drops_a_relay_row_whose_child_is_past_its_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let away = 8192;
+    let id = id_on(2, "xlineage_pair", slot(0), "past");
+    let parent = start(
+        &host.client,
+        "xlineage_pair",
+        &id,
+        json!([away, away, away]),
+    )
+    .await;
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{parent}"),
+        |body| {
+            assert_ne!(body["execution"]["state"], "FAILED", "{body}");
+            body["execution"]["state"] == "COMPLETED"
+        },
+    )
+    .await;
+    let children = started_children(&host.client, &parent).await;
+    let [oldest, older, newest] = children.as_slice() else {
+        panic!("the parent started three children: {children:?}");
+    };
+    let home_file = host.slot_file(slot(0));
+    let away_file = host.slot_file(slot(away));
+    assert!(holds(&away_file, newest), "the target file holds the child");
+    // The relay created the newest child, and its relay row still waits.
+    // The relay retires the row of a child that ends, so the test writes
+    // it again. It waits in a long retry backoff, so the relay never tries
+    // it. Its record time is an hour before the start of each child.
+    let recorded_at = jiff::Timestamp::now().as_millisecond() - 3_600_000;
+    let written = open(&home_file)
+        .execute(
+            "INSERT INTO harvest_cross_shard_children (child_exec_id, parent_exec_id, \
+             target_shard, status, workflow_name, child_spec, created_at, attempts, \
+             last_attempt_at) \
+             VALUES (?1, ?2, ?3, 'PENDING_START', 'xlineage_leaf', '{}', ?4, 1, ?5)",
+            rusqlite::params![
+                newest.as_str(),
+                parent.as_str(),
+                away,
+                recorded_at,
+                i64::MAX / 2
+            ],
+        )
+        .expect("hold the relay row");
+    assert_eq!(written, 1, "the test writes one relay row");
+
+    // A budget of one child gives a window of two rows. The target file
+    // gives the two oldest children, and the newest one lies past it.
+    let tree = read(
+        &host.client,
+        &format!("/workflows/{parent}/tree?max_nodes=2"),
+    )
+    .await;
+    wire_contract::tree_shape(&tree);
+    let below = nodes(&tree["root"]);
+    assert!(
+        below.iter().all(|node| node["state"] != "PENDING_START"),
+        "a started child never shows as a pending start: {tree}"
+    );
+    assert_eq!(below.len(), 1, "{tree}");
+    assert_eq!(
+        below[0]["execution_id"],
+        oldest.as_str(),
+        "the relay row takes no node of an older real child: {tree}"
+    );
+    assert_eq!(below[0]["state"], "COMPLETED", "{tree}");
+    assert_eq!(tree["status"], "complete", "{tree}");
+    assert_eq!(tree["truncated"], true, "{tree}");
+    assert_eq!(tree["truncation_reason"], "max_nodes", "{tree}");
+    assert_eq!(tree["truncated_parent_ids"], json!([parent]), "{tree}");
+
+    let summary = read(
+        &host.client,
+        &format!("/workflows/{parent}/tree?max_nodes=2&summary=true"),
+    )
+    .await;
+    assert_eq!(summary["total_descendants"], 1, "{summary}");
+    assert_eq!(summary["counts"]["completed"], 1, "{summary}");
+    assert_eq!(summary["counts"]["pending_start"], Value::Null, "{summary}");
+
+    let whole = read(&host.client, &format!("/workflows/{parent}/tree")).await;
+    let mut listed: Vec<String> = nodes(&whole["root"])
+        .iter()
+        .map(|node| {
+            assert_eq!(node["state"], "COMPLETED", "{whole}");
+            node["execution_id"].as_str().unwrap_or_default().to_owned()
+        })
+        .collect();
+    listed.sort();
+    assert_eq!(listed, sorted(&[oldest, older, newest]), "{whole}");
+    assert_eq!(
+        relay_status(&home_file, newest).as_deref(),
+        Some("PENDING_START"),
+        "the relay row still waits"
+    );
+    host.close_all().await;
+}

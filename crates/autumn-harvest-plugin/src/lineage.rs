@@ -982,6 +982,10 @@ impl PendingPage {
 /// The relay creates a child before it marks its relay row. In that window
 /// both rows exist, and `found` names the child. The read then keeps the
 /// row of the child only, so no child shows twice.
+///
+/// A bounded read can leave such a child out of `found`, past its window.
+/// So a read asks the target shard of each row that is left, with
+/// [`children_by_target`], and drops each row whose child the shard holds.
 pub fn unstarted(
     pending: Vec<PendingStart>,
     found: impl Fn(ExecutionId) -> bool,
@@ -990,6 +994,27 @@ pub fn unstarted(
         .into_iter()
         .filter(|start| !found(start.child))
         .collect()
+}
+
+/// The children of `pending`, by the shard that the relay creates each
+/// child on.
+///
+/// A read asks each target shard once for the children of the relay rows
+/// that it did not list, in one bounded batch. The batch holds at most the
+/// relay rows of one window from each shard. A shard that holds a child shows
+/// that the relay started it, so its relay row drops. A shard that cannot
+/// answer keeps the row and makes the read partial. The tree read of each
+/// backend and the Postgres children page use this rule.
+#[must_use]
+pub fn children_by_target(pending: &[PendingStart]) -> BTreeMap<i32, Vec<ExecutionId>> {
+    let mut by_target: BTreeMap<i32, Vec<ExecutionId>> = BTreeMap::new();
+    for start in pending {
+        by_target
+            .entry(start.target_shard)
+            .or_default()
+            .push(start.child);
+    }
+    by_target
 }
 
 #[cfg(test)]
@@ -1208,6 +1233,22 @@ mod tests {
             parent_close_policy: None,
             recorded_at: t(offset),
         }
+    }
+
+    /// The existence check of a level asks each target shard once, for
+    /// each of its children in the order of the relay rows.
+    #[test]
+    fn the_unlisted_children_group_by_their_target_shard() {
+        let root = id(1);
+        let mut away = start(id(4), root, 1);
+        away.target_shard = 2;
+        let pending = [start(id(3), root, 0), away, start(id(5), root, 2)];
+        let by_target = children_by_target(&pending);
+        assert_eq!(
+            by_target.into_iter().collect::<Vec<_>>(),
+            [(1, vec![id(3), id(5)]), (2, vec![id(4)])]
+        );
+        assert!(children_by_target(&[]).is_empty());
     }
 
     /// Children page filters of `limit` rows.

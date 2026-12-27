@@ -658,6 +658,9 @@ front_writes! {
     ProbeLineage(super::lineage_reads::ProbeLineage),
     /// One more window of the relay rows of a children page, in one file.
     ReadPendingStarts(super::lineage_reads::ReadPendingStarts),
+    /// The runs that one file holds of the unlisted relay children of a
+    /// tree level.
+    ProbeExecutions(super::lineage_reads::ProbeExecutions),
     /// `POST /admin/schedules/workflow`.
     CreateSchedule(super::ops::CreateSchedule),
     /// `PATCH /admin/schedules/{id}`.

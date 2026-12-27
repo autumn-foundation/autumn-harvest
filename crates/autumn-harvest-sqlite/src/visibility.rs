@@ -1363,6 +1363,19 @@ impl SqliteReader {
         crate::operator::pending_child_starts_page(&self.conn, parents, page)
     }
 
+    /// The runs of `exec_ids` that this file holds, in one query.
+    ///
+    /// A tree level asks the target file of each relay row that it did not
+    /// list. The answer shows whether the relay created the child already,
+    /// as on Postgres.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`children`](Self::children).
+    pub fn existing_executions(&self, exec_ids: &[ExecutionId]) -> SqliteResult<Vec<ExecutionId>> {
+        crate::operator::existing_executions(&self.conn, exec_ids)
+    }
+
     /// The runs of `parents` that have at least one child that waits for
     /// its start in another file. Each parent shows once.
     ///

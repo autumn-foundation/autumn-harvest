@@ -627,6 +627,26 @@ pub fn parents_with_children(
     .collect()
 }
 
+/// See [`SqliteReader::existing_executions`](crate::SqliteReader::existing_executions).
+pub fn existing_executions(
+    conn: &Connection,
+    exec_ids: &[ExecutionId],
+) -> SqliteResult<Vec<ExecutionId>> {
+    if exec_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT exec_id FROM harvest_executions \
+         WHERE exec_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let rows = statement.query_map([id_array(exec_ids)?], |row| row.get::<_, String>(0))?;
+    rows.map(|row| {
+        row?.parse()
+            .map_err(|_| SqliteError::corrupt("harvest_executions.exec_id"))
+    })
+    .collect()
+}
+
 /// See [`SqliteReader::timed_history`](crate::SqliteReader::timed_history).
 pub fn timed_history(conn: &Connection, exec: ExecutionId) -> SqliteResult<Vec<TimedEvent>> {
     let mut statement = conn.prepare_cached(
@@ -798,8 +818,9 @@ mod tests {
 
     use super::{
         COUNT_SQL, ExecutionId, PendingChildStart, PendingChildStartPage, QUEUE_TASK_COUNTS_SQL,
-        QueueTaskCounts, REMOTE_TASKS_SQL, parents_with_pending_child_starts, pending_child_starts,
-        pending_child_starts_page, queue_task_counts, remote_tasks, running_task_ids,
+        QueueTaskCounts, REMOTE_TASKS_SQL, existing_executions, parents_with_pending_child_starts,
+        pending_child_starts, pending_child_starts_page, queue_task_counts, remote_tasks,
+        running_task_ids,
     };
     use crate::schema::SCHEMA;
 
@@ -896,6 +917,35 @@ mod tests {
         );
         assert_eq!(
             page_ids(&conn, parent, None, None, 0),
+            [] as [ExecutionId; 0]
+        );
+    }
+
+    /// The existence read names the runs of its ids that the file holds,
+    /// each once. Twin of the existence read in the Postgres
+    /// `the_pending_start_page_read_stops_at_its_window`.
+    #[test]
+    fn the_existence_read_names_the_runs_that_the_file_holds() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let held = [ExecutionId::new(), ExecutionId::new()];
+        for exec in held {
+            conn.execute(
+                "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \
+                 VALUES (?1, 'child', 'null', 'RUNNING')",
+                [exec.to_string()],
+            )
+            .unwrap();
+        }
+        let absent = relay_row(&conn, held[0], 1);
+
+        let mut found = existing_executions(&conn, &[held[1], absent, held[0], held[1]]).unwrap();
+        found.sort_by_key(ExecutionId::as_uuid);
+        let mut expected = held;
+        expected.sort_by_key(ExecutionId::as_uuid);
+        assert_eq!(found, expected, "only the runs that the file holds");
+        assert_eq!(
+            existing_executions(&conn, &[]).unwrap(),
             [] as [ExecutionId; 0]
         );
     }

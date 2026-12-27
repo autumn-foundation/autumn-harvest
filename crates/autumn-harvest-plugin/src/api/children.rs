@@ -402,14 +402,9 @@ async fn started_children_on_shards(
     pools: &BTreeMap<i32, DbPool>,
     pending: &[PendingStart],
 ) -> Vec<ShardObservation<uuid::Uuid>> {
-    let mut by_shard: BTreeMap<i32, Vec<uuid::Uuid>> = BTreeMap::new();
-    for start in pending {
-        by_shard
-            .entry(start.target_shard)
-            .or_default()
-            .push(start.child.as_uuid());
-    }
-    futures::future::join_all(by_shard.into_iter().map(|(shard_id, children)| {
+    let by_target = crate::lineage::children_by_target(pending);
+    futures::future::join_all(by_target.into_iter().map(|(shard_id, children)| {
+        let children = children.iter().map(ExecutionId::as_uuid).collect();
         children_on_shard(shard_id, pools.get(&shard_id).cloned(), children)
     }))
     .await
@@ -740,8 +735,18 @@ async fn build_lineage_report(
         let pending =
             absorb_lineage_observations(pending_observations, &mut shard_errors, &mut observed);
         let found: HashSet<uuid::Uuid> = rows.iter().map(|row| row.exec_id.as_uuid()).collect();
+        let unlisted = crate::lineage::unstarted(pending, |child| found.contains(&child.as_uuid()));
+        // The window can leave out a child that the relay created already.
+        // So its target shard says whether it holds the child.
+        let held: HashSet<uuid::Uuid> = absorb_lineage_observations(
+            started_children_on_shards(&pools, &unlisted).await,
+            &mut shard_errors,
+            &mut observed,
+        )
+        .into_iter()
+        .collect();
         rows.extend(
-            crate::lineage::unstarted(pending, |child| found.contains(&child.as_uuid()))
+            crate::lineage::unstarted(unlisted, |child| held.contains(&child.as_uuid()))
                 .into_iter()
                 .map(PendingStart::lineage_row),
         );

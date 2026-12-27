@@ -3583,3 +3583,20 @@ relay row past the window, and failed with the old read. Its Postgres
 twin has the same name. The store tests are
 `the_pending_start_page_read_stops_at_its_window` on each backend and
 `the_pending_start_page_read_carries_its_cursor_filter_and_window`.
+
+A `/workflows/{id}/tree` level no longer shows a started child as
+`PENDING_START`. The relay creates a child before it marks its relay row.
+That child can lie past the bounded window of its level, while its relay
+row is inside the relay window. The level took its absence as proof that
+the child had not started. The synthetic row also took the record time of
+the relay row, so it could take the node of an older real run. Each level
+now asks the target shard or slot file of each relay row that it does not
+list, with one bounded read for each target. A row whose child the target
+holds drops. A target that fails keeps the row and makes the tree
+partial. `children_by_target` in the plugin lineage module holds the rule
+for both backends. Postgres reuses `load_existing_execution_ids`, and
+SQLite adds `existing_executions` with the front op `ProbeExecutions`.
+The test `a_tree_level_drops_a_relay_row_whose_child_is_past_its_window`
+on each backend proves it. The SQLite test failed on the old code. The
+unit tests are `the_unlisted_children_group_by_their_target_shard` and
+`the_existence_read_names_the_runs_that_the_file_holds`.

@@ -1159,6 +1159,105 @@ async fn the_relay_rows_of_a_level_stop_at_the_fetch_window() {
     assert_eq!(below[0]["state"], "PENDING_START", "{tree}");
 }
 
+/// A tree level drops a relay row whose child its target shard holds,
+/// also when that child lies past the fetch window of the level.
+/// The relay row of the newest child still waits here, and it holds an
+/// older record time than each real child. A read that shows it lists the
+/// child as `PENDING_START`, and the row takes the node of the oldest real
+/// child. Twin of the SQLite
+/// `a_tree_level_drops_a_relay_row_whose_child_is_past_its_window`.
+#[tokio::test]
+async fn a_tree_level_drops_a_relay_row_whose_child_is_past_its_window() {
+    let (admin, _guard) = setup_server().await;
+    let url0 = create_shard_db(&admin, &unique("lineage_x0")).await;
+    let url1 = create_shard_db(&admin, &unique("lineage_x1")).await;
+    let mut conn0 = AsyncPgConnection::establish(&url0).await.expect("shard 0");
+    let mut conn1 = AsyncPgConnection::establish(&url1).await.expect("shard 1");
+
+    let root = insert(&mut conn0, Spec::root("root")).await;
+    let oldest = insert(
+        &mut conn1,
+        Spec::child(root, "oldest", -30)
+            .on_shard(1)
+            .in_state("COMPLETED"),
+    )
+    .await;
+    let older = insert(
+        &mut conn1,
+        Spec::child(root, "older", -20)
+            .on_shard(1)
+            .in_state("COMPLETED"),
+    )
+    .await;
+    let newest = insert(&mut conn1, Spec::child(root, "newest", -10).on_shard(1)).await;
+    // The relay created the newest child, and its relay row still waits.
+    insert_pending_start_at(
+        &mut conn0,
+        root,
+        newest.as_uuid(),
+        Timestamp::now() - SignedDuration::from_hours(1),
+    )
+    .await;
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url0));
+    pools.insert(ShardId::new(1), build_pool(&url1));
+    let app = build_app(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0, 1]),
+    );
+
+    // A budget of one child gives a window of two rows. Shard 1 gives the
+    // two oldest children, and the newest one lies past it.
+    let (status, tree) = get_json(&app, &format!("/workflows/{root}/tree?max_nodes=2")).await;
+    assert_eq!(status, StatusCode::OK, "{tree}");
+    wire_contract::tree_shape(&tree);
+    let below = children_of(&tree["root"]);
+    assert!(
+        below.iter().all(|node| node["state"] != "PENDING_START"),
+        "a started child never shows as a pending start: {tree}"
+    );
+    assert_eq!(below.len(), 1, "{tree}");
+    assert_eq!(
+        below[0]["execution_id"],
+        oldest.to_string(),
+        "the relay row takes no node of an older real child: {tree}"
+    );
+    assert_eq!(below[0]["state"], "COMPLETED", "{tree}");
+    assert_eq!(tree["status"], "complete", "{tree}");
+    assert_eq!(tree["truncated"], true, "{tree}");
+    assert_eq!(tree["truncation_reason"], "max_nodes", "{tree}");
+    assert_eq!(
+        tree["truncated_parent_ids"],
+        json!([root.to_string()]),
+        "{tree}"
+    );
+
+    let (status, summary) = get_json(
+        &app,
+        &format!("/workflows/{root}/tree?max_nodes=2&summary=true"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(summary["total_descendants"], 1, "{summary}");
+    assert_eq!(summary["counts"]["completed"], 1, "{summary}");
+    assert_eq!(summary["counts"]["pending_start"], Value::Null, "{summary}");
+
+    let (status, whole) = get_json(&app, &format!("/workflows/{root}/tree")).await;
+    assert_eq!(status, StatusCode::OK, "{whole}");
+    let below = children_of(&whole["root"]);
+    let mut listed: Vec<String> = below
+        .iter()
+        .filter_map(|node| node["execution_id"].as_str().map(str::to_owned))
+        .collect();
+    listed.sort();
+    assert_eq!(listed, sorted_ids(&[oldest, older, newest]), "{whole}");
+    assert!(
+        below.iter().all(|node| node["state"] != "PENDING_START"),
+        "{whole}"
+    );
+}
+
 /// The execution id in the children cursor of `body`.
 fn cursor_id(body: &Value) -> Option<String> {
     body["next_cursor"]
