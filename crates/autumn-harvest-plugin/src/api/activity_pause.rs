@@ -294,27 +294,18 @@ fn record_activity_pause_metric(
     action: ::autumn_harvest::telemetry::ActivityPauseAction,
     changed_state: bool,
 ) {
-    if !changed_state {
-        return;
-    }
     if let Ok(runtime) = api_state.runtime() {
-        // Bucket an UNREGISTERED name to the sentinel before it becomes a metric label. The pause
-        // routes accept unregistered names on purpose. An operator must be able to pre-pause an
-        // activity before its fleet rolls out, and a paused-but-unregistered hold must stay
-        // inspectable. So the raw name is caller-controlled free text. It is bounded in length, but
-        // not in CARDINALITY, which is what ADR-0001 §7 forbids. A remediation script templating a
-        // tenant id into the name would otherwise mint one permanent series per tenant. Same fix as
-        // the update-name label. The durable row and the read API keep the raw name.
-        let label = if runtime.registry.activities.contains_key(activity_name) {
-            activity_name
-        } else {
-            ::autumn_harvest::telemetry::UNREGISTERED_ACTIVITY_NAME
-        };
-        runtime
-            .registry
-            .telemetry()
-            .metrics
-            .record_activity_pause_action(label, action);
+        // The shared rule buckets an unregistered name to the sentinel. The
+        // pause routes accept such a name on purpose, so it is caller text
+        // with no bound on its cardinality (ADR-0001 §7). The `SQLite`
+        // routes call the same rule.
+        ::autumn_harvest::telemetry::emit_activity_pause_action(
+            runtime.registry.telemetry().metrics.as_ref(),
+            activity_name,
+            runtime.registry.activities.contains_key(activity_name),
+            action,
+            changed_state,
+        );
     }
 }
 

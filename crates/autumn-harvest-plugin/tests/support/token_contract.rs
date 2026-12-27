@@ -120,6 +120,15 @@ pub async fn send(app: &axum::Router, prefix: &str, call: Call<'_>) -> (StatusCo
         .unwrap();
     let response = app.clone().oneshot(request).await.expect("request");
     let status = response.status();
+    // An open SSE stream never ends its body, so the status is the answer.
+    let stream = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/event-stream"));
+    if stream {
+        return (status, Value::Null);
+    }
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();

@@ -98,12 +98,7 @@ fn record_start_gate_block(
     scope_kind: &str,
     reason: &str,
 ) {
-    // Truncate to 64 *characters* (not bytes) for bounded metric cardinality;
-    // char_indices avoids splitting a multi-byte code point.
-    let label = match reason.char_indices().nth(64) {
-        Some((i, _)) => &reason[..i],
-        None => reason,
-    };
+    let label = crate::admission_gate::reason_label(reason);
     if let Some(m) = metrics {
         m.record_admission_blocked(scope_kind, label);
     } else if let Some(g) = crate::admission_gate::global_admission_metrics() {

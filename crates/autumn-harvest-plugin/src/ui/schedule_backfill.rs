@@ -136,13 +136,16 @@ pub(super) async fn schedule_backfill_form_ui(
     Path(id_str): Path<String>,
 ) -> Result<Markup, AutumnError> {
     let (row, shard_id) = load_schedule_for_drilldown(&api_state, &id_str).await?;
-    Ok(render_schedule_backfill_form(
-        &row,
-        shard_id,
-        None,
-        &BackfillFormEcho::default(),
-    ))
+    Ok(schedule_backfill_form_page(&row, shard_id))
 }
+
+/// The empty backfill form of `row`. Both backends render it.
+pub fn schedule_backfill_form_page(row: &HarvestSchedule, shard_id: ShardId) -> Markup {
+    render_schedule_backfill_form(row, shard_id, None, &BackfillFormEcho::default())
+}
+
+/// The route of the backfill form, as its audit rows name it.
+pub const SCHEDULE_BACKFILL_UI_ROUTE: &str = "POST /ui/schedules/{id}/backfill";
 
 /// `POST /schedules/{id}/backfill` — the two-stage backfill launcher.
 ///
@@ -162,9 +165,48 @@ pub(super) async fn schedule_backfill_ui(
         Err(e) => return e.into_response(),
     };
 
+    // Attribute the audit record to the UI, exactly as the pause/resume actions do.
+    let mut headers = headers;
+    headers.insert(
+        autumn_harvest::audit::HEADER_SOURCE,
+        axum::http::HeaderValue::from_static(SOURCE_UI),
+    );
+
+    // Shares the endpoint's body (every guard, the backfill log row and the
+    // audit record). The audit carries the UI's own route, so a
+    // dashboard-initiated backfill is not recorded as an API call. Mirrors
+    // `dag_retry_commit_ui`.
+    schedule_backfill_page(&row, shard_id, &id_str, &form, |request| {
+        crate::api::schedule_backfill_inner(
+            &api_state,
+            &id_str,
+            &headers,
+            request,
+            SCHEDULE_BACKFILL_UI_ROUTE,
+        )
+    })
+    .await
+}
+
+/// The answer to one backfill form post for `row`. Both backends use it.
+///
+/// It checks the form, then calls `backfill` with the request of the stage.
+/// A dry run renders the confirmation. A commit goes to the run history
+/// with a flash. A refusal renders the form again with the message.
+pub async fn schedule_backfill_page<F, Fut>(
+    row: &HarvestSchedule,
+    shard_id: ShardId,
+    id_str: &str,
+    form: &ScheduleBackfillForm,
+    backfill: F,
+) -> axum::response::Response
+where
+    F: FnOnce(crate::api::ScheduleBackfillRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::api::ScheduleBackfillResponse, AutumnError>>,
+{
     // Echoed back verbatim on every rejection below, so a typo in one field
     // does not cost the operator the whole window.
-    let echo = BackfillFormEcho::from(&form);
+    let echo = BackfillFormEcho::from(form);
 
     let max_count = match form
         .max_count
@@ -179,7 +221,7 @@ pub(super) async fn schedule_backfill_ui(
             Ok(n) if n > 0 => Some(n.min(SCHEDULE_BACKFILL_MAX_SLOTS)),
             _ => {
                 return render_schedule_backfill_form(
-                    &row,
+                    row,
                     shard_id,
                     Some(&format!(
                         "invalid max count '{raw}': expected a positive integer"
@@ -196,7 +238,7 @@ pub(super) async fn schedule_backfill_ui(
     let params = match BackfillFormParams::parse(&form.from, &form.to, max_count, include_paused) {
         Ok(params) => params,
         Err(message) => {
-            return render_schedule_backfill_form(&row, shard_id, Some(&message), &echo)
+            return render_schedule_backfill_form(row, shard_id, Some(&message), &echo)
                 .into_response();
         }
     };
@@ -209,30 +251,12 @@ pub(super) async fn schedule_backfill_ui(
     let request = match params.to_request(!commit) {
         Ok(request) => request,
         Err(message) => {
-            return render_schedule_backfill_form(&row, shard_id, Some(&message), &echo)
+            return render_schedule_backfill_form(row, shard_id, Some(&message), &echo)
                 .into_response();
         }
     };
 
-    // Attribute the audit record to the UI, exactly as the pause/resume actions do.
-    let mut headers = headers;
-    headers.insert(
-        autumn_harvest::audit::HEADER_SOURCE,
-        axum::http::HeaderValue::from_static(SOURCE_UI),
-    );
-
-    // Shares the endpoint's body (every guard, the backfill log row and the
-    // audit record). The audit carries the UI's own route, so a
-    // dashboard-initiated backfill is not recorded as an API call. Mirrors
-    // `dag_retry_commit_ui`.
-    let result = crate::api::schedule_backfill_inner(
-        &api_state,
-        &id_str,
-        &headers,
-        request,
-        "POST /ui/schedules/{id}/backfill",
-    )
-    .await;
+    let result = backfill(request).await;
 
     match result {
         Ok(response) => {
@@ -245,17 +269,17 @@ pub(super) async fn schedule_backfill_ui(
                 );
                 axum::response::Redirect::to(&format!(
                     "../../{}?flash={}",
-                    schedule_leaf_path(&id_str, "runs"),
+                    schedule_leaf_path(id_str, "runs"),
                     url_encode(&flash)
                 ))
                 .into_response()
             } else {
-                render_schedule_backfill_confirm(&row, shard_id, &response, &params).into_response()
+                render_schedule_backfill_confirm(row, shard_id, &response, &params).into_response()
             }
         }
         // A rejected backfill (paused, exhausted, window too large, unknown
         // DAG) shows the API's own message on the form, not a bare error page.
-        Err(e) => render_schedule_backfill_form(&row, shard_id, Some(&e.to_string()), &echo)
+        Err(e) => render_schedule_backfill_form(row, shard_id, Some(&e.to_string()), &echo)
             .into_response(),
     }
 }

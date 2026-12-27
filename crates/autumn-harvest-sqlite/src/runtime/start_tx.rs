@@ -1,9 +1,9 @@
 //! The start transaction and the start matrix.
 
+use autumn_harvest::types::StartSource;
 use autumn_harvest::{
     ExecutionId, WorkflowCommand, WorkflowEvent, WorkflowIdReusePolicy, WorkflowInfo,
 };
-use jiff::Timestamp;
 use rusqlite::Connection;
 use serde_json::Value;
 
@@ -14,6 +14,7 @@ use crate::{composition, queue, schedule, store};
 use super::admission::AdmissionPolicy;
 use super::cancel_seal::CANCELLED_STATE;
 use super::checks::check_input_cap;
+use super::completion::Fire;
 use super::outcome::StartOutcome;
 use super::run_rows::{RunFields, insert_fresh_execution};
 
@@ -46,17 +47,25 @@ pub(super) const SEALED_STATE: &str = "CONTINUED_AS_NEW";
 /// the `TerminateIfRunning` arm can loop it over EVERY active row for the key
 /// ([`store::find_active_executions_by_key`]). That reconciles a pre-#1068
 /// database that already holds multiple RUNNING duplicates.
+///
+/// `now` is the epoch-millisecond time of the start. A live prior closes at
+/// that time, so an injected clock or an as-of drive applies.
 fn cancel_and_seal_prior(
     conn: &Connection,
     prior_exec: ExecutionId,
     prior_state: &str,
     reason: &str,
+    now: i64,
 ) -> SqliteResult<()> {
     let cancelled = crate::pause::is_live(prior_state).then(|| WorkflowEvent::WorkflowCancelled {
         reason: reason.to_string(),
     });
     if let Some(event) = &cancelled {
+        // The runtime counts the end of the prior after the commit, as the
+        // Postgres start counts its cancelled prior.
+        super::superseded_runs::record_replaced(conn, prior_exec)?;
         store::append_event(conn, prior_exec, event)?;
+        crate::remote_task::close_running(conn, prior_exec)?;
         queue::delete_pending_tasks_for_execution(conn, prior_exec)?;
         queue::delete_unfired_timers_for_execution(conn, prior_exec)?;
     }
@@ -66,8 +75,10 @@ fn cancel_and_seal_prior(
     store::seal_execution(conn, prior_exec, SEALED_STATE)?;
     // A live prior closes here, so settle its parent and its detached
     // children (issue #2026). A terminal prior settled them when it ended.
+    // The new run replaces the prior, so no completion trigger fires, as in
+    // the Postgres replace.
     if let Some(event) = &cancelled {
-        composition::close_execution(conn, prior_exec, event, Timestamp::now().as_millisecond())?;
+        composition::close_execution(conn, prior_exec, event, now, super::completion::Fire::Off)?;
     }
     Ok(())
 }
@@ -112,10 +123,15 @@ impl StartMatrix {
     ) -> SqliteResult<StartOutcome> {
         // An attach returns before this point, so only a new run meets the
         // gate. A replace meets it after the seal of its prior. The caller
-        // then drops the transaction, so the prior stays live.
-        if fresh.gated {
-            let owner = fresh.admission.and_then(|policy| policy.owner);
-            super::admission::gate::check(conn, workflow_name, owner)?;
+        // then drops the transaction, so the prior stays live. The gate
+        // matches the queue that the run stores.
+        if let Some(gates) = fresh.gated {
+            let run = super::admission::gate::NewRun {
+                workflow_name,
+                queue: fresh.config.queue(),
+                owner: fresh.admission.and_then(|policy| policy.owner),
+            };
+            super::admission::gate::check(conn, gates, fresh.metrics, run)?;
         }
         if self != Self::Plain {
             let cap = fresh.admission.map_or_else(
@@ -148,7 +164,7 @@ pub(super) fn acquired_keys(commands: &[WorkflowCommand]) -> Vec<&str> {
 }
 
 /// The settings of a run that a start creates (issue #2029).
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(super) struct FreshRun<'a> {
     /// The timeout and retry policy, frozen at start.
     pub(super) config: &'a store::RunConfig,
@@ -163,13 +179,23 @@ pub(super) struct FreshRun<'a> {
     /// The admission options of the type. The new run gets its keys, its
     /// quota check and its input cap from them.
     pub(super) admission: Option<&'a AdmissionPolicy>,
-    /// `true` when an admission gate can refuse the run. A producer that
-    /// checks the gate itself, or that relays a start admitted before,
-    /// sets `false`.
-    pub(super) gated: bool,
+    /// The keys that a remote verdict resolved for the run. They win over
+    /// the keys that `admission` resolves, see `frozen_or`. A frozen policy
+    /// holds no key expression, so it cannot resolve its own keys.
+    pub(super) frozen_keys: Option<&'a super::admission::RunKeys>,
+    /// Where the start reads the admission gates that can refuse the run. A
+    /// producer that checks the gate itself, or that relays a start
+    /// admitted before, sets `None`.
+    pub(super) gated: Option<super::admission::gate::GateSource<'a>>,
     /// How the start mints the exec id, and the workflow id of a start with
     /// no business id.
     pub(super) mint: IdMint<'a>,
+    /// How a `cancel_running` limit fires the completion triggers of a
+    /// paused run that the start cancels. A successor never supersedes, so
+    /// it passes `Fire::Off`.
+    pub(super) superseded: Fire<'a>,
+    /// The recorder of a quota refusal of the run.
+    pub(super) metrics: &'a dyn autumn_harvest::telemetry::MetricsRecorder,
 }
 
 /// The run of one schedule slot.
@@ -195,7 +221,9 @@ pub(super) fn start_slot(
     input: &Value,
     fresh: FreshRun<'_>,
 ) -> SqliteResult<SlotStart> {
-    let workflow_id = schedule::slot_workflow_id(workflow_name, slot);
+    let key = schedule::schedule_key(workflow_name, fresh.mint.schedule_slot());
+    let workflow_id = schedule::slot_workflow_id(&key, slot);
+    let mint = fresh.mint;
     match start_in_tx(
         conn,
         workflow_name,
@@ -213,6 +241,13 @@ pub(super) fn start_slot(
                 schedule::ORIGIN_SCHEDULED,
                 Some(slot.saturating_mul(1000)),
             )?;
+            stamp_schedule_source(
+                conn,
+                outcome.exec_id,
+                workflow_name,
+                schedule::ORIGIN_SCHEDULED,
+                mint,
+            )?;
             Ok(SlotStart {
                 exec_id: outcome.exec_id,
                 state: "RUNNING".to_string(),
@@ -229,6 +264,29 @@ pub(super) fn start_slot(
         }),
         Err(err) => Err(err),
     }
+}
+
+/// Record the start source of `exec`, a run of the schedule of
+/// `workflow_name` with the dispatch origin `origin`.
+///
+/// A backfill records the `backfill` source. A tick and a manual trigger
+/// record the `schedule` source. The reference is the schedule id, as the
+/// Postgres fire records it. The id names the schedule row of the slot of
+/// `mint`.
+pub(super) fn stamp_schedule_source(
+    conn: &Connection,
+    exec: autumn_harvest::ExecutionId,
+    workflow_name: &str,
+    origin: &str,
+    mint: IdMint<'_>,
+) -> SqliteResult<()> {
+    let source = if origin == crate::schedule_backfill::ORIGIN_BACKFILL {
+        StartSource::Backfill
+    } else {
+        StartSource::Schedule
+    };
+    let schedule_id = schedule::schedule_id_on(workflow_name, mint.schedule_slot()).to_string();
+    store::stamp_start_source(conn, exec, source.as_str(), Some(&schedule_id))
 }
 
 /// Apply the `(workflow_name, workflow_id)` reuse matrix inside the caller's
@@ -270,6 +328,7 @@ pub(super) fn start_in_tx(
     let existing = StartOutcome {
         exec_id: prior_exec,
         created: false,
+        deduplicated: false,
     };
     // Signal-with-start cannot usefully signal a terminal prior, so it
     // replaces it. A RUNNING prior with a pending cooperative cancel counts as
@@ -299,7 +358,13 @@ pub(super) fn start_in_tx(
         WorkflowIdReusePolicy::AllowDuplicate | WorkflowIdReusePolicy::AllowDuplicateFailedOnly
             if !replace_terminal =>
         {
-            cancel_and_seal_prior(conn, prior_exec, &prior_state, matrix.cancel_reason())?;
+            cancel_and_seal_prior(
+                conn,
+                prior_exec,
+                &prior_state,
+                matrix.cancel_reason(),
+                fresh.started_at,
+            )?;
             matrix.insert_fresh(conn, workflow_name, Some(id), input, fresh)
         }
         // Cancel and seal EVERY active prior for the key, then start fresh.
@@ -321,7 +386,13 @@ pub(super) fn start_in_tx(
             for (prior_exec, prior_state) in
                 store::find_active_executions_by_key(conn, workflow_name, id)?
             {
-                cancel_and_seal_prior(conn, prior_exec, &prior_state, matrix.cancel_reason())?;
+                cancel_and_seal_prior(
+                    conn,
+                    prior_exec,
+                    &prior_state,
+                    matrix.cancel_reason(),
+                    fresh.started_at,
+                )?;
             }
             matrix.insert_fresh(conn, workflow_name, Some(id), input, fresh)
         }

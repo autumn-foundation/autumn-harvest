@@ -12,7 +12,8 @@
 //!
 //! No step wakes a waiter. The fleet poll drives every run, so a waiter
 //! tries again on the next pass. Postgres wakes the next waiter on a release.
-//! It appends no event either, so the two histories match.
+//! It appends no event either, so the two histories match. A parked remote
+//! decision reads [`can_grant`] to see that its wait can end.
 
 use autumn_harvest::ExecutionId;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -116,6 +117,25 @@ pub fn is_waiting(conn: &Connection, exec: ExecutionId) -> SqliteResult<bool> {
     Ok(waiting.is_some())
 }
 
+/// True when `exec` waits for a free key and is first in its queue.
+///
+/// A release appends no event to the history of a waiter. So a parked
+/// remote decision reads this to see that its next acquire gets a grant.
+/// Only the first waiter of a key reads `true`, so the FIFO order holds.
+pub fn can_grant(conn: &Connection, exec: ExecutionId) -> SqliteResult<bool> {
+    let ready = conn
+        .prepare_cached(
+            "SELECT 1 FROM harvest_mutex_waiters AS w WHERE w.waiter_exec_id = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM harvest_mutex_locks AS l WHERE l.lock_key = w.lock_key) \
+             AND NOT EXISTS (SELECT 1 FROM harvest_mutex_waiters AS h \
+                 WHERE h.lock_key = w.lock_key AND h.waiter_seq < w.waiter_seq) \
+             LIMIT 1",
+        )?
+        .query_row(params![exec.to_string()], |_| Ok(()))
+        .optional()?;
+    Ok(ready.is_some())
+}
+
 /// Release every lock that `exec` holds, and remove it from every queue.
 ///
 /// Each terminal state setter in [`store`](crate::store) calls it in the
@@ -134,7 +154,7 @@ mod tests {
     use autumn_harvest::ExecutionId;
     use rusqlite::Connection;
 
-    use super::{acquire, drop_stale_waits, release, release_all};
+    use super::{acquire, can_grant, drop_stale_waits, release, release_all};
     use crate::schema;
 
     fn open() -> Connection {
@@ -207,5 +227,25 @@ mod tests {
         release_all(&conn, b).unwrap();
         release_all(&conn, a).unwrap();
         assert!(acquire(&conn, c, "k").unwrap().is_some(), "c is now first");
+    }
+
+    // Only the first waiter of a free key can get the lock.
+    #[test]
+    fn only_the_first_waiter_of_a_free_key_can_get_it() {
+        let conn = open();
+        let (h, a, b) = (ExecutionId::new(), ExecutionId::new(), ExecutionId::new());
+        let seq = acquire(&conn, h, "k").unwrap().unwrap();
+        assert_eq!(acquire(&conn, a, "k").unwrap(), None);
+        assert_eq!(acquire(&conn, b, "k").unwrap(), None);
+        assert!(!can_grant(&conn, a).unwrap(), "the key is held");
+        assert!(
+            !can_grant(&conn, h).unwrap(),
+            "the holder waits for nothing"
+        );
+        release(&conn, h, "k", seq).unwrap();
+        assert!(can_grant(&conn, a).unwrap(), "a is first");
+        assert!(!can_grant(&conn, b).unwrap(), "b is behind a");
+        release_all(&conn, a).unwrap();
+        assert!(can_grant(&conn, b).unwrap(), "b is first now");
     }
 }

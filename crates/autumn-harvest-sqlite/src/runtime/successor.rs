@@ -32,6 +32,9 @@ pub(super) struct Successor {
     /// The type that the `WorkflowContinuedAsNew` event names. `None` for a
     /// same-type successor.
     pub(super) named_type: Option<String>,
+    /// The target type that a remote verdict froze. The successor starts
+    /// with it, see `frozen_or`. `None` for a type of this process.
+    pub(super) frozen: Option<crate::remote_decision::FrozenRun>,
 }
 
 /// Who holds the key of the target type, as the slot probe reads it.
@@ -92,6 +95,7 @@ impl SqliteRuntime {
                 workflow_name: workflow_name.to_owned(),
                 keys: None,
                 named_type: None,
+                frozen: None,
             }));
         };
         if target.trim().is_empty() {
@@ -99,13 +103,21 @@ impl SqliteRuntime {
                 "continue_as_new target workflow type must not be blank".to_owned(),
             ));
         }
-        if self.dags.contains_key(target) {
+        // The type that a remote verdict froze wins, see `frozen_or`. The
+        // decider freezes a plain workflow type only, never a DAG.
+        let frozen = self
+            .remote_decisions
+            .frozen
+            .as_ref()
+            .and_then(|runs| runs.successor(exec, target))
+            .cloned();
+        if frozen.is_none() && self.dags.contains_key(target) {
             return Ok(Err(format!(
                 "continue_as_new target '{target}' is a registered DAG, not a plain workflow \
                  type. A DAG run needs its admission gates, so trigger the DAG instead"
             )));
         }
-        if !self.workflows.contains_key(target) {
+        if frozen.is_none() && !self.workflows.contains_key(target) {
             return Ok(Err(format!(
                 "continue_as_new target workflow type '{target}' is not registered on this \
                  worker. Register the handler before a run continues into it"
@@ -125,20 +137,38 @@ impl SqliteRuntime {
         if let Some(error) = occupied_key_error(target, workflow_id, occupant) {
             return Ok(Err(error));
         }
-        if let Err(error) = check_input_cap(input, self.input_cap(target)) {
+        // An input over the offload threshold goes to the store, so the cap
+        // counts its reference, as on Postgres.
+        let cap = frozen.as_ref().map_or_else(
+            || self.input_cap(target),
+            |run| super::WorkflowPolicy::thawed(run).admission().input_cap(),
+        );
+        if let Err(error) = check_input_cap(input, cap)
+            && !self.offloads(input)
+        {
             return Ok(Err(error.to_string()));
         }
-        let keys = match self.workflow_policies.get(target) {
-            Some(policy) => match policy.admission().run_keys(input) {
-                Ok(keys) => keys,
-                Err(error) => return Ok(Err(error.to_string())),
-            },
-            None => RunKeys::default(),
+        // A frozen refusal of the quota key fails the run here, with the
+        // error of an inline refusal. The text is the Postgres one, which
+        // names the target type.
+        let keys = match (&frozen, self.workflow_policies.get(target)) {
+            (Some(run), _) => RunKeys::frozen(&run.admission()),
+            (None, Some(policy)) => policy.admission().run_keys(input),
+            (None, None) => Ok(RunKeys::default()),
+        };
+        let keys = match keys {
+            Ok(keys) => keys,
+            Err(error) => {
+                return Ok(Err(
+                    super::admission::named_refusal(error, target).to_string()
+                ));
+            }
         };
         Ok(Ok(Successor {
             workflow_name: target.to_owned(),
             keys: Some(keys),
             named_type: Some(target.to_owned()),
+            frozen,
         }))
     }
 

@@ -47,6 +47,9 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 // ── DAG + activity definitions under test ───────────────────────────────────
 //
 // Node name == activity name. Distinct activities give distinct node names.
@@ -380,6 +383,7 @@ async fn retry_linear_dag_from_failed_node_carries_upstream_and_completes() {
     .await;
 
     assert_eq!(status, StatusCode::CREATED, "retry response: {body}");
+    wire_contract::dag_retry_shape(&body, false);
     assert_eq!(body["reset_to_event_id"], 4);
     assert_eq!(body["nodes_carried_over"], json!(["step_a", "step_b"]));
     assert_eq!(body["nodes_to_re_execute"], json!(["step_c", "step_d"]));
@@ -568,6 +572,7 @@ async fn retry_dry_run_returns_plan_without_writing() {
     .await;
 
     assert_eq!(status, StatusCode::OK, "dry-run response: {body}");
+    wire_contract::dag_retry_shape(&body, true);
     assert_eq!(body["dry_run"], json!(true));
     assert_eq!(body["reset_to_event_id"], 4);
     assert_eq!(body["nodes_carried_over"], json!(["step_a", "step_b"]));

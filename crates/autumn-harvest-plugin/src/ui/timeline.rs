@@ -617,7 +617,7 @@ pub(super) async fn workflow_timeline_ui(
 /// `{api_base}/workflows/{id}/timeline`. So the link spells the full path from
 /// the api base, like the page's `base_href = "../../"` nav. A bare `../{id}`
 /// depends on `..` stripping exactly the `timeline` segment.
-pub(super) fn render_timeline_body(
+pub fn render_timeline_body(
     timeline: &Timeline,
     execution: &WorkflowExecution,
     now: Timestamp,

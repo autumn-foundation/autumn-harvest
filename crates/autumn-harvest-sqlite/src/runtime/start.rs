@@ -1,11 +1,12 @@
 //! Workflow start ingress.
 
 use autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_INPUT_BYTES;
+use autumn_harvest::types::StartSource;
 use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
 use serde_json::Value;
 
+use super::completion::Fire;
 use crate::error::{SqliteError, SqliteResult};
-use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::SqliteRuntime;
@@ -14,6 +15,29 @@ use super::outcome::{StartOptions, StartOutcome};
 use super::run_rows::RunFields;
 use super::spec::fresh_run_config;
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
+use crate::start_idempotency::{self, Claim};
+use autumn_harvest::start_idempotency::{
+    DEFAULT_START_IDEMPOTENCY_WINDOW, START_IDEMPOTENCY_PURGE_BATCH,
+};
+
+/// The gate and the idempotency key of a checked start.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Keyed<'a> {
+    /// Whether an admission gate can refuse a new run.
+    pub(super) gated: bool,
+    /// The idempotency key of the start, if it has one.
+    pub(super) key: Option<&'a str>,
+}
+
+/// The window `window` in milliseconds. A zero window gives the default.
+pub(super) fn window_ms(window: std::time::Duration) -> i64 {
+    let window = if window.is_zero() {
+        DEFAULT_START_IDEMPOTENCY_WINDOW
+    } else {
+        window
+    };
+    i64::try_from(window.as_millis()).unwrap_or(i64::MAX).max(1)
+}
 
 impl SqliteRuntime {
     /// Start a fresh workflow execution, appending its `WorkflowStarted` event.
@@ -149,6 +173,9 @@ impl SqliteRuntime {
         // An unknown workflow is the first other error, as on every other
         // start path.
         self.check_registered(workflow_name)?;
+        if let Some(outcome) = self.replayed_start(workflow_name, &options)? {
+            return Ok(outcome);
+        }
         check_options(&options)?;
         let StartOptions {
             workflow_id,
@@ -156,18 +183,36 @@ impl SqliteRuntime {
             memo,
             search_attributes,
             tenant,
+            completion_callbacks,
+            context_headers,
+            queue,
+            start_source,
+            start_source_ref,
+            idempotency_key,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),
             search_attrs: (!search_attributes.is_empty()).then_some(&search_attributes),
             tenant: tenant.as_deref(),
+            completion_callbacks: completion_callbacks.as_ref(),
+            context_headers: context_headers.as_ref(),
+            queue: queue.as_deref(),
+            start_source: start_source.as_ref().map(StartSource::as_str),
+            start_source_ref: start_source_ref.as_deref(),
         };
-        self.start_workflow_with_policy_inner(
+        let input = capped("workflow_input", input)?;
+        self.check_start(workflow_name, &input)?;
+        self.refuse_deferrable(workflow_name, &input)?;
+        self.start_checked(
             workflow_name,
             workflow_id.as_deref(),
             input,
             reuse_policy,
             fields,
+            Keyed {
+                gated: true,
+                key: idempotency_key.as_deref(),
+            },
         )
     }
 
@@ -258,11 +303,26 @@ impl SqliteRuntime {
         let input = capped("workflow_input", input)?;
         self.check_start(workflow_name, &input)?;
         self.refuse_deferrable(workflow_name, &input)?;
-        self.start_checked(workflow_name, workflow_id, input, policy, fields, true)
+        self.start_checked(
+            workflow_name,
+            workflow_id,
+            input,
+            policy,
+            fields,
+            Keyed {
+                gated: true,
+                key: None,
+            },
+        )
     }
 
     /// The start transaction of a start that passed its checks. With
-    /// `gated`, an admission gate can refuse a new run.
+    /// `keyed.gated`, an admission gate can refuse a new run.
+    ///
+    /// A start with an idempotency key first reads the claim of its key. A
+    /// live claim returns its run, before the reuse policy and the gate,
+    /// as on Postgres. A tenant start does not get a run of another tenant.
+    /// Else the start runs, and the claim names the run that it returns.
     pub(super) fn start_checked(
         &mut self,
         workflow_name: &str,
@@ -270,16 +330,40 @@ impl SqliteRuntime {
         input: Value,
         policy: WorkflowIdReusePolicy,
         fields: RunFields<'_>,
-        gated: bool,
+        keyed: Keyed<'_>,
     ) -> SqliteResult<StartOutcome> {
+        let Keyed { gated, key } = keyed;
         // An overdue prior ends first, so the reuse policy sees it terminal.
         if let Some(id) = workflow_id.filter(|id| !id.trim().is_empty()) {
             self.seal_key_if_overdue(workflow_name, id)?;
         }
         let now = (self.now_fn)().as_millisecond();
-        let mut config = self.start_config(workflow_name, now)?;
-        config.tenant = fields.tenant.map(str::to_owned);
+        let config = self
+            .start_config(workflow_name, now)?
+            .of_caller(fields.tenant, fields.queue);
+        let window = self.start_idempotency_window_ms;
         let tx = self.conn.transaction()?;
+        if let Some(key) = key {
+            match start_idempotency::claimed(&tx, workflow_name, key, now, window)? {
+                Claim::Live(exec_id) => {
+                    refuse_crossed_replay(
+                        &tx,
+                        fields.tenant,
+                        exec_id,
+                        workflow_name,
+                        workflow_id.unwrap_or_default(),
+                    )?;
+                    return Ok(StartOutcome {
+                        exec_id,
+                        created: false,
+                        deduplicated: true,
+                    });
+                }
+                Claim::Dangling => start_idempotency::delete_dangling(&tx, workflow_name, key)?,
+                Claim::Free => {}
+            }
+        }
+        let effects = super::completion::terminal_effects!(self);
         let outcome = start_in_tx(
             &tx,
             workflow_name,
@@ -297,15 +381,103 @@ impl SqliteRuntime {
                     .get(workflow_name)
                     .as_ref()
                     .map(crate::runtime::WorkflowPolicy::admission),
-                gated,
-                mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+                frozen_keys: None,
+                gated: gated.then_some(effects.gates),
+                mint: effects.mint,
+                superseded: Fire::All(&effects),
+                metrics: effects.metrics,
             },
         )?;
+        if let Some(key) = key {
+            start_idempotency::claim(&tx, workflow_name, key, outcome.exec_id, now, window)?;
+        }
         tx.commit()?;
         // A replaced prior closes, and its cascade can seal descendants
         // (issue #2026).
         self.forget_sealed_strikes()?;
         Ok(outcome)
+    }
+
+    /// The run of a live claim of the key in `options`, for a retry of a
+    /// committed keyed start. `None` for a start with no key.
+    ///
+    /// A retry creates no new work, so the checks of a fresh start do not
+    /// apply to it, as on Postgres. A later deployment can lower the input
+    /// cap, add a schema or add a throttle, and the retry still gets its
+    /// run. So each keyed entry calls this after the type lookup and before
+    /// each other check.
+    ///
+    /// A claim on a run of another tenant is a miss. The start then meets
+    /// every check, and its transaction refuses the tenant. That
+    /// transaction reads the claim again, so two first starts of one key
+    /// still give one run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::InvalidTenant`] for a tenant that is not
+    /// valid, or a read error.
+    pub fn replayed_start(
+        &self,
+        workflow_name: &str,
+        options: &StartOptions,
+    ) -> SqliteResult<Option<StartOutcome>> {
+        let Some(key) = options.idempotency_key.as_deref() else {
+            return Ok(None);
+        };
+        let tenant = options.tenant.as_deref();
+        check_tenant(tenant)?;
+        let now = (self.now_fn)().as_millisecond();
+        let window = self.start_idempotency_window_ms;
+        let Claim::Live(exec_id) =
+            start_idempotency::claimed(&self.conn, workflow_name, key, now, window)?
+        else {
+            return Ok(None);
+        };
+        if tenant.is_some() {
+            let run = store::run_tenant(&self.conn, exec_id)?;
+            if autumn_harvest::tenant::crosses_tenant(tenant, run.as_deref()) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(StartOutcome {
+            exec_id,
+            created: false,
+            deduplicated: true,
+        }))
+    }
+
+    /// Set the window of a start idempotency key, as
+    /// `HarvestBuilder::start_idempotency_window` sets it on Postgres. A
+    /// second start of a key inside the window returns the run of the
+    /// first. A zero window gives the default of 24 hours, as the Postgres
+    /// sweep does.
+    pub fn set_start_idempotency_window(&mut self, window: std::time::Duration) {
+        self.start_idempotency_window_ms = window_ms(window);
+    }
+
+    /// The window of a start idempotency key. See
+    /// [`set_start_idempotency_window`](Self::set_start_idempotency_window).
+    #[must_use]
+    pub const fn start_idempotency_window(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.start_idempotency_window_ms.unsigned_abs())
+    }
+
+    /// Delete at most one batch of the start idempotency claims past the
+    /// window, oldest first. The driver calls it on each tick, as the
+    /// Postgres timeout scanner sweeps its shards. Returns how many it
+    /// deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence failure.
+    pub fn sweep_expired_start_idempotency(&mut self) -> SqliteResult<usize> {
+        let now = (self.now_fn)().as_millisecond();
+        start_idempotency::purge_expired(
+            &self.conn,
+            now,
+            self.start_idempotency_window_ms,
+            START_IDEMPOTENCY_PURGE_BATCH,
+        )
     }
 
     /// Set the fleet ceilings of the run timeouts, as `HarvestBuilder` sets

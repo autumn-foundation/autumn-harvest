@@ -35,6 +35,28 @@ pub(super) fn validate_retention_overrides(
     Ok(())
 }
 
+/// Refuse a plain workflow schedule that sets `all_writable_shards`.
+///
+/// `all_writable_shards` is only honoured on the fire path for DAG
+/// schedules and the built-in liveness canary (issue #796). A plain
+/// workflow opting in would register on every writable shard yet mint
+/// executions on the default shard (see the field docs). Reject fast so
+/// the footgun surfaces as a clear build error instead of silent
+/// duplicate/cross-shard-inconsistent runs at fire time.
+pub(super) fn validate_all_writable_shards(
+    schedule: &WorkflowSchedule,
+) -> Result<(), HarvestBuilderError> {
+    if schedule.all_writable_shards
+        && schedule.dag_name.is_none()
+        && !crate::canary::is_canary_workflow(&schedule.workflow_name)
+    {
+        return Err(HarvestBuilderError::AllWritableShardsUnsupported {
+            workflow_name: schedule.workflow_name.clone(),
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn validate_workflow_schedules(
     schedules: &[WorkflowSchedule],
     workflows: &[crate::info::WorkflowInfo],
@@ -61,20 +83,7 @@ pub(super) fn validate_workflow_schedules(
                 reason: "workflow schedule targets an auto-registered DAG workflow; use the DAG schedule registration instead".to_string(),
             });
         }
-        // `all_writable_shards` is only honoured on the fire path for DAG
-        // schedules and the built-in liveness canary (issue #796). A plain
-        // workflow opting in would register on every writable shard yet mint
-        // executions on the default shard (see the field docs). Reject fast so
-        // the footgun surfaces as a clear build error instead of silent
-        // duplicate/cross-shard-inconsistent runs at fire time.
-        if schedule.all_writable_shards
-            && schedule.dag_name.is_none()
-            && !crate::canary::is_canary_workflow(&schedule.workflow_name)
-        {
-            return Err(HarvestBuilderError::AllWritableShardsUnsupported {
-                workflow_name: schedule.workflow_name.clone(),
-            });
-        }
+        validate_all_writable_shards(schedule)?;
         // Validate timezone names early so operators get a typed error rather
         // than a silent bad-timezone panic at first scheduler tick.
         if let crate::policy::Schedule::CronInTimezone { tz, .. } = &schedule.schedule

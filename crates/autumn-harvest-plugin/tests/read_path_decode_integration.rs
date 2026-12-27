@@ -184,6 +184,11 @@ struct AppConfig<'a> {
 }
 
 fn build_app_with(pool: &DbPool, config: &AppConfig<'_>) -> HarvestApiApp {
+    harvest_api_router(api_state_with(pool, config))
+}
+
+/// The API state of [`build_app_with`], so a test can change it first.
+fn api_state_with(pool: &DbPool, config: &AppConfig<'_>) -> HarvestApiState {
     let api_state = HarvestApiState::new();
     if config.admin {
         api_state.set_admin_auth_boundary(true);
@@ -211,7 +216,7 @@ fn build_app_with(pool: &DbPool, config: &AppConfig<'_>) -> HarvestApiApp {
         HarvestRetentionRuntime::disabled(autumn_harvest::RetentionConfig::default()),
         ShardRouter::default(),
     ));
-    harvest_api_router(api_state)
+    api_state
 }
 
 /// The full decode-enabled admin app.
@@ -1625,6 +1630,104 @@ async fn sse_stream_rejects_a_non_numeric_last_event_id() {
         .expect("read error body");
     let json: Value = serde_json::from_slice(&bytes).expect("error body must be JSON");
     assert_eq!(json["error"], "invalid_last_event_id");
+    wire_contract::invalid_last_event_id_body_shape(&json);
+}
+
+/// A negative `Last-Event-ID` names no event. It answers `400`, as the
+/// durable stream does, and never falls open to a full backfill.
+#[tokio::test]
+async fn sse_stream_rejects_a_negative_last_event_id() {
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let app = build_app_with(
+        &pool,
+        &AppConfig {
+            admin: true,
+            codecs: false,
+            decode_on_read: false,
+            notification_url: Some(&url),
+        },
+    );
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+    let exec_id = seed_running(&mut conn, "sse-negative-cursor", json!({})).await;
+
+    for cursor in ["-1", "-2147483648"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/executions/{exec_id}/events/stream"))
+                    .header("last-event-id", cursor)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("request must complete");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{cursor}");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read error body");
+        let json: Value = serde_json::from_slice(&bytes).expect("error body must be JSON");
+        wire_contract::invalid_last_event_id_body_shape(&json);
+    }
+}
+
+/// A backfill over the buffer depth answers `409`. The body names the last
+/// row that the backfill read, one past the depth.
+#[tokio::test]
+async fn sse_stream_answers_409_when_the_backfill_exceeds_the_buffer_depth() {
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let api_state = api_state_with(
+        &pool,
+        &AppConfig {
+            admin: true,
+            codecs: false,
+            decode_on_read: false,
+            notification_url: Some(&url),
+        },
+    );
+    api_state.set_sse_buffer_depth(2);
+    let app = harvest_api_router(api_state);
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+    let exec_id = seed_running(&mut conn, "sse-slow-consumer", json!({})).await;
+    append_events(
+        &mut conn,
+        exec_id,
+        &[
+            WorkflowEvent::SignalReceived {
+                signal_name: "a".into(),
+                payload: json!(1),
+            },
+            WorkflowEvent::SignalReceived {
+                signal_name: "b".into(),
+                payload: json!(2),
+            },
+            WorkflowEvent::SignalReceived {
+                signal_name: "c".into(),
+                payload: json!(3),
+            },
+        ],
+    )
+    .await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/executions/{exec_id}/events/stream"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("request must complete");
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read error body");
+    let json: Value = serde_json::from_slice(&bytes).expect("error body must be JSON");
+    assert_eq!(wire_contract::slow_consumer_body_shape(&json), 2);
 }
 
 /// AC6: decode-only-when-admin. On an ungated route, a non-admin caller

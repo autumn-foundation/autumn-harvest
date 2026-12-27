@@ -11,6 +11,18 @@
 //! fleet delete ► the fleet aborts the worker ─► on_delete removes the file
 //! ```
 //!
+//! Two processes can share one fleet root on one volume (issue #2948). The
+//! flock on `<file>.lock` elects the one process that drives each Harvest
+//! file. A process that meets the lock of a sibling refuses the open, and
+//! keeps that answer for one tick:
+//!
+//! ```text
+//! open ──► a driver here? ──► serve it
+//!      └─► the sibling mark of the last tick? ──► refuse (503)
+//!      └─► probe <file>.lock, no wait ──► held by a sibling ──► mark, refuse
+//!                                     └─► free ──► open and drive it here
+//! ```
+//!
 //! The fleet decides when a tenant is open. A closed tenant runs nothing.
 //! Each driver reports when its file next has due work, and a sweep opens the
 //! tenant then. See [`super::wake`]. The registry copy of each handle holds no
@@ -25,8 +37,9 @@ use std::time::{Duration, Instant};
 
 use autumn_harvest::shard::ShardRouter;
 use autumn_harvest::types::ShardId;
+use autumn_harvest_sqlite::SqliteError;
 use autumn_web::AppState;
-use autumn_web::db::fleet::{DatabaseFleet, FleetDatabase, FleetLifecycle};
+use autumn_web::db::fleet::{DatabaseFleet, FleetDatabase, FleetError, FleetLifecycle};
 use autumn_web::error::AutumnError;
 use autumn_web::fleet_layout::FleetDbKey;
 use autumn_web::reexports::axum;
@@ -41,6 +54,12 @@ use super::wake::{WakeBook, WakeReport};
 
 /// How long a caller waits for a tenant driver that another task starts.
 const START_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a driver waits for another host to answer a read of the
+/// default slot file. The wait blocks the driver thread.
+const REMOTE_READ: Duration = Duration::from_secs(2);
+
+mod bounded;
 
 /// The files that a delete removes with a Harvest file: the SQLite
 /// sidecars and the replica records.
@@ -133,17 +152,26 @@ pub fn tenant_harvest_file(database: &Path) -> PathBuf {
     super::sibling_harvest_file(database)
 }
 
-/// The boot warning of a fleet whose slots have owners while its tenant
-/// Harvest files have no replica. `None` when the setup needs no warning.
-pub const fn ownership_warning(owned: bool, replicated: bool) -> Option<&'static str> {
-    if owned && !replicated {
+/// The boot warning of a fleet whose slots have owners while its Harvest
+/// files have no replica. `slots` names the slot files of slot mode, else
+/// the tenant files. `None` when the setup needs no warning. The boot
+/// refuses nothing.
+pub const fn ownership_warning(owned: bool, replicated: bool, slots: bool) -> Option<&'static str> {
+    if !owned || replicated {
+        return None;
+    }
+    if slots {
         return Some(
-            "fleet ownership is on, but the tenant Harvest files have no replica: a host that \
-             takes over a slot from another host starts from its own copy of each file, or from \
-             none",
+            "fleet ownership is on, but the slot Harvest files have no replica: a host that \
+             takes over a slot range from another host starts from its own copy of each slot \
+             file, or from none",
         );
     }
-    None
+    Some(
+        "fleet ownership is on, but the tenant Harvest files have no replica: a host that \
+         takes over a slot from another host starts from its own copy of each file, or from \
+         none",
+    )
 }
 
 /// One tenant in the registry. The number is the start generation.
@@ -185,6 +213,10 @@ pub enum Placement {
         /// cross-type continue-as-new asks it who holds the target key. Each
         /// runtime of the fleet and the control runtime share it.
         occupancy: Arc<autumn_harvest_sqlite::SlotFileOccupancy>,
+        /// The code schedules that moved off the control file, as the
+        /// control file keeps them. Each target slot takes the state of one
+        /// once, when it opens.
+        carried: Arc<super::slot_schedules::CarriedSchedules>,
     },
 }
 
@@ -211,6 +243,25 @@ struct Shared {
     /// The wake times of the tenants. `None` when the app has no control
     /// database: a closed tenant then waits for its next open.
     wakes: Option<Arc<WakeBook>>,
+    /// The files that a sibling process drives, each until the end of the
+    /// tick of its probe. A refusal in that tick sends no probe.
+    siblings: Mutex<HashMap<FleetDbKey, Instant>>,
+    /// The inbox of the control database in slot mode. Each open of a file
+    /// drains the rows of that file.
+    inbox: std::sync::OnceLock<Arc<super::inbox::Inbox>>,
+    /// Whether this process is a front: `harvest.worker_enabled = false`.
+    /// A front drives no file, so it serves each one through the inbox.
+    front: std::sync::atomic::AtomicBool,
+    /// The control Harvest file. Each file that this fleet opens copies the
+    /// route completion triggers of that file at its open.
+    control_file: std::sync::OnceLock<PathBuf>,
+    /// Whether an operator drains this process. A drained process opens
+    /// no new file. It serves each file that it does not drive through the
+    /// inbox, as a front does. See [`super::workers`].
+    draining: std::sync::atomic::AtomicBool,
+    /// The change streams of this process. Each file that a driver opens
+    /// joins each of them.
+    change_feeds: super::change_feed::FleetFeeds,
 }
 
 /// The per-tenant Harvests of a fleet app.
@@ -260,7 +311,307 @@ impl HarvestFleet {
                 replicas,
                 restore_turn: tokio::sync::Mutex::new(()),
                 wakes,
+                siblings: Mutex::new(HashMap::new()),
+                inbox: std::sync::OnceLock::new(),
+                front: std::sync::atomic::AtomicBool::new(false),
+                control_file: std::sync::OnceLock::new(),
+                draining: std::sync::atomic::AtomicBool::new(false),
+                change_feeds: super::change_feed::FleetFeeds::default(),
             }),
+        }
+    }
+
+    /// Give the fleet the control Harvest file. Each later open of a file
+    /// copies the route completion triggers of the control file. The boot
+    /// sets it before the first open.
+    pub(crate) fn set_control_file(&self, control: PathBuf) {
+        let _ = self.shared.control_file.set(control);
+    }
+
+    /// The control Harvest file, once the boot set it.
+    pub(crate) fn control_file(&self) -> Option<&Path> {
+        self.shared.control_file.get().map(PathBuf::as_path)
+    }
+
+    /// Join `files` to each file that a driver of this process opens. Each
+    /// file that runs now joins at once. Returns the id of the join.
+    pub(crate) fn join_changes(&self, files: &Arc<super::change_feed::FeedFiles>) -> u64 {
+        let id = self.shared.change_feeds.register(files);
+        files.reconcile(&self.running_files());
+        id
+    }
+
+    /// End the join `id` of [`join_changes`](Self::join_changes).
+    pub(crate) fn leave_changes(&self, id: u64) {
+        self.shared.change_feeds.forget(id);
+    }
+
+    /// Each file whose driver runs or starts in this process now, with the
+    /// start generation of that driver. One lock covers the whole read.
+    pub(crate) fn running_files(&self) -> super::change_feed::LiveFiles {
+        let tenants = self.shared.lock();
+        let mut running = Vec::new();
+        let mut starting = Vec::new();
+        for (key, slot) in tenants.iter() {
+            match slot {
+                Slot::Running(generation, handle) => {
+                    running.push((key.clone(), *generation, handle.clone()));
+                }
+                Slot::Starting(generation) => starting.push((key.clone(), *generation)),
+            }
+        }
+        // A start takes its generation under this lock.
+        let newest = self.shared.generation.load(Ordering::Relaxed);
+        drop(tenants);
+        super::change_feed::LiveFiles {
+            running,
+            starting,
+            newest,
+        }
+    }
+
+    /// The Harvest file of each database that the change stream watches:
+    /// each slot of the set, or each tenant database on this volume. A
+    /// file can be missing.
+    pub(crate) async fn change_watch_files(&self) -> Vec<(FleetDbKey, PathBuf)> {
+        let keys = match &self.shared.placement {
+            Placement::Slot { slots, .. } => slots
+                .iter()
+                .filter_map(|slot| super::slots::key_of(slots, *slot))
+                .collect(),
+            Placement::Tenant => self.shared.fleet.list().await.unwrap_or_default(),
+        };
+        keys.into_iter()
+            .map(|key| {
+                let path = tenant_harvest_file(&self.shared.fleet.path_of(&key));
+                (key, path)
+            })
+            .collect()
+    }
+
+    /// Give the fleet the inbox of the control database. Each later open
+    /// of a file drains the rows of that file.
+    pub(crate) fn set_inbox(&self, inbox: Arc<super::inbox::Inbox>) {
+        let _ = self.shared.inbox.set(inbox);
+    }
+
+    /// The inbox of the control database, or `None` before the boot gives
+    /// it.
+    pub(crate) fn inbox(&self) -> Option<&Arc<super::inbox::Inbox>> {
+        self.shared.inbox.get()
+    }
+
+    /// Make this fleet a front: it drives no file, and it serves each file
+    /// through a front handle.
+    pub(crate) fn set_front(&self) {
+        self.shared
+            .front
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether this fleet is a front.
+    pub(crate) fn is_front(&self) -> bool {
+        self.shared.front.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Drain this fleet: it opens no new file from now on. Each file that
+    /// it drives keeps its driver until the heartbeat closes it at the
+    /// drain deadline.
+    pub(crate) fn set_draining(&self) {
+        self.shared
+            .draining
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether an operator drains this fleet.
+    pub(crate) fn is_draining(&self) -> bool {
+        self.shared.draining()
+    }
+
+    /// A front handle of the file `key`, which another process drives.
+    ///
+    /// With `existing`, a missing file is `NotFound`. A start does not
+    /// check: the driver creates the file. Without an inbox, the answer is
+    /// [`HarvestSqliteError::DrivenElsewhere`] as before.
+    fn front_of(
+        &self,
+        key: &FleetDbKey,
+        existing: bool,
+    ) -> Result<HarvestSqlite, HarvestSqliteError> {
+        let Some(inbox) = self.shared.inbox.get() else {
+            return Err(driven_elsewhere(key));
+        };
+        let path = tenant_harvest_file(&self.shared.fleet.path_of(key));
+        if existing && !path.exists() {
+            return Err(HarvestSqliteError::Fleet(FleetError::NotFound {
+                name: key.name(),
+            }));
+        }
+        let registry = self
+            .shared
+            .registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| {
+                HarvestSqliteError::Tenant(format!(
+                    "the per-tenant Harvest has stopped, so {key} gets no front"
+                ))
+            })?;
+        let codecs = registry.codecs.clone();
+        let offloader = registry.payload_offloader.clone();
+        // The retention of a front runs no pass. It keeps the archiver of
+        // the app, so the archived-history read of a front reads the same
+        // archive.
+        let retention = Retention::for_tenant(&registry.retention)
+            .with_archiver(&registry)
+            .in_tenant_file(key.tenant().map(ToString::to_string));
+        drop(registry);
+        let front =
+            super::front::Front::new(Arc::clone(inbox), key.name(), i64::from(key.routing_slot()));
+        Ok(HarvestSqlite::front(
+            path,
+            Arc::clone(&self.shared.catalog),
+            codecs,
+            offloader,
+            Arc::new(retention),
+            front,
+        )
+        .with_schedule_slot(self.schedule_slot_of(key))
+        .for_tenant(key.clone()))
+    }
+
+    /// The slot that the schedule ids of the slot file `key` name, as the
+    /// driver of that file names them. The default slot, a tenant file and
+    /// a tenant placement name none. So a front answers the schedule id of
+    /// the driver.
+    fn schedule_slot_of(&self, key: &FleetDbKey) -> Option<ShardId> {
+        let (Placement::Slot { router, .. }, FleetDbKey::Slot(slot)) =
+            (&self.shared.placement, key)
+        else {
+            return None;
+        };
+        let slot = ShardId::new(i32::from(*slot));
+        (slot != router.default_shard()).then_some(slot)
+    }
+
+    /// The handle of the control file that the relay of this process uses.
+    /// It is the driver of this process, or a front handle while a sibling
+    /// process drives the control file. `None` before the boot fills either,
+    /// and after the release.
+    pub(crate) fn relay_control(&self) -> Option<HarvestSqlite> {
+        let relay = self
+            .shared
+            .registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()?
+            .relay
+            .clone()?;
+        relay.control_handle().cloned()
+    }
+
+    /// A front handle of the slot file that another host owns, for a start
+    /// surface with no client to redirect.
+    ///
+    /// An HTTP start route answers `421` for such a slot, so the client
+    /// retries on the owner. A broker connector, a webhook or an MCP tool
+    /// start has no such client. So its start goes through the inbox, and
+    /// the owner of the slot applies it. The owner restores the file before
+    /// it applies the op.
+    ///
+    /// # Errors
+    ///
+    /// Returns `refusal` for any refusal other than `NotOwner`, and the
+    /// refusal of [`Self::front_of`] otherwise.
+    pub(crate) fn forward_to_owner(
+        &self,
+        refusal: HarvestSqliteError,
+    ) -> Result<HarvestSqlite, HarvestSqliteError> {
+        let HarvestSqliteError::Fleet(FleetError::NotOwner { slot, .. }) = &refusal else {
+            return Err(refusal);
+        };
+        let Ok(key) = FleetDbKey::slot(*slot) else {
+            return Err(refusal);
+        };
+        self.front_of(&key, false)
+    }
+
+    /// Let the slot probe read the schedule queue of the default slot when
+    /// another host owns that slot.
+    ///
+    /// A completion trigger with no queue takes the queue of the schedule of
+    /// its target. Slot mode keeps that schedule in the default slot file,
+    /// as Postgres keeps it on the default shard. The probe reads a file of
+    /// this host directly. For a slot of another host, it sends a read
+    /// through the inbox, and the owner answers it from a reader of the file.
+    /// A fleet of tenant files has no default slot, so this does nothing.
+    pub(crate) fn reach_default_slot_schedules(&self) {
+        let Placement::Slot {
+            router, occupancy, ..
+        } = &self.shared.placement
+        else {
+            return;
+        };
+        let Some(key) = u16::try_from(router.default_shard().as_i32())
+            .ok()
+            .and_then(|slot| FleetDbKey::slot(slot).ok())
+        else {
+            return;
+        };
+        // A weak link: the probe lives inside the fleet that it reads.
+        let shared = Arc::downgrade(&self.shared);
+        occupancy.set_remote_schedule_queue(Box::new(move |workflow_name| {
+            let shared = shared
+                .upgrade()
+                .ok_or_else(|| "the slot fleet has stopped".to_owned())?;
+            Self { shared }.remote_schedule_queue(&key, workflow_name)
+        }));
+    }
+
+    /// The schedule queue of `workflow_name` in the file `key` of another
+    /// host, through the inbox.
+    ///
+    /// The probe runs on the driver thread inside a terminal transaction, so
+    /// the read blocks that thread. [`REMOTE_READ`] bounds it. The owner
+    /// answers from a reader of the file, never from its driver. So two
+    /// hosts that read each other do not wait on each other.
+    ///
+    /// A worker thread of a multi-thread runtime runs the read itself. On a
+    /// current-thread runtime, the driver holds the only thread of the app.
+    /// So the read runs on a thread of its own, with a runtime of its own.
+    /// Each runtime flavor then reads the same schedule.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the owner does not answer in time.
+    fn remote_schedule_queue(
+        &self,
+        key: &FleetDbKey,
+        workflow_name: &str,
+    ) -> Result<Option<String>, String> {
+        let file = self
+            .front_of(key, false)
+            .map_err(|error| error.to_string())?;
+        let read = super::forwarded::ScheduleQueue {
+            workflow_name: workflow_name.to_owned(),
+        };
+        bounded::wait_at_most(REMOTE_READ, async move { file.forward(read).await })
+            .map_err(|error| format!("the read of the owner of {key} failed: {error}"))?
+            .ok_or_else(|| format!("the owner of {key} did not answer in time"))?
+            .map_err(|error| error.to_string())
+    }
+
+    /// `opened`, or a front handle when another process drives the file.
+    fn or_front(
+        &self,
+        key: &FleetDbKey,
+        opened: Result<HarvestSqlite, HarvestSqliteError>,
+        existing: bool,
+    ) -> Result<HarvestSqlite, HarvestSqliteError> {
+        match opened {
+            Err(HarvestSqliteError::DrivenElsewhere { .. }) => self.front_of(key, existing),
+            other => other,
         }
     }
 
@@ -291,6 +642,60 @@ impl HarvestFleet {
         }
     }
 
+    /// Open each slot file that a code schedule targets, so its driver
+    /// registers and fires the schedule. Each open records the next wake of
+    /// the slot, so a closed slot wakes for its next fire.
+    ///
+    /// A slot that another host owns is left to its owner. Tenant mode
+    /// opens none: the control file holds its code schedules.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of an open, such as a schedule that the slot file
+    /// refuses.
+    pub(crate) async fn open_schedule_slots(&self) -> Result<(), HarvestSqliteError> {
+        let Placement::Slot { router, slots, .. } = &self.shared.placement else {
+            return Ok(());
+        };
+        let Some(registry) = self
+            .shared
+            .registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(());
+        };
+        if !registry.scheduler_enabled {
+            return Ok(());
+        }
+        let targeted: Vec<FleetDbKey> = slots
+            .iter()
+            .filter(|slot| {
+                registry.schedules.iter().any(|schedule| {
+                    super::slot_schedules::on_slots(schedule)
+                        && autumn_harvest::shard_rules::schedule_targets_shard(
+                            schedule, router, **slot,
+                        )
+                })
+            })
+            .filter_map(|slot| super::slots::key_of(slots, *slot))
+            .filter(|key| self.shared.fleet.owns(key))
+            .collect();
+        drop(registry);
+        for key in targeted {
+            match self.open(&key).await {
+                Ok(_) => {}
+                // The sibling that drives the file fires its schedules.
+                Err(HarvestSqliteError::DrivenElsewhere { .. }) => {
+                    tracing::info!(slot = %key, "a sibling process drives the slot file");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     /// The Harvest of the tenant that `routing_key` routes to. It opens the
     /// tenant database when it is closed.
     ///
@@ -317,6 +722,9 @@ impl HarvestFleet {
         routing_key: &str,
     ) -> Result<HarvestSqlite, HarvestSqliteError> {
         let key = self.shared.fleet.key_for(routing_key)?;
+        if self.sibling_driven(&key) {
+            return self.front_of(&key, true);
+        }
         let Some(background) = self.shared.fleet.open_background(&key).await? else {
             return Err(HarvestSqliteError::Tenant(format!(
                 "the fleet has no room to open {key} now (max_open)"
@@ -334,9 +742,55 @@ impl HarvestFleet {
     /// # Errors
     ///
     /// As [`open_for`](Self::open_for).
+    ///
+    /// A file that another process drives gets a front handle. Its writes
+    /// go through the inbox to that process.
     pub async fn open(&self, key: &FleetDbKey) -> Result<HarvestSqlite, HarvestSqliteError> {
-        let db = self.shared.fleet.open(key).await?;
+        let opened = self.open_driven(key).await;
+        self.or_front(key, opened, false)
+    }
+
+    /// As [`open`](Self::open), but a file that another process drives is
+    /// [`HarvestSqliteError::DrivenElsewhere`]. The inbox drain uses it, so
+    /// a drain never posts its row to the inbox again.
+    pub(crate) async fn open_driven(
+        &self,
+        key: &FleetDbKey,
+    ) -> Result<HarvestSqlite, HarvestSqliteError> {
+        self.refuse_sibling(key)?;
+        let db = self
+            .shared
+            .fleet
+            .open(key)
+            .await
+            .map_err(|error| self.shared.typed(key, error))?;
         self.handle_for(db).await
+    }
+
+    /// Whether a sibling process on this volume drives the Harvest file of
+    /// `key` now. A file with a driver here is never a sibling's.
+    ///
+    /// A probe that finds the sibling marks the key until the end of the
+    /// tick, so the next refusals send no probe. The probe never waits.
+    pub(crate) fn sibling_driven(&self, key: &FleetDbKey) -> bool {
+        self.is_front()
+            || (!self.has_driver(key) && (self.is_draining() || self.shared.sibling_driven(key)))
+    }
+
+    /// Whether some process drives the Harvest file of `key` now. It is this
+    /// process when its driver runs or starts. It is a sibling when that
+    /// sibling holds the lock of the file. A front drives no file, so only
+    /// the lock counts there.
+    pub(crate) fn driven_anywhere(&self, key: &FleetDbKey) -> bool {
+        self.has_driver(key) || self.shared.sibling_driven(key)
+    }
+
+    /// Refuse an open of `key` that a sibling process drives.
+    fn refuse_sibling(&self, key: &FleetDbKey) -> Result<(), HarvestSqliteError> {
+        if self.sibling_driven(key) {
+            return Err(driven_elsewhere(key));
+        }
+        Ok(())
     }
 
     /// Release the shared registry at shutdown. Later starts refuse.
@@ -429,12 +883,10 @@ impl HarvestFleet {
             }
             restored
         });
-        let restored = task
-            .await
-            .map_err(|error| autumn_web::db::fleet::FleetError::Restore {
-                name: key.name(),
-                detail: error.to_string(),
-            })?;
+        let restored = task.await.map_err(|error| FleetError::Restore {
+            name: key.name(),
+            detail: error.to_string(),
+        })?;
         Ok(restored?)
     }
 
@@ -462,6 +914,12 @@ impl HarvestFleet {
     #[must_use]
     pub fn database_fleet(&self) -> &DatabaseFleet {
         &self.shared.fleet
+    }
+
+    /// Give the decider of the task market the settings that each slot
+    /// driver gets, so a remote cycle reads the same router and occupancy.
+    pub(crate) fn place_decider(&self, runtime: &mut autumn_harvest_sqlite::SqliteRuntime) {
+        self.shared.place_decisions(runtime);
     }
 
     /// The router and the slot set in slot mode, else `None`.
@@ -504,16 +962,91 @@ impl HarvestFleet {
     /// [`HarvestSqliteError::Fleet`] when the fleet refuses the open, such
     /// as `NotFound` for a missing file or `NotOwner` for a slot of another
     /// host. [`HarvestSqliteError::Tenant`] with no room or no driver.
+    ///
+    /// A file that another process drives gets a front handle, as in
+    /// [`open`](Self::open).
     pub(crate) async fn open_existing(
         &self,
         key: &FleetDbKey,
     ) -> Result<HarvestSqlite, HarvestSqliteError> {
-        let Some(background) = self.shared.fleet.open_background(key).await? else {
-            return Err(HarvestSqliteError::Tenant(format!(
-                "the fleet has no room to open {key} now (max_open)"
-            )));
+        let opened = self
+            .open_existing_tracked(key)
+            .await
+            .and_then(|opened| opened.map(|(handle, _)| handle).ok_or_else(|| no_room(key)));
+        self.or_front(key, opened, true)
+    }
+
+    /// As [`open_existing_tracked`](Self::open_existing_tracked), but a file
+    /// that another process drives gets a front handle. A request uses it.
+    pub(crate) async fn open_existing_served(
+        &self,
+        key: &FleetDbKey,
+    ) -> Result<Option<(HarvestSqlite, bool)>, HarvestSqliteError> {
+        match self.open_existing_tracked(key).await {
+            Err(HarvestSqliteError::DrivenElsewhere { .. }) => {
+                self.front_of(key, true).map(|handle| Some((handle, false)))
+            }
+            other => other,
+        }
+    }
+
+    /// As [`open_existing`](Self::open_existing), and whether this call
+    /// opened the database. `None` is no room under `max_open`.
+    ///
+    /// A fan-out keeps the keys that it opened. It closes one of them with
+    /// [`close_background`](Self::close_background) only when a later open
+    /// has no room. A failed start closes a database that this call opened.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_existing`](Self::open_existing), but no room is `None`.
+    pub(crate) async fn open_existing_tracked(
+        &self,
+        key: &FleetDbKey,
+    ) -> Result<Option<(HarvestSqlite, bool)>, HarvestSqliteError> {
+        self.refuse_sibling(key)?;
+        let background = self
+            .shared
+            .fleet
+            .open_background(key)
+            .await
+            .map_err(|error| self.shared.typed(key, error))?;
+        let Some(background) = background else {
+            return Ok(None);
         };
-        self.handle_for(background.db).await
+        let opened = background.opened;
+        let handle = self.handle_for(background.db).await;
+        if opened && handle.is_err() {
+            let _ = self.shared.fleet.close_if_unused(key);
+        }
+        handle.map(|handle| Some((handle, opened)))
+    }
+
+    /// Close the database `key` that a background open of this process
+    /// opened, when no lease holds it now. Use or a lease keeps it open.
+    /// Returns whether the close began.
+    ///
+    /// The close waits for the drain. A closing database counts against a
+    /// hard `max_open`, so the next background open then has room.
+    pub(crate) async fn close_background(&self, key: &FleetDbKey) -> bool {
+        let begun = self.shared.fleet.close_if_unused(key);
+        if begun {
+            // The drain began above. This close waits for its end.
+            self.shared.fleet.close(key).await;
+        }
+        begun
+    }
+
+    /// Close one open database that only background opens used and that
+    /// nothing holds now, and wait for the close. Returns whether a close
+    /// began. A file that a request used stays open.
+    pub(crate) async fn close_any_background(&self) -> bool {
+        for key in self.shared.fleet.open_keys() {
+            if self.close_background(&key).await {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether `key` has a driver that runs or starts now.
@@ -597,6 +1130,58 @@ impl Shared {
         self.tenants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether an operator drains this process.
+    fn draining(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn lock_siblings(&self) -> std::sync::MutexGuard<'_, HashMap<FleetDbKey, Instant>> {
+        self.siblings.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the mark of this tick, or else a probe of the lock file,
+    /// names a sibling process as the driver of `key`. A failed probe
+    /// names none, so the open reports its own error.
+    fn sibling_driven(&self, key: &FleetDbKey) -> bool {
+        let now = Instant::now();
+        {
+            let mut siblings = self.lock_siblings();
+            match siblings.get(key) {
+                Some(until) if *until > now => return true,
+                Some(_) => {
+                    siblings.remove(key);
+                }
+                None => {}
+            }
+        }
+        let path = tenant_harvest_file(&self.fleet.path_of(key));
+        let held = autumn_harvest_sqlite::held_by_another_process(&path).unwrap_or(false);
+        if held {
+            self.mark_sibling(key);
+        }
+        held
+    }
+
+    /// Mark `key` as driven by a sibling until the end of this tick.
+    fn mark_sibling(&self, key: &FleetDbKey) {
+        self.lock_siblings()
+            .insert(key.clone(), Instant::now() + self.tick);
+    }
+
+    /// The error of a fleet open of `key`. A refusal of the open hook for
+    /// a sibling or for a drain keeps its type.
+    fn typed(&self, key: &FleetDbKey, error: FleetError) -> HarvestSqliteError {
+        let marked = self.draining()
+            || self
+                .lock_siblings()
+                .get(key)
+                .is_some_and(|until| *until > Instant::now());
+        if marked && matches!(error, FleetError::Unavailable { .. }) {
+            return driven_elsewhere(key);
+        }
+        HarvestSqliteError::Fleet(error)
+    }
+
     /// Ask the next sweep to open `key`.
     fn wake_now(&self, key: &FleetDbKey) {
         if let Some(wakes) = &self.wakes {
@@ -632,7 +1217,20 @@ impl Shared {
             generation,
             armed: true,
         };
-        let handle = self.open_driver(db, generation)?;
+        // A sibling process that drives the file keeps it. The probe goes
+        // before the replica step, which could replace the file. A drained
+        // process starts no new driver.
+        if self.draining() || self.sibling_driven(&key) {
+            return Err(driven_elsewhere(&key));
+        }
+        let handle = match self.open_driver(db, generation) {
+            Err(HarvestSqliteError::Sqlite(SqliteError::DatabaseLocked { .. }))
+                if self.sibling_driven(&key) =>
+            {
+                return Err(driven_elsewhere(&key));
+            }
+            opened => opened?,
+        };
         guard.armed = false;
         let mut tenants = self.lock();
         if !matches!(tenants.get(&key), Some(Slot::Starting(slot)) if *slot == generation) {
@@ -645,6 +1243,47 @@ impl Shared {
         drop(tenants);
         tracing::info!(tenant = %key, "tenant Harvest is running");
         Ok(())
+    }
+
+    /// Give the runtime of a slot file its router, the occupancy probe and
+    /// its code schedules, before its driver runs. Returns the slot that the
+    /// schedule ids of the file name. A tenant file is left as it is.
+    fn place_on_slot(
+        &self,
+        runtime: &mut autumn_harvest_sqlite::SqliteRuntime,
+        registry: &Registry,
+        slot: ShardId,
+    ) -> Result<Option<ShardId>, HarvestSqliteError> {
+        if !self.place_decisions(runtime) {
+            return Ok(None);
+        }
+        let Placement::Slot {
+            router, carried, ..
+        } = &self.placement
+        else {
+            return Ok(None);
+        };
+        super::slot_schedules::sync_slot_schedules(runtime, registry, router, slot, carried)
+            .map_err(HarvestSqliteError::Tenant)?;
+        Ok((slot != router.default_shard()).then_some(slot))
+    }
+
+    /// Give `runtime` each setting of the slot placement that a decision
+    /// cycle reads: the router and the occupancy probe. Returns `false` for
+    /// a tenant placement, which has none.
+    ///
+    /// The driver of each slot file and the decider of the task market both
+    /// call it. So a remote cycle places a child as the driver would.
+    fn place_decisions(&self, runtime: &mut autumn_harvest_sqlite::SqliteRuntime) -> bool {
+        let Placement::Slot {
+            router, occupancy, ..
+        } = &self.placement
+        else {
+            return false;
+        };
+        runtime.set_shard_router(Some(router.clone()));
+        runtime.set_fleet_occupancy(Some(Arc::clone(occupancy) as _));
+        true
     }
 
     fn open_driver(
@@ -686,14 +1325,20 @@ impl Shared {
         // Each id that the file mints encodes its slot. A tenant file claims
         // the routing slot of its tenant, which many tenants share. So the
         // claim names the key too.
-        runtime.claim_shard(ShardId::new(i32::from(key.routing_slot())), &key.name())?;
-        if let Placement::Slot {
-            router, occupancy, ..
-        } = &self.placement
-        {
-            runtime.set_shard_router(Some(router.clone()));
-            runtime.set_fleet_occupancy(Some(Arc::clone(occupancy) as _));
-        }
+        let slot = ShardId::new(i32::from(key.routing_slot()));
+        runtime.claim_shard(slot, &key.name())?;
+        // Postgres keeps the gates in one store, so each file reads the one
+        // gate store of the fleet. With a control database file, that store
+        // is the control database, which every host shares. Else it is the
+        // control file of this host.
+        runtime.set_gate_store(registry.gate_store.clone());
+        // A Postgres shard holds each route trigger. A file that a create
+        // did not reach copies them from the control file before its driver
+        // runs.
+        let control = self.control_file.get().map(PathBuf::as_path);
+        super::completion_triggers::seed_from_control(&mut runtime, control)
+            .map_err(HarvestSqliteError::Tenant)?;
+        let schedule_slot = self.place_on_slot(&mut runtime, &registry, slot)?;
         let export = tenant_export(&mut runtime, &registry, &key);
         // Each tenant file has its own retention status (issue #2471). The
         // control file sweeps the shared payload store for each tenant.
@@ -703,6 +1348,8 @@ impl Shared {
                 .in_tenant_file(key.tenant().map(ToString::to_string)),
         );
         let reader = super::open_reader(&path, &registry);
+        let callbacks = registry.completion_callbacks.is_some();
+        let relay = registry.relay.clone();
         drop(registry);
         let reader = reader.map_err(HarvestSqliteError::Tenant)?;
         if let Some(replicas) = &self.replicas {
@@ -730,7 +1377,7 @@ impl Shared {
             .wakes
             .as_ref()
             .map(|wakes| WakeReport::new(Arc::clone(wakes), key.clone()));
-        let (sender, task) = Driver::spawn_tenant(
+        let (sender, task, hub) = Driver::spawn_tenant(
             runtime,
             self.tick,
             Arc::clone(&retention),
@@ -738,6 +1385,7 @@ impl Shared {
             stop.clone(),
             on_exit,
             wake,
+            relay,
         );
         // The fleet stops the driver before it closes the database.
         db.register_worker(stop.clone(), task);
@@ -752,17 +1400,60 @@ impl Shared {
                 "{key} closed while its Harvest started"
             )));
         }
-        let handle = HarvestSqlite::new(sender, reader, path, Arc::clone(&self.catalog), retention)
-            .for_tenant(key)
+        let catalog = Arc::clone(&self.catalog);
+        let handle = HarvestSqlite::new(sender, reader, path, catalog, retention, hub)
+            .for_tenant(key.clone())
+            .with_schedule_slot(schedule_slot)
             .fenced_by(fence);
-        // The pump claims and applies through the driver. Its own token
-        // lets the fleet stop it before the database closes (issue #3074).
+        // Each change stream follows the file before any command reaches
+        // it, and before the inbox drain below writes to it.
+        self.change_feeds.opened(&key, generation, &handle);
+        self.spawn_pumps(db, &handle, &stop, export, callbacks);
+        self.drain_inbox(&key, &handle);
+        Ok(handle)
+    }
+
+    /// Spawn the pumps of a tenant file: the write ledger pump with an
+    /// export, and the completion-callback pump with a config.
+    ///
+    /// A pump claims and applies through the driver. Its own token lets
+    /// the fleet stop it before the database closes (issue #3074).
+    fn spawn_pumps(
+        &self,
+        db: &FleetDatabase,
+        handle: &HarvestSqlite,
+        stop: &CancellationToken,
+        export: Option<autumn_harvest::write_ledger::WriteLedgerExport>,
+        callbacks: bool,
+    ) {
         if let Some(export) = export {
             let pump_stop = stop.child_token();
             let pump = super::ledger::spawn(handle.clone(), export, self.tick, pump_stop.clone());
             db.register_worker(pump_stop, pump);
         }
-        Ok(handle)
+        if callbacks {
+            let pump_stop = stop.child_token();
+            let pump =
+                super::completion_callbacks::spawn(handle.clone(), self.tick, pump_stop.clone());
+            db.register_worker(pump_stop, pump);
+        }
+    }
+
+    /// Drain the inbox rows of the file `key` once its driver runs.
+    ///
+    /// The first open under a new epoch re-applies each DONE row that the
+    /// file lacks, so it runs at each open. The sweep drains the rows that
+    /// come later.
+    fn drain_inbox(&self, key: &FleetDbKey, handle: &HarvestSqlite) {
+        let Some(inbox) = self.inbox.get() else {
+            return;
+        };
+        let (inbox, handle, key) = (Arc::clone(inbox), handle.clone(), key.clone());
+        tokio::spawn(async move {
+            if let Err(error) = inbox.drain(&handle, &key).await {
+                tracing::warn!(slot = %key, %error, "cannot apply the inbox at the open");
+            }
+        });
     }
 
     /// Close the tenant `key` of a fenced driver.
@@ -941,6 +1632,22 @@ pub fn scoped<F: std::future::Future>(
     CURRENT.scope(key, future)
 }
 
+/// The refusal of an open of `key` whose Harvest file a sibling process
+/// drives. The sibling serves it. Retry after a tick, or on the sibling.
+pub fn driven_elsewhere(key: &FleetDbKey) -> HarvestSqliteError {
+    HarvestSqliteError::DrivenElsewhere {
+        key: key.name(),
+        retry: true,
+    }
+}
+
+/// The error of a background open of `key` with no room under `max_open`.
+pub fn no_room(key: &FleetDbKey) -> HarvestSqliteError {
+    HarvestSqliteError::Tenant(format!(
+        "the fleet has no room to open {key} now (max_open)"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1046,11 +1753,17 @@ mod tests {
     /// Ownership with no replica warns, and changes nothing else.
     #[test]
     fn ownership_without_replicas_warns_at_boot() {
-        let warning = ownership_warning(true, false).expect("a warning");
-        assert!(warning.contains("replica"), "{warning}");
-        assert_eq!(ownership_warning(true, true), None);
-        assert_eq!(ownership_warning(false, false), None);
-        assert_eq!(ownership_warning(false, true), None);
+        for slots in [false, true] {
+            let warning = ownership_warning(true, false, slots).expect("a warning");
+            assert!(
+                warning.contains("Harvest files have no replica"),
+                "{warning}"
+            );
+            assert_eq!(warning.contains("slot Harvest files"), slots, "{warning}");
+            assert_eq!(ownership_warning(true, true, slots), None);
+            assert_eq!(ownership_warning(false, false, slots), None);
+            assert_eq!(ownership_warning(false, true, slots), None);
+        }
     }
 
     #[test]

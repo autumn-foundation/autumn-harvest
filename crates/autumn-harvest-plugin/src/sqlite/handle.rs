@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use autumn_harvest::activity_pause::{ActivityPauseOutcome, ActivityResumeOutcome};
+use autumn_harvest::build_routing::{BuildCompatEntry, BuildPolicy, BuildReachability};
 use autumn_harvest::info::{SchemaViolation, WorkflowInfo};
+use autumn_harvest::queue_fairness::FairnessWeight;
 use autumn_harvest::queue_pause::{PauseOutcome, PausedQueue, ResumeOutcome};
 use autumn_harvest::{ExecutionId, WorkflowEvent, WorkflowResult, WorkflowResultState};
 use autumn_harvest_sqlite::{
@@ -26,6 +28,9 @@ use tokio::sync::{mpsc, oneshot};
 use super::driver::{
     Admitted, Command, KeyedSignal, MAX_CHAIN_HOPS, MAX_RETRY_HOPS, Retention, RoutedSignal,
     RoutedUpdate, SignalWithStartParams, Started, StopAck, UpdateWithStartParams,
+};
+use super::stream_hub::{
+    ChangeSubscription, DurableSubscription, EventSubscription, ProgressSubscription, StreamHub,
 };
 
 /// Why a [`HarvestSqlite`] call failed.
@@ -56,6 +61,56 @@ pub enum HarvestSqliteError {
     /// The tenant's Harvest cannot serve the call (issue #2472).
     #[error("tenant Harvest: {0}")]
     Tenant(String),
+    /// A sibling process on this volume drives the Harvest file of the key
+    /// (issue #2948). The flock on `<file>.lock` elects one driver for each
+    /// file. Retry later, or send the call to the sibling.
+    #[error("{key}: another process on this volume drives its Harvest file{}", later(*retry))]
+    DrivenElsewhere {
+        /// The name of the fleet key.
+        key: String,
+        /// Whether a retry can succeed. An open finds the lock of a
+        /// sibling, and the lock can move. A driver that refused a front
+        /// write has lost the file, and a retry reaches the new driver. A
+        /// front handle that does not forward the call meets the same
+        /// sibling on each retry.
+        retry: bool,
+    },
+    /// No driver answered a write of a front handle in time.
+    /// The write never applies. Retry later.
+    #[error("{key}: no driver of its Harvest file answered the write in time; retry later")]
+    FrontTimeout {
+        /// The inbox key of the file.
+        key: String,
+    },
+    /// The driver of the file claimed a write of a front handle, but gave
+    /// no answer in time. The write can still apply, so a blind retry can
+    /// apply it twice.
+    #[error(
+        "{key}: the driver of its Harvest file took the write but gave no answer in time; \
+         the write can still apply"
+    )]
+    FrontUnanswered {
+        /// The inbox key of the file.
+        key: String,
+    },
+    /// The driver of the file refused a write of a front handle. The
+    /// status and the text are those of the refusal on the driver.
+    #[error("{message}")]
+    Remote {
+        /// The HTTP status of the refusal.
+        status: u16,
+        /// The text of the refusal.
+        message: String,
+    },
+}
+
+/// The end of the text of [`HarvestSqliteError::DrivenElsewhere`].
+const fn later(retry: bool) -> &'static str {
+    if retry {
+        "; retry later"
+    } else {
+        "; this process does not send this call to it"
+    }
 }
 
 fn describe_violations(violations: &[SchemaViolation]) -> String {
@@ -69,6 +124,20 @@ fn describe_violations(violations: &[SchemaViolation]) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// A signal by business key, with the run that the key resolved to.
+///
+/// The driver resolves the key and delivers the signal in one command.
+/// The refusal is lifted, as each write lifts it. A front gets the same
+/// value from the driver of the file.
+#[derive(Debug)]
+pub struct ByKeySignal {
+    /// The run that the key resolved to: the running run of the key, or
+    /// else the newest, as on Postgres. `None` when the key has no run.
+    pub resolved: Option<ExecutionId>,
+    /// The delivery, or the refusal.
+    pub delivery: Result<SignalDelivery, HarvestSqliteError>,
 }
 
 /// The client of the plugin's SQLite backend.
@@ -100,12 +169,29 @@ pub struct HarvestSqlite {
     lease: Option<ShardLease>,
 }
 
+/// How a handle reads its file.
+enum Reads {
+    /// One read-only connection, which the driver of this process keeps
+    /// fresh.
+    Shared(Arc<Mutex<SqliteReader>>),
+    /// A new reader for each call, with these codecs and this payload
+    /// store. A front handle reads this way, so a read after a restore sees
+    /// the restored file.
+    PerCall(
+        autumn_harvest::payload_codec::PayloadCodecs,
+        Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    ),
+}
+
 struct Inner {
     /// The driver's runtime holds `AppState`, and `AppState` holds this
     /// handle. So the driver stops on an explicit shutdown, never by a dropped
     /// sender: the plugin's shutdown hook, or [`HarvestSqlite::shutdown`].
     sender: mpsc::Sender<Command>,
-    reader: Arc<Mutex<SqliteReader>>,
+    reads: Reads,
+    /// The front of a file that another process drives. Each write goes
+    /// through the inbox then. `None` on a handle of a driver here.
+    front: Option<Arc<super::front::Front>>,
     path: PathBuf,
     workflows: Vec<String>,
     /// The registered definitions, for their input schemas.
@@ -114,10 +200,16 @@ struct Inner {
     catalog: Arc<Catalog>,
     /// The fleet tenant of this Harvest. `None` for the control Harvest.
     tenant: Option<FleetDbKey>,
+    /// The slot that the schedule ids of this file name. `None` on the
+    /// default slot, on a tenant file and on the control file. See
+    /// [`autumn_harvest_sqlite::schedule_key`].
+    schedule_slot: Option<autumn_harvest::types::ShardId>,
     /// The retention of this file, which its driver runs (issue #2471).
     retention: Arc<Retention>,
     /// The write fence of a tenant file. `None` for the control Harvest.
     fence: Option<Arc<super::fence::FleetWriteFence>>,
+    /// The stream hub of the file, which its driver feeds.
+    hub: Arc<StreamHub>,
 }
 
 impl std::fmt::Debug for HarvestSqlite {
@@ -136,6 +228,54 @@ impl HarvestSqlite {
         path: PathBuf,
         catalog: Arc<Catalog>,
         retention: Arc<Retention>,
+        hub: Arc<StreamHub>,
+    ) -> Self {
+        Self::with_reads(
+            sender,
+            Reads::Shared(Arc::new(Mutex::new(reader))),
+            path,
+            catalog,
+            retention,
+            hub,
+        )
+    }
+
+    /// A front handle of the file at `path`, which another process drives.
+    ///
+    /// Each read opens a reader of the file for the call. Each write in
+    /// [`super::front`] goes through the inbox to the driver of the file.
+    /// Every other write answers [`HarvestSqliteError::DrivenElsewhere`].
+    pub(crate) fn front(
+        path: PathBuf,
+        catalog: Arc<Catalog>,
+        codecs: autumn_harvest::payload_codec::PayloadCodecs,
+        offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+        retention: Arc<Retention>,
+        front: super::front::Front,
+    ) -> Self {
+        // No task reads the channel, so each other command fails at once.
+        let (sender, _) = mpsc::channel(1);
+        let mut handle = Self::with_reads(
+            sender,
+            Reads::PerCall(codecs, offloader),
+            path,
+            catalog,
+            retention,
+            Arc::new(StreamHub::default()),
+        );
+        if let Some(inner) = Arc::get_mut(&mut handle.inner) {
+            inner.front = Some(Arc::new(front));
+        }
+        handle
+    }
+
+    fn with_reads(
+        sender: mpsc::Sender<Command>,
+        reads: Reads,
+        path: PathBuf,
+        catalog: Arc<Catalog>,
+        retention: Arc<Retention>,
+        hub: Arc<StreamHub>,
     ) -> Self {
         let mut workflows: Vec<String> = catalog
             .workflows
@@ -152,23 +292,43 @@ impl HarvestSqlite {
         Self {
             inner: Arc::new(Inner {
                 sender,
-                reader: Arc::new(Mutex::new(reader)),
+                reads,
+                front: None,
                 path,
                 workflows,
                 infos,
                 catalog,
                 tenant: None,
+                schedule_slot: None,
                 retention,
                 fence: None,
+                hub,
             }),
             lease: None,
         }
+    }
+
+    /// Whether this is a front handle: another process drives the file.
+    pub(crate) fn is_front(&self) -> bool {
+        self.inner.front.is_some()
     }
 
     /// Mark a new handle as the Harvest of fleet tenant `key`.
     pub(crate) fn for_tenant(mut self, key: FleetDbKey) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.tenant = Some(key);
+        }
+        self
+    }
+
+    /// Mark a new handle as a slot file off the default slot. Its schedule
+    /// ids then name `slot`.
+    pub(crate) fn with_schedule_slot(
+        mut self,
+        slot: Option<autumn_harvest::types::ShardId>,
+    ) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.schedule_slot = slot;
         }
         self
     }
@@ -186,12 +346,69 @@ impl HarvestSqlite {
     /// The error of a call that the driver left unanswered: `Fenced` behind
     /// a tripped fence, else `Stopped`.
     fn unanswered(&self) -> HarvestSqliteError {
+        if let Some(front) = &self.inner.front {
+            return HarvestSqliteError::DrivenElsewhere {
+                key: front.key().to_owned(),
+                retry: false,
+            };
+        }
         match &self.inner.fence {
             Some(fence) if fence.tripped() => super::fence::fenced(
                 "this host no longer holds the slot of the tenant; the driver stopped",
             ),
             _ => HarvestSqliteError::Stopped,
         }
+    }
+
+    /// Follow the live progress chunks of `exec` in this process.
+    ///
+    /// Each workflow chunk of a committed cycle comes, then each activity
+    /// chunk as its attempt sends it. Nothing is stored, so a chunk sent
+    /// before the call never comes. The Postgres equivalent is `LISTEN` on
+    /// the progress channel of the run. A run that another process drives
+    /// sends nothing here.
+    #[must_use]
+    pub fn subscribe_progress(&self, exec: ExecutionId) -> ProgressSubscription {
+        self.inner.hub.subscribe_progress(exec)
+    }
+
+    /// Follow the durable stream wakes of `exec` in this process.
+    ///
+    /// A wake comes after a committed cycle offered durable chunks. Read the
+    /// stored chunks again when it comes. Wakes that come before a wait
+    /// merge into one.
+    #[must_use]
+    pub fn subscribe_durable(&self, exec: ExecutionId) -> DurableSubscription {
+        self.inner.hub.subscribe_durable(exec)
+    }
+
+    /// Follow the event wakes of `exec` in this process.
+    ///
+    /// A wake comes after a committed write appended events to the run, or
+    /// changed its triage tags or search attributes. Read the events again
+    /// when it comes. Wakes that come before a wait merge into one. The
+    /// Postgres equivalent is `LISTEN` on the events channel.
+    #[must_use]
+    pub fn subscribe_events(&self, exec: ExecutionId) -> EventSubscription {
+        self.inner.hub.subscribe_events(exec)
+    }
+
+    /// Follow the changes of every run of this file in this process.
+    ///
+    /// The Postgres equivalent is `LISTEN` on the events channel of each
+    /// shard, as the change stream does.
+    pub(crate) fn subscribe_changes(&self) -> ChangeSubscription {
+        self.inner.hub.subscribe_changes()
+    }
+
+    /// Note the changes of every run of this file on `signal`, which the
+    /// files of a fleet share. See [`StreamHub::subscribe_changes_into`].
+    pub(crate) fn subscribe_changes_into(
+        &self,
+        signal: Arc<crate::stream_core::WorkflowChangeSignal>,
+        end: super::stream_hub::ChangeEnd,
+    ) -> ChangeSubscription {
+        self.inner.hub.subscribe_changes_into(signal, end)
     }
 
     /// A copy that keeps its tenant database open while it lives.
@@ -204,6 +421,21 @@ impl HarvestSqlite {
     #[must_use]
     pub fn tenant(&self) -> Option<&FleetDbKey> {
         self.inner.tenant.as_ref()
+    }
+
+    /// The slot that the schedule ids of this file name, if any.
+    pub(crate) fn schedule_slot(&self) -> Option<autumn_harvest::types::ShardId> {
+        self.inner.schedule_slot
+    }
+
+    /// The id of the schedule of `workflow_name` in this file.
+    ///
+    /// Each slot file of an `all_writable_shards` schedule holds its own
+    /// row. Off the default slot, its id names the slot, so a by-id route
+    /// reaches one row.
+    #[must_use]
+    pub fn schedule_id(&self, workflow_name: &str) -> uuid::Uuid {
+        autumn_harvest_sqlite::schedule_id_on(workflow_name, self.inner.schedule_slot)
     }
 
     /// The Harvest database file.
@@ -243,7 +475,7 @@ impl HarvestSqlite {
         self.inner.infos.get(name)
     }
 
-    async fn call<T>(
+    pub(super) async fn call<T>(
         &self,
         command: impl FnOnce(oneshot::Sender<T>) -> Command,
     ) -> Result<T, HarvestSqliteError> {
@@ -257,7 +489,7 @@ impl HarvestSqlite {
     }
 
     /// A runtime reply, with a schema refusal lifted to its own variant.
-    fn lift<T>(reply: Result<T, SqliteError>) -> Result<T, HarvestSqliteError> {
+    pub(super) fn lift<T>(reply: Result<T, SqliteError>) -> Result<T, HarvestSqliteError> {
         reply.map_err(|error| match error {
             SqliteError::SignalPayloadInvalid { violations, .. } => {
                 HarvestSqliteError::InvalidSignal(violations)
@@ -304,10 +536,22 @@ impl HarvestSqlite {
         &self,
         read: impl FnOnce(&SqliteReader) -> Result<T, SqliteError> + Send + 'static,
     ) -> Result<T, HarvestSqliteError> {
-        let reader = Arc::clone(&self.inner.reader);
-        tokio::task::spawn_blocking(move || {
-            let reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
-            read(&reader)
+        let reader = match &self.inner.reads {
+            Reads::Shared(reader) => Ok(Arc::clone(reader)),
+            Reads::PerCall(codecs, offloader) => {
+                Err((self.inner.path.clone(), codecs.clone(), offloader.clone()))
+            }
+        };
+        tokio::task::spawn_blocking(move || match reader {
+            Ok(reader) => {
+                let reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
+                read(&reader)
+            }
+            Err((path, codecs, offloader)) => {
+                let reader = SqliteReader::open(&path)?;
+                reader.set_payload_store(codecs, offloader)?;
+                read(&reader)
+            }
         })
         .await
         .map_err(|error| HarvestSqliteError::Read(error.to_string()))?
@@ -329,6 +573,9 @@ impl HarvestSqlite {
     /// Returns [`HarvestSqliteError::Stopped`] when the driver had already
     /// stopped, and [`HarvestSqliteError::Tenant`] for a tenant Harvest.
     pub async fn shutdown(&self) -> Result<(), HarvestSqliteError> {
+        if self.inner.front.is_some() {
+            return Ok(());
+        }
         if let Some(key) = &self.inner.tenant {
             return Err(HarvestSqliteError::Tenant(format!(
                 "the fleet owns the driver of {key}: close the tenant database to stop it"
@@ -367,6 +614,25 @@ impl HarvestSqlite {
         input: Value,
         options: StartOptions,
     ) -> Result<Started<StartOutcome>, HarvestSqliteError> {
+        if let Some(front) = &self.inner.front {
+            // The driver of the file checks a keyed input after its claim
+            // read, so the front sends a keyed start unchecked.
+            if options.idempotency_key.is_none() {
+                self.validate_input(workflow_name, &input)
+                    .map_err(HarvestSqliteError::InvalidInput)?;
+            }
+            return front
+                .started(
+                    workflow_name,
+                    input,
+                    options,
+                    super::front::StartMode::Start,
+                )
+                .await;
+        }
+        if let Some(started) = self.replayed_start(workflow_name, &options).await? {
+            return Ok(started);
+        }
         self.validate_input(workflow_name, &input)
             .map_err(HarvestSqliteError::InvalidInput)?;
         let workflow_name = workflow_name.to_owned();
@@ -410,6 +676,17 @@ impl HarvestSqlite {
         input: Value,
         options: StartOptions,
     ) -> Result<Admitted, HarvestSqliteError> {
+        if let Some(front) = &self.inner.front {
+            // As in `start_with_state`, the driver checks a keyed input.
+            if options.idempotency_key.is_none() {
+                self.validate_input(workflow_name, &input)
+                    .map_err(HarvestSqliteError::InvalidInput)?;
+            }
+            return front.admitted(workflow_name, input, options).await;
+        }
+        if let Some(started) = self.replayed_start(workflow_name, &options).await? {
+            return Ok(Admitted::replayed(started));
+        }
         self.validate_input(workflow_name, &input)
             .map_err(HarvestSqliteError::InvalidInput)?;
         let workflow_name = workflow_name.to_owned();
@@ -423,6 +700,34 @@ impl HarvestSqlite {
             .await??)
     }
 
+    /// The run of a live claim of the key in `options`, for a retry of a
+    /// committed keyed start. `None` for a start with no key.
+    ///
+    /// A retry creates no new work, so it skips the checks of a fresh
+    /// start: the input schema, the input cap and the admission options.
+    /// The Postgres start route reads its claim first for the same reason.
+    /// A claim on a run of another tenant is a miss. On a front, the driver
+    /// of the file answers the read.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the read, or [`HarvestSqliteError::Stopped`].
+    pub(crate) async fn replayed_start(
+        &self,
+        workflow_name: &str,
+        options: &StartOptions,
+    ) -> Result<Option<Started<StartOutcome>>, HarvestSqliteError> {
+        let Some(key) = options.idempotency_key.clone() else {
+            return Ok(None);
+        };
+        self.forward(super::forwarded::ReplayStart {
+            workflow_name: workflow_name.to_owned(),
+            key,
+            tenant: options.tenant.clone(),
+        })
+        .await
+    }
+
     /// Return the newest run of the key in `options`, in any state, or else
     /// start one. The outbox relay starts each row with this (issue #2470).
     ///
@@ -434,6 +739,12 @@ impl HarvestSqlite {
         input: Value,
         options: StartOptions,
     ) -> Result<StartOutcome, HarvestSqliteError> {
+        if let Some(front) = &self.inner.front {
+            return front
+                .started(workflow_name, input, options, super::front::StartMode::Once)
+                .await
+                .map(|started| started.outcome);
+        }
         let workflow_name = workflow_name.to_owned();
         Self::lift(
             self.call(|reply| Command::StartOnce {
@@ -469,10 +780,7 @@ impl HarvestSqlite {
         // the signal only after the key probe, as Postgres does (issue
         // #2467). So an attach needs no input, and a delivered keyed retry
         // stays a duplicate.
-        Self::lift(
-            self.call(|reply| Command::SignalWithStart { request, reply })
-                .await?,
-        )
+        self.forward(request).await
     }
 
     /// Start a run of the key, or attach to its live run, and admit one
@@ -490,10 +798,27 @@ impl HarvestSqlite {
         &self,
         request: UpdateWithStartParams,
     ) -> Result<UpdateWithStartOutcome, HarvestSqliteError> {
-        Self::lift(
-            self.call(|reply| Command::UpdateWithStart { request, reply })
-                .await?,
-        )
+        self.forward(request).await
+    }
+
+    /// Run the write `write` on the driver of the file.
+    ///
+    /// A driver handle runs it here. A front handle sends it through the
+    /// inbox, and the driver of the file runs the same
+    /// [`Forward::apply`](super::front::Forward::apply). So each process
+    /// answers the write as the driver does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the write, or an error of the inbox.
+    pub(crate) async fn forward<W: super::front::Forward>(
+        &self,
+        write: W,
+    ) -> Result<W::Output, HarvestSqliteError> {
+        if let Some(front) = &self.inner.front {
+            return front.write(write).await;
+        }
+        write.apply(self).await
     }
 
     /// Signal one run. Returns `false` when the idempotency key was already
@@ -533,6 +858,9 @@ impl HarvestSqlite {
         idempotency_key: Option<String>,
     ) -> Result<RoutedSignal, HarvestSqliteError> {
         let name = name.to_owned();
+        if let Some(front) = &self.inner.front {
+            return front.signal(exec, name, payload, idempotency_key).await;
+        }
         Self::lift(
             self.call(|reply| Command::Signal {
                 exec,
@@ -558,15 +886,16 @@ impl HarvestSqlite {
         payload: Value,
         idempotency_key: Option<String>,
     ) -> Result<SignalDelivery, HarvestSqliteError> {
-        Self::lift(
-            self.signal_by_key(workflow_name, workflow_id, name, payload, idempotency_key)
-                .await?
-                .delivery,
-        )
+        self.signal_by_key(workflow_name, workflow_id, name, payload, idempotency_key)
+            .await?
+            .delivery
     }
 
     /// [`signal_by_workflow_id`](Self::signal_by_workflow_id), with the run
     /// that the key resolved to in the same driver command.
+    ///
+    /// A front handle sends the call to the driver of the file. The driver
+    /// then resolves the key and delivers the signal in one command.
     pub(crate) async fn signal_by_key(
         &self,
         workflow_name: &str,
@@ -574,27 +903,31 @@ impl HarvestSqlite {
         name: &str,
         payload: Value,
         idempotency_key: Option<String>,
-    ) -> Result<KeyedSignal, HarvestSqliteError> {
+    ) -> Result<ByKeySignal, HarvestSqliteError> {
         let (workflow_name, workflow_id, name) = (
             workflow_name.to_owned(),
             workflow_id.to_owned(),
             name.to_owned(),
         );
-        self.call(|reply| Command::SignalByWorkflowId {
-            workflow_name,
-            workflow_id,
-            name,
-            payload,
-            idempotency_key,
-            reply,
+        if let Some(front) = &self.inner.front {
+            return front
+                .signal_by_key(workflow_name, workflow_id, name, payload, idempotency_key)
+                .await;
+        }
+        let KeyedSignal { resolved, delivery } = self
+            .call(|reply| Command::SignalByWorkflowId {
+                workflow_name,
+                workflow_id,
+                name,
+                payload,
+                idempotency_key,
+                reply,
+            })
+            .await?;
+        Ok(ByKeySignal {
+            resolved,
+            delivery: Self::lift(delivery),
         })
-        .await
-    }
-
-    /// Lift a runtime refusal, as each write does. A by-id route calls it
-    /// after it reads the resolved run.
-    pub(crate) fn lift_reply<T>(reply: Result<T, SqliteError>) -> Result<T, HarvestSqliteError> {
-        Self::lift(reply)
     }
 
     /// Ask a run to cancel. The next drive replays it with the reason set.
@@ -612,6 +945,9 @@ impl HarvestSqlite {
         reason: &str,
     ) -> Result<StopAck, HarvestSqliteError> {
         let reason = reason.to_owned();
+        if let Some(front) = &self.inner.front {
+            return front.stop(exec, reason, false).await;
+        }
         Ok(self
             .call(|reply| Command::Cancel {
                 exec,
@@ -635,6 +971,9 @@ impl HarvestSqlite {
         reason: &str,
     ) -> Result<StopAck, HarvestSqliteError> {
         let reason = reason.to_owned();
+        if let Some(front) = &self.inner.front {
+            return front.stop(exec, reason, true).await;
+        }
         Ok(self
             .call(|reply| Command::Terminate {
                 exec,
@@ -684,14 +1023,12 @@ impl HarvestSqlite {
         reason: Option<&str>,
         actor: &str,
     ) -> Result<PausedWorkflowExecution, HarvestSqliteError> {
-        let reason = reason.map(ToOwned::to_owned);
-        let actor = actor.to_owned();
-        Ok(self
-            .run(move |runtime| {
-                let exec = super::driver::live_attempt(runtime, exec)?;
-                runtime.pause_workflow(exec, reason.as_deref(), &actor)
-            })
-            .await??)
+        self.forward(super::forwarded::PauseWorkflow {
+            exec,
+            reason: reason.map(ToOwned::to_owned),
+            actor: actor.to_owned(),
+        })
+        .await
     }
 
     /// Resume a paused run, as `SqliteRuntime::resume_workflow` does.
@@ -708,13 +1045,11 @@ impl HarvestSqlite {
         exec: ExecutionId,
         actor: &str,
     ) -> Result<ResumedWorkflowExecution, HarvestSqliteError> {
-        let actor = actor.to_owned();
-        Ok(self
-            .run(move |runtime| {
-                let exec = super::driver::live_attempt(runtime, exec)?;
-                runtime.resume_workflow(exec, &actor)
-            })
-            .await??)
+        self.forward(super::forwarded::ResumeWorkflow {
+            exec,
+            actor: actor.to_owned(),
+        })
+        .await
     }
 
     /// Hold the tasks of the activity type `activity_name`, as
@@ -730,14 +1065,12 @@ impl HarvestSqlite {
         reason: &str,
         paused_by: &str,
     ) -> Result<ActivityPauseOutcome, HarvestSqliteError> {
-        let (name, reason, paused_by) = (
-            activity_name.to_owned(),
-            reason.to_owned(),
-            paused_by.to_owned(),
-        );
-        Ok(self
-            .run(move |runtime| runtime.pause_activity(&name, &reason, &paused_by))
-            .await??)
+        self.forward(super::forwarded::PauseActivity {
+            activity: activity_name.to_owned(),
+            reason: reason.to_owned(),
+            paused_by: paused_by.to_owned(),
+        })
+        .await
     }
 
     /// Release the hold on the activity type `activity_name`, as
@@ -750,10 +1083,10 @@ impl HarvestSqlite {
         &self,
         activity_name: &str,
     ) -> Result<ActivityResumeOutcome, HarvestSqliteError> {
-        let name = activity_name.to_owned();
-        Ok(self
-            .run(move |runtime| runtime.resume_activity(&name))
-            .await??)
+        self.forward(super::forwarded::ResumeActivity {
+            activity: activity_name.to_owned(),
+        })
+        .await
     }
 
     /// Hold the activity tasks of the queue `queue_name`, as
@@ -769,10 +1102,12 @@ impl HarvestSqlite {
         reason: &str,
         actor: &str,
     ) -> Result<PauseOutcome, HarvestSqliteError> {
-        let (name, reason, actor) = (queue_name.to_owned(), reason.to_owned(), actor.to_owned());
-        Ok(self
-            .run(move |runtime| runtime.pause_queue(&name, &reason, &actor))
-            .await??)
+        self.forward(super::forwarded::PauseQueue {
+            queue: queue_name.to_owned(),
+            reason: reason.to_owned(),
+            actor: actor.to_owned(),
+        })
+        .await
     }
 
     /// Release the hold on the queue `queue_name`, as
@@ -786,22 +1121,251 @@ impl HarvestSqlite {
         queue_name: &str,
         actor: &str,
     ) -> Result<ResumeOutcome, HarvestSqliteError> {
-        let (name, actor) = (queue_name.to_owned(), actor.to_owned());
-        Ok(self
-            .run(move |runtime| runtime.resume_queue(&name, &actor))
-            .await??)
+        self.forward(super::forwarded::ResumeQueue {
+            queue: queue_name.to_owned(),
+            actor: actor.to_owned(),
+        })
+        .await
+    }
+
+    /// Set the weight of `fairness_key` in `queue_name`, as
+    /// `SqliteRuntime::set_fairness_weight` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal, such as a bad weight or a queue at
+    /// the cap, or [`HarvestSqliteError::Stopped`].
+    pub async fn set_fairness_weight(
+        &self,
+        queue_name: &str,
+        fairness_key: &str,
+        weight: f64,
+        actor: &str,
+    ) -> Result<FairnessWeight, HarvestSqliteError> {
+        self.forward(super::forwarded::SetFairnessWeight {
+            queue: queue_name.to_owned(),
+            key: fairness_key.to_owned(),
+            weight,
+            actor: actor.to_owned(),
+        })
+        .await
+    }
+
+    /// Remove the weight override of `fairness_key` in `queue_name`, as
+    /// `SqliteRuntime::clear_fairness_weight` does. Returns `true` when an
+    /// override went.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn clear_fairness_weight(
+        &self,
+        queue_name: &str,
+        fairness_key: &str,
+    ) -> Result<bool, HarvestSqliteError> {
+        self.forward(super::forwarded::ClearFairnessWeight {
+            queue: queue_name.to_owned(),
+            key: fairness_key.to_owned(),
+        })
+        .await
+    }
+
+    /// Each weight override of `queue_name`, by key. The reader serves it,
+    /// so a front handle reads the overrides that the driver stores.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub async fn list_fairness_weights(
+        &self,
+        queue_name: &str,
+    ) -> Result<Vec<FairnessWeight>, HarvestSqliteError> {
+        let queue = queue_name.to_owned();
+        self.read(move |reader| reader.list_fairness_weights(&queue))
+            .await
+    }
+
+    /// The build policy of each queue of this file. The reader serves it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub async fn list_build_policies(&self) -> Result<Vec<BuildPolicy>, HarvestSqliteError> {
+        self.read(SqliteReader::list_build_policies).await
+    }
+
+    /// The compat pairs of this file. The reader serves it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub async fn list_build_compat(&self) -> Result<Vec<BuildCompatEntry>, HarvestSqliteError> {
+        self.read(SqliteReader::list_build_compat).await
+    }
+
+    /// The open runs and the pending tasks of each build of this file. The
+    /// worker counts are zero. The caller reads them from the registry.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub async fn build_reachability(&self) -> Result<Vec<BuildReachability>, HarvestSqliteError> {
+        self.read(SqliteReader::build_reachability).await
+    }
+
+    /// Whether a write on this file retired the keyed ramp of `queue_name`
+    /// to `target_build_id` with the request id `ramp_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub async fn ramp_retired(
+        &self,
+        queue_name: &str,
+        target_build_id: &str,
+        ramp_id: uuid::Uuid,
+    ) -> Result<bool, HarvestSqliteError> {
+        let (queue, target) = (queue_name.to_owned(), target_build_id.to_owned());
+        self.read(move |reader| reader.build_ramp_retired(&queue, &target, ramp_id))
+            .await
+    }
+
+    /// Set the base build of `queue_name`, as
+    /// `SqliteRuntime::set_build_policy` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn set_build_policy(
+        &self,
+        queue_name: &str,
+        build_id: &str,
+        deployment_name: Option<&str>,
+        ramp_id: uuid::Uuid,
+    ) -> Result<BuildPolicy, HarvestSqliteError> {
+        self.forward(super::forwarded::SetBuildPolicy {
+            queue: queue_name.to_owned(),
+            build: build_id.to_owned(),
+            deployment: deployment_name.map(str::to_owned),
+            ramp_id,
+        })
+        .await
+    }
+
+    /// Ramp the new starts of `queue_name`, as
+    /// `SqliteRuntime::set_build_ramp` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn set_build_ramp(
+        &self,
+        queue_name: &str,
+        target_build_id: &str,
+        percent: i32,
+        ramp_id: uuid::Uuid,
+    ) -> Result<BuildPolicy, HarvestSqliteError> {
+        self.forward(super::forwarded::SetBuildRamp {
+            queue: queue_name.to_owned(),
+            target: target_build_id.to_owned(),
+            percent,
+            ramp_id,
+        })
+        .await
+    }
+
+    /// End the ramp of `queue_name`, as `SqliteRuntime::clear_build_ramp`
+    /// does. `None` when the queue has no policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn clear_build_ramp(
+        &self,
+        queue_name: &str,
+    ) -> Result<Option<BuildPolicy>, HarvestSqliteError> {
+        self.forward(super::forwarded::ClearBuildRamp {
+            queue: queue_name.to_owned(),
+        })
+        .await
+    }
+
+    /// Clear the ramp of `queue_name` when it still ramps `base` to
+    /// `target` at `step`, as `SqliteRuntime::abort_build_ramp` does.
+    /// Returns `true` when this call cleared it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn abort_build_ramp(
+        &self,
+        queue_name: &str,
+        base: &str,
+        target: &str,
+        step: jiff::Timestamp,
+    ) -> Result<bool, HarvestSqliteError> {
+        self.forward(super::forwarded::AbortBuildRamp {
+            queue: queue_name.to_owned(),
+            base: base.to_owned(),
+            target: target.to_owned(),
+            step,
+        })
+        .await
+    }
+
+    /// Declare a compat pair, as `SqliteRuntime::declare_build_compat`
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn declare_build_compat(
+        &self,
+        build_id: &str,
+        compatible_with: &str,
+    ) -> Result<BuildCompatEntry, HarvestSqliteError> {
+        self.forward(super::forwarded::DeclareBuildCompat {
+            build: build_id.to_owned(),
+            with: compatible_with.to_owned(),
+        })
+        .await
+    }
+
+    /// Revoke a compat pair, as `SqliteRuntime::revoke_build_compat` does.
+    /// Returns `true` when a pair went.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn revoke_build_compat(
+        &self,
+        build_id: &str,
+        compatible_with: &str,
+    ) -> Result<bool, HarvestSqliteError> {
+        self.forward(super::forwarded::RevokeBuildCompat {
+            build: build_id.to_owned(),
+            with: compatible_with.to_owned(),
+        })
+        .await
     }
 
     /// Every held queue with its held backlog, oldest hold first.
     ///
+    /// The reader serves it, so a front handle reads the holds that the
+    /// driver of the file stores.
+    ///
     /// # Errors
     ///
-    /// Returns a persistence error or [`HarvestSqliteError::Stopped`].
+    /// Returns a persistence error.
     pub async fn list_paused_queues(&self) -> Result<Vec<PausedQueue>, HarvestSqliteError> {
-        Ok(self.run(|runtime| runtime.list_paused_queues()).await??)
+        self.read(SqliteReader::list_paused_queues).await
     }
 
     /// Call a query handler. The replay runs on this task, not the driver.
+    ///
+    /// A front handle sends the query to the driver of the file. The
+    /// replay needs the workflow code and the state of a runtime, which
+    /// only the driver holds.
     ///
     /// # Errors
     ///
@@ -813,6 +1377,9 @@ impl HarvestSqlite {
         args: Value,
     ) -> Result<Value, HarvestSqliteError> {
         let name = name.to_owned();
+        if let Some(front) = &self.inner.front {
+            return front.query(exec, name, args).await;
+        }
         let replay = self
             .call(|reply| Command::Query {
                 exec,
@@ -827,6 +1394,10 @@ impl HarvestSqlite {
     /// List the query handler names of the live attempt of `exec`, sorted.
     /// The replay runs on this task, not the driver.
     ///
+    /// A front handle sends the call to the driver of the file, as a query
+    /// goes. The list holds the names that the body registers, so it needs
+    /// a replay too.
+    ///
     /// # Errors
     ///
     /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
@@ -834,6 +1405,9 @@ impl HarvestSqlite {
         &self,
         exec: ExecutionId,
     ) -> Result<Vec<String>, HarvestSqliteError> {
+        if let Some(front) = &self.inner.front {
+            return front.query_names(exec).await;
+        }
         let replay = self
             .run(move |runtime| {
                 super::driver::live_attempt(runtime, exec)
@@ -880,6 +1454,9 @@ impl HarvestSqlite {
         input: Value,
     ) -> Result<RoutedUpdate, HarvestSqliteError> {
         let name = name.to_owned();
+        if let Some(front) = &self.inner.front {
+            return front.update(exec, name, input).await;
+        }
         Ok(self
             .call(|reply| Command::Update {
                 exec,
@@ -888,6 +1465,79 @@ impl HarvestSqlite {
                 reply,
             })
             .await??)
+    }
+
+    /// Replay the dead letter `id` of this file, as
+    /// `SqliteRuntime::replay_dead_letter` does. Returns the id that the
+    /// replay answers as its task id.
+    ///
+    /// A front handle sends the replay to the driver of the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the runtime, such as
+    /// [`SqliteError::DeadLetterNotFound`] for a row that this file does
+    /// not hold.
+    pub(crate) async fn replay_dead_letter(
+        &self,
+        id: uuid::Uuid,
+    ) -> Result<uuid::Uuid, HarvestSqliteError> {
+        if let Some(front) = &self.inner.front {
+            return front.replay_dead_letter(id).await;
+        }
+        Self::lift(
+            self.run(move |runtime| runtime.replay_dead_letter(id))
+                .await?,
+        )
+    }
+
+    /// Replay or discard the dead letters of this file that `selection`
+    /// matches. A front handle sends the call to the driver of the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error of the selection. Each row error is in
+    /// the result.
+    pub(crate) async fn bulk_dead_letters(
+        &self,
+        selection: autumn_harvest_sqlite::DeadLetterSelection,
+        call: super::front::DeadLetterBulk,
+    ) -> Result<autumn_harvest::dlq_model::BulkDlqResult, HarvestSqliteError> {
+        if let Some(front) = &self.inner.front {
+            return front.bulk_dead_letters(selection, call).await;
+        }
+        Self::lift(
+            self.run(move |runtime| match call {
+                super::front::DeadLetterBulk::Replay => {
+                    runtime.bulk_replay_dead_letters(&selection)
+                }
+                super::front::DeadLetterBulk::Discard => {
+                    runtime.bulk_discard_dead_letters(&selection)
+                }
+            })
+            .await?,
+        )
+    }
+
+    /// Redrive the dead letters of this file that `filter` matches. A front
+    /// handle sends the redrive to the driver of the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error of the selection. Each row error is in
+    /// the result.
+    pub(crate) async fn redrive_dead_letters(
+        &self,
+        filter: autumn_harvest::dlq_model::RedriveFilter,
+        reason: Option<String>,
+    ) -> Result<autumn_harvest::dlq_model::RedriveResult, HarvestSqliteError> {
+        if let Some(front) = &self.inner.front {
+            return front.redrive_dead_letters(filter, reason).await;
+        }
+        Self::lift(
+            self.run(move |runtime| runtime.redrive_dead_letters(&filter, reason.as_deref()))
+                .await?,
+        )
     }
 
     /// Read one run with its payloads.
@@ -926,6 +1576,30 @@ impl HarvestSqlite {
     pub async fn list(&self, filter: ExecutionFilter) -> Result<ExecutionPage, HarvestSqliteError> {
         self.read(move |reader| reader.list_executions(&filter))
             .await
+    }
+
+    /// Each open run of `query` that made no progress, with its reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns a read error.
+    pub async fn stalled(
+        &self,
+        query: autumn_harvest_sqlite::StalledQuery,
+    ) -> Result<Vec<autumn_harvest_sqlite::StalledRun>, HarvestSqliteError> {
+        self.read(move |reader| reader.stalled(&query)).await
+    }
+
+    /// Each live run of `query` with a large history, the largest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a read error.
+    pub async fn history_bloat(
+        &self,
+        query: autumn_harvest_sqlite::BloatQuery,
+    ) -> Result<Vec<autumn_harvest_sqlite::BloatRun>, HarvestSqliteError> {
+        self.read(move |reader| reader.history_bloat(&query)).await
     }
 
     /// The event history of one run, oldest first.
@@ -975,15 +1649,27 @@ impl HarvestSqlite {
     /// The read follows the `continue_as_new` chain and the workflow retry
     /// chain to the last run, as `GET /workflows/{id}/result` does on
     /// Postgres. A run that is not terminal reads
-    /// [`WorkflowResultState::Running`].
+    /// [`WorkflowResultState::Running`]. The output comes decoded with the
+    /// codecs of the handle.
     ///
     /// # Errors
     ///
     /// Returns [`SqliteError::ExecutionNotFound`] for an unknown id,
     /// [`SqliteError::RetryChainTooDeep`] for a retry chain past its bound,
-    /// or a read error.
+    /// or a read error. An output that the codecs cannot decode is a read
+    /// error too.
     pub async fn result(&self, exec: ExecutionId) -> Result<WorkflowResult, HarvestSqliteError> {
-        Ok(self.chain_result(exec).await?.result)
+        self.read(move |reader| {
+            let (row, _, _) = last_run_of_chain(reader, exec)?;
+            let mut result = compact_result(&row);
+            // A client reads plaintext, as the Postgres `WorkflowHandle`
+            // decodes with its own codecs. The route keeps the stored form.
+            if let Some(output) = result.output.as_mut() {
+                *output = reader.decode_column(output)?;
+            }
+            Ok(result)
+        })
+        .await
     }
 
     /// [`result`](Self::result), with the last run that the walk reached.
@@ -1120,6 +1806,9 @@ impl HarvestSqlite {
     }
 }
 
+/// The queue of an activity that names none.
+pub(super) const DEFAULT_QUEUE: &str = "default";
+
 /// The registered definitions that the read routes need (issue #2468).
 ///
 /// The interface route lists the handlers. The awaitables route replays a
@@ -1131,6 +1820,9 @@ pub struct Catalog {
     pub dags: Vec<autumn_harvest::DagInfo>,
     /// The declared attempt cap of each `#[activity]`, by name.
     attempt_caps: HashMap<String, u32>,
+    /// The declared `(max_input_bytes, max_result_bytes)` of each
+    /// `#[activity]` that declares one, by name. The stack route reads them.
+    payload_caps: HashMap<String, (Option<u64>, Option<u64>)>,
     /// Each `#[activity]` by name: its default queue and whether it is
     /// local. The activity pause route refuses a local activity.
     pub activities: std::collections::BTreeMap<String, crate::api::ActivityCatalogEntry>,
@@ -1154,9 +1846,28 @@ pub struct Catalog {
     pub run_defaults: Arc<autumn_harvest::run_defaults::RunDefaultsCache>,
     /// The fleet ceiling on the workflow `max_attempts` of a new run.
     pub max_workflow_attempts: Option<u32>,
+    /// The worker id of the driver. A session member runs only on the host
+    /// that its session pins.
+    pub worker_id: String,
+    /// The labels of the driver. A row runs only when they meet its
+    /// requirements.
+    pub worker_labels: HashMap<String, String>,
+    /// The `requires` of each `#[activity]` that declares one, by name.
+    pub requirements: HashMap<String, String>,
+    /// The activities that a circuit breaker of the driver tracks, sorted.
+    /// A local activity runs inline, so no breaker tracks it.
+    pub breaker_tracked: Vec<String>,
     /// The configuration that `GET /admin/config` reports.
     pub effective_config:
         Option<std::sync::Arc<autumn_harvest::effective_config::EffectiveConfigView>>,
+    /// The payload store of the driver, behind its offloader. A read route
+    /// that replays or derives from payloads reads each reference back
+    /// through it, as the Postgres routes use the offloader of the registry.
+    pub payload_offloader: Option<Arc<autumn_harvest::payload_store::PayloadOffloader>>,
+    /// The metrics recorder of the driver. A route that records an engine
+    /// metric records it here, as a Postgres route records it on the
+    /// recorder of its registry.
+    pub metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
     /// The app state of a replay.
     ///
     /// The state holds `AppState`, and `AppState` holds this handle. A weak
@@ -1216,12 +1927,21 @@ impl Catalog {
                     (info.name.to_owned(), cap)
                 })
                 .collect(),
+            payload_caps: registry
+                .activities
+                .iter()
+                .filter(|info| info.max_input_bytes.is_some() || info.max_result_bytes.is_some())
+                .map(|info| {
+                    let caps = (info.max_input_bytes, info.max_result_bytes);
+                    (info.name.to_owned(), caps)
+                })
+                .collect(),
             activities: registry
                 .activities
                 .iter()
                 .map(|info| {
                     let entry = crate::api::ActivityCatalogEntry {
-                        queue_name: info.default_queue.unwrap_or("default"),
+                        queue_name: info.default_queue.unwrap_or(DEFAULT_QUEUE),
                         is_local: info.is_local,
                     };
                     (info.name.to_owned(), entry)
@@ -1256,7 +1976,27 @@ impl Catalog {
                 .collect(),
             run_defaults: Arc::clone(&registry.run_defaults),
             max_workflow_attempts: registry.run_ceilings.max_workflow_attempts,
+            worker_id: registry.worker_id.clone(),
+            worker_labels: registry.worker_labels.clone(),
+            requirements: registry
+                .activities
+                .iter()
+                .filter_map(|info| Some((info.name.to_owned(), info.requires?.to_owned())))
+                .collect(),
+            breaker_tracked: {
+                let mut tracked: Vec<String> = registry
+                    .activities
+                    .iter()
+                    .filter(|info| info.circuit_breaker.is_some() && !info.is_local)
+                    .map(|info| info.name.to_owned())
+                    .collect();
+                tracked.sort();
+                tracked.dedup();
+                tracked
+            },
             effective_config: registry.effective_config.clone(),
+            payload_offloader: registry.payload_offloader.clone(),
+            metrics: Arc::clone(&registry.metrics),
             state: Arc::downgrade(&registry.state),
         }
     }
@@ -1266,6 +2006,24 @@ impl Catalog {
     pub fn max_attempts(&self, name: &str) -> i32 {
         let max = self.attempt_caps.get(name).copied().unwrap_or(1);
         i32::try_from(max).unwrap_or(i32::MAX)
+    }
+
+    /// The input cap of the activity `name`, as the Postgres stack resolves
+    /// it with `activity_input_cap`. A declared cap raises the global cap.
+    pub fn input_cap(&self, name: &str) -> u64 {
+        autumn_harvest::builder::raised_payload_cap(
+            self.payload_caps.get(name).and_then(|caps| caps.0),
+            autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
+        )
+    }
+
+    /// The result cap of the activity `name`, as the Postgres stack resolves
+    /// it with `activity_result_cap`. A checkpoint meets this cap.
+    pub fn result_cap(&self, name: &str) -> u64 {
+        autumn_harvest::builder::raised_payload_cap(
+            self.payload_caps.get(name).and_then(|caps| caps.1),
+            autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
+        )
     }
 
     /// The app state of a replay, or an empty one once the driver stopped.
@@ -1395,6 +2153,26 @@ impl axum::extract::FromRequestParts<AppState> for HarvestSqlite {
                     )
                 }),
         )
+    }
+}
+
+impl Admitted {
+    /// The admission of a keyed retry that [`HarvestSqlite::replayed_start`]
+    /// answered. The start route answers it as a deduplicated start.
+    pub(crate) fn replayed(started: Started<StartOutcome>) -> Self {
+        let Started {
+            outcome,
+            state,
+            workflow_id,
+        } = started;
+        Self {
+            admission: Admission::Started(outcome),
+            started: Some(Started {
+                outcome: outcome.exec_id,
+                state,
+                workflow_id,
+            }),
+        }
     }
 }
 

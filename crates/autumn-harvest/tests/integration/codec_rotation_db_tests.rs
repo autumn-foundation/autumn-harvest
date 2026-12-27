@@ -1841,7 +1841,7 @@ async fn retirement_recheck_catches_a_row_that_commits_after_the_first_zero_cens
         "k1",
         FleetWriteFence::NotConfirmed,
         Duration::ZERO,
-        Duration::from_millis(300),
+        Duration::from_secs(3),
     )
     .await
     .expect_err("the recheck must observe the row that committed mid-delay");

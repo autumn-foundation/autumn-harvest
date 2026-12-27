@@ -7,7 +7,9 @@ use autumn_harvest::builder::DEFAULT_DEBOUNCE_MAX_WAIT;
 use autumn_harvest::debounce::{DEBOUNCE_KEY_MAX_BYTES, DebouncePolicy};
 use autumn_harvest::event_batch::BatchPolicy;
 use autumn_harvest::policy::RetryPolicy;
+use autumn_harvest::telemetry::emit_debounce_fired;
 use autumn_harvest::throttle::{THROTTLE_KEY_MAX_BYTES, ThrottlePolicy};
+use autumn_harvest::types::StartSource;
 use autumn_harvest::workflow_retry::RetryPolicySource;
 use rusqlite::Connection;
 use serde_json::Value;
@@ -19,11 +21,12 @@ use crate::store;
 use super::super::SqliteRuntime;
 use super::super::cancel_seal::CANCELLED_STATE;
 use super::super::checks::capped_start;
+use super::super::completion::{Fire, TerminalEffects};
 use super::super::outcome::{StartOptions, StartOutcome};
 use super::super::run_rows::RunFields;
-use super::super::spec::{RunCeilings, fresh_run_config, stored_retry_json};
+use super::super::spec::{fresh_run_config, stored_retry_json};
 use super::super::start::check_options;
-use super::super::start_tx::{FreshRun, StartMatrix, start_in_tx};
+use super::super::start_tx::{FreshRun, StartMatrix, stamp_schedule_source, start_in_tx};
 use super::super::support::duration_to_millis_ceil;
 use super::deferred::{self, HeldKind, OpenBatch, StoredOptions, millis};
 use super::throttle::{self, HeldStart};
@@ -42,6 +45,10 @@ const BATCH_MAX_WAIT: std::time::Duration = std::time::Duration::from_hours(24);
 /// again, in milliseconds.
 const QUOTA_REFIRE_BACKOFF_MS: i64 = 5_000;
 
+/// How long a fire waits before it tries a held row that does not decode
+/// again, in milliseconds. Postgres waits the same time.
+const UNDECODABLE_REFIRE_BACKOFF_MS: i64 = 30_000;
+
 /// How long a fire waits before it tries a start that an admission gate
 /// refused again, in milliseconds. Postgres waits the same time.
 const GATE_REDEFER_BACKOFF_MS: i64 = 5_000;
@@ -57,6 +64,11 @@ impl From<StartOptions> for StoredOptions {
             retry_policy: None,
             schedule_origin: None,
             scheduled_for: None,
+            completion_callbacks: options.completion_callbacks,
+            context_headers: options.context_headers,
+            queue: options.queue,
+            start_source: options.start_source,
+            start_source_ref: options.start_source_ref,
         }
     }
 }
@@ -81,17 +93,17 @@ fn held_workflow_id(
 #[allow(clippy::too_many_arguments)]
 fn start_held(
     tx: &Connection,
-    policies: &crate::runtime::WorkflowPolicies,
-    ceilings: RunCeilings,
+    effects: &TerminalEffects<'_>,
     workflow_name: &str,
     workflow_id: &str,
     input: Value,
     options: &StoredOptions,
     now: i64,
-    mint: IdMint<'_>,
 ) -> SqliteResult<StartOutcome> {
-    let policy = policies.get(workflow_name);
+    let ceilings = effects.ceilings;
+    let policy = effects.policies.get(workflow_name);
     let mut config = fresh_run_config(policy.as_ref(), ceilings, now)?;
+    config.queue_name.clone_from(&options.queue);
     // The retry policy of a schedule wins over the type policy.
     if let Some(retry) = &options.retry_policy {
         config.retry_policy_json = Some(stored_retry_json(
@@ -104,6 +116,11 @@ fn start_held(
         memo: options.memo.as_ref(),
         search_attrs: (!options.search_attributes.is_empty()).then_some(&options.search_attributes),
         tenant: None,
+        completion_callbacks: options.completion_callbacks.as_ref(),
+        context_headers: options.context_headers.as_ref(),
+        queue: options.queue.as_deref(),
+        start_source: options.start_source.as_ref().map(StartSource::as_str),
+        start_source_ref: options.start_source_ref.as_deref(),
     };
     let outcome = start_in_tx(
         tx,
@@ -120,21 +137,27 @@ fn start_held(
             admission: policy
                 .as_ref()
                 .map(crate::runtime::WorkflowPolicy::admission),
-            gated: false,
-            mint,
+            frozen_keys: None,
+            gated: None,
+            mint: effects.mint,
+            superseded: Fire::All(effects),
+            metrics: effects.metrics,
         },
     )?;
     if outcome.created
         && let Some(schedule) = &options.schedule
     {
         match &options.schedule_origin {
-            Some(origin) => store::set_schedule_run(
-                tx,
-                outcome.exec_id,
-                schedule,
-                origin,
-                options.scheduled_for,
-            )?,
+            Some(origin) => {
+                store::set_schedule_run(
+                    tx,
+                    outcome.exec_id,
+                    schedule,
+                    origin,
+                    options.scheduled_for,
+                )?;
+                stamp_schedule_source(tx, outcome.exec_id, schedule, origin, effects.mint)?;
+            }
             None => store::set_schedule_name(tx, outcome.exec_id, schedule)?,
         }
     }
@@ -236,6 +259,10 @@ impl SqliteRuntime {
         self.refresh_own_run_defaults();
         let (input, options) = capped_start(input, options)?;
         self.check_registered(workflow_name)?;
+        // A committed key returns its run before each fresh-start check.
+        if let Some(outcome) = self.replayed_start(workflow_name, &options)? {
+            return Ok(Admission::Started(outcome));
+        }
         check_options(&options)?;
         self.check_start(workflow_name, &input)?;
         let policy = self
@@ -266,17 +293,28 @@ impl SqliteRuntime {
                 "a tenant-bound start cannot be throttled, debounced or batched".to_string(),
             ));
         }
+        // A keyed start needs one run to return at once. A held start has
+        // none yet, so the key is refused, as the Postgres start route does.
+        if options.idempotency_key.is_some()
+            && (debounce_key.is_some() || batch_key.is_some() || throttle_key.is_some())
+        {
+            return Err(SqliteError::InvalidAdmission(
+                "idempotency_key cannot be combined with throttle/debounce/batch start".to_string(),
+            ));
+        }
         let now = (self.now_fn)().as_millisecond();
         // A debounce and a batch fire later with no gate, so the gate binds
-        // here, as at the Postgres start route.
+        // here, as at the Postgres start route. The run takes the queue of
+        // the call.
         if debounce_key.is_some() || batch_key.is_some() {
-            super::gate::check(&self.conn, workflow_name, policy.owner)?;
+            let queue = super::gate::run_queue(options.queue.as_deref());
+            super::gate::check_in!(self, &self.conn, workflow_name, queue, policy.owner)?;
         }
         if let (Some(debounce), Some(key)) = (policy.debounce, debounce_key) {
             return self.admit_debounced(workflow_name, &input, options, &key, debounce, now);
         }
         if let (Some(batch), Some(key)) = (&policy.batch, batch_key) {
-            return self.admit_batched(workflow_name, input, options, key, batch, now);
+            return self.admit_batched(workflow_name, &input, options, key, batch, now);
         }
         if let (Some(throttle), Some(key)) = (policy.throttle, throttle_key) {
             return self.admit_throttled(workflow_name, input, options, &key, throttle, now, batch);
@@ -315,6 +353,9 @@ impl SqliteRuntime {
         self.refresh_own_run_defaults();
         let (input, options) = capped_start(input, options)?;
         self.check_registered(workflow_name)?;
+        if let Some(outcome) = self.replayed_start(workflow_name, &options)? {
+            return Ok(outcome);
+        }
         check_options(&options)?;
         self.check_start(workflow_name, &input)?;
         self.start_now(workflow_name, input, options, false)
@@ -335,11 +376,22 @@ impl SqliteRuntime {
             memo,
             search_attributes,
             tenant,
+            completion_callbacks,
+            context_headers,
+            queue,
+            start_source,
+            start_source_ref,
+            idempotency_key,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),
             search_attrs: (!search_attributes.is_empty()).then_some(&search_attributes),
             tenant: tenant.as_deref(),
+            completion_callbacks: completion_callbacks.as_ref(),
+            context_headers: context_headers.as_ref(),
+            queue: queue.as_deref(),
+            start_source: start_source.as_ref().map(StartSource::as_str),
+            start_source_ref: start_source_ref.as_deref(),
         };
         self.start_checked(
             workflow_name,
@@ -347,7 +399,10 @@ impl SqliteRuntime {
             input,
             reuse_policy,
             fields,
-            gated,
+            crate::runtime::start::Keyed {
+                gated,
+                key: idempotency_key.as_deref(),
+            },
         )
     }
 
@@ -384,6 +439,9 @@ impl SqliteRuntime {
             (window, max_wait),
         )?;
         tx.commit()?;
+        // The Postgres start route counts each debounced admission after
+        // its upsert commits.
+        self.metrics.record_workflow_debounced(workflow_name);
         Ok(Admission::Debounced(held))
     }
 
@@ -391,7 +449,7 @@ impl SqliteRuntime {
     fn admit_batched(
         &mut self,
         workflow_name: &str,
-        input: Value,
+        input: &Value,
         options: StartOptions,
         key: String,
         policy: &BatchPolicy,
@@ -415,7 +473,17 @@ impl SqliteRuntime {
         let cap = self.input_cap(workflow_name);
         let tx = self.conn.transaction()?;
         let mut batch = match deferred::open_batch(&tx, workflow_name, &key)? {
-            Some(batch) => batch,
+            // The first admission wins each option but the callback targets.
+            Some(mut batch) => {
+                if options.completion_callbacks.is_some() {
+                    let merged = deferred::merge_callbacks(
+                        deferred::stored_callbacks(&batch.options)?,
+                        options.completion_callbacks,
+                    );
+                    batch.options = deferred::with_callbacks(&batch.options, merged)?;
+                }
+                batch
+            }
             None => OpenBatch {
                 workflow_id: held_workflow_id(
                     &options,
@@ -423,11 +491,13 @@ impl SqliteRuntime {
                     IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
                 )?,
                 payloads: Vec::new(),
-                options: serde_json::to_string(&StoredOptions::from(options))?,
+                options: deferred::seal_options(&tx, &StoredOptions::from(options))?,
                 fire_at: now.saturating_add(duration_to_millis_ceil(policy.max_wait)),
             },
         };
-        batch.payloads.push(input);
+        // Each element holds its own envelope, as on Postgres. So an
+        // admission that only appends needs no key.
+        batch.payloads.push(crate::codec::encode_value(&tx, input)?);
         let observed = serde_json::to_string(&batch.payloads)?.len() as u64;
         if observed > cap {
             return Err(SqliteError::PayloadTooLarge {
@@ -437,24 +507,43 @@ impl SqliteRuntime {
             });
         }
         let pending_count = batch.payloads.len();
-        let flushed = if pending_count >= policy.max_size {
+        let full = pending_count >= policy.max_size;
+        // A flush that does not decode stays buffered, as on Postgres. The
+        // fire pass then moves the row back.
+        let flush = if full {
+            open_batch_inputs(&tx, &batch)
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        workflow = %workflow_name,
+                        error = %error,
+                        "a full batch does not decode; it stays buffered"
+                    );
+                })
+                .ok()
+        } else {
+            None
+        };
+        let flushed = if let Some((payloads, options)) = flush {
             deferred::delete_batch(&tx, workflow_name, &key)?;
-            let options: StoredOptions = serde_json::from_str(&batch.options)?;
-            let payloads = Value::Array(std::mem::take(&mut batch.payloads));
             let outcome = start_held(
                 &tx,
-                &self.workflow_policies,
-                self.run_ceilings,
+                &super::super::completion::terminal_effects!(self),
                 workflow_name,
                 &batch.workflow_id,
                 payloads,
                 &options,
                 now,
-                IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
             )?;
             Some(outcome.exec_id)
         } else {
             deferred::put_batch(&tx, workflow_name, &key, &batch, policy.max_size, now)?;
+            if full {
+                // A full batch that does not decode gets a short deadline, as
+                // on Postgres. So a restored key does not wait for max_wait.
+                let retry_at = now.saturating_add(UNDECODABLE_REFIRE_BACKOFF_MS);
+                deferred::pull_in_batch(&tx, workflow_name, &key, retry_at)?;
+                batch.fire_at = batch.fire_at.min(retry_at);
+            }
             None
         };
         tx.commit()?;
@@ -477,6 +566,9 @@ impl SqliteRuntime {
     /// The first is `AllowDuplicate` or `RejectDuplicate` with an open run of
     /// its id. The second is `AllowDuplicateFailedOnly` with an open run that
     /// did not fail. A `TerminateIfRunning` start always takes a token.
+    ///
+    /// Each held start records `harvest.workflow.start_throttled`, as each
+    /// Postgres start route records a `Deferred` admission.
     #[allow(clippy::too_many_arguments)]
     fn admit_throttled(
         &mut self,
@@ -504,12 +596,15 @@ impl SqliteRuntime {
             IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
         )?;
         if let Some(held) = throttle::held_row(&self.conn, workflow_name, &workflow_id, now)? {
+            // A retry that finds its held row counts again, as each
+            // Postgres `Deferred` does.
+            self.metrics.record_start_throttled(workflow_name);
             return Ok(Admission::Throttled(held));
         }
         // A fresh admission meets the gate before it takes a token or holds
         // a row. A retry of a held start finds its row above. The fire
         // checks the gate again.
-        super::gate::check(&self.conn, workflow_name, self.gate_owner(workflow_name))?;
+        self.check_gate(workflow_name, options.queue.as_deref())?;
         if key.len() > THROTTLE_KEY_MAX_BYTES {
             return Err(key_too_long("throttle", key, THROTTLE_KEY_MAX_BYTES));
         }
@@ -544,6 +639,7 @@ impl SqliteRuntime {
             expires_at,
         )?;
         tx.commit()?;
+        self.metrics.record_start_throttled(workflow_name);
         Ok(Admission::Throttled(held))
     }
 
@@ -657,20 +753,30 @@ impl SqliteRuntime {
     /// Fire one due debounce or batch row.
     fn fire_held(&mut self, due: &deferred::DueStart, now: i64) -> SqliteResult<bool> {
         self.seal_key_if_overdue(&due.workflow_name, &due.workflow_id)?;
+        let held = match open_held(&self.conn, due.kind, &due.input, &due.options) {
+            Ok(held) => held,
+            Err(error) => {
+                undecodable(&due.workflow_name, &error);
+                let at = now.saturating_add(UNDECODABLE_REFIRE_BACKOFF_MS);
+                deferred::hold_until(&self.conn, due.kind, &due.workflow_name, &due.key, at)?;
+                return Ok(false);
+            }
+        };
         let tx = self.conn.transaction()?;
-        let result = parse_held(&due.input, &due.options).and_then(|(input, options)| {
-            start_held(
-                &tx,
-                &self.workflow_policies,
-                self.run_ceilings,
-                &due.workflow_name,
-                &due.workflow_id,
-                input,
-                &options,
-                now,
-                IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
-            )
-        });
+        let (input, options) = held;
+        let result = start_held(
+            &tx,
+            &super::super::completion::terminal_effects!(self),
+            &due.workflow_name,
+            &due.workflow_id,
+            input,
+            &options,
+            now,
+        );
+        // The Postgres scanner counts each debounce fire that starts or finds
+        // its run, on the queue of the held row.
+        let fired = matches!(due.kind, HeldKind::Debounce) && result.is_ok();
+        let queue = options.queue.as_deref().unwrap_or(store::DEFAULT_QUEUE);
         let settled = settle(result, &due.workflow_name)?;
         let tx = if matches!(settled, Settle::Done(true)) {
             tx
@@ -695,6 +801,9 @@ impl SqliteRuntime {
             }
         };
         tx.commit()?;
+        if fired {
+            emit_debounce_fired(self.metrics.as_ref(), &due.workflow_name, queue);
+        }
         Ok(created)
     }
 
@@ -702,35 +811,57 @@ impl SqliteRuntime {
     /// token, and otherwise whether the fire created a run.
     fn fire_throttled(&mut self, row: &throttle::DueRow, now: i64) -> SqliteResult<Option<bool>> {
         self.seal_key_if_overdue(&row.workflow_name, &row.workflow_id)?;
+        // A row that does not decode moves back before it takes a token.
+        let held = match open_held(&self.conn, HeldKind::Debounce, &row.input, &row.options) {
+            Ok(held) => held,
+            Err(error) => {
+                undecodable(&row.workflow_name, &error);
+                let at = now.saturating_add(UNDECODABLE_REFIRE_BACKOFF_MS);
+                throttle::hold_until(&self.conn, row.id, at)?;
+                return Ok(Some(false));
+            }
+        };
         let tx = self.conn.transaction()?;
-        // The fire meets the gate, as the Postgres throttle scanner does. A
-        // matching gate holds the row for a later fire and drops nothing.
+        // The fire meets the gate on the queue of the held start, as the
+        // Postgres throttle scanner does. A matching gate holds the row for
+        // a later fire and drops nothing. A store that does not answer gives
+        // the gates of its last good read.
         let owner = self
             .workflow_policies
             .get(&row.workflow_name)
             .and_then(|p| p.admission().owner);
-        if super::gate::blocking_gate(&tx, &row.workflow_name, owner)?.is_some() {
+        let run = super::gate::NewRun {
+            workflow_name: &row.workflow_name,
+            queue: super::gate::run_queue(held.1.queue.as_deref()),
+            owner,
+        };
+        let gate = super::gate::blocking_gate(
+            &tx,
+            super::gate::gate_source!(self),
+            run,
+            super::gate::OnUnread::Proceed,
+        )?;
+        if let Some(gate) = gate {
             let at = now.saturating_add(GATE_REDEFER_BACKOFF_MS);
             throttle::hold_until(&tx, row.id, at)?;
             tx.commit()?;
+            // The held fire counts the block, as the Postgres scanner does.
+            super::gate::count_block(&*self.metrics, &gate);
             return Ok(Some(false));
         }
         if !throttle::try_take(&tx, &row.bucket, now)? {
             return Ok(None);
         }
-        let result = parse_held(&row.input, &row.options).and_then(|(input, options)| {
-            start_held(
-                &tx,
-                &self.workflow_policies,
-                self.run_ceilings,
-                &row.workflow_name,
-                &row.workflow_id,
-                input,
-                &options,
-                now,
-                IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
-            )
-        });
+        let (input, options) = held;
+        let result = start_held(
+            &tx,
+            &super::super::completion::terminal_effects!(self),
+            &row.workflow_name,
+            &row.workflow_id,
+            input,
+            &options,
+            now,
+        );
         let settled = settle(result, &row.workflow_name)?;
         // A start that created no run gives its token back. A rolled back
         // transaction took none.
@@ -759,9 +890,42 @@ impl SqliteRuntime {
     }
 }
 
-/// The input and the options of a held row.
-fn parse_held(input: &str, options: &str) -> SqliteResult<(Value, StoredOptions)> {
-    Ok((serde_json::from_str(input)?, serde_json::from_str(options)?))
+/// The plain input and options of a held row of `kind`, decoded by the
+/// codec function of `conn`. A batch row decodes each element.
+fn open_held(
+    conn: &Connection,
+    kind: HeldKind,
+    input: &str,
+    options: &str,
+) -> SqliteResult<(Value, StoredOptions)> {
+    let input = match kind {
+        HeldKind::Batch => crate::codec::decode_elements(conn, input)?,
+        HeldKind::Debounce => crate::codec::decode_value(conn, &serde_json::from_str(input)?)?,
+    };
+    Ok((input, deferred::open_options(conn, options)?))
+}
+
+/// The plain payloads and options of the full batch `batch`.
+fn open_batch_inputs(conn: &Connection, batch: &OpenBatch) -> SqliteResult<(Value, StoredOptions)> {
+    let payloads = batch
+        .payloads
+        .iter()
+        .map(|item| crate::codec::decode_value(conn, item))
+        .collect::<SqliteResult<Vec<_>>>()?;
+    Ok((
+        Value::Array(payloads),
+        deferred::open_options(conn, &batch.options)?,
+    ))
+}
+
+/// Log a held row of `workflow_name` that does not decode. The message holds
+/// no payload.
+fn undecodable(workflow_name: &str, error: &SqliteError) {
+    tracing::warn!(
+        workflow = %workflow_name,
+        error = %error,
+        "a held start does not decode; the row moves back"
+    );
 }
 
 /// Log the error of a held start of `workflow_name`, and keep the first.
@@ -796,6 +960,8 @@ pub(in crate::runtime) struct SlotRun<'a> {
     pub(in crate::runtime) origin: &'static str,
     /// The slot of the run in epoch microseconds. A trigger has none.
     pub(in crate::runtime) scheduled_for: Option<i64>,
+    /// The queue of the schedule.
+    pub(in crate::runtime) queue: Option<&'a str>,
 }
 
 /// Apply the start throttle of `policy` to the slot run `workflow_id`,
@@ -837,6 +1003,7 @@ pub(in crate::runtime) fn gate_slot(
         retry_policy: run.retry.cloned(),
         schedule_origin: Some(run.origin.to_string()),
         scheduled_for: run.scheduled_for,
+        queue: run.queue.map(str::to_owned),
         ..StoredOptions::default()
     };
     let expires_at =

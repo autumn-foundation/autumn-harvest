@@ -252,6 +252,22 @@ impl AdmissionGate {
     }
 }
 
+/// The longest gate reason that a block counter carries, in characters.
+pub const REASON_LABEL_CHARS: usize = 64;
+
+/// The label of a `harvest.admission.blocked` count: `reason` cut to
+/// [`REASON_LABEL_CHARS`] characters.
+///
+/// The cut keeps the cardinality of the label bounded, and it never splits
+/// a character. Each producer of each backend labels its count with it.
+#[must_use]
+pub fn reason_label(reason: &str) -> &str {
+    reason
+        .char_indices()
+        .nth(REASON_LABEL_CHARS)
+        .map_or(reason, |(at, _)| &reason[..at])
+}
+
 /// Returns the first active gate that matches the given admission parameters,
 /// or `None` if admission is allowed.
 ///
@@ -1187,6 +1203,13 @@ impl From<&crate::models::AdmissionGateRow> for AdmissionGateView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_reason_label_keeps_64_characters() {
+        let reason = "é".repeat(70);
+        assert_eq!(reason_label(&reason).chars().count(), REASON_LABEL_CHARS);
+        assert_eq!(reason_label("short"), "short");
+    }
 
     fn fleet_gate(reason: &str) -> AdmissionGate {
         AdmissionGate {

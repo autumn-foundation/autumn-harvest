@@ -458,6 +458,28 @@ async fn the_read_routes_keep_the_postgres_shape() {
     contract::ready_shape(&get(&client, "/health/ready").await);
 }
 
+/// `GET /admin/status` answers the Postgres body. A run parked on a signal
+/// is not stalled while its events are recent.
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_status_matches_the_postgres_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    start(&client, "parked", "s-1", json!("bee")).await;
+
+    let status = wait_for(&client, "/admin/status", |answer| answer.status == 200).await;
+    contract::admin_status_shape(&status.body);
+    assert_eq!(status.body["unavailable_shards"], json!([]), "{status:?}");
+    let stalled = status.body["subsystems"]
+        .as_array()
+        .and_then(|blocks| {
+            blocks
+                .iter()
+                .find(|block| block["name"] == "stalled_workflows")
+        })
+        .expect("a stalled_workflows block");
+    assert_eq!(stalled["count"], 0, "{status:?}");
+}
+
 // ── Writes ───────────────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]

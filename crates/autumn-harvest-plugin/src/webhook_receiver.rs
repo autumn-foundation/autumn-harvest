@@ -511,6 +511,7 @@ async fn handle_webhook(
         &workflow_id,
         ctx.delivery_id.as_deref(),
         &payload,
+        queue,
     )
     .await;
     let dispatch_response = if let Some(response) = sqlite {
@@ -628,7 +629,9 @@ fn namespaced_key(path: &str, signal_name: &str, delivery_id: &str) -> String {
 /// It returns `None` on Postgres. On SQLite it answers the Postgres start or
 /// signal-with-start response, so [`reshape_dispatch_response`] reads it
 /// unchanged. Before startup it answers `503`, which releases the replay
-/// key, so the provider retries.
+/// key, so the provider retries. The queue of the binding reaches the run,
+/// as on Postgres. A new run records the `webhook` source, as the
+/// Postgres delegation does.
 #[cfg(feature = "sqlite")]
 async fn sqlite_dispatch(
     api_state: &HarvestApiState,
@@ -637,6 +640,7 @@ async fn sqlite_dispatch(
     workflow_id: &WorkflowId,
     delivery_id: Option<&str>,
     payload: &serde_json::Value,
+    queue: Option<&'static str>,
 ) -> Option<axum::response::Response> {
     let files = match api_state.sqlite_files()? {
         Ok(files) => files,
@@ -651,8 +655,16 @@ async fn sqlite_dispatch(
     let workflow_id = workflow_id.as_str().to_string();
     Some(match target {
         WebhookTarget::Starts { workflow } => {
-            crate::sqlite::triggers::start(&files, workflow, Some(workflow_id), payload.clone())
-                .await
+            crate::sqlite::triggers::start(
+                &files,
+                workflow,
+                Some(workflow_id),
+                payload.clone(),
+                None,
+                queue,
+                webhook_provenance(),
+            )
+            .await
         }
         WebhookTarget::SignalsWithStart {
             workflow,
@@ -665,10 +677,23 @@ async fn sqlite_dispatch(
                 signal_name.to_string(),
                 payload.clone(),
                 delivery_id.map(|delivery_id| namespaced_key(path, signal_name, delivery_id)),
+                queue,
+                webhook_provenance(),
             )
             .await
         }
     })
+}
+
+/// The provenance of a webhook run on SQLite. A start records no
+/// reference. A signal-with-start records its namespaced delivery key, as
+/// on Postgres.
+#[cfg(feature = "sqlite")]
+const fn webhook_provenance() -> crate::sqlite::triggers::Provenance {
+    crate::sqlite::triggers::Provenance {
+        source: autumn_harvest::StartSource::Webhook,
+        source_ref: None,
+    }
 }
 
 /// The Postgres build has no SQLite handle.
@@ -681,6 +706,7 @@ async fn sqlite_dispatch(
     _workflow_id: &WorkflowId,
     _delivery_id: Option<&str>,
     _payload: &serde_json::Value,
+    _queue: Option<&'static str>,
 ) -> Option<axum::response::Response> {
     None
 }
@@ -963,6 +989,7 @@ mod tests {
             &WorkflowId::new("o-1"),
             Some("dlv-1"),
             &serde_json::json!({}),
+            None,
         )
         .await
         .expect("a SQLite app answers on its own path");
@@ -984,6 +1011,7 @@ mod tests {
                 &WorkflowId::new("o-1"),
                 None,
                 &serde_json::json!({}),
+                None,
             )
             .await
             .is_none()

@@ -9,7 +9,7 @@ use autumn_harvest_sqlite::{
 };
 use serde_json::{Value, json};
 
-use super::{assert_replays, runtime};
+use super::{Rejected, assert_replays, rejected, runtime};
 
 /// Waits for `go`, so it stays active.
 #[workflow(quota(key = "input.tenant", max_active_executions = 2))]
@@ -349,4 +349,79 @@ async fn a_child_over_its_quota_parks_the_parent_then_succeeds() {
         let exec: autumn_harvest::ExecutionId = run.exec_id.value().unwrap().parse().unwrap();
         assert_replays(&rt, exec, &infos).await;
     }
+}
+
+/// Each refused start counts once on `harvest.quota.rejected`, under the
+/// type and the exhausted resource, as on Postgres. An admitted start counts
+/// nothing.
+#[tokio::test]
+async fn a_refused_start_counts_on_the_quota_metric() {
+    let (mut rt, _clock) = runtime(&[capped_info(), history_capped_info()]);
+    let metrics = Rejected::install(&mut rt);
+    start(&mut rt, "capped", "acme").unwrap();
+    start(&mut rt, "capped", "acme").unwrap();
+    assert_eq!(
+        metrics.take(),
+        Vec::new(),
+        "an admitted start counts nothing"
+    );
+
+    start(&mut rt, "capped", "acme").unwrap_err();
+    assert_eq!(metrics.take(), rejected("capped", "active_executions"));
+    start(&mut rt, "capped", "acme").unwrap_err();
+    assert_eq!(
+        metrics.take(),
+        rejected("capped", "active_executions"),
+        "each refusal counts once"
+    );
+
+    rt.start_workflow(
+        "history_capped",
+        json!({ "tenant": "acme", "pad": "x".repeat(2_048) }),
+    )
+    .unwrap();
+    start(&mut rt, "history_capped", "acme").unwrap_err();
+    assert_eq!(metrics.take(), rejected("history_capped", "history_bytes"));
+}
+
+/// A child over its quota counts under the child type at each refused
+/// cycle. The admitted child counts nothing.
+#[tokio::test]
+async fn a_refused_child_counts_on_the_quota_metric() {
+    let infos = [parent_info(), quota_child_info()];
+    let (mut rt, clock) = runtime(&infos);
+    let metrics = Rejected::install(&mut rt);
+    let occupant = rt
+        .start_workflow("quota_child", json!({ "tenant": "acme", "wait": true }))
+        .unwrap();
+    let parent = start(&mut rt, "parent", "acme").unwrap();
+    rt.run_until_blocked(parent).await.unwrap();
+    assert_eq!(metrics.take(), rejected("quota_child", "active_executions"));
+
+    rt.send_signal(occupant, "go", json!(null)).unwrap();
+    rt.run_until_blocked(occupant).await.unwrap();
+    clock.set(60_000);
+    let state = rt.run_until_blocked(parent).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    assert_eq!(
+        metrics.take(),
+        Vec::new(),
+        "the admitted child counts nothing"
+    );
+}
+
+/// A continue-as-new successor and a workflow retry are exempt from the
+/// quota, so neither counts.
+#[tokio::test]
+async fn an_exempt_successor_does_not_count_on_the_quota_metric() {
+    let (mut rt, _clock) = runtime(&[continues_info()]);
+    let metrics = Rejected::install(&mut rt);
+    let first = rt
+        .start_workflow("continues", json!({ "tenant": "acme", "round": 0 }))
+        .unwrap();
+    let RunState::ContinuedAsNew(next) = rt.run_until_blocked(first).await.unwrap() else {
+        panic!("the run continues as new");
+    };
+    rt.run_until_blocked(next).await.unwrap();
+    assert_eq!(metrics.take(), Vec::new());
 }

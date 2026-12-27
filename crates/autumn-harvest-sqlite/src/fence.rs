@@ -167,6 +167,12 @@ mod tests {
                 "swarm_board.rs",
                 Writer::Allowed("the swarm board opens a file of the app"),
             ),
+            (
+                "runtime/admission/fleet_gates.rs",
+                Writer::Allowed(
+                    "the fleet gate store opens the control database, never a shard file",
+                ),
+            ),
         ])
     }
 

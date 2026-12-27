@@ -3,6 +3,7 @@
 use autumn_harvest::ExecutionId;
 use autumn_harvest::llm_budget::{LlmBudgetSnapshot, LlmSpend};
 use autumn_harvest::quota::{QuotaPolicy, QuotaUsage, check_quota};
+use autumn_harvest::telemetry::MetricsRecorder;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{SqliteError, SqliteResult};
@@ -48,8 +49,13 @@ fn usage(
 
 /// Refuse the new run `exec` of `key` when the usage of the other runs
 /// reaches a cap of `policy`.
+///
+/// Each refusal counts once on `harvest.quota.rejected`, as the Postgres
+/// `enforce_quota_admission` counts it. The labels are the type and the
+/// resource. The key is no label, because its cardinality has no bound.
 pub(super) fn enforce(
     conn: &Connection,
+    metrics: &dyn MetricsRecorder,
     exec: ExecutionId,
     workflow_name: &str,
     key: &str,
@@ -58,6 +64,7 @@ pub(super) fn enforce(
     let Some(violation) = check_quota(&usage(conn, exec, workflow_name, key)?, policy) else {
         return Ok(());
     };
+    metrics.record_quota_rejected(workflow_name, violation.resource.as_str());
     Err(SqliteError::QuotaExceeded {
         workflow_name: workflow_name.to_string(),
         key: key.to_string(),

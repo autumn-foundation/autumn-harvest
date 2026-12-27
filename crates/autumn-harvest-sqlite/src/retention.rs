@@ -28,17 +28,18 @@ use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::error::SqliteResult;
 
-/// The runs that one transaction removes. A batch keeps each write short, so
-/// a large purge does not hold the write lock for long.
+/// The runs that one transaction removes by default. A batch keeps each
+/// write short, so a large purge does not hold the write lock for long.
+/// [`PurgePolicy::batch_size()`] sets another size.
 pub const PURGE_BATCH: u32 = 256;
 
 /// The tables that hold rows of a run. Each has an index that leads with
 /// `exec_id`. The execution row goes last.
-const RUN_TABLES: [&str; 14] = [
+const RUN_TABLES: [&str; 15] = [
     "harvest_events",
-    // The dead letters of a run go with it, as the Postgres purge deletes
-    // them.
-    "harvest_dead_letters",
+    // The pending external requests of a run go with it, as the Postgres
+    // foreign key removes them.
+    "harvest_external_outbox_pending",
     // The projection row of a key goes with its run, as the Postgres
     // foreign key removes it (issue #2259).
     "harvest_entity_state",
@@ -51,6 +52,9 @@ const RUN_TABLES: [&str; 14] = [
     // (issue #3075). Each ledger row stays: the keyed chain covers it.
     "harvest_write_ledger_keys",
     "harvest_workflow_logs",
+    // The durable stream chunks of a run go with it, as the Postgres foreign
+    // key removes them.
+    "harvest_stream_chunks",
     "harvest_external_tasks",
     "harvest_sessions",
     // The blob references of a run go with it, as the Postgres foreign key
@@ -58,6 +62,47 @@ const RUN_TABLES: [&str; 14] = [
     "harvest_payload_refs",
     "harvest_executions",
 ];
+
+/// The tables that keep some rows of a removed run, as on Postgres. Each
+/// entry is a table and the filter of the rows that go. Each table has an
+/// index that leads with `exec_id`.
+///
+/// A filter must not steer the planner off that index. The unary `+` on
+/// `state` keeps the due index out of the plan. That index would read each
+/// `DELIVERED` row of the file for each batch.
+const FILTERED_RUN_TABLES: [(&str, &str); 2] = [
+    // A `CALLBACK` dead letter stays. Its `FAILED` delivery stays for a
+    // redrive, and the dead letter list must still show it. A redrive
+    // deletes the dead letter when it succeeds. The other dead letters go.
+    ("harvest_dead_letters", "task_type <> 'CALLBACK'"),
+    // A `DELIVERED` delivery has nothing left to do, so it goes. A pending,
+    // claimed or failed delivery stays for its retry or its redrive. Its
+    // payload is frozen, so its delivery does not need the run row.
+    ("harvest_completion_deliveries", "+state = 'DELIVERED'"),
+];
+
+/// One batch of the `DELIVERED` deliveries whose run is gone, after the
+/// keyset cursor `(?1, ?2)`, as the Postgres tick reclaims them.
+///
+/// A delivery can resolve after retention removed its run. No later pass
+/// reads that run again, so the reclaim finds the row by its own state. A
+/// row that is not `DELIVERED` stays for its retry or its redrive.
+///
+/// The query names the due index. It seeks the `DELIVERED` rows, and probes
+/// the run of each one by key. The cursor moves past each reclaimed row, so
+/// each batch reads the kept rows of live runs once.
+const ORPHANED_DELIVERIES: &str = "\
+    SELECT d.next_attempt_at, d.rowid FROM harvest_completion_deliveries d \
+    INDEXED BY idx_harvest_completion_deliveries_due \
+     WHERE d.state = 'DELIVERED' \
+       AND (d.next_attempt_at, d.rowid) > (?1, ?2) \
+       AND NOT EXISTS ( \
+           SELECT 1 FROM harvest_executions e WHERE e.exec_id = d.exec_id) \
+     ORDER BY d.next_attempt_at, d.rowid \
+     LIMIT ?3";
+
+/// Delete one delivery row by its `rowid`.
+const DELETE_DELIVERY: &str = "DELETE FROM harvest_completion_deliveries WHERE rowid = ?1";
 
 /// One batch of candidates, oldest first, after the keyset cursor `(?2,
 /// ?3)`. The index on `(closed_at, exec_id)` serves both the filter and the
@@ -160,6 +205,12 @@ pub struct PurgePolicy {
     /// Where a call starts. `None` starts at the oldest run of the first
     /// scope.
     pub resume_from: Option<PurgeCursor>,
+    /// The runs of one write transaction. `None` takes [`PURGE_BATCH`].
+    pub batch_size: Option<u32>,
+    /// The most candidate runs of one call. `None` has no bound. The
+    /// Postgres tick reads at most `RetentionConfig::batch_size` candidates
+    /// on each shard. The SQLite plugin sets this bound from that size.
+    pub max_runs: Option<u64>,
 }
 
 impl PurgePolicy {
@@ -204,7 +255,30 @@ impl PurgePolicy {
         self
     }
 
-    /// Stop each call after `batches` batches of [`PURGE_BATCH`] runs.
+    /// Remove at most `rows` runs in one write transaction. A size of zero
+    /// counts as one. A size past `u32::MAX` counts as `u32::MAX`.
+    ///
+    /// The size bounds the time that one transaction holds the write lock.
+    /// It does not bound a call. [`run_limit`](Self::run_limit) does that.
+    #[must_use]
+    pub fn batch_size(mut self, rows: usize) -> Self {
+        self.batch_size = Some(u32::try_from(rows).unwrap_or(u32::MAX).max(1));
+        self
+    }
+
+    /// The runs of one write transaction: [`batch_size`](Self::batch_size()),
+    /// or [`PURGE_BATCH`] when it is not set.
+    #[must_use]
+    pub const fn rows_per_batch(&self) -> u32 {
+        match self.batch_size {
+            Some(0) => 1,
+            Some(rows) => rows,
+            None => PURGE_BATCH,
+        }
+    }
+
+    /// Stop each call after `batches` batches of
+    /// [`rows_per_batch`](Self::rows_per_batch) runs.
     ///
     /// A call that stops early names its position in
     /// [`PurgeReport::next_cursor`]. Pass it to
@@ -219,6 +293,20 @@ impl PurgePolicy {
     #[must_use]
     pub const fn batch_limit(mut self, batches: u32) -> Self {
         self.max_batches = Some(batches);
+        self
+    }
+
+    /// Stop each call after it reads `runs` candidate runs, kept or removed.
+    /// A bound of zero counts as one.
+    ///
+    /// The Postgres tick reads at most `RetentionConfig::batch_size`
+    /// candidates on each shard, and this bound does the same for one call.
+    /// A write transaction then reads at most the runs that are left. A call
+    /// that stops early names its position in [`PurgeReport::next_cursor`],
+    /// as [`batch_limit`](Self::batch_limit) does.
+    #[must_use]
+    pub const fn run_limit(mut self, runs: u64) -> Self {
+        self.max_runs = Some(if runs == 0 { 1 } else { runs });
         self
     }
 
@@ -276,6 +364,9 @@ pub struct PurgeReport {
     pub dry_run: bool,
     /// `false` when the batch limit stopped the call before its end.
     pub complete: bool,
+    /// The candidate runs that the call read, kept or removed.
+    /// [`PurgePolicy::run_limit`] bounds this count.
+    pub scanned: u64,
     /// The payload blobs that no run references after the purge.
     /// [`SqliteRuntime::release_blobs`](crate::SqliteRuntime::release_blobs)
     /// deletes them from the store. A dry run names none.
@@ -286,6 +377,9 @@ pub struct PurgeReport {
     /// `true` when an archive failed or timed out. The pass stops at that
     /// run and keeps it.
     pub archive_failed: bool,
+    /// The `DELIVERED` completion deliveries whose run was gone. A dry run
+    /// reclaims none.
+    pub reclaimed_deliveries: u64,
 }
 
 /// The scope of one pass, in the order of [`purge_with`].
@@ -317,6 +411,8 @@ pub struct Scope<'a> {
     pub dry_run: bool,
     /// The summary tier. `None` removes a run with no trace.
     pub summary: Option<SummaryPolicy>,
+    /// The most runs of one write transaction.
+    pub batch: u32,
 }
 
 /// A position in one scope: the close time and the id of the last run
@@ -334,6 +430,9 @@ pub const fn origin() -> Position {
 ///
 /// A candidate whose `exec_id` is not text is damaged. The purge skips it,
 /// so one bad row cannot stop retention.
+///
+/// The purge first reclaims each orphaned `DELIVERED` delivery, as
+/// [`purge_with`] does.
 pub fn purge_terminal(
     conn: &mut Connection,
     now_micros: i64,
@@ -347,7 +446,9 @@ pub fn purge_terminal(
         except_tenants: "[]".to_owned(),
         dry_run: false,
         summary: None,
+        batch: PURGE_BATCH,
     };
+    reclaim_orphaned_deliveries(conn)?;
     // No caller releases the blobs here. The orphan sweep deletes them.
     let mut report = PurgeReport::default();
     purge_scope(
@@ -355,7 +456,10 @@ pub fn purge_terminal(
         cutoff_micros,
         &scope,
         origin(),
-        &mut None,
+        &mut Budget {
+            batches: None,
+            runs: None,
+        },
         &mut report,
     )?;
     Ok(report.removed)
@@ -367,6 +471,9 @@ pub fn purge_terminal(
 /// Each type override then runs its own pass on its own type, in name order.
 /// The global pass then runs on every other run. A call starts at
 /// [`PurgePolicy::resume_from`], and skips each scope before it.
+///
+/// A real call first reclaims each orphaned `DELIVERED` delivery, as each
+/// Postgres tick does. A dry run reclaims none.
 pub fn purge_with(
     conn: &mut Connection,
     now_micros: i64,
@@ -377,7 +484,13 @@ pub fn purge_with(
         complete: true,
         ..PurgeReport::default()
     };
-    let mut budget = policy.max_batches;
+    if !policy.dry_run {
+        report.reclaimed_deliveries = reclaim_orphaned_deliveries(conn)?;
+    }
+    let mut budget = Budget {
+        batches: policy.max_batches,
+        runs: policy.max_runs,
+    };
     for pass in scopes(now_micros, policy)? {
         let stop = purge_scope(
             conn,
@@ -459,6 +572,7 @@ pub fn scopes(now_micros: i64, policy: &PurgePolicy) -> SqliteResult<Vec<ScopedP
             except_tenants,
             dry_run: policy.dry_run,
             summary: policy.summary,
+            batch: policy.rows_per_batch(),
         };
         passes.push(ScopedPass {
             key,
@@ -493,8 +607,9 @@ fn start_of(resume: Option<&PurgeCursor>, key: &ScopeKey) -> Option<Position> {
 /// `report.released_blobs`. Each summary row that the pass writes adds one
 /// to `report.summarized`.
 ///
-/// `budget` counts down one per full batch. At zero the pass stops and
-/// returns its position, because more may remain. It returns `None` when
+/// `budget` counts down one batch per full batch, and one run per read
+/// candidate. When either count is zero, the pass stops and returns its
+/// position, because more may remain. It returns `None` when
 /// the pass reaches the end of its scope. A run that the pass keeps still
 /// moves the position, so the next call starts past it. The Postgres tick
 /// moves its scan cursor the same way.
@@ -503,16 +618,17 @@ fn purge_scope(
     cutoff_micros: i64,
     scope: &Scope<'_>,
     from: Position,
-    budget: &mut Option<u32>,
+    budget: &mut Budget,
     report: &mut PurgeReport,
 ) -> SqliteResult<Option<Position>> {
     let mut cursor = from;
     loop {
-        if *budget == Some(0) {
+        if budget.spent() {
             return Ok(Some(cursor));
         }
+        let limit = budget.cap(scope.batch);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let rows = candidates(&tx, cutoff_micros, scope, &cursor, PURGE_BATCH)?;
+        let rows = candidates(&tx, cutoff_micros, scope, &cursor, limit)?;
         let Some(last) = rows.last().map(|(at, id, _)| (*at, id.clone())) else {
             return Ok(None);
         };
@@ -543,14 +659,51 @@ fn purge_scope(
             }
         }
         report.removed += count as u64;
-        if rows.len() < PURGE_BATCH as usize {
+        report.scanned += rows.len() as u64;
+        budget.read(rows.len() as u64);
+        if rows.len() < limit as usize {
             return Ok(None);
         }
-        if let Some(left) = budget {
+        if let Some(left) = &mut budget.batches {
             *left -= 1;
         }
         cursor = last;
     }
+}
+
+/// What is left of the bounds of one call.
+struct Budget {
+    /// The full batches that are left. `None` has no bound.
+    batches: Option<u32>,
+    /// The candidate runs that are left. `None` has no bound.
+    runs: Option<u64>,
+}
+
+impl Budget {
+    /// Whether either bound is at zero.
+    const fn spent(&self) -> bool {
+        matches!(self.batches, Some(0)) || matches!(self.runs, Some(0))
+    }
+
+    /// `batch`, cut to the runs that are left.
+    fn cap(&self, batch: u32) -> u32 {
+        cap_runs(batch, self.runs)
+    }
+
+    /// Take `rows` read candidates off the runs that are left.
+    const fn read(&mut self, rows: u64) {
+        if let Some(left) = &mut self.runs {
+            *left = left.saturating_sub(rows);
+        }
+    }
+}
+
+/// `batch`, cut to the `runs` that are left. `None` keeps `batch`.
+#[must_use]
+pub fn cap_runs(batch: u32, runs: Option<u64>) -> u32 {
+    runs.map_or(batch, |left| {
+        batch.min(u32::try_from(left).unwrap_or(u32::MAX))
+    })
 }
 
 /// One candidate row: its close time, its id and its workflow name.
@@ -619,6 +772,15 @@ pub fn unpinned<'a>(
 /// continue-as-new successor or of a fork does.
 pub fn delete_runs(tx: &Connection, ids: &str) -> SqliteResult<(usize, Vec<String>)> {
     let blobs = crate::payload_refs::keys_of_runs(tx, ids)?;
+    for (table, filter) in FILTERED_RUN_TABLES {
+        tx.execute(
+            &format!(
+                "DELETE FROM {table} \
+                 WHERE exec_id IN (SELECT value FROM json_each(?1)) AND {filter}"
+            ),
+            [ids],
+        )?;
+    }
     let mut deleted = 0;
     for table in RUN_TABLES {
         deleted = tx.execute(
@@ -635,6 +797,41 @@ pub fn delete_runs(tx: &Connection, ids: &str) -> SqliteResult<(usize, Vec<Strin
     Ok((deleted, released))
 }
 
+/// Delete each `DELIVERED` completion delivery whose run is gone. Returns
+/// the rows deleted.
+///
+/// The Postgres tick runs the same reclaim once per pass, before its
+/// candidates. Each batch of at most [`PURGE_BATCH`] rows is one short write
+/// transaction. The read and the delete of a batch are in one transaction,
+/// so no run comes back between them.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn reclaim_orphaned_deliveries(conn: &mut Connection) -> SqliteResult<u64> {
+    let mut cursor = (i64::MIN, i64::MIN);
+    let mut total = 0;
+    loop {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<(i64, i64)> = tx
+            .prepare_cached(ORPHANED_DELIVERIES)?
+            .query_map(params![cursor.0, cursor.1, PURGE_BATCH], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut delete = tx.prepare_cached(DELETE_DELIVERY)?;
+        for (_, rowid) in &rows {
+            total += delete.execute([rowid])? as u64;
+        }
+        drop(delete);
+        tx.commit()?;
+        match rows.last() {
+            Some(last) if rows.len() == PURGE_BATCH as usize => cursor = *last,
+            _ => return Ok(total),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
@@ -644,7 +841,8 @@ mod tests {
     use rusqlite::types::Value;
 
     use super::{
-        CANDIDATES, PINNED_BY_RECORDED_FORK, PurgeCursor, RUN_TABLES, ScopeKey, origin, start_of,
+        CANDIDATES, FILTERED_RUN_TABLES, ORPHANED_DELIVERIES, PINNED_BY_RECORDED_FORK, PurgeCursor,
+        RUN_TABLES, ScopeKey, origin, start_of,
     };
     use crate::schema;
 
@@ -666,6 +864,7 @@ mod tests {
         conn.execute_batch(schema::SCHEMA).unwrap();
         schema::migrate(&conn).unwrap();
         conn.execute_batch(crate::entity_state::PROJECTION).unwrap();
+        crate::outbox::install(&conn).unwrap();
 
         let candidates = plan(
             &conn,
@@ -697,6 +896,44 @@ mod tests {
                 "{table}: {delete}"
             );
         }
+        for (table, filter) in FILTERED_RUN_TABLES {
+            let delete = plan(
+                &conn,
+                &format!(
+                    "DELETE FROM {table} \
+                     WHERE exec_id IN (SELECT value FROM json_each('[]')) AND {filter}"
+                ),
+            );
+            assert!(
+                delete.contains(&format!("SEARCH {table} USING INDEX"))
+                    && delete.contains("(exec_id=?)"),
+                "{table}: {delete}"
+            );
+        }
+    }
+
+    // The reclaim seeks the `DELIVERED` rows in index order, and probes the
+    // run of each one by key. A sort or a scan would grow with every
+    // delivery of the file.
+    #[test]
+    fn the_reclaim_seeks_the_delivered_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema::SCHEMA).unwrap();
+        schema::migrate(&conn).unwrap();
+
+        let reclaim = plan(
+            &conn,
+            &ORPHANED_DELIVERIES
+                .replace("?1", "0")
+                .replace("?2", "0")
+                .replace("?3", "256"),
+        );
+        assert!(
+            reclaim.contains("idx_harvest_completion_deliveries_due")
+                && !reclaim.contains("TEMP B-TREE")
+                && !reclaim.contains("SCAN harvest_executions"),
+            "{reclaim}"
+        );
     }
 
     // The fork pin walks the fork rows below a candidate. Each step probes

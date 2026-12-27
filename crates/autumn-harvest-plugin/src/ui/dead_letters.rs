@@ -1,6 +1,8 @@
 //! The dead letter list handler, its filters and its shard loads.
 
 use super::DEFAULT_DLQ_PAGE_SIZE;
+use super::dead_letters_render::aggregate_dead_letters_for_ui;
+use super::dead_letters_render::dead_letter_summary_params;
 use super::dead_letters_render::render_dead_letters_page;
 use super::dead_letters_render::render_dead_letters_summary_view;
 use super::forms::DeadLetterListParams;
@@ -60,94 +62,33 @@ pub(super) async fn list_dead_letters_ui(
     // Read-path payload decoding (issue #608): the page is admin-gated, so an
     // arriving request passes the same predicate the decoder re-checks.
     let decoder = read_path_decoder(&api_state, extension_session(maybe_session)).await;
-    // Issue: `page`/`limit` were still typed `Option<i64>` directly on
-    // `DeadLetterListParams`. That is the same page-abort mechanism
-    // #1540/#1560 already fixed on the Workflows and Workers pages. A
-    // non-numeric value on either reaches this struct through a
-    // hand-edited URL, a bookmarked link, or a mistyped "Per page".
-    // Any of those failed axum's own query deserialization with a bare
-    // 400. That 400 landed before this handler, or the filter form, ever
-    // ran. It discarded every filter (`workflow_name`, `task_kind`,
-    // `failed_after`, `failed_before`, `shard_id`) the operator had
-    // already entered. This is the DLQ page an operator is
-    // mid-incident-triage on, per docs/runbooks/harvest-alerts.md and
-    // seven other runbooks that point here. Degrade to a default and
-    // report the bad value inline instead.
-    let (limit, limit_raw, limit_error) =
-        parse_limit_query_field(params.limit.as_deref(), DEFAULT_DLQ_PAGE_SIZE);
-    let (page, _page_raw, page_error) = parse_page_query_field(params.page.as_deref());
-    let offset = page.saturating_mul(limit);
-    let (filters, filter_raw) = parse_dead_letter_ui_filters(
-        params.workflow_name.as_deref(),
-        params.task_kind.as_deref(),
-        params.failed_after.as_deref(),
-        params.failed_before.as_deref(),
-        params.shard_id.as_deref(),
-    );
-
-    // Same fix, `refresh` (issue #1604): reuses the DAG-detail page's own
-    // `parse_refresh_query_field` (issue #1630).
-    let (refresh, refresh_error) = parse_refresh_query_field(params.refresh.as_deref());
-
+    let query = parse_dead_letter_page_query(&params);
     let pool = api_state.storage_pool().map_err(map_error)?;
 
     // Summary toggle (issue #385): the root-cause aggregation view.
-    if params.view.as_deref() == Some("summary") {
-        return render_dead_letters_summary_view(
-            &pool,
-            &filters,
-            &filter_raw,
-            params.group_by.as_deref(),
-            limit,
-            &limit_raw,
-            limit_error.as_deref(),
-            refresh,
-            refresh_error.as_deref(),
-            params.flash.as_deref(),
-        )
-        .await;
+    if query.summary {
+        let (aggregate, group_by) =
+            dead_letter_summary_params(&query.filters, params.group_by.as_deref())?;
+        let (response, shard_errors) =
+            aggregate_dead_letters_for_ui(&pool, &aggregate, query.filters.shard_id).await;
+        return Ok(render_dead_letters_summary_view(
+            &query,
+            &group_by,
+            &response,
+            &shard_errors,
+        ));
     }
 
-    let fetch_limit = offset.saturating_add(limit).saturating_add(1);
-    let shard_results = load_dead_letters_from_shards_for_ui(&pool, &filters, fetch_limit).await;
-    let is_multi_shard = shard_results.len() > 1;
-
-    let mut all_rows: Vec<DeadLetterUiRow> = shard_results
-        .iter()
-        .flat_map(|(_, result)| result.iter().flat_map(|rows| rows.iter().cloned()))
-        .collect();
-    all_rows.sort_by(|left, right| {
-        right
-            .dead_letter
-            .failed_at
-            .cmp(&left.dead_letter.failed_at)
-            .then_with(|| right.dead_letter.id.cmp(&left.dead_letter.id))
-            .then_with(|| left.shard_id.as_i32().cmp(&right.shard_id.as_i32()))
-    });
-
-    let total_matching = count_dead_letters_from_shards_for_ui(&pool, &filters).await;
-    let total_for_pagination = total_matching.unwrap_or(all_rows.len());
-    let offset_usize = usize::try_from(offset).unwrap_or(usize::MAX);
-    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
-    let has_next = total_for_pagination > offset_usize.saturating_add(limit_usize);
-    let mut page_rows = all_rows
-        .into_iter()
-        .skip(offset_usize)
-        .take(limit_usize)
-        .collect::<Vec<_>>();
+    let shard_results =
+        load_dead_letters_from_shards_for_ui(&pool, &query.filters, query.fetch_limit()).await;
+    let total_matching = count_dead_letters_from_shards_for_ui(&pool, &query.filters).await;
+    let mut paged = page_dead_letter_rows(&query, shard_results, total_matching.ok());
 
     if let Some(codecs) = decoder.as_ref() {
         // Read-path payload decoding (issue #608): decode each rendered row's
         // JSONB input, TEXT error, and last-events copies. Write one
         // best-effort audit row per page render that touched ≥1 envelope.
-        let mut outcome = LossyDecodeOutcome::default();
-        for row in &mut page_rows {
-            outcome = outcome.merged(codecs.decode_column_lossy(&mut row.dead_letter.input));
-            outcome = outcome.merged(decode_error_field(codecs, &mut row.dead_letter.error));
-            for event in &mut row.events {
-                outcome = outcome.merged(codecs.decode_value_lossy(&mut event.event_data));
-            }
-        }
+        let outcome = decode_dead_letter_rows(codecs, &mut paged.rows);
         // No live connection here: the per-shard DLQ loads are scoped inside
         // their `_from_shards_for_ui` helpers, so the pool-acquiring branch
         // is safe (PR #936 review).
@@ -164,30 +105,175 @@ pub(super) async fn list_dead_letters_ui(
         )
         .await;
     }
-    let page_rows = page_rows;
+    Ok(render_paged_dead_letters(&query, &paged))
+}
 
-    let shard_errors: Vec<(ShardId, &str)> = shard_results
-        .iter()
-        .filter_map(|(shard_id, result)| result.as_ref().err().map(|e| (*shard_id, e.as_str())))
-        .collect();
+/// The parsed query of the dead-letter page.
+///
+/// Each backend reads the rows of the page with these filters. The parse
+/// rules stay here, so the Postgres and the SQLite page agree.
+#[derive(Debug, Clone)]
+pub struct DeadLetterPageQuery {
+    pub limit: i64,
+    pub limit_raw: String,
+    pub limit_error: Option<String>,
+    pub page: i64,
+    pub page_error: Option<String>,
+    pub filters: DeadLetterUiFilters,
+    pub filter_raw: DeadLetterUiFilterRaw,
+    pub refresh: Option<u64>,
+    pub refresh_error: Option<String>,
+    pub flash: Option<String>,
+    /// Whether the request asks for the summary view.
+    pub summary: bool,
+}
 
-    Ok(render_dead_letters_page(
-        &filters,
-        &filter_raw,
-        &page_rows,
-        &shard_errors,
-        is_multi_shard,
-        page,
+impl DeadLetterPageQuery {
+    /// The rows that each shard reads: every row up to the end of the
+    /// page, and one more, which says whether a next page exists.
+    pub const fn fetch_limit(&self) -> i64 {
+        self.page
+            .saturating_mul(self.limit)
+            .saturating_add(self.limit)
+            .saturating_add(1)
+    }
+}
+
+/// Parse the query of the dead-letter page.
+pub fn parse_dead_letter_page_query(params: &DeadLetterListParams) -> DeadLetterPageQuery {
+    // Issue: `page`/`limit` were still typed `Option<i64>` directly on
+    // `DeadLetterListParams`. That is the same page-abort mechanism
+    // #1540/#1560 already fixed on the Workflows and Workers pages. A
+    // non-numeric value on either reaches this struct through a
+    // hand-edited URL, a bookmarked link, or a mistyped "Per page".
+    // Any of those failed axum's own query deserialization with a bare
+    // 400. That 400 landed before this handler, or the filter form, ever
+    // ran. It discarded every filter (`workflow_name`, `task_kind`,
+    // `failed_after`, `failed_before`, `shard_id`) the operator had
+    // already entered. This is the DLQ page an operator is
+    // mid-incident-triage on, per docs/runbooks/harvest-alerts.md and
+    // seven other runbooks that point here. Degrade to a default and
+    // report the bad value inline instead.
+    let (limit, limit_raw, limit_error) =
+        parse_limit_query_field(params.limit.as_deref(), DEFAULT_DLQ_PAGE_SIZE);
+    let (page, _page_raw, page_error) = parse_page_query_field(params.page.as_deref());
+    let (filters, filter_raw) = parse_dead_letter_ui_filters(
+        params.workflow_name.as_deref(),
+        params.task_kind.as_deref(),
+        params.failed_after.as_deref(),
+        params.failed_before.as_deref(),
+        params.shard_id.as_deref(),
+    );
+
+    // Same fix, `refresh` (issue #1604): reuses the DAG-detail page's own
+    // `parse_refresh_query_field` (issue #1630).
+    let (refresh, refresh_error) = parse_refresh_query_field(params.refresh.as_deref());
+    DeadLetterPageQuery {
         limit,
-        &limit_raw,
-        has_next,
-        total_for_pagination,
+        limit_raw,
+        limit_error,
+        page,
+        page_error,
+        filters,
+        filter_raw,
         refresh,
-        refresh_error.as_deref(),
-        params.flash.as_deref(),
-        limit_error.as_deref(),
-        page_error.as_deref(),
-    ))
+        refresh_error,
+        flash: params.flash.clone(),
+        summary: params.view.as_deref() == Some("summary"),
+    }
+}
+
+/// One page of dead-letter rows, merged over the shards.
+#[derive(Debug)]
+pub struct DeadLetterPage {
+    pub rows: Vec<DeadLetterUiRow>,
+    pub shard_errors: Vec<(ShardId, String)>,
+    pub is_multi_shard: bool,
+    pub has_next: bool,
+    pub total: usize,
+}
+
+/// Merge the rows of each shard newest first, then cut the page.
+///
+/// `total_matching` is the count over every shard. `None` means a count
+/// failed, so the page counts the rows that it holds.
+pub fn page_dead_letter_rows(
+    query: &DeadLetterPageQuery,
+    shard_results: Vec<ShardDeadLetterResult>,
+    total_matching: Option<usize>,
+) -> DeadLetterPage {
+    let is_multi_shard = shard_results.len() > 1;
+    let mut shard_errors = Vec::new();
+    let mut all_rows: Vec<DeadLetterUiRow> = Vec::new();
+    for (shard_id, result) in shard_results {
+        match result {
+            Ok(rows) => all_rows.extend(rows),
+            Err(error) => shard_errors.push((shard_id, error)),
+        }
+    }
+    all_rows.sort_by(|left, right| {
+        right
+            .dead_letter
+            .failed_at
+            .cmp(&left.dead_letter.failed_at)
+            .then_with(|| right.dead_letter.id.cmp(&left.dead_letter.id))
+            .then_with(|| left.shard_id.as_i32().cmp(&right.shard_id.as_i32()))
+    });
+    let total = total_matching.unwrap_or(all_rows.len());
+    let offset = usize::try_from(query.page.saturating_mul(query.limit)).unwrap_or(usize::MAX);
+    let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
+    let has_next = total > offset.saturating_add(limit);
+    let rows = all_rows.into_iter().skip(offset).take(limit).collect();
+    DeadLetterPage {
+        rows,
+        shard_errors,
+        is_multi_shard,
+        has_next,
+        total,
+    }
+}
+
+/// Decode the input, the error and the last events of each row in place.
+/// The outcome says whether a row held an envelope, for the audit row.
+pub fn decode_dead_letter_rows(
+    codecs: &autumn_harvest::payload_codec::PayloadCodecs,
+    rows: &mut [DeadLetterUiRow],
+) -> LossyDecodeOutcome {
+    let mut outcome = LossyDecodeOutcome::default();
+    for row in rows {
+        outcome = outcome.merged(codecs.decode_column_lossy(&mut row.dead_letter.input));
+        outcome = outcome.merged(decode_error_field(codecs, &mut row.dead_letter.error));
+        for event in &mut row.events {
+            outcome = outcome.merged(codecs.decode_value_lossy(&mut event.event_data));
+        }
+    }
+    outcome
+}
+
+/// Render one page of dead-letter rows.
+pub fn render_paged_dead_letters(query: &DeadLetterPageQuery, paged: &DeadLetterPage) -> Markup {
+    let shard_errors: Vec<(ShardId, &str)> = paged
+        .shard_errors
+        .iter()
+        .map(|(shard_id, error)| (*shard_id, error.as_str()))
+        .collect();
+    render_dead_letters_page(
+        &query.filters,
+        &query.filter_raw,
+        &paged.rows,
+        &shard_errors,
+        paged.is_multi_shard,
+        query.page,
+        query.limit,
+        &query.limit_raw,
+        paged.has_next,
+        paged.total,
+        query.refresh,
+        query.refresh_error.as_deref(),
+        query.flash.as_deref(),
+        query.limit_error.as_deref(),
+        query.page_error.as_deref(),
+    )
 }
 
 /// Raw text and validation errors for the DLQ filter fields that can fail
@@ -199,7 +285,7 @@ pub(super) async fn list_dead_letters_ui(
 /// the initial submit. Same `(parsed, raw_display, error)` contract as
 /// `parse_worker_status_filter` uses on the Workers page (#1378).
 #[derive(Debug, Clone, Default)]
-pub(super) struct DeadLetterUiFilterRaw {
+pub struct DeadLetterUiFilterRaw {
     pub(super) task_kind: String,
     pub(super) task_kind_error: Option<String>,
     pub(super) failed_after: String,

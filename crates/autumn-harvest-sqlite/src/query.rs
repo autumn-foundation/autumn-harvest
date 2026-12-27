@@ -15,7 +15,9 @@ use autumn_harvest::executor::{
     QueryReplayOutcome, TerminalQueryDecision, classify_terminal_query, drive_query_replay_async,
     history_reached_terminal_seal,
 };
+use autumn_harvest::frame::boxed;
 use autumn_harvest::payload_codec::PayloadCodecs;
+use autumn_harvest::telemetry::{MetricsRecorder, emit_query_completed};
 use autumn_harvest::{
     ExecutionId, HarvestError, QueryHandlerInfo, WorkflowCommand, WorkflowEvent, WorkflowHandlerFn,
     WorkflowHistoryPolicy,
@@ -46,6 +48,13 @@ pub struct ReplayInput {
     /// The drive's timeout and deadline, so `ctx.deadline()` matches (issue
     /// #2029).
     deadline: (Option<jiff::SignedDuration>, Option<jiff::Timestamp>),
+    /// The ambient context headers of the run. `None` = the run has none.
+    context_headers: Option<HashMap<String, String>>,
+    /// The stored header cell of a stored load. A codec envelope stays an
+    /// envelope. `None` for a decoded load.
+    stored_headers: Option<Value>,
+    /// The queue of the run, so `ctx.queue_name()` matches the drive.
+    queue_name: String,
 }
 
 impl ReplayInput {
@@ -72,16 +81,39 @@ impl ReplayInput {
         exec: ExecutionId,
         codecs: &PayloadCodecs,
     ) -> SqliteResult<Self> {
-        Self::load_with(conn, exec, |conn, exec| {
-            store::load_history_with_codecs(conn, exec, codecs)
-        })
+        Self::load_with(
+            conn,
+            exec,
+            |conn, exec| store::load_history_with_codecs(conn, exec, codecs),
+            |conn, exec| {
+                crate::codec::decode_stored_column(
+                    codecs,
+                    &store::stored_execution_input(conn, exec)?,
+                )
+            },
+            |conn, exec| {
+                let headers = store::stored_context_headers(conn, exec)?
+                    .map(|cell| {
+                        crate::codec::decode_stored_column(codecs, &cell.to_string())
+                            .and_then(|plain| Ok(serde_json::from_value(plain)?))
+                    })
+                    .transpose()?;
+                Ok((headers, None))
+            },
+        )
     }
 
     /// Read the rows of `exec`, decoded by the codec function of `conn`.
     ///
     /// A runtime and a reader put their codecs on their own connection.
     pub(crate) fn load_installed(conn: &Connection, exec: ExecutionId) -> SqliteResult<Self> {
-        Self::load_with(conn, exec, store::load_history)
+        Self::load_with(
+            conn,
+            exec,
+            store::load_history,
+            store::execution_input,
+            |conn, exec| Ok((store::context_headers(conn, exec)?, None)),
+        )
     }
 
     /// Read the rows of `exec`, with the history as the store holds it.
@@ -93,19 +125,37 @@ impl ReplayInput {
     ///
     /// As [`load`](Self::load).
     pub fn load_stored(conn: &Connection, exec: ExecutionId) -> SqliteResult<Self> {
-        Self::load_with(conn, exec, |conn, exec| {
-            Ok(crate::operator::timed_history(conn, exec)?
-                .into_iter()
-                .map(|timed| timed.event)
-                .collect())
-        })
+        Self::load_with(
+            conn,
+            exec,
+            |conn, exec| {
+                Ok(crate::operator::timed_history(conn, exec)?
+                    .into_iter()
+                    .map(|timed| timed.event)
+                    .collect())
+            },
+            |conn, exec| {
+                Ok(serde_json::from_str(&store::stored_execution_input(
+                    conn, exec,
+                )?)?)
+            },
+            |conn, exec| {
+                let stored = store::stored_context_headers(conn, exec)?;
+                Ok((store::clear_headers(stored.as_ref()), stored))
+            },
+        )
     }
 
-    /// Read the rows of `exec`, with the history that `history` reads.
+    /// Read the rows of `exec`, with the history that `history` reads, the
+    /// input that `input` reads and the headers that `headers` reads. The
+    /// three read the same form, so a stored history goes with a stored
+    /// input and a stored header cell.
     fn load_with(
         conn: &Connection,
         exec: ExecutionId,
         history: impl FnOnce(&Connection, ExecutionId) -> SqliteResult<Vec<WorkflowEvent>>,
+        input: impl FnOnce(&Connection, ExecutionId) -> SqliteResult<Value>,
+        headers: impl FnOnce(&Connection, ExecutionId) -> SqliteResult<StoredHeaders>,
     ) -> SqliteResult<Self> {
         // The state read goes first. It is the read that rejects an unknown id.
         let state = store::execution_state(conn, exec)?;
@@ -117,17 +167,24 @@ impl ReplayInput {
         } else {
             store::cancel_request(conn, exec)?.map(|(reason, _)| reason)
         };
+        let config = store::run_config(conn, exec)?;
+        let (context_headers, stored_headers) = headers(conn, exec)?;
         Ok(Self {
             exec,
             history: history(conn, exec)?,
-            input: store::execution_input(conn, exec)?,
+            input: input(conn, exec)?,
             workflow_name: store::workflow_name_of(conn, exec)?,
             workflow_id: store::workflow_id_of(conn, exec)?,
             terminal,
             pending_cancel,
             // A child sees its parent here, as on a drive (issue #2026).
             parent: store::parent_link(conn, exec)?.map(|(parent, _)| parent),
-            deadline: store::run_config(conn, exec)?.context_deadline(),
+            deadline: config.context_deadline(),
+            queue_name: config.queue().to_owned(),
+            // The drive gives the stored headers to its context, so the
+            // replay sees them too.
+            context_headers,
+            stored_headers,
         })
     }
 
@@ -167,6 +224,27 @@ impl ReplayInput {
         self.parent
     }
 
+    /// The ambient context headers of the run, as the drive gives them to
+    /// the workflow context. `None` = the run has none.
+    #[must_use]
+    pub const fn context_headers(&self) -> Option<&HashMap<String, String>> {
+        self.context_headers.as_ref()
+    }
+
+    /// The stored header cell of a stored load, as the file holds it. A
+    /// codec envelope stays an envelope, so an export decodes it only under
+    /// its own gate. `None` for a decoded load or a run with no headers.
+    #[must_use]
+    pub const fn stored_context_headers(&self) -> Option<&Value> {
+        self.stored_headers.as_ref()
+    }
+
+    /// The queue of the run, as the drive gives it to the workflow context.
+    #[must_use]
+    pub fn queue_name(&self) -> &str {
+        &self.queue_name
+    }
+
     /// The declared execution timeout and the deadline of the run.
     #[must_use]
     pub const fn deadline(&self) -> (Option<jiff::SignedDuration>, Option<jiff::Timestamp>) {
@@ -176,8 +254,8 @@ impl ReplayInput {
     /// A replay context and the run input.
     ///
     /// The drive builds its context with the same name, id, parent, history
-    /// policy, pending cancel and deadline. A handler that reads them then
-    /// replays the same path.
+    /// policy, pending cancel, deadline, context headers and queue. A handler that
+    /// reads them then replays the same path.
     #[must_use]
     pub fn into_context(
         self,
@@ -195,10 +273,15 @@ impl ReplayInput {
         .with_parent_execution_id(self.parent)
         .with_pending_cancellation(self.pending_cancel)
         .with_execution_timeout(self.deadline.0)
-        .with_deadline(self.deadline.1);
+        .with_deadline(self.deadline.1)
+        .with_context_headers(self.context_headers.unwrap_or_default())
+        .with_queue_name(self.queue_name);
         (ctx, self.input)
     }
 }
+
+/// The decoded headers of a load, and the stored cell of a stored load.
+type StoredHeaders = (Option<HashMap<String, String>>, Option<Value>);
 
 /// The rows one query replays, with the handler of the run's workflow.
 pub struct QueryReplay {
@@ -253,14 +336,29 @@ impl QueryReplay {
     /// Returns [`SqliteError::QueryNotFound`], [`SqliteError::QueryFailed`],
     /// [`SqliteError::QueryPanicked`], [`SqliteError::QueryTimedOut`] or
     /// [`SqliteError::QueryUnavailable`].
-    pub async fn run(self, name: String, args: Value, timeout: Duration) -> SqliteResult<Value> {
+    pub async fn run(
+        self,
+        name: String,
+        args: Value,
+        timeout: Duration,
+        metrics: &dyn MetricsRecorder,
+    ) -> SqliteResult<Value> {
         let exec = self.rows.exec;
-        let (ctx, name) = self.replay(name, timeout).await?;
+        // On the heap, the replay adds only a pointer to this frame and to
+        // the future of each caller in a debug build.
+        let (ctx, name) = boxed(|| self.replay(name, timeout)).await?;
+        // The metric times the handler, not the replay, as the Postgres
+        // route does.
+        let start = std::time::Instant::now();
         // The core does not catch a panic in an imperative handler. Catch it
         // here, so the panic does not reach the caller.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             ctx.execute_query_with_args(&name, args)
         }));
+        // A panic records nothing, as a panic in the Postgres route does.
+        if let Ok(answer) = &result {
+            emit_query_completed(metrics, &name, start.elapsed().as_secs_f64(), answer);
+        }
         handler_result(exec, name, result)
     }
 
@@ -273,7 +371,7 @@ impl QueryReplay {
     /// Returns the replay refusals of [`run`](Self::run). Each one names the
     /// query `history replay`, as the Postgres hydrate does.
     pub async fn names(self, timeout: Duration) -> SqliteResult<Vec<String>> {
-        let (ctx, _) = self.replay("history replay".to_string(), timeout).await?;
+        let (ctx, _) = boxed(|| self.replay("history replay".to_string(), timeout)).await?;
         let mut names = ctx.list_query_names();
         names.sort();
         Ok(names)
@@ -298,7 +396,9 @@ impl QueryReplay {
             ctx.register_declarative_query_handler(query);
         }
 
-        let outcome = drive_query_replay_async(&ctx, self.handler, input, timeout).await;
+        // On the heap, the drive adds only a pointer to this frame in a debug
+        // build.
+        let outcome = boxed(|| drive_query_replay_async(&ctx, self.handler, input, timeout)).await;
         let refusal = if terminal {
             terminal_refusal(&ctx, outcome, sealed)
         } else {

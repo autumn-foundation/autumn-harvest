@@ -16,6 +16,30 @@ use maud::PreEscaped;
 use maud::html;
 use std::fmt::Write as _;
 
+/// The banner of a run list that a shard did not answer, or nothing.
+///
+/// It names each unreachable shard, so nobody reads a partial list as the
+/// whole fleet state (issue #756). The SQLite run page shows it too.
+pub fn partial_list_banner(unavailable_shards: &[UnavailableShard]) -> Markup {
+    let summary = unavailable_shards
+        .iter()
+        .map(|s| s.shard_id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    html! {
+        @if !unavailable_shards.is_empty() {
+            div class="banner Warning" {
+                strong { "⚠ Partial results" }
+                " — "
+                (unavailable_shards.len())
+                @if unavailable_shards.len() == 1 { " shard is" } @else { " shards are" }
+                " unreachable; this list may be incomplete. Unavailable shard(s): "
+                (summary)
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_workflow_list(
     workflows: &[WorkflowExecution],
@@ -37,31 +61,13 @@ pub(super) fn render_workflow_list(
     page_error: Option<&str>,
     filter: &ListFilterField<'_>,
 ) -> Markup {
-    // Issue #756: name the unreachable shard(s) so a partial list is not read
-    // as the authoritative fleet state.
-    let unavailable_summary = unavailable_shards
-        .iter()
-        .map(|s| s.shard_id.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
     let body = html! {
         h2 { "Workflows" }
 
         // Issue #1982: `assets/live.js` swaps each region. The filter form
         // stays outside, so a swap never removes typed text.
         div #live-banners data-live-region {
-            // issue #756: partial cross-shard read banner — shown when a shard was
-            // unreachable, so the list below is known to be incomplete.
-            @if !unavailable_shards.is_empty() {
-                div class="banner Warning" {
-                    strong { "⚠ Partial results" }
-                    " — "
-                    (unavailable_shards.len())
-                    @if unavailable_shards.len() == 1 { " shard is" } @else { " shards are" }
-                    " unreachable; this list may be incomplete. Unavailable shard(s): "
-                    (unavailable_summary)
-                }
-            }
+            (partial_list_banner(unavailable_shards))
 
             // issue #377: admission gate banner — shown when any gate is active.
             @if active_gate_count > 0 {

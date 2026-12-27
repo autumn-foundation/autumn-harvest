@@ -1055,6 +1055,60 @@ async fn a_single_replay_refuses_with_the_postgres_statuses() {
     );
 }
 
+/// A replay of a dead letter whose run is gone answers `404` and names the
+/// run, as on Postgres. The dead letter stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_replay_of_a_dead_letter_whose_run_is_gone_is_404() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+    let gone = uuid::Uuid::new_v4().to_string();
+    let id = store(dir.path(), &Row::of(&gone).task_type("WORKFLOW"));
+
+    let replay = post(&client, &format!("/dead-letters/{id}/replay"), &json!({})).await;
+    assert_eq!(replay.status, 404, "{replay:?}");
+    assert_eq!(
+        replay.body["detail"],
+        format!("execution not found: {gone}"),
+        "{replay:?}"
+    );
+    assert_eq!(stored(dir.path(), None), 1, "a refusal writes nothing");
+}
+
+/// A bulk replay counts a dead letter whose run is gone as a failure that
+/// names the run, as on Postgres. The other rows go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bulk_replay_counts_a_dead_letter_whose_run_is_gone_as_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+    let running = start(&client, "onboarding").await;
+    let gone = uuid::Uuid::new_v4().to_string();
+    let bad = store(
+        dir.path(),
+        &Row::of(&gone).task_type("WORKFLOW").queue("gonebulkq"),
+    );
+    store(dir.path(), &Row::of(&running).queue("gonebulkq"));
+
+    let replay = post(
+        &client,
+        "/dead-letters/replay",
+        &json!({ "queue_name": "gonebulkq" }),
+    )
+    .await;
+    assert_eq!(replay.status, 200, "{replay:?}");
+    assert_eq!(replay.body["matched"], 2, "{replay:?}");
+    assert_eq!(replay.body["acted_on"], 1, "{replay:?}");
+    assert_eq!(replay.body["skipped"], 0, "{replay:?}");
+    let failures = replay.body["failures"].as_array().expect("failures");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0]["id"], bad.as_str());
+    assert_eq!(
+        failures[0]["reason"],
+        format!("execution not found: {gone}"),
+        "{failures:?}"
+    );
+    assert_eq!(stored(dir.path(), None), 1, "the refused row stays");
+}
+
 // ── Redrive (dlq_redrive_integration.rs) ─────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]

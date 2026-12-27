@@ -18,8 +18,9 @@ use autumn_web::reexports::axum;
 use autumn_web::session::Session;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router, middleware};
+use axum::{Router, middleware};
 use serde::Deserialize;
 
 use super::api::{ApiState, parse_exec};
@@ -95,11 +96,14 @@ async fn archived_history(
     headers: HeaderMap,
     session: Option<axum::Extension<Session>>,
     verified: Option<axum::Extension<VerifiedTenant>>,
-) -> Result<Json<HistoryExportDocument>, AutumnError> {
-    let exec = parse_exec(&id)?;
+) -> Response {
+    let exec = match parse_exec(&id) {
+        Ok(exec) => exec,
+        Err(error) => return error.into_response(),
+    };
     let decoder = super::decode::decoder(&state, session).await;
     let scope = read_scope(&state, verified);
-    let doc = fetch(
+    let read = fetch(
         &state,
         &headers,
         exec,
@@ -108,6 +112,6 @@ async fn archived_history(
         ROUTE,
         None,
     )
-    .await?;
-    Ok(Json(doc))
+    .await;
+    crate::archived_history::answer(read)
 }

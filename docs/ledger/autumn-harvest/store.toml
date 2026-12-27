@@ -128,6 +128,20 @@ tables = ["harvest_events"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/store.md"
 
+["load_existing_execution_ids"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+
+["load_workflow_children_by_id"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+
 ["load_histories_undecoded_batch"]
 driver = "per_task"
 backend = ["postgres"]
@@ -206,6 +220,13 @@ tables = ["harvest_workflow_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/store.md"
 
+["load_parents_with_pending_cross_shard_starts"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
+
 ["load_parents_with_summary_children"]
 driver = "per_request"
 backend = ["postgres"]
@@ -213,6 +234,13 @@ kind = ["read"]
 tables = ["harvest_execution_summaries"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/store.md"
+
+["load_pending_cross_shard_starts"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
 
 ["load_payload_refs"]
 driver = "per_task"
@@ -229,6 +257,13 @@ kind = ["read"]
 tables = ["harvest_payload_refs"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/store.md"
+
+["load_pending_cross_shard_starts_page"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
 
 ["load_raw_started_carryover"]
 driver = "per_task"

@@ -352,7 +352,8 @@ pub enum WorkflowCommand {
     /// `value`, `last_completion_result`) with a tombstone marker. The execution
     /// itself and its audit trail are preserved. Only terminal executions
     /// (COMPLETED, FAILED, CANCELLED, `TIMED_OUT`, `CONTINUED_AS_NEW`, TERMINATED)
-    /// can be erased. Cascades to terminal child executions on the same shard.
+    /// can be erased. Cascades to terminal child executions on the same shard,
+    /// and to each terminal completion-trigger target that the run started.
     /// This operation is irreversible.
     ErasePayloads {
         /// Workflow execution ID.

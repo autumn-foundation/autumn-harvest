@@ -62,6 +62,30 @@ effective rate. When an override ends inside an accrual interval, the claim
 accrues each part at its own rate. Set and clear settle the tokens first.
 SQLite has one shard, so `shard_count` is `1`.
 
+## The stream hub and its wakes
+
+SQLite has no `LISTEN`/`NOTIFY`. Each driver installs a progress sink on
+its runtime, and the sink feeds the stream hub of the file. The runtime
+gives the chunks of a cycle to the sink after its commit, so a rolled-back
+cycle sends nothing.
+
+- A live chunk goes on a bounded broadcast channel of its run. A slow
+  reader loses the oldest chunks, and a publish never blocks the driver.
+- A committed cycle with a durable chunk wakes the durable readers of the
+  run once. The wakes before a wait merge.
+- The end of the driver closes the hub. Each reader then sees the end, as
+  a reader on Postgres sees a dropped `LISTEN` connection.
+
+The progress stream routes run the producer loops of `stream_core` over a
+SQLite source. `/stream` subscribes on the hub before its existence check.
+`/stream/durable` subscribes before its state read, then reads the stored
+chunks in pages. Each keepalive tick reads the state of the run, so a lost
+wake costs one tick at most.
+
+The hub reaches the readers of its own process only. Several writer
+processes on one file need a wake that crosses processes. That is part of
+#2948.
+
 ## Risks
 
 - A forced breaker on Postgres changes the registry of the API process

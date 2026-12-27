@@ -8,6 +8,7 @@ use crate::history_cap::CapCheck;
 use crate::{composition, external_task, queue, store, worker};
 
 use super::SqliteRuntime;
+use super::completion::Fire;
 use super::outcome::{RunState, WORKFLOW_PANIC_MAX_ATTEMPTS};
 use super::terminal::CycleClock;
 
@@ -81,6 +82,21 @@ impl SqliteRuntime {
         if queue::has_pending_activity(&self.conn, exec)? {
             return Ok(RunState::WaitingTimer);
         }
+        // In slot mode, a request to a run in another file waits for the
+        // relay. Its pending outbox row proves the wait.
+        if crate::outbox::has_pending(&self.conn, exec)? {
+            return Ok(RunState::WaitingDelivery);
+        }
+        // A child in another slot file waits for the relay too. The row of
+        // the child proves the wait.
+        if crate::cross_slot_child::has_parent(&self.conn, exec)? {
+            return Ok(RunState::WaitingDelivery);
+        }
+        // A task that another process runs waits for the market to deliver
+        // its result.
+        if crate::remote_task::has_running(&self.conn, exec)? {
+            return Ok(RunState::WaitingDelivery);
+        }
         Err(SqliteError::Stuck(exec))
     }
 
@@ -138,7 +154,8 @@ impl SqliteRuntime {
             // The plan can stop at the cap room. No drive reads the rest, so
             // remove it, as `seal_failed` does.
             queue::delete_undelivered_signals_for_execution(&tx, exec)?;
-            composition::close_execution(&tx, exec, &event, clock.decided_at)?;
+            let effects = super::completion::terminal_effects!(self);
+            composition::close_execution(&tx, exec, &event, clock.decided_at, Fire::All(&effects))?;
             tx.commit()?;
             Ok(RunState::Failed(decoded.message))
         } else {

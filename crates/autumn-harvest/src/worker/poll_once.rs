@@ -986,7 +986,7 @@ impl Worker {
                             "workflow task timed out; concurrency slot reclaimed"
                         );
 
-                        let decision = crate::poison_pill::quarantine_decision(
+                        let decision = crate::workflow_task_timeout::on_timeout(
                             new_strikes,
                             poison_pill_threshold,
                         );

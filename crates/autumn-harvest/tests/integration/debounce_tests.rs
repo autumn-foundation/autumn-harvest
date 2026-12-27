@@ -28,8 +28,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use autumn_harvest::debounce::{
-    AdmitDebounceParams, DebounceStartOptions, admit_debounced_start, fire_due_debounced_starts,
-    list_pending_debounce,
+    AdmitDebounceParams, DebounceStartOptions, admit_debounced_start,
+    admit_debounced_start_recorded, fire_due_debounced_starts, list_pending_debounce,
 };
 use autumn_harvest::shard::ShardedDbPool;
 use autumn_harvest::telemetry::MetricsRecorder;
@@ -1231,5 +1231,66 @@ async fn fire_due_debounced_starts_skips_an_unreachable_shard_and_still_fires_th
     assert_eq!(
         execution_count(&mut conn1, "shard1_only_wf", "shard1-only-wf-1").await,
         1
+    );
+}
+
+// ── The debounced counter at the engine admission ───────────────────────────
+
+/// A debounced admission through the engine counts
+/// `harvest.workflow.debounced` once, whatever its entry point. The start
+/// route and an embedder that calls the engine directly count the same way,
+/// as the `SQLite` runtime counts in its `admit_start`. A gated admission
+/// rolls back and counts nothing.
+#[tokio::test]
+async fn a_direct_debounced_admission_records_its_counter_once() {
+    let (mut conn, _c) = setup_db().await;
+    let metrics = RecordingMetrics::default();
+    let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
+    let window = Duration::from_secs(30);
+    let max_wait = Duration::from_secs(300);
+
+    let admitted = admit_debounced_start_recorded(
+        &mut conn,
+        admit_params(
+            "direct_wf",
+            "k",
+            "direct-1",
+            serde_json::json!(1),
+            window,
+            max_wait,
+        ),
+        false,
+        &codecs,
+        &metrics,
+    )
+    .await
+    .expect("admit");
+    assert!(admitted.is_some(), "an ungated admission commits");
+    assert_eq!(
+        *metrics.debounced.lock().unwrap(),
+        vec!["direct_wf".to_owned()]
+    );
+
+    let gated = admit_debounced_start_recorded(
+        &mut conn,
+        admit_params(
+            "direct_wf",
+            "k",
+            "direct-1",
+            serde_json::json!(2),
+            window,
+            max_wait,
+        ),
+        true,
+        &codecs,
+        &metrics,
+    )
+    .await
+    .expect("admit");
+    assert!(gated.is_none(), "a gated admission rolls back");
+    assert_eq!(
+        *metrics.debounced.lock().unwrap(),
+        vec!["direct_wf".to_owned()],
+        "a gated admission counts nothing"
     );
 }

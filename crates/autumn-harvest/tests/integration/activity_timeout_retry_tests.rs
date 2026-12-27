@@ -926,6 +926,37 @@ async fn schedule_to_start_timeout_stays_terminal() {
     assert_eq!(breaker_state(&breakers, activity), ("closed", 0));
 }
 
+/// A claim starts the task, so the start budget no longer applies. The
+/// scanner never times out a started task with `ScheduleToStart`, though
+/// its start budget passed long ago. A SQLite task that a file admitted
+/// and that came back unrun keeps no start deadline either. Twin of the
+/// SQLite test
+/// `an_admitted_claim_given_back_before_its_total_deadline_keeps_no_start_deadline`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_started_task_never_times_out_to_start() {
+    let (url, _container) = setup_db().await;
+    let mut conn = connect(&url).await;
+    let queue = unique("s2s-started");
+    let activity = "s2s_started";
+    let (exec_id, task_id) =
+        seed_activity(&mut conn, &queue, activity, 3, Timeouts::default()).await;
+    let claimed = claim(&mut conn, &queue, "w-s2s-started").await;
+    start(&mut conn, &claimed, exec_id, activity).await;
+    set_task(
+        &mut conn,
+        task_id,
+        "schedule_to_start = INTERVAL '1 second', scheduled_at = NOW() - INTERVAL '10 minutes'",
+    )
+    .await;
+    enforce(&mut conn, None).await;
+
+    assert_eq!(task_row(&mut conn, task_id).await.state, "RUNNING");
+    assert_eq!(
+        timed_out(&history(&mut conn, exec_id).await),
+        Vec::<TimeoutType>::new()
+    );
+}
+
 /// ADR 0005 §2: a `PENDING` task that passes `schedule_to_close` in the queue
 /// never feeds the breaker, even after an earlier attempt started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -7,12 +7,12 @@ use jiff::Timestamp;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
+use super::completion::{Fire, TerminalEffects};
 use crate::error::{SqliteError, SqliteResult};
 use crate::schedule::{self, ScheduleSummary};
 use crate::schedule_backfill::{
     self, BackfillLog, BackfillReport, BackfillRequest, ORIGIN_BACKFILL,
 };
-use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::SqliteRuntime;
@@ -20,7 +20,7 @@ use super::admission::{self, AdmissionPolicy, SlotGate};
 use super::checks::check_input_cap;
 use super::run_rows::RunFields;
 use super::spec::stored_retry_json;
-use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
+use super::start_tx::{FreshRun, StartMatrix, stamp_schedule_source, start_in_tx};
 
 /// The Postgres skip reason of a slot that already has a run.
 const ALREADY_EXISTS: &str = "already_exists";
@@ -42,14 +42,17 @@ struct Dispatch<'a> {
     admission: Option<&'a AdmissionPolicy>,
     cap: u64,
     now: i64,
-    /// How each run mints its exec id.
-    mint: IdMint<'a>,
+    /// How each run mints its exec id, and how a supersede fires the
+    /// completion triggers of a run that it cancels.
+    effects: TerminalEffects<'a>,
 }
 
 /// What one slot start did.
 enum SlotOutcome {
-    /// The slot got a run or a held start.
+    /// The slot got a run.
     Dispatched,
+    /// The start throttle holds the slot. It counts as dispatched.
+    Held,
     /// The slot is skipped for this reason.
     Skipped(&'static str),
     /// The start failed.
@@ -100,13 +103,17 @@ impl SqliteRuntime {
                 self.run_ceilings,
             )?);
         }
+        // A backfill run takes the queue of the schedule, as a slot does.
+        config.queue_name = Some(row.config.queue_name.clone());
         let dag = row.dag_name.is_some();
         let dispatch = Dispatch {
             row: &row,
+            // The list keeps the stored form, as the Postgres operator read
+            // does. The engine decodes it before a run starts.
             input: if dag {
                 json!({"_harvest_run_source": "backfill"})
             } else {
-                row.input.clone()
+                crate::codec::decode_value(&tx, &row.input)?
             },
             dag,
             config: &config,
@@ -115,13 +122,14 @@ impl SqliteRuntime {
                 .map(crate::runtime::WorkflowPolicy::admission),
             cap,
             now,
-            mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+            effects: super::completion::terminal_effects!(self),
         };
         if !request.dry_run && !self.workflows.contains_key(workflow_name) {
             return Err(SqliteError::UnknownWorkflow(workflow_name.to_string()));
         }
-        let report = if request.dry_run {
-            dry_run(&tx, &row, request, now)?
+        let (report, held) = if request.dry_run {
+            let key = schedule::schedule_key(workflow_name, dispatch.effects.mint.schedule_slot());
+            (dry_run(&tx, &row, &key, request, now)?, 0)
         } else {
             dispatch_slots(&mut tx, &dispatch, request)?
         };
@@ -135,6 +143,11 @@ impl SqliteRuntime {
             completed_at,
         )?;
         tx.commit()?;
+        // Each held slot counts once, after the commit, as the Postgres
+        // backfill counts each deferred slot.
+        for _ in 0..held {
+            self.metrics.record_start_throttled(workflow_name);
+        }
         Ok(report)
     }
 
@@ -166,16 +179,19 @@ fn budget_left(row: &ScheduleSummary) -> Option<usize> {
 }
 
 /// Project the counts of a backfill, as the Postgres dry run does.
+///
+/// `key` is the schedule key of the file. See [`schedule::schedule_key`].
 fn dry_run(
     conn: &Connection,
     row: &ScheduleSummary,
+    key: &str,
     request: &BackfillRequest,
     now: i64,
 ) -> SqliteResult<BackfillReport> {
     let name = &row.workflow_name;
     let mut existing = 0usize;
     for (slot, _) in &request.slots {
-        let id = schedule::slot_workflow_id(name, slot.as_millisecond());
+        let id = schedule::slot_workflow_id(key, slot.as_millisecond());
         let runs = schedule_backfill::slot_runs(conn, name, &id)?;
         existing += usize::try_from(runs).unwrap_or(0);
     }
@@ -209,9 +225,10 @@ fn dispatch_slots(
     tx: &mut rusqlite::Transaction<'_>,
     dispatch: &Dispatch<'_>,
     request: &BackfillRequest,
-) -> SqliteResult<BackfillReport> {
+) -> SqliteResult<(BackfillReport, usize)> {
     let row = dispatch.row;
     let name = &row.workflow_name;
+    let key = schedule::schedule_key(name, dispatch.effects.mint.schedule_slot());
     let cap = max_active(row);
     let running = if cap == i64::MAX {
         0
@@ -223,6 +240,7 @@ fn dispatch_slots(
         ..BackfillReport::default()
     };
     let mut dispatched: i64 = 0;
+    let mut held = 0;
     for (slot, _) in &request.slots {
         let started = i64::from(row.runs_started).saturating_add(dispatched);
         if row
@@ -236,7 +254,7 @@ fn dispatch_slots(
             report.skip(MAX_ACTIVE_RUNS);
             continue;
         }
-        let id = schedule::slot_workflow_id(name, slot.as_millisecond());
+        let id = schedule::slot_workflow_id(&key, slot.as_millisecond());
         if schedule_backfill::slot_runs(tx, name, &id)? > 0
             || admission::slot_is_held(tx, name, &id, dispatch.now)?
         {
@@ -245,11 +263,12 @@ fn dispatch_slots(
         }
         let savepoint = tx.savepoint()?;
         match start_one(&savepoint, dispatch, &id, *slot) {
-            Ok(SlotOutcome::Dispatched) => {
+            Ok(outcome @ (SlotOutcome::Dispatched | SlotOutcome::Held)) => {
                 schedule_backfill::count_run(&savepoint, name, row.max_runs, dispatch.now)?;
                 savepoint.commit()?;
                 report.dispatched += 1;
                 dispatched += 1;
+                held += usize::from(matches!(outcome, SlotOutcome::Held));
             }
             Ok(SlotOutcome::Skipped(reason)) => report.skip(reason),
             Ok(SlotOutcome::Failed(reason)) => report.fail(reason),
@@ -262,7 +281,7 @@ fn dispatch_slots(
         "partial"
     };
     status.clone_into(&mut report.status);
-    Ok(report)
+    Ok((report, held))
 }
 
 /// Start the run of `slot` inside the savepoint `conn`. A skip or a failure
@@ -275,8 +294,18 @@ fn start_one(
 ) -> SqliteResult<SlotOutcome> {
     let name = &dispatch.row.workflow_name;
     // A matching gate fails the slot, as on Postgres. The caller reports
-    // the error text as the failure of the slot.
-    admission::gate::check(conn, name, dispatch.admission.and_then(|p| p.owner))?;
+    // the error text as the failure of the slot. The slot runs on the queue
+    // of the schedule.
+    admission::gate::check(
+        conn,
+        dispatch.effects.gates,
+        dispatch.effects.metrics,
+        admission::gate::NewRun {
+            workflow_name: name,
+            queue: &dispatch.row.config.queue_name,
+            owner: dispatch.admission.and_then(|p| p.owner),
+        },
+    )?;
     let throttled = !dispatch.dag && admission::is_throttled(dispatch.admission, &dispatch.input);
     if let Err(error) = check_input_cap(&dispatch.input, dispatch.cap) {
         return Ok(if throttled {
@@ -297,11 +326,12 @@ fn start_one(
                 retry: dispatch.row.retry_policy.as_ref(),
                 origin: ORIGIN_BACKFILL,
                 scheduled_for,
+                queue: Some(&dispatch.row.config.queue_name),
             },
             dispatch.now,
         )?;
         match gate {
-            SlotGate::Held => return Ok(SlotOutcome::Dispatched),
+            SlotGate::Held => return Ok(SlotOutcome::Held),
             SlotGate::Open(bucket) => bucket,
         }
     } else {
@@ -313,8 +343,11 @@ fn start_one(
         fields: RunFields::default(),
         input_check: None,
         admission: dispatch.admission,
-        gated: false,
-        mint: dispatch.mint,
+        frozen_keys: None,
+        gated: None,
+        mint: dispatch.effects.mint,
+        superseded: Fire::All(&dispatch.effects),
+        metrics: dispatch.effects.metrics,
     };
     let outcome = start_in_tx(
         conn,
@@ -328,6 +361,13 @@ fn start_one(
     match outcome {
         Ok(outcome) if outcome.created => {
             store::set_schedule_run(conn, outcome.exec_id, name, ORIGIN_BACKFILL, scheduled_for)?;
+            stamp_schedule_source(
+                conn,
+                outcome.exec_id,
+                name,
+                ORIGIN_BACKFILL,
+                dispatch.effects.mint,
+            )?;
             Ok(SlotOutcome::Dispatched)
         }
         Ok(_) | Err(SqliteError::AlreadyExists { .. }) => {

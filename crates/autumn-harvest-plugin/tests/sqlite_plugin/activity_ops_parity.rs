@@ -22,6 +22,8 @@ use autumn_harvest_plugin::sqlite::HarvestSqlite;
 use autumn_web::test::{TestApp, TestClient};
 use serde_json::{Value, json};
 
+use super::wire_contract;
+
 /// The activity that a hold keeps from a claim.
 #[activity]
 async fn ops_hung(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
@@ -447,6 +449,7 @@ async fn retry_now_over_http_runs_a_backing_off_task_at_once() {
     )
     .await;
     assert_eq!(advanced.status, 202, "{advanced:?}");
+    wire_contract::retry_now_shape(&advanced.body);
     assert_eq!(advanced.body["ok"], true);
     assert_eq!(advanced.body["advanced"], true);
     assert_eq!(advanced.body["already_eligible"], false);

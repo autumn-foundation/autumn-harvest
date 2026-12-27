@@ -1,0 +1,136 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/sqlite/inbox.rs`. See `docs/ledger/README.md`.
+# Each query is diesel on the SQLite control database. The scan reads diesel
+# as Postgres, so `backend` lists both.
+
+["Inbox::done_since"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::keys_page"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["mark_done_in"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_fleet_inbox", "harvest_fleet_inbox_erased"]
+measured = "unmeasured"
+
+["Inbox::open_paged"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["ddl"]
+tables = ["harvest_fleet_inbox", "harvest_fleet_inbox_erased"]
+measured = "unmeasured"
+
+["Inbox::outcome"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::rearm"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::pending_page"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::post_json"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::prune"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_inbox", "harvest_fleet_inbox_erased"]
+measured = "unmeasured"
+
+["Inbox::withdraw"]
+driver = "per_request"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::claim"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::discard"]
+driver = "per_request"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::write"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = []
+tables = []
+measured = "unmeasured"
+
+["Inbox::erase_outcomes"]
+driver = "per_request"
+backend = ["postgres", "sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_fleet_inbox", "harvest_fleet_inbox_erased"]
+measured = "unmeasured"
+
+["erase_held"]
+driver = "per_request"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["Inbox::held"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["add_columns"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["ddl"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["has_column"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"
+
+["add_missing_column"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["ddl"]
+tables = ["harvest_fleet_inbox"]
+measured = "unmeasured"

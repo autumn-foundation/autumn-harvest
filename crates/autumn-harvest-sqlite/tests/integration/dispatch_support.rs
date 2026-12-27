@@ -22,6 +22,12 @@ impl TestClock {
         clock
     }
 
+    /// Put `rt` on this clock too, so that two runtimes read one time.
+    pub fn share(&self, rt: &mut SqliteRuntime) {
+        let shared = Arc::clone(&self.0);
+        rt.set_clock(move || Timestamp::from_millisecond(shared.load(Ordering::SeqCst)).unwrap());
+    }
+
     /// The current time in epoch milliseconds.
     pub fn now(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
@@ -77,6 +83,28 @@ pub fn task_states(path: &Path, exec: ExecutionId) -> Vec<String> {
 pub fn file_runtime(dir: &tempfile::TempDir) -> (SqliteRuntime, std::path::PathBuf) {
     let path = dir.path().join("dispatch.db");
     (SqliteRuntime::open(&path).unwrap(), path)
+}
+
+/// Make each insert of an event of type `kind` into the file `path` fail,
+/// until [`heal`] drops the trigger. The trigger stands for a transient
+/// failure of a settle.
+pub fn fail_inserts_of(path: &Path, kind: &str) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER transient_fault BEFORE INSERT ON harvest_events \
+             WHEN json_extract(NEW.event_json, '$.type') = '{kind}' \
+             BEGIN SELECT RAISE(ABORT, 'transient fault'); END;"
+        ))
+        .unwrap();
+}
+
+/// End the failure of [`fail_inserts_of`].
+pub fn heal(path: &Path) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER transient_fault;")
+        .unwrap();
 }
 
 /// Assert that `state` waits for a time.

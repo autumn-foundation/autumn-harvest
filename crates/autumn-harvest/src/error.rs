@@ -477,6 +477,16 @@ pub enum HarvestError {
     #[error("workflow execution not found: {0}")]
     NotFound(String),
 
+    /// A row that exists names a run that does not exist.
+    ///
+    /// A dead-letter replay returns it when the run of the row is gone.
+    /// It is distinct from [`Self::NotFound`], which a shard fan-out reads
+    /// as "try the next shard", and which a bulk replay counts as skipped.
+    /// The text is the text of the `SQLite` `ExecutionNotFound`.
+    /// Surfaces as `404 Not Found` at the management API layer.
+    #[error("execution not found: {0}")]
+    ExecutionNotFound(ExecutionId),
+
     /// Invalid configuration provided to the engine.
     #[error("invalid configuration: {0}")]
     Config(String),

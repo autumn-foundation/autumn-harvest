@@ -748,6 +748,42 @@ async fn a_broker_started_execution_records_broker_provenance() {
     );
 }
 
+/// A fresh run of a `SignalsWithStart` binding records `broker`, and the
+/// rendered coordinates as its reference, not the derived key. The SQLite
+/// twin is `a_connector_signal_with_start_reads_the_broker_source`.
+#[tokio::test]
+async fn a_broker_signal_with_start_records_broker_provenance() {
+    let (url, _c) = setup_database().await;
+    let mut conn = connect(&url).await;
+    reset(&mut conn).await;
+    let pool = build_pool(&url, 8);
+    let state = api_state(&pool, vec![workflow_info("cart")]);
+
+    let source = Arc::new(MockSource::new("cart-events"));
+    source.push_kafka(2, 17, br#"{"order_id":"cart-src"}"#);
+    let rt = runtime_for(
+        SourceBinding::signals_with_start("cart", "cart-events", "cart", "item_added")
+            .map_raw(order_mapper),
+        &source,
+        &state,
+        &pool,
+    );
+    rt.run_once().await.expect("pass");
+
+    let rows =
+        diesel::sql_query("SELECT start_source AS v FROM harvest_workflow_executions LIMIT 1")
+            .load::<TextRow>(&mut conn)
+            .await
+            .expect("provenance");
+    assert_eq!(rows[0].v, "broker");
+    let refs =
+        diesel::sql_query("SELECT start_source_ref AS v FROM harvest_workflow_executions LIMIT 1")
+            .load::<TextRow>(&mut conn)
+            .await
+            .expect("provenance ref");
+    assert_eq!(refs[0].v, "cart-events:2:17");
+}
+
 // ─────────────────────────── success metric ───────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

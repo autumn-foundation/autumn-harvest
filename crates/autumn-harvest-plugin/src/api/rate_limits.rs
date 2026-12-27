@@ -274,6 +274,36 @@ pub fn pacing_override_expiry(ttl_secs: u64) -> Result<jiff::Timestamp, AutumnEr
     Ok(now.checked_add(delta).unwrap_or(now))
 }
 
+/// The answer to a pacing-override write that fans out over the shards.
+///
+/// Both backends use it, so the two cannot drift on a status or a field.
+/// `response` is `None` when no shard took the write: that is a `503` with
+/// `errors`. A write that some shard missed is a `207` with the override and
+/// `shard_errors`, so an operator never reads it as done. Else it is a `200`.
+pub fn pacing_override_reply(
+    response: Option<PacingOverrideResponse>,
+    shard_errors: &[String],
+) -> axum::response::Response {
+    match response {
+        None => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "errors": shard_errors })),
+        )
+            .into_response(),
+        Some(response) if shard_errors.is_empty() => {
+            (axum::http::StatusCode::OK, Json(response)).into_response()
+        }
+        Some(response) => (
+            axum::http::StatusCode::MULTI_STATUS,
+            Json(serde_json::json!({
+                "override": response,
+                "shard_errors": shard_errors,
+            })),
+        )
+            .into_response(),
+    }
+}
+
 /// Response body for the TTL'd pacing-override SET/CLEAR/GET routes.
 ///
 /// `declared_*` is the baseline that `effective_*`/`override_active` are computed against. It MUST

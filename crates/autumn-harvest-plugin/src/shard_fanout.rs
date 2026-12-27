@@ -330,6 +330,23 @@ pub fn collect_fanout_rows<R>(observations: Vec<ShardObservation<R>>) -> FanoutR
     }
 }
 
+/// The rows of `fanout`, newest first by `key`, and at most `limit` of them.
+///
+/// A list that merges the rows of each shard sorts the union with one rule.
+/// So the Postgres shards and the SQLite files give one order.
+#[must_use]
+pub fn newest_first<R, K: Ord>(
+    mut fanout: FanoutRows<R>,
+    limit: i64,
+    key: impl Fn(&R) -> K,
+) -> FanoutRows<R> {
+    fanout.rows.sort_by_key(|row| std::cmp::Reverse(key(row)));
+    fanout
+        .rows
+        .truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    fanout
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

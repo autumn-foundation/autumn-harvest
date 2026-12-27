@@ -106,9 +106,9 @@ pub(super) fn route_trigger_fires(
     let mut uncertain = Vec::new();
     let mut uncertain_count: u64 = 0;
     for (source_shard, fire) in fires {
-        let target_workflow_id = format!(
-            "completion-trigger-{}-{}",
-            fire.trigger_id, fire.source_exec_id
+        let target_workflow_id = crate::completion_trigger::target_workflow_id(
+            fire.trigger_id,
+            crate::types::ExecutionId::from_uuid(fire.source_exec_id),
         );
         let (target_shard, reconstructed) = match fire.target_shard {
             Some(shard) => (shard, false),

@@ -27,6 +27,18 @@ async fn waits(ctx: &WorkflowContext, _n: Value) -> Result<Value, String> {
     ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
 }
 
+/// The source of the trigger in this file. It completes with its input.
+#[workflow]
+async fn trig_src(_ctx: &WorkflowContext, n: Value) -> Result<Value, String> {
+    Ok(n)
+}
+
+/// The target of the trigger in this file. It completes with its input.
+#[workflow]
+async fn trig_copy(_ctx: &WorkflowContext, n: Value) -> Result<Value, String> {
+    Ok(n)
+}
+
 fn app(dir: &std::path::Path, profile: &str) -> TestClient {
     TestApp::new()
         .config(super::config(dir))
@@ -238,4 +250,68 @@ async fn erase_requires_admin() {
     let refused = erase(&client, "00000000-0000-4000-8000-000000000001", &json!({})).await;
 
     assert_eq!(refused.status, 401, "{refused:?}");
+}
+
+/// Mirrors `erase_answer_lists_the_erased_trigger_target`. A code trigger
+/// copies the output of the source into a target run. The erase answer
+/// lists that target under `trigger_targets`, and the target keeps no PII.
+#[tokio::test(flavor = "multi_thread")]
+async fn erase_answer_lists_the_erased_trigger_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let trigger =
+        autumn_harvest::completion_trigger::CompletionTrigger::new("trig_src", "trig_copy");
+    let client = TestApp::new()
+        .config(super::config(dir.path()))
+        .profile("dev")
+        .plugin(
+            HarvestPlugin::new()
+                .workflows(workflows![trig_src, trig_copy])
+                .completion_triggers(vec![trigger.clone()])
+                .api("/harvest"),
+        )
+        .build();
+    let source = start(&client, "trig_src", "erase-trigger-source").await;
+    super::wait_completed(&client, &source).await;
+    let handle = client
+        .state()
+        .extension::<autumn_harvest_plugin::sqlite::HarvestSqlite>()
+        .expect("the startup hook installs the handle");
+    let key = format!("completion-trigger-{}-{source}", trigger.id);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let target = loop {
+        if let Ok(exec) = handle.resolve_by_id("trig_copy", &key).await {
+            break exec.to_string();
+        }
+        assert!(std::time::Instant::now() < deadline, "no trigger target");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    let execution = super::wait_completed(&client, &target).await;
+    assert!(execution.to_string().contains(PII), "{execution}");
+
+    let erased = erase(
+        &client,
+        &source,
+        &json!({ "reason": "GDPR Art. 17 DSR-trigger" }),
+    )
+    .await;
+
+    assert_eq!(erased.status, 200, "{erased:?}");
+    assert_eq!(
+        erased.body["trigger_targets"][0]["trigger_id"],
+        json!(trigger.id.to_string()),
+        "{erased:?}"
+    );
+    assert_eq!(
+        erased.body["trigger_targets"][0]["outcome"]["execution_id"],
+        json!(target),
+        "{erased:?}"
+    );
+    assert_eq!(
+        erased.body["trigger_targets"][0]["outcome"]["execution_row_scrubbed"],
+        json!(true),
+        "{erased:?}"
+    );
+    let described = get(&client, &format!("/workflows/{target}")).await;
+    assert_eq!(described.status, 200, "{described:?}");
+    assert!(!described.body.to_string().contains(PII), "{described:?}");
 }

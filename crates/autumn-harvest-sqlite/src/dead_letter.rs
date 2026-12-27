@@ -4,10 +4,15 @@
 //! file holds the dead letters of its own runs, so a fleet file and the
 //! control file each answer for their runs alone.
 //!
-//! A history cap is the one writer here. The seal of the run writes the row
-//! in the transaction that appends `WorkflowFailed`, as the Postgres worker
-//! does. The run has no workflow task row on this backend. So the row takes
-//! a fresh `original_task_id`, the `default` queue and one attempt.
+//! A history cap is the one run writer here. The seal of the run writes the
+//! row in the transaction that appends `WorkflowFailed`, as the Postgres
+//! worker does. The run has no workflow task row on this backend. So the row
+//! takes a fresh `original_task_id`, the `default` queue and one attempt.
+//!
+//! The completion delivery pump writes the other rows, in
+//! [`crate::completion_callback`]. Such a `CALLBACK` row names its delivery
+//! in `original_task_id`. A replay or a redrive of it redrives the delivery,
+//! and never touches the run.
 //!
 //! The filters and the cause classifiers are the shared ones of
 //! [`autumn_harvest::dlq_model`]. The SQL here selects rows, and the shared
@@ -79,7 +84,8 @@ const COLUMNS: &str = "id, original_task_id, queue_name, task_type, exec_id, act
 ///
 /// The row copies the stored input, the triage tags, the type and the
 /// quota key of the run. Quota accounting then never reads the run row,
-/// which retention can remove first on Postgres.
+/// which retention can remove first on Postgres. The row also copies the
+/// queue of the run, as Postgres stores the queue of the workflow task.
 ///
 /// # Errors
 ///
@@ -98,15 +104,14 @@ pub fn write_for_run(
                (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
                 input_json, error, attempts, failed_at, owner, severity, workflow_name, \
                 quota_key) \
-             SELECT ?2, ?3, ?4, ?5, exec_id, NULL, input_json, ?6, 1, ?7, owner, severity, \
-                    workflow_name, quota_key \
+             SELECT ?2, ?3, queue_name, ?4, exec_id, NULL, input_json, ?5, 1, ?6, owner, \
+                    severity, workflow_name, quota_key \
                FROM harvest_executions WHERE exec_id = ?1",
         )?
         .execute(params![
             exec.to_string(),
             id.to_string(),
             Uuid::new_v4().to_string(),
-            crate::runtime::METRICS_QUEUE,
             WORKFLOW_TASK_TYPE,
             error,
             failed_at,
@@ -114,6 +119,50 @@ pub fn write_for_run(
     if written == 0 {
         return Err(SqliteError::ExecutionNotFound(exec));
     }
+    Ok(id)
+}
+
+/// Write the dead letter `entry` of the run `exec` at `failed_at` epoch
+/// microseconds, with `input` as the row stores it. Returns the id of the
+/// row.
+///
+/// The triage tags come from `entry`, as on Postgres. The type and the
+/// quota key come from the run, and stay `NULL` when the run is gone.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn write_entry(
+    conn: &Connection,
+    exec: ExecutionId,
+    entry: &autumn_harvest::dlq_model::NewDeadLetterEntry,
+    input: &Value,
+    failed_at: i64,
+) -> SqliteResult<Uuid> {
+    let id = Uuid::new_v4();
+    conn.prepare_cached(
+        "INSERT INTO harvest_dead_letters \
+           (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
+            input_json, error, attempts, failed_at, owner, severity, workflow_name, \
+            quota_key) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, \
+                 (SELECT workflow_name FROM harvest_executions WHERE exec_id = ?5), \
+                 (SELECT quota_key FROM harvest_executions WHERE exec_id = ?5))",
+    )?
+    .execute(params![
+        id.to_string(),
+        entry.original_task_id.to_string(),
+        entry.queue_name,
+        entry.task_type,
+        exec.to_string(),
+        entry.activity_name,
+        input.to_string(),
+        entry.error,
+        entry.attempts,
+        failed_at,
+        entry.owner,
+        entry.severity,
+    ])?;
     Ok(id)
 }
 
@@ -194,6 +243,23 @@ pub fn count(conn: &Connection) -> SqliteResult<i64> {
     Ok(conn
         .prepare_cached("SELECT COUNT(*) FROM harvest_dead_letters")?
         .query_row([], |r| r.get(0))?)
+}
+
+/// The age in whole seconds at `now` of the newest stored dead letter,
+/// rounded up as the Postgres `DLQ_NEWEST_AGE_SQL` rounds it. `None` when
+/// the table is empty. A row stamped after `now` has a negative age.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn newest_age_secs(conn: &Connection, now: Timestamp) -> SqliteResult<Option<i64>> {
+    let newest: Option<i64> = conn
+        .prepare_cached("SELECT MAX(failed_at) FROM harvest_dead_letters")?
+        .query_row([], |r| r.get(0))?;
+    Ok(newest.map(|failed_at| {
+        let micros = now.as_microsecond().saturating_sub(failed_at);
+        micros.div_euclid(1_000_000) + i64::from(micros.rem_euclid(1_000_000) > 0)
+    }))
 }
 
 /// Delete the dead letter `id`. Returns `true` when a row went.
@@ -368,6 +434,35 @@ pub fn bulk_candidates(
     id_text_rows(conn, &sql, &p.args)
 }
 
+/// The rows that `selection` matches, newest first, at most `limit`.
+///
+/// The Vantage dead-letter page reads one page of rows with the filters of
+/// a bulk call, as the Postgres page does. A cause dimension is not a SQL
+/// term, so the page sets none.
+///
+/// # Errors
+///
+/// Returns a persistence error, or a corrupt stored value.
+pub fn list_selected(
+    conn: &Connection,
+    selection: &DeadLetterSelection,
+    limit: i64,
+) -> SqliteResult<Vec<DeadLetter>> {
+    let p = bulk_predicate(selection);
+    let sql = format!(
+        "SELECT {COLUMNS} FROM harvest_dead_letters WHERE {} \
+         ORDER BY failed_at DESC, id DESC LIMIT ?",
+        p.sql()
+    );
+    let mut args = p.args;
+    args.push(SqlValue::Integer(limit));
+    let rows = conn
+        .prepare(&sql)?
+        .query_map(params_from_iter(args.iter()), read_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// The `(id, queue_name)` of each row that matches `filter`, oldest first.
 /// A redrive reports its metric by queue.
 ///
@@ -520,7 +615,7 @@ pub struct RedriveRun {
 pub fn redrive_run(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<RedriveRun>> {
     let row = conn
         .prepare_cached(
-            "SELECT state, input_json, execution_timeout_ms, sla_ms \
+            "SELECT state, harvest_decode_column(input_json), execution_timeout_ms, sla_ms \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec.to_string()], |r| {

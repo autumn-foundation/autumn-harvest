@@ -163,7 +163,7 @@ pub fn reject_empty_workflow_id(raw: Option<&str>) -> Result<(), axum::response:
 /// `Ok(None)` means no key. `Ok(Some(k))` is a valid trimmed key. `Err(resp)` is a `400`
 /// for an empty or over-long key.
 #[allow(clippy::result_large_err)]
-pub(super) fn validate_start_idempotency_key(
+pub fn validate_start_idempotency_key(
     raw: Option<String>,
     allow_engine_derived: bool,
 ) -> Result<Option<String>, axum::response::Response> {
@@ -245,7 +245,7 @@ pub fn reject_reserved_idempotency_key(key: &str) -> Option<axum::response::Resp
 /// over-long); `Ok(None)` = header absent. Independent of the request body, so it is usable even
 /// when the JSON body failed to deserialize.
 #[allow(clippy::result_large_err)]
-pub(super) fn extract_start_idempotency_header_key(
+pub fn extract_start_idempotency_header_key(
     headers: &axum::http::HeaderMap,
 ) -> Result<Option<String>, axum::response::Response> {
     use axum::response::IntoResponse as _;
@@ -336,7 +336,8 @@ pub(super) async fn probe_committed_start_replay(
         .await
         .optional()
         .ok()??;
-    if tenant.is_some() && dup_tenant.as_deref() != tenant {
+    // The shared tenant rule of both backends. The SQLite probe reads it too.
+    if autumn_harvest::tenant::crosses_tenant(tenant, dup_tenant.as_deref()) {
         return None;
     }
     // Best-effort dedup audit. This is an intentional asymmetry with the fresh-start

@@ -144,7 +144,10 @@ Semantics:
   `workflow_id`-derived shard) is not found by the key-routed fallback and still
   returns the extractor rejection. This is safe (never a false dedup, never a
   duplicate run) and narrow: the common header-key usage omits `workflow_id`
-  (auto-generated), which routes by the key and *is* found. A malformed body with
+  (auto-generated), which routes by the key and *is* found. The SQLite plugin
+  in slot mode has the same residual: a body that does not parse routes by
+  the header key only, so it misses a claim on the file of an explicit
+  `workflow_id`. A malformed body with
   **no** key returns the exact extractor rejection unchanged. A well-behaved
   client sends a consistent, valid body on retries.
 - **Empty key → `400`**; **combining a key with a throttle/debounce/batch

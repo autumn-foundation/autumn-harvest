@@ -5,8 +5,8 @@ use super::db_access::{
     resolve_shard_best_effort,
 };
 use super::decode::{
-    audit_decoded_read, decode_error_field, decode_workflow_execution_fields, extension_session,
-    read_path_decoder,
+    audit_decoded_read, decode_error_field, decode_workflow_execution_fields,
+    decode_workflow_result_fields, extension_session, read_path_decoder,
 };
 use super::errors::map_error;
 use super::list_filters::MAX_EXTERNAL_HANDOFF_LIMIT;
@@ -393,11 +393,14 @@ pub(super) async fn get_archived_workflow_history(
     headers: axum::http::HeaderMap,
     maybe_session: Option<Extension<Session>>,
     verified: Option<Extension<crate::tenant::VerifiedTenant>>,
-) -> Result<Json<autumn_harvest::history_export::HistoryExportDocument>, AutumnError> {
-    let exec_id = parse_execution_id(&id)?;
+) -> axum::response::Response {
+    let exec_id = match parse_execution_id(&id) {
+        Ok(exec_id) => exec_id,
+        Err(error) => return error.into_response(),
+    };
     let decoder = read_path_decoder(&api_state, extension_session(maybe_session)).await;
     let tenant = verified.map(|Extension(tenant)| tenant.as_str().to_owned());
-    let doc = fetch_archived_history(
+    let read = fetch_archived_history(
         &api_state,
         &headers,
         exec_id,
@@ -406,8 +409,8 @@ pub(super) async fn get_archived_workflow_history(
         "GET /workflows/{id}/archived-history",
         None,
     )
-    .await?;
-    Ok(Json(doc))
+    .await;
+    crate::archived_history::answer(read)
 }
 
 pub(super) async fn get_workflow_result(
@@ -664,13 +667,7 @@ pub(super) async fn respond_with_workflow_result(
     decoder: Option<&PayloadCodecs>,
 ) -> axum::response::Response {
     if let Some(codecs) = decoder {
-        let mut outcome = LossyDecodeOutcome::default();
-        if let Some(output) = result.output.as_mut() {
-            outcome = outcome.merged(codecs.decode_column_lossy(output));
-        }
-        if let Some(error) = result.error.as_mut() {
-            outcome = outcome.merged(decode_error_field(codecs, error));
-        }
+        let outcome = decode_workflow_result_fields(&mut result, codecs);
         // The audit target is deliberately the *requested* exec id, the
         // durable handle the operator asked about. It stays so even when the
         // snapshot belongs to a ContinuedAsNew/retry successor that the chain

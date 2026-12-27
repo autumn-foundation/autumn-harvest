@@ -20,20 +20,20 @@ The full statement text is in `docs/perf-artifacts/ledger-census/statements.json
 
 ## `present_columns`
 
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
+Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_executions`.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT name FROM pragma_table_info('harvest_executions')` | no table |
+| 1 | `SELECT * FROM harvest_executions LIMIT 0` | `harvest_executions`: no usable index |
 
 ## `query`
 
-Statements: 21. Backend: SQLite. Tables with no usable index: none.
+Statements: 24. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT rowid, exec_id, workflow_name, NULL, state, NULL, NULL, NULL, NULL FROM harvest_executions...` | `harvest_executions`: Search on the primary key |
-| 2 | `SELECT rowid, exec_id, workflow_name, NULL, state, NULL, NULL, NULL, NULL, input_json, output_jso...` | `harvest_executions`: Search on the primary key |
+| 1 | `SELECT rowid, exec_id, workflow_name, NULL, state, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM ...` | `harvest_executions`: Search on the primary key |
+| 2 | `SELECT rowid, exec_id, workflow_name, NULL, state, NULL, NULL, NULL, NULL, NULL, NULL, NULL, inpu...` | `harvest_executions`: Search on the primary key |
 | 3 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on the primary key |
 | 4 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on the primary key |
 | 5 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on the primary key |
@@ -46,11 +46,14 @@ Statements: 21. Backend: SQLite. Tables with no usable index: none.
 | 12 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on the primary key |
 | 13 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on the primary key |
 | 14 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on the primary key |
-| 15 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
-| 16 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on the primary key |
-| 17 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on the primary key |
+| 15 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on the primary key |
+| 16 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+| 17 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on `idx_harvest_executions_state` |
 | 18 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on the primary key |
 | 19 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on the primary key |
-| 20 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+| 20 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on the primary key |
 | 21 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on the primary key |
+| 22 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on the primary key |
+| 23 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+| 24 | `SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, me...` | `harvest_executions`: Search on the primary key |
 

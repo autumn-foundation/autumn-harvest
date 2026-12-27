@@ -579,6 +579,43 @@ async fn run_now_queues_a_pass() {
     assert_eq!(status["per_shard"][0]["deleted_by_workflow"]["tick"], 1);
 }
 
+/// With retention off, `run-now` is the Postgres `503` of a process with
+/// no retention owner, and its failed audit row has the Postgres summary.
+/// Twin of `retention_run_now_with_retention_off_is_a_503` on Postgres. A
+/// `200` would report a pass that never runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_now_with_retention_off_is_a_503() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut off = RetentionConfig {
+        audit_retention_days: 0,
+        schedule_decision_retention_days: 0,
+        rate_limit_bucket_retention_secs: None,
+        terminal_task_retention_secs: None,
+        ..RetentionConfig::default()
+    };
+    off.partitions.enabled = false;
+    assert!(!off.enabled(), "every horizon is off");
+    let client = boot(dir.path(), "dev", base().retention(off));
+
+    let response = client.post("/harvest/admin/retention/run-now").send().await;
+    response.assert_status(503);
+    let body = response.json::<Value>().to_string();
+    assert!(
+        body.contains("retention run-now unavailable: no local retention runtime owner"),
+        "{body}"
+    );
+    let rows: Value = client
+        .get("/harvest/admin/audit?operation=retention.run_now")
+        .send()
+        .await
+        .json();
+    assert_eq!(rows[0]["status"], "failed", "{rows}");
+    assert_eq!(
+        rows[0]["error_summary"], "no local retention runtime owner",
+        "{rows}"
+    );
+}
+
 /// A tenant retention age purges the runs of its tenant only (issue #1977).
 /// It turns retention on alone, so a run with no tenant stays.
 #[tokio::test(flavor = "multi_thread")]

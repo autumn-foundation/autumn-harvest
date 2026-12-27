@@ -164,7 +164,7 @@ use super::strikes::{
     nd_block_backoff_jittered, panic_retry_backoff, panic_retry_backoff_jittered,
     panic_retry_decision,
 };
-use super::suspended::is_aborted_transaction;
+use super::suspended::{fails_the_run_after_rollback, is_aborted_transaction};
 use super::task_dispatch::{
     ClaimRecovery, CycleFailure, DeferredActivityFailure, TaskDispatchOutcome, record_failed_task,
     run_under_workflow_body_budget, workflow_task_failed,
@@ -17678,4 +17678,25 @@ mod earlier_starts_count {
         assert_eq!(count_activity_starts(&history, ActivityExecId::new()), 0);
         assert_eq!(count_activity_starts(&[], probe), 0);
     }
+}
+
+/// A payload over its cap fails the run after the persist rollback. An
+/// admission error and a database error keep their own retry paths.
+#[test]
+fn only_a_payload_over_its_cap_fails_the_run_after_rollback() {
+    let oversized_key = HarvestError::PayloadTooLarge {
+        kind: crate::error::PayloadKind::QuotaKey,
+        observed_bytes: crate::quota::MAX_QUOTA_KEY_BYTES + 1,
+        cap_bytes: crate::quota::MAX_QUOTA_KEY_BYTES,
+        workflow_type: "child".to_string(),
+        activity_name: None,
+    };
+    assert!(fails_the_run_after_rollback(&oversized_key));
+    let unavailable = HarvestError::ShardUnavailable {
+        shard_id: 2,
+        reason: "no pool".to_string(),
+    };
+    assert!(!fails_the_run_after_rollback(&unavailable));
+    let database = HarvestError::Database("connection reset".to_string());
+    assert!(!fails_the_run_after_rollback(&database));
 }

@@ -439,10 +439,7 @@ pub(super) async fn update_with_start_workflow(
                 .gate_cache()
                 .check(&workflow_name, &queue_name, shard.as_i32(), wf_owner);
         if let Some((gate_id, reason, scope_kind)) = gate_hit {
-            let reason_label = match reason.char_indices().nth(64) {
-                Some((idx, _)) => &reason[..idx],
-                None => &reason,
-            };
+            let reason_label = autumn_harvest::admission_gate::reason_label(&reason);
             runtime
                 .registry
                 .telemetry()

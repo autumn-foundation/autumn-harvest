@@ -250,7 +250,7 @@ pub(super) async fn bulk_discard_dead_letters_handler(
 /// spans more than one shard therefore gives every shard the window of all
 /// `rows` the call selects, rounded up to whole seconds. An explicit value is
 /// kept.
-fn fan_out_spread_secs(spread_secs: Option<u64>, rows: usize, shards: usize) -> Option<u64> {
+pub fn fan_out_spread_secs(spread_secs: Option<u64>, rows: usize, shards: usize) -> Option<u64> {
     if spread_secs.is_some() || shards <= 1 {
         return spread_secs;
     }
@@ -259,7 +259,7 @@ fn fan_out_spread_secs(spread_secs: Option<u64>, rows: usize, shards: usize) -> 
 }
 
 /// The rows a fan-out selects: the matches on every shard, capped at `budget`.
-fn fan_out_rows(matched: usize, budget: u32) -> usize {
+pub fn fan_out_rows(matched: usize, budget: u32) -> usize {
     matched.min(usize::try_from(budget).unwrap_or(usize::MAX))
 }
 

@@ -538,7 +538,8 @@ pub const METRIC_COMPLETION_TRIGGER_FIRED: &str = "harvest.completion_trigger.fi
 /// [`METRIC_COMPLETION_TRIGGER_FIRED`], whose `outcome="skipped"` already
 /// means "workflow-id reuse dedupe at start" — do not overload.
 ///
-/// Attributes: `trigger`, `reason` (`condition_unmet` | `condition_invalid`).
+/// Attributes: `trigger`, `reason` (`condition_unmet` | `condition_invalid` |
+/// `terminal_states_invalid`).
 pub const METRIC_COMPLETION_TRIGGER_SKIPPED: &str = "harvest.completion_trigger.skipped";
 
 /// Counter: incremented each time `POST /admin/schedules/{id}/trigger` fires a

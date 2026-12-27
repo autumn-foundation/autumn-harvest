@@ -847,9 +847,10 @@ impl ResidentWorkflow {
                 result = Err(ResumeDeclined::HistoryMismatch);
                 break;
             }
-            let (returned, drive) = workflow
-                .step(ResidentDelta::Lent(std::mem::take(step)), span_meta)
-                .await;
+            // On the heap, the step adds only a pointer to this frame in a
+            // debug build.
+            let lent = ResidentDelta::Lent(std::mem::take(step));
+            let (returned, drive) = crate::frame::boxed(|| workflow.step(lent, span_meta)).await;
             // A step that declined before its drive leaves its events here.
             let (unused, returned) = returned;
             *step = unused;
@@ -907,9 +908,12 @@ impl ResidentWorkflow {
         context_headers: &HashMap<String, String>,
     ) -> Result<crate::executor::LentCycle, ResumeDeclined> {
         let key = ResidentKey::new(handler, span_meta, context_headers);
-        let drive = self
-            .resume_lending_with(history, delta_start, Some(&key), span_meta)
-            .await?;
+        // On the heap, the resume adds only a pointer to this frame in a
+        // debug build.
+        let drive = crate::frame::boxed(|| {
+            self.resume_lending_with(history, delta_start, Some(&key), span_meta)
+        })
+        .await?;
         let whole = std::mem::take(history);
         Ok(crate::executor::LentCycle::from_drive(drive, Some(whole)))
     }

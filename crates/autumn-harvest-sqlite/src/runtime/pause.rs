@@ -11,6 +11,9 @@
 //!   run that is not paused changes nothing.
 //! - A pause past the ceiling resumes with the actor
 //!   [`AUTO_RESUME_ACTOR`].
+//! - A pause that changes the run records `harvest.workflow.paused`, and a
+//!   resume that changes it records `harvest.workflow.pause_duration`. Each
+//!   one records after its commit, through the shared rule of Postgres.
 //!
 //! Replay skips both events, so a paused history replays on any backend.
 //!
@@ -21,6 +24,7 @@
 
 use std::time::Duration;
 
+use autumn_harvest::telemetry::{emit_workflow_paused, emit_workflow_resumed};
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 use jiff::Timestamp;
 
@@ -42,9 +46,8 @@ pub const AUTO_RESUME_ACTOR: &str = "auto-resume(timeout)";
 const MAX_PAUSE_SHIFT_MICROS: i64 = 100 * 365 * 24 * 3600 * 1_000_000;
 
 /// The result of [`SqliteRuntime::pause_workflow`]. The fields match the
-/// Postgres `PausedWorkflowExecution`. A run on this backend has no task
-/// queue, so the queue name is absent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Postgres `PausedWorkflowExecution`, without the queue name.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct PausedWorkflowExecution {
     /// The paused run.
@@ -66,7 +69,7 @@ pub struct PausedWorkflowExecution {
 
 /// The result of [`SqliteRuntime::resume_workflow`]. The fields match the
 /// Postgres `ResumedWorkflowExecution`, without the queue name.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct ResumedWorkflowExecution {
     /// The run of the call.
@@ -113,7 +116,9 @@ impl SqliteRuntime {
     ///
     /// One transaction appends `WorkflowExecutionPaused`, moves the run to
     /// `PAUSED`, and stores the time, the reason and the actor. A paused run
-    /// runs no cycle, so its activities and timers wait too. A drive returns
+    /// runs no cycle, so its activities and timers wait too. A published
+    /// task that no file admitted goes back to `PENDING` in the same
+    /// transaction, so it waits as an inline task does. A drive returns
     /// [`RunState::Paused`](crate::RunState::Paused). Signals stay staged
     /// until the resume. An update is refused with
     /// [`SqliteError::WorkflowPaused`]. A cancel or a terminate ends the run
@@ -186,9 +191,21 @@ impl SqliteRuntime {
             },
         )?;
         stored::set_paused(&tx, exec, paused_at.as_microsecond(), reason, &actor)?;
+        // A published task that no file admitted waits in the file again,
+        // so the pause holds it as it holds an inline task.
+        crate::remote_task::withdraw_unadmitted(&tx, crate::remote_task::PauseScope::Run(exec))?;
         tx.commit()?;
         // The next cycle after the resume replays from the store.
         self.history_cache.forget(exec);
+        // A paused run holds no slot. Its admitted body passes the slot
+        // gate again after the resume, see `decision_slots`.
+        self.remote_decisions.release_admitted_slot(exec);
+        emit_workflow_paused(
+            self.metrics.as_ref(),
+            true,
+            &row.workflow_name,
+            &row.queue_name,
+        );
         Ok(PausedWorkflowExecution {
             exec_id: exec,
             state: PAUSED_STATE.to_string(),
@@ -265,6 +282,13 @@ impl SqliteRuntime {
         }
         tx.commit()?;
         self.history_cache.forget(exec);
+        emit_workflow_resumed(
+            self.metrics.as_ref(),
+            true,
+            &row.workflow_name,
+            &row.queue_name,
+            pause_duration_secs,
+        );
         Ok(ResumedWorkflowExecution {
             exec_id: exec,
             state: "RUNNING".to_string(),

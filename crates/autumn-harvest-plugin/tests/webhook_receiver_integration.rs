@@ -344,6 +344,69 @@ async fn webhook_start_records_webhook_source() {
     );
 }
 
+/// A fresh run of a webhook signal-with-start records `webhook`. The
+/// reference is the namespaced delivery key, `{path}:{signal}:{delivery}`.
+/// The SQLite twin is `a_webhook_signal_with_start_reads_the_webhook_source`.
+// Multi-thread runtime: `TestApp::plugin` deadlocks a current-thread runtime
+// (see `webhook_start_records_webhook_source`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webhook_signal_with_start_records_webhook_source() {
+    #[derive(diesel::QueryableByName)]
+    struct SourceRow {
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        start_source: Option<String>,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        start_source_ref: Option<String>,
+    }
+
+    let db = WebhookTestDb::get().await;
+    unsafe {
+        std::env::set_var("AUTUMN_DATABASE__URL", db.url());
+    }
+    autumn_web::migrate::run_pending(db.url(), autumn_web::migrate::FRAMEWORK_MIGRATIONS)
+        .expect("failed to run framework migrations");
+    autumn_web::migrate::run_pending(db.url(), autumn_harvest::MIGRATIONS)
+        .expect("failed to run Harvest migrations");
+    db.execute_sql("TRUNCATE TABLE harvest_workflow_executions CASCADE")
+        .await;
+
+    let client = TestApp::new()
+        .config(webhook_config())
+        .plugin(
+            HarvestPlugin::new()
+                .workflows(workflows![order_flow, subscription_flow])
+                .webhooks(webhooks![map_order, map_subscription])
+                .worker(WorkerConfig::default())
+                .api("/api/harvest"),
+        )
+        .with_db(db.pool())
+        .build();
+
+    let body = serde_json::to_vec(&serde_json::json!({ "id": "dlv-sws-src" })).unwrap();
+    let resp = client
+        .post("/hooks/subscriptions")
+        .header("X-Webhook-Signature", &sign(&body))
+        .header("X-Webhook-Delivery", "dlv-sws-src")
+        .body(body)
+        .send()
+        .await;
+    resp.assert_status(202);
+
+    let mut conn = db.pool().get().await.expect("pool conn");
+    let row: SourceRow = diesel::sql_query(
+        "SELECT start_source, start_source_ref FROM harvest_workflow_executions \
+         WHERE workflow_name = 'subscription_flow' LIMIT 1",
+    )
+    .get_result(&mut conn)
+    .await
+    .expect("created execution row");
+    assert_eq!(row.start_source.as_deref(), Some("webhook"));
+    assert_eq!(
+        row.start_source_ref.as_deref(),
+        Some("/hooks/subscriptions:payment_succeeded:dlv-sws-src")
+    );
+}
+
 /// The `signals` target variant dedupes on the verified delivery ID: two
 /// identical deliveries admit exactly one `SignalReceived` event, not two.
 // Multi-thread runtime: `TestApp::plugin` deadlocks a current-thread runtime

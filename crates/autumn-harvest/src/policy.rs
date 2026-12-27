@@ -112,6 +112,34 @@ pub(crate) fn equal_jitter(base: Duration, stream_seed: u64, attempt: u32) -> Du
     Duration::from_nanos(equal_jitter_nanos(hi, stream_seed ^ u64::from(attempt)))
 }
 
+/// The retry jitter seed of an execution and an optional activity.
+///
+/// Hashes the ids into a jitter seed with the FNV-1a 64-bit offset basis and
+/// prime, one 8-byte word at a time. A missing id adds nothing.
+#[allow(clippy::missing_const_for_fn)]
+#[must_use]
+pub fn retry_stream_seed_from_ids(
+    exec_id: Option<uuid::Uuid>,
+    activity_id: Option<uuid::Uuid>,
+) -> u64 {
+    let mut seed = 0xcbf2_9ce4_8422_2325_u64;
+    if let Some(exec) = exec_id {
+        let raw = exec.as_u128().to_le_bytes();
+        seed ^= u64::from_le_bytes(raw[..8].try_into().unwrap_or([0_u8; 8]));
+        seed = seed.wrapping_mul(0x1000_0000_01b3);
+        seed ^= u64::from_le_bytes(raw[8..].try_into().unwrap_or([0_u8; 8]));
+        seed = seed.wrapping_mul(0x1000_0000_01b3);
+    }
+    if let Some(activity) = activity_id {
+        let raw = activity.as_u128().to_le_bytes();
+        seed ^= u64::from_le_bytes(raw[..8].try_into().unwrap_or([0_u8; 8]));
+        seed = seed.wrapping_mul(0x1000_0000_01b3);
+        seed ^= u64::from_le_bytes(raw[8..].try_into().unwrap_or([0_u8; 8]));
+        seed = seed.wrapping_mul(0x1000_0000_01b3);
+    }
+    seed
+}
+
 /// Compute deterministic retry delay with jitter.
 #[must_use]
 pub fn compute_retry_delay_with_seed(

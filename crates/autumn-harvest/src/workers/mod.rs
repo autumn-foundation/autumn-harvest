@@ -22,12 +22,12 @@ mod tests;
 pub(crate) use cohort::duration_key;
 pub use cohort::{CohortPolicy, ExecutionPolicy, PayloadPolicy, SlotPolicy, worker_cohort};
 pub use drain::{
-    DrainOutcome, DrainPreviewItem, DrainResponse, PinnedExecutionRow, drain_preview,
-    list_pinned_executions, preview_item_from_row, read_draining_worker_deadline,
+    DrainOutcome, DrainPreviewItem, DrainResponse, PinnedExecutionRow, drain_outcome_for,
+    drain_preview, list_pinned_executions, preview_item_from_row, read_draining_worker_deadline,
     read_worker_drain_deadline, read_worker_status, request_drain,
 };
 pub use filters::{
-    WorkerFilters, parse_worker_filters, shard_assignments_cover,
+    WorkerFilters, apply_worker_filters, parse_worker_filters, shard_assignments_cover,
     shard_assignments_cover_from_source,
 };
 pub use fleet::{

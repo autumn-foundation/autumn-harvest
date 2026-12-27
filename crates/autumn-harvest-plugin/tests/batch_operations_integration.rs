@@ -37,6 +37,9 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 type HarvestApiApp = axum::Router;
 
 /// Swap the database-name path segment of a Postgres URL, preserving any query
@@ -263,6 +266,7 @@ async fn batch_cancel_drains_filtered_workflows() {
     // Initially Pending, no progress yet.
     let (status, body) = get_json(&app, &format!("/batch-operations/{job_id}")).await;
     assert_eq!(status, StatusCode::OK);
+    wire_contract::batch_job_shape(&body);
     assert_eq!(body["status"], "Pending");
     assert_eq!(body["completed"], 0);
     assert_eq!(body["failed"], 0);
@@ -276,6 +280,7 @@ async fn batch_cancel_drains_filtered_workflows() {
     // Job has reached terminal Completed and counters reflect the cancelled fleet.
     let (status, body) = get_json(&app, &format!("/batch-operations/{job_id}")).await;
     assert_eq!(status, StatusCode::OK);
+    wire_contract::batch_job_shape(&body);
     assert_eq!(body["status"], "Completed", "after executor tick: {body}");
     assert_eq!(body["total"], 50);
     assert_eq!(body["completed"], 50);
@@ -959,6 +964,7 @@ async fn dry_run_returns_matched_count_and_sample_capped() {
     .await;
 
     assert_eq!(status, StatusCode::OK, "dry_run must return 200: {body}");
+    wire_contract::batch_preview_shape(&body);
     assert_eq!(body["dry_run"], json!(true), "body: {body}");
     assert_eq!(body["action"], "Cancel", "echoed action: {body}");
     // M4/AC4: the FULL filter is echoed back (workflow_name AND states).

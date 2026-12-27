@@ -16,6 +16,20 @@ tables = ["harvest_cross_shard_children"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/erase.md"
 
+["db::collect_started_child_ids"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+
+["db::drop_trigger_starts"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_completion_trigger_fires", "harvest_completion_trigger_outbox"]
+measured = "unmeasured"
+
 ["db::erase_execution_summary"]
 driver = "per_request"
 backend = ["postgres"]
@@ -31,6 +45,20 @@ kind = ["read"]
 tables = ["harvest_workflow_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/erase.md"
+
+["db::load_summary_shard"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_execution_summaries"]
+measured = "unmeasured"
+
+["db::load_trigger_scope"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
 
 ["db::scrub_payload_copies"]
 driver = "per_request"
@@ -69,4 +97,39 @@ driver = "per_request"
 backend = ["postgres"]
 kind = ["write"]
 tables = ["harvest_task_queue"]
+measured = "unmeasured"
+
+["db::started_trigger_fires"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_completion_trigger_fires", "harvest_completion_triggers"]
+measured = "unmeasured"
+
+["db::trigger_key_runs"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+
+["db::trigger_key_summaries"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_execution_summaries"]
+measured = "unmeasured"
+
+["db::stored_parent_of"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_execution_summaries", "harvest_workflow_executions"]
+measured = "unmeasured"
+
+["db::prior_residences_on"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_execution_summaries", "harvest_workflow_executions"]
 measured = "unmeasured"

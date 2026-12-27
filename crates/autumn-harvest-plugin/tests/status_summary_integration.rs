@@ -33,6 +33,9 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 fn init_sql() -> Vec<u8> {
     autumn_harvest::test_init_sql().as_bytes().to_vec()
 }
@@ -305,6 +308,7 @@ async fn healthy_fleet_reports_healthy_with_five_subsystems() {
 
     let (status, body) = get_json(&app, "/admin/status").await;
     assert_eq!(status, StatusCode::OK);
+    wire_contract::admin_status_shape(&body);
     assert_eq!(body["status"], "healthy");
     let names: Vec<&str> = body["subsystems"]
         .as_array()
@@ -346,6 +350,7 @@ async fn seeded_dead_letters_make_dead_letters_subsystem_non_healthy() {
 
     let (status, body) = get_json(&app, "/admin/status").await;
     assert_eq!(status, StatusCode::OK);
+    wire_contract::admin_status_shape(&body);
 
     let dl = subsystem(&body, "dead_letters");
     assert_ne!(dl["status"], "healthy", "a dead-letter must not be healthy");
@@ -396,6 +401,7 @@ async fn one_shard_down_degrades_and_names_the_shard() {
 
     let (status, body) = get_json(&app, "/admin/status").await;
     assert_eq!(status, StatusCode::OK, "a down shard must not 500");
+    wire_contract::admin_status_shape(&body);
     assert_ne!(
         body["status"], "healthy",
         "a down shard degrades the verdict"

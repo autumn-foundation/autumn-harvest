@@ -280,11 +280,9 @@ impl SqliteSwarmBoard {
     fn prepare(mut conn: Connection) -> SqliteResult<Self> {
         // As in `SqliteRuntime::open`: wait for another writer, and keep a
         // commit across a crash.
-        conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;\n\
-             PRAGMA journal_mode = WAL;\n\
-             PRAGMA synchronous = FULL;",
-        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        crate::wal_mode::enter(&conn)?;
+        conn.execute_batch("PRAGMA synchronous = FULL;")?;
         apply_schema(&mut conn)?;
         Ok(Self {
             source: Mutex::new(Source::Held(conn)),

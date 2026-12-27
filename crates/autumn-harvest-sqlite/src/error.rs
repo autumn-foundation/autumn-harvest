@@ -225,6 +225,22 @@ pub enum SqliteError {
     #[error("{0}")]
     Rerun(String),
 
+    /// A live fork or a rerun refused the stored completion-callback
+    /// targets of its source.
+    ///
+    /// The new run sends the targets that it copies. So the copy checks
+    /// them against the live SSRF policy first, as the Postgres routes do.
+    /// A value that does not decode is `Malformed`, and Postgres answers it
+    /// with `400`. A refused target is `Rejected`, and Postgres answers it
+    /// with `422`. The refusal writes nothing.
+    #[error("the stored completion callbacks of {exec_id} fail the check: {error}")]
+    StoredCallbackTargets {
+        /// The source run.
+        exec_id: ExecutionId,
+        /// The refusal of the targets.
+        error: autumn_harvest::completion_callback::CallbackTargetsError,
+    },
+
     /// An erasure refused its target run.
     ///
     /// The run is not terminal, or it is under an active legal hold. The
@@ -289,6 +305,23 @@ pub enum SqliteError {
     /// call stores nothing.
     #[error("invalid configuration: {0}")]
     InvalidPause(String),
+
+    /// A new fairness weight override names a queue that already holds the
+    /// Postgres cap of overrides.
+    ///
+    /// The text is the Postgres refusal, and the management API answers
+    /// `409`. The call stores nothing.
+    #[error("invalid configuration: {0}")]
+    FairnessCapReached(String),
+
+    /// A build routing write conflicts with the stored state. Examples are
+    /// a ramp on a queue with no base policy, and a keyed retry that a later
+    /// write superseded.
+    ///
+    /// The text is the Postgres refusal, and the management API answers
+    /// `409`. The call stores nothing.
+    #[error("invalid configuration: {0}")]
+    BuildRoutingConflict(String),
 
     /// The workflow has no update handler with this name (issue #2025).
     ///
@@ -431,6 +464,24 @@ pub enum SqliteError {
         cap_bytes: u64,
     },
 
+    /// A run that a decision cycle starts has a quota key over its cap.
+    ///
+    /// A child, or the successor of a cross-type continue-as-new, gets this
+    /// error. The cycle rolls back, and the run of the cycle fails with its
+    /// text. The text is the Postgres
+    /// [`HarvestError::PayloadTooLarge`](autumn_harvest::HarvestError::PayloadTooLarge)
+    /// text of the `QuotaKey` kind, so it names the type of the refused run.
+    /// A start through the API still returns [`Self::PayloadTooLarge`].
+    #[error("{}", quota_key_text(workflow_type, *observed_bytes, *cap_bytes))]
+    QuotaKeyRefused {
+        /// The type of the refused run.
+        workflow_type: String,
+        /// The byte length of the resolved key.
+        observed_bytes: u64,
+        /// The cap of the key, in bytes.
+        cap_bytes: u64,
+    },
+
     /// A caller-supplied payload nests deeper than
     /// [`MAX_PAYLOAD_DEPTH`](crate::MAX_PAYLOAD_DEPTH) at an ingress boundary
     /// (issue #2157).
@@ -476,6 +527,20 @@ pub enum SqliteError {
         current: u64,
     },
 
+    /// A child of this run belongs to another slot file, and this runtime
+    /// has no fleet to relay it there.
+    ///
+    /// The cycle writes nothing. The run waits a short backoff, then the
+    /// cycle runs again. This mirrors
+    /// [`HarvestError::ShardUnavailable`](autumn_harvest::HarvestError::ShardUnavailable).
+    #[error("shard {shard} is unavailable: {reason}")]
+    ShardUnavailable {
+        /// The slot of the child.
+        shard: i32,
+        /// Why the slot cannot take the child now.
+        reason: String,
+    },
+
     /// A plain start of a workflow whose debounce, throttle or batch policy
     /// can defer it.
     ///
@@ -513,6 +578,11 @@ pub enum SqliteError {
     /// A gate that cannot be created, such as one with an empty reason.
     #[error("{0}")]
     InvalidGate(String),
+
+    /// A route write names a static completion trigger. The builder owns
+    /// it, so the write changes nothing. The text is the core refusal.
+    #[error("{}", autumn_harvest::completion_trigger::TriggerRequestError::StaticTrigger(*.0))]
+    StaticCompletionTrigger(uuid::Uuid),
 
     /// The active gates reach their cap, so no gate can be added.
     #[error("cannot create admission gate: active gate limit of {limit} reached")]
@@ -749,6 +819,28 @@ pub enum SqliteError {
         details: String,
     },
 
+    /// A decision of the run passed the workflow task budget, and the drive
+    /// cut it off (issue #494).
+    ///
+    /// The cut writes nothing, and the run stays `RUNNING`. The next drive
+    /// decides again from the same history, as a Postgres worker claims the
+    /// re-pended task again. The strike that reaches
+    /// [`SqliteRuntime::poison_pill_threshold`](crate::SqliteRuntime::poison_pill_threshold)
+    /// fails the run instead. That drive returns a normal
+    /// [`RunState::Failed`](crate::RunState::Failed), not this error.
+    #[error(
+        "execution {execution_id}: the decision passed the workflow task budget of \
+         {timeout_secs}s and was cut off (strike {strikes}; the run stays RUNNING)"
+    )]
+    WorkflowTaskTimedOut {
+        /// The run of the cut decision. It is still `RUNNING`.
+        execution_id: ExecutionId,
+        /// The consecutive cut decisions of the run, this one included.
+        strikes: i32,
+        /// The effective budget in whole seconds, as the dead letter holds it.
+        timeout_secs: u64,
+    },
+
     /// The run has no query handler with this name (issue #2022).
     ///
     /// The replay registers every query that the workflow reaches before its
@@ -835,6 +927,19 @@ pub enum SqliteError {
     #[error("execution {0} made no progress and could not be classified (stuck)")]
     Stuck(ExecutionId),
 
+    /// The input of a session acquire task is not a session id.
+    ///
+    /// An input that does not decode is not one either. The drive that meets
+    /// this error fails the run with `reason`, as the Postgres worker fails
+    /// it. The drive then reports the failed run, not this error.
+    #[error("{reason}")]
+    InvalidSessionInput {
+        /// The run of the acquire.
+        execution_id: ExecutionId,
+        /// The failure text of the run.
+        reason: String,
+    },
+
     /// The fleet-wide driver
     /// ([`run_until_idle`](crate::SqliteRuntime::run_until_idle)) never quiesced
     /// within its iteration safety bound.
@@ -844,6 +949,18 @@ pub enum SqliteError {
     /// [`Stuck`](Self::Stuck).
     #[error("fleet driver made no progress within the iteration safety bound (runaway)")]
     Runaway,
+}
+
+/// The Postgres text of a refused quota key of a `workflow_type` run.
+fn quota_key_text(workflow_type: &str, observed_bytes: u64, cap_bytes: u64) -> String {
+    autumn_harvest::HarvestError::PayloadTooLarge {
+        kind: autumn_harvest::error::PayloadKind::QuotaKey,
+        observed_bytes,
+        cap_bytes,
+        workflow_type: workflow_type.to_owned(),
+        activity_name: None,
+    }
+    .to_string()
 }
 
 impl From<rusqlite::Error> for SqliteError {

@@ -28,6 +28,9 @@ pub struct ResetSource {
     pub start_source: Option<String>,
     /// The run that the source started from, as text.
     pub start_source_ref: Option<String>,
+    /// The per-run completion-callback targets as stored JSON text. A fork
+    /// and a reset copy them.
+    pub completion_callbacks: Option<String>,
 }
 
 /// The gate columns of `exec`, or `None` for an unknown id.
@@ -39,8 +42,9 @@ pub struct ResetSource {
 pub fn source_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<ResetSource>> {
     let row = conn
         .prepare_cached(
-            "SELECT state, workflow_name, workflow_id, input_json, parent_exec_id, \
-               start_source, start_source_ref \
+            "SELECT state, workflow_name, workflow_id, harvest_decode_column(input_json), \
+               parent_exec_id, \
+               start_source, start_source_ref, completion_callbacks \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec.to_string()], |r| {
@@ -52,11 +56,20 @@ pub fn source_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<R
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         })
         .optional()?;
-    let Some((state, workflow_name, workflow_id, input, parent, start_source, start_source_ref)) =
-        row
+    let Some((
+        state,
+        workflow_name,
+        workflow_id,
+        input,
+        parent,
+        start_source,
+        start_source_ref,
+        completion_callbacks,
+    )) = row
     else {
         return Ok(None);
     };
@@ -74,6 +87,7 @@ pub fn source_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<R
         parent,
         start_source,
         start_source_ref,
+        completion_callbacks,
     }))
 }
 
@@ -90,7 +104,7 @@ pub type LineageLink = (Value, Option<String>, Option<String>);
 pub fn lineage_link(conn: &Connection, exec: &str) -> SqliteResult<Option<LineageLink>> {
     let row = conn
         .prepare_cached(
-            "SELECT input_json, start_source, start_source_ref \
+            "SELECT harvest_decode_column(input_json), start_source, start_source_ref \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec], |r| {
@@ -274,9 +288,14 @@ pub fn append_raw_events(
 /// Copy the fields that a reset keeps from `from` to the new run `to`, and
 /// stamp its start time and provenance.
 ///
-/// The memo, the search attributes, and the concurrency and quota keys come
-/// from the source. The schedule does not, because a reset is an operator
-/// action, not a schedule fire.
+/// The memo, the search attributes, the concurrency and quota keys, the
+/// completion-callback targets and the context headers come from the
+/// source, as on Postgres. The
+/// schedule does not, because a reset is an operator action, not a
+/// schedule fire. The fork is a new write, so the memo takes the shared copy
+/// rule of Postgres. The search attributes take the shared rule
+/// [`fork_search_attrs`](autumn_harvest::reset_plan::fork_search_attrs), so
+/// the fork drops a stale replay divergence diagnostic.
 ///
 /// # Errors
 ///
@@ -288,19 +307,32 @@ pub fn stamp_fork_row(
     start_source: &str,
     started_at: i64,
 ) -> SqliteResult<()> {
+    let source: Option<String> = conn
+        .prepare_cached("SELECT search_attrs FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row(params![from.to_string()], |row| row.get(0))
+        .optional()?
+        .flatten();
+    let source = source
+        .map(|text| serde_json::from_str::<Value>(&text))
+        .transpose()
+        .map_err(|_| SqliteError::corrupt("search_attrs"))?;
+    let search_attrs =
+        autumn_harvest::reset_plan::fork_search_attrs(source).map(|attrs| attrs.to_string());
     conn.prepare_cached(
         "UPDATE harvest_executions SET \
-           (memo, search_attrs, concurrency_key, quota_key) = \
-           (SELECT memo, search_attrs, concurrency_key, quota_key \
+           (memo, concurrency_key, quota_key, completion_callbacks, context_headers) = \
+           (SELECT harvest_recode_column(memo), concurrency_key, quota_key, \
+                   completion_callbacks, context_headers \
               FROM harvest_executions WHERE exec_id = ?1), \
-           started_at = ?3, start_source = ?4, start_source_ref = ?1 \
+           search_attrs = ?5, started_at = ?3, start_source = ?4, start_source_ref = ?1 \
          WHERE exec_id = ?2",
     )?
     .execute(params![
         from.to_string(),
         to.to_string(),
         started_at,
-        start_source
+        start_source,
+        search_attrs
     ])?;
     Ok(())
 }

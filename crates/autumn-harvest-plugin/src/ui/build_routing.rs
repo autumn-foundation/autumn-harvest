@@ -177,7 +177,48 @@ pub(super) async fn list_build_routing_ui(
 
     let shard_error_refs: Vec<(ShardId, &str)> =
         shard_errors.iter().map(|(s, e)| (*s, e.as_str())).collect();
+    let view = BuildRoutingView {
+        policies,
+        compat: all_compat,
+        reachability,
+        shard_errors: &shard_error_refs,
+        diverged_queues: &diverged_list,
+        diverged_compat_pairs: &diverged_compat_pairs,
+        is_multi_shard,
+    };
+    Ok(build_routing_page(view, &params))
+}
 
+/// The merged build routing state of each shard, before the page filter.
+pub struct BuildRoutingView<'a> {
+    /// The policy of each queue.
+    pub policies: Vec<BuildPolicy>,
+    /// The compat pairs.
+    pub compat: Vec<BuildCompatEntry>,
+    /// The reachability of each build.
+    pub reachability: Vec<BuildReachability>,
+    /// One error for each shard that failed a read.
+    pub shard_errors: &'a [(ShardId, &'a str)],
+    /// The queues whose policy differs between shards.
+    pub diverged_queues: &'a [String],
+    /// The compat pairs that some shards lack.
+    pub diverged_compat_pairs: &'a [String],
+    /// Whether the deployment has more than one shard.
+    pub is_multi_shard: bool,
+}
+
+/// The build routing page of `view`, with the build filter, the flash and
+/// the form echo of `params`.
+pub fn build_routing_page(view: BuildRoutingView<'_>, params: &BuildRoutingListParams) -> Markup {
+    let BuildRoutingView {
+        policies,
+        compat: all_compat,
+        reachability,
+        shard_errors,
+        diverged_queues,
+        diverged_compat_pairs,
+        is_multi_shard,
+    } = view;
     // Apply optional build_id filter to narrow tables for drill-down from workers/executions.
     let build_id_filter = params.build_id.as_deref().filter(|s| !s.is_empty());
     let filtered_policies: Vec<BuildPolicy> = if let Some(bid) = build_id_filter {
@@ -202,44 +243,237 @@ pub(super) async fn list_build_routing_ui(
         reachability
     };
 
-    let action_echo = BuildRoutingActionEcho::from(&params);
-    Ok(render_build_routing_page(
+    let action_echo = BuildRoutingActionEcho::from(params);
+    render_build_routing_page(
         &filtered_policies,
         &filtered_compat,
         &filtered_reach,
-        &shard_error_refs,
-        &diverged_list,
-        &diverged_compat_pairs,
+        shard_errors,
+        diverged_queues,
+        diverged_compat_pairs,
         is_multi_shard,
         params.flash.as_deref(),
         build_id_filter,
         &action_echo,
-    ))
+    )
+}
+
+/// The audit route of the "Set Build Policy" form.
+pub const BUILD_POLICY_SET_UI_ROUTE: &str = "POST /ui/build-routing/set-policy";
+
+/// The audit route of the "Declare Compatibility" form.
+pub const BUILD_COMPAT_DECLARE_UI_ROUTE: &str = "POST /ui/build-routing/declare-compat";
+
+/// The audit route of the revoke form of a compat pair.
+pub const BUILD_COMPAT_REVOKE_UI_ROUTE: &str = "POST /ui/build-routing/revoke-compat";
+
+/// The redirect back to the page with one flash message.
+pub fn build_routing_flash_redirect(message: &str) -> String {
+    format!("../build-routing?flash={}", url_encode(message))
+}
+
+/// One "Set Build Policy" submission, trimmed, with its operation id.
+pub struct SetPolicyRequest {
+    /// The queue of the policy.
+    pub queue_name: String,
+    /// The base build of the queue.
+    pub build_id: String,
+    /// The deployment name, as the form sent it.
+    deployment_name: Option<String>,
+    /// The operation id of the submission (issue #1814).
+    operation_id: uuid::Uuid,
+}
+
+impl SetPolicyRequest {
+    /// Read `form`. An empty queue or build gives the failure redirect.
+    pub fn from_form(form: BuildRoutingSetPolicyForm) -> Result<Self, String> {
+        let request = Self {
+            queue_name: form.queue_name.trim().to_string(),
+            build_id: form.build_id.trim().to_string(),
+            deployment_name: form.deployment_name,
+            // A retry of the same form reuses the operation id (issue #1814).
+            operation_id: set_policy_operation_id(form.operation_id.as_deref()),
+        };
+        if request.queue_name.is_empty() || request.build_id.is_empty() {
+            return Err(request.failure_redirect("queue_name and build_id must not be empty"));
+        }
+        Ok(request)
+    }
+
+    /// The deployment name, or `None` when the form sent none or an empty
+    /// one.
+    pub fn deployment_name(&self) -> Option<&str> {
+        self.deployment_name.as_deref().filter(|s| !s.is_empty())
+    }
+
+    /// The ramp id of every shard, so a retained ramp keeps one identity.
+    pub fn ramp_id(&self) -> uuid::Uuid {
+        set_policy_ramp_id(
+            self.operation_id,
+            &self.queue_name,
+            &self.build_id,
+            self.deployment_name(),
+        )
+    }
+
+    /// The redirect that echoes the form back with `error`.
+    pub fn failure_redirect(&self, error: &str) -> String {
+        set_policy_failure_redirect(
+            error,
+            &self.queue_name,
+            &self.build_id,
+            self.deployment_name.as_deref().unwrap_or_default(),
+            self.operation_id,
+        )
+    }
+
+    /// The redirect after a write. `policy` is the last policy that a shard
+    /// took. Each shard error makes the redirect a failure.
+    pub fn done_redirect(&self, policy: Option<&BuildPolicy>, shard_errors: &[String]) -> String {
+        if !shard_errors.is_empty() {
+            return self.failure_redirect(&format!(
+                "Partial failure setting build policy: {}",
+                shard_errors.join("; ")
+            ));
+        }
+        let message = policy.map_or_else(
+            || "No shards configured".to_owned(),
+            |p| {
+                format!(
+                    "Build policy for queue '{}' set to '{}'",
+                    p.queue_name, p.build_id
+                )
+            },
+        );
+        build_routing_flash_redirect(&message)
+    }
+}
+
+/// One compat pair of the declare or the revoke form.
+pub struct CompatRequest {
+    /// The worker build.
+    pub build_id: String,
+    /// The build whose runs the worker build may run.
+    pub compatible_with: String,
+}
+
+impl CompatRequest {
+    /// Read `form`, trimmed.
+    pub fn from_form(form: &BuildRoutingCompatForm) -> Self {
+        Self {
+            build_id: form.build_id.trim().to_string(),
+            compatible_with: form.compatible_with.trim().to_string(),
+        }
+    }
+
+    /// The audit target of the pair.
+    pub fn target(&self) -> String {
+        format!("{}→{}", self.build_id, self.compatible_with)
+    }
+
+    /// The redirect that echoes the declare form back with `error`.
+    pub fn failure_redirect(&self, error: &str) -> String {
+        format!(
+            "../build-routing?compat_error={}&compat_build_id={}&compat_compatible_with={}",
+            url_encode(error),
+            url_encode(&self.build_id),
+            url_encode(&self.compatible_with),
+        )
+    }
+
+    /// The redirect of an empty pair, or `None` when both builds are set.
+    pub fn empty_redirect(&self) -> Option<String> {
+        (self.build_id.is_empty() || self.compatible_with.is_empty())
+            .then(|| self.failure_redirect("build_id and compatible_with must not be empty"))
+    }
+
+    /// The redirect after a declare. `entry` is the last pair that a shard
+    /// took. Each shard error makes the redirect a failure.
+    pub fn declared_redirect(
+        &self,
+        entry: Option<&BuildCompatEntry>,
+        shard_errors: &[String],
+    ) -> String {
+        if !shard_errors.is_empty() {
+            return self.failure_redirect(&format!(
+                "Partial failure declaring compat: {}",
+                shard_errors.join("; ")
+            ));
+        }
+        let message = entry.map_or_else(
+            || "No shards configured".to_owned(),
+            |e| {
+                format!(
+                    "Declared: '{}' compatible with '{}'",
+                    e.build_id, e.compatible_with
+                )
+            },
+        );
+        build_routing_flash_redirect(&message)
+    }
+}
+
+/// The redirect after a revoke of the pair of `form`.
+pub fn revoked_redirect(
+    form: &BuildRoutingCompatForm,
+    any_revoked: bool,
+    shard_errors: &[String],
+) -> String {
+    let message = if !shard_errors.is_empty() {
+        format!(
+            "Partial failure revoking compat: {}",
+            shard_errors.join("; ")
+        )
+    } else if any_revoked {
+        format!(
+            "Revoked compatibility: '{}' → '{}'",
+            form.build_id, form.compatible_with
+        )
+    } else {
+        format!(
+            "No compatibility declaration found for '{}' → '{}'",
+            form.build_id, form.compatible_with
+        )
+    };
+    build_routing_flash_redirect(&message)
+}
+
+/// The redirect after a retire check of the build of `form`. `reach` is the
+/// merged reachability of that build, if a shard knows it.
+pub fn retire_redirect(form: &BuildRoutingRetireForm, reach: Option<&BuildReachability>) -> String {
+    let message = match reach {
+        Some(r) if !r.safe_to_retire => format!(
+            "Cannot retire build '{}': {} open executions, {} pending tasks remain",
+            form.build_id, r.open_executions, r.pending_tasks
+        ),
+        _ => {
+            // Build is safe to retire (or not found, meaning nothing is running on it).
+            // The retire action itself is a no-op at the DB level — the operator
+            // removes their old workers out-of-band. The page shows a confirmation message.
+            format!(
+                "Build '{}' is safe to retire — no open executions or pending tasks remain. \
+                 You may now stop all workers running this build.",
+                form.build_id.trim()
+            )
+        }
+    };
+    build_routing_flash_redirect(&message)
 }
 
 pub(super) async fn build_routing_set_policy_ui(
     Extension(api_state): Extension<HarvestApiState>,
     Form(form): Form<BuildRoutingSetPolicyForm>,
 ) -> Result<axum::response::Response, AutumnError> {
-    let queue_name = form.queue_name.trim().to_string();
-    let build_id = form.build_id.trim().to_string();
-    let deployment_name_raw = form.deployment_name.clone().unwrap_or_default();
-    // A retry of the same form reuses the operation id (issue #1814).
-    let operation_id = set_policy_operation_id(form.operation_id.as_deref());
-    if queue_name.is_empty() || build_id.is_empty() {
-        let redirect_url = set_policy_failure_redirect(
-            "queue_name and build_id must not be empty",
-            &queue_name,
-            &build_id,
-            &deployment_name_raw,
-            operation_id,
-        );
-        return Ok(axum::response::Redirect::to(&redirect_url).into_response());
-    }
+    let request = match SetPolicyRequest::from_form(form) {
+        Ok(request) => request,
+        Err(redirect_url) => {
+            return Ok(axum::response::Redirect::to(&redirect_url).into_response());
+        }
+    };
     let pool = api_state.storage_pool().map_err(map_error)?;
-    let deployment_name = form.deployment_name.as_deref().filter(|s| !s.is_empty());
+    let deployment_name = request.deployment_name();
     // One ramp id for every shard, so a retained ramp keeps one identity.
-    let ramp_id = set_policy_ramp_id(operation_id, &queue_name, &build_id, deployment_name);
+    let ramp_id = request.ramp_id();
     // Fan out to all shards so every shard's get_build_policy() sees the new policy
     // when evaluating assigned_build_id at workflow start time.
     let mut last_policy = None;
@@ -249,8 +483,8 @@ pub(super) async fn build_routing_set_policy_ui(
             Ok(mut conn) => {
                 match set_build_policy_with_ramp_id(
                     &mut conn,
-                    &queue_name,
-                    &build_id,
+                    &request.queue_name,
+                    &request.build_id,
                     deployment_name,
                     ramp_id,
                 )
@@ -277,8 +511,8 @@ pub(super) async fn build_routing_set_policy_ui(
                 actor: "ui",
                 operation: OP_BUILD_POLICY_SET,
                 target_type: TARGET_BUILD_ROUTING,
-                target_id: Some(queue_name.as_str()),
-                route_or_command: "POST /ui/build-routing/set-policy",
+                target_id: Some(request.queue_name.as_str()),
+                route_or_command: BUILD_POLICY_SET_UI_ROUTE,
                 request_id: None,
                 idempotency_key: None,
                 status: audit_status,
@@ -293,29 +527,7 @@ pub(super) async fn build_routing_set_policy_ui(
         )
         .await;
     }
-    if shard_errors.is_empty() {
-        let flash = match last_policy {
-            Some(p) => url_encode(&format!(
-                "Build policy for queue '{}' set to '{}'",
-                p.queue_name, p.build_id
-            )),
-            None => url_encode("No shards configured"),
-        };
-        return Ok(
-            axum::response::Redirect::to(&format!("../build-routing?flash={flash}"))
-                .into_response(),
-        );
-    }
-    let redirect_url = set_policy_failure_redirect(
-        &format!(
-            "Partial failure setting build policy: {}",
-            shard_errors.join("; ")
-        ),
-        &queue_name,
-        &build_id,
-        &deployment_name_raw,
-        operation_id,
-    );
+    let redirect_url = request.done_redirect(last_policy.as_ref(), &shard_errors);
     Ok(axum::response::Redirect::to(&redirect_url).into_response())
 }
 
@@ -323,15 +535,8 @@ pub(super) async fn build_routing_declare_compat_ui(
     Extension(api_state): Extension<HarvestApiState>,
     Form(form): Form<BuildRoutingCompatForm>,
 ) -> Result<axum::response::Response, AutumnError> {
-    let build_id = form.build_id.trim().to_string();
-    let compatible_with = form.compatible_with.trim().to_string();
-    if build_id.is_empty() || compatible_with.is_empty() {
-        let error = url_encode("build_id and compatible_with must not be empty");
-        let redirect_url = format!(
-            "../build-routing?compat_error={error}&compat_build_id={}&compat_compatible_with={}",
-            url_encode(&build_id),
-            url_encode(&compatible_with),
-        );
+    let request = CompatRequest::from_form(&form);
+    if let Some(redirect_url) = request.empty_redirect() {
         return Ok(axum::response::Redirect::to(&redirect_url).into_response());
     }
     let pool = api_state.storage_pool().map_err(map_error)?;
@@ -341,7 +546,7 @@ pub(super) async fn build_routing_declare_compat_ui(
     for (shard_id, shard_pool) in pool.iter_shards() {
         match acquire_conn(shard_pool).await {
             Ok(mut conn) => {
-                match declare_compat(&mut conn, &build_id, &compatible_with)
+                match declare_compat(&mut conn, &request.build_id, &request.compatible_with)
                     .await
                     .map_err(map_error)
                 {
@@ -359,7 +564,7 @@ pub(super) async fn build_routing_declare_compat_ui(
     };
     if let Ok(mut conn) = acquire_conn(pool.default_pool()).await {
         let error_summary = shard_errors.join("; ");
-        let target = format!("{build_id}→{compatible_with}");
+        let target = request.target();
         let _ = insert_audit(
             &mut conn,
             &NewAuditRecord {
@@ -367,7 +572,7 @@ pub(super) async fn build_routing_declare_compat_ui(
                 operation: OP_BUILD_COMPAT_DECLARE,
                 target_type: TARGET_BUILD_ROUTING,
                 target_id: Some(target.as_str()),
-                route_or_command: "POST /ui/build-routing/declare-compat",
+                route_or_command: BUILD_COMPAT_DECLARE_UI_ROUTE,
                 request_id: None,
                 idempotency_key: None,
                 status: audit_status,
@@ -382,28 +587,7 @@ pub(super) async fn build_routing_declare_compat_ui(
         )
         .await;
     }
-    if shard_errors.is_empty() {
-        let flash = match last_entry {
-            Some(e) => url_encode(&format!(
-                "Declared: '{}' compatible with '{}'",
-                e.build_id, e.compatible_with
-            )),
-            None => url_encode("No shards configured"),
-        };
-        return Ok(
-            axum::response::Redirect::to(&format!("../build-routing?flash={flash}"))
-                .into_response(),
-        );
-    }
-    let error = url_encode(&format!(
-        "Partial failure declaring compat: {}",
-        shard_errors.join("; ")
-    ));
-    let redirect_url = format!(
-        "../build-routing?compat_error={error}&compat_build_id={}&compat_compatible_with={}",
-        url_encode(&build_id),
-        url_encode(&compatible_with),
-    );
+    let redirect_url = request.declared_redirect(last_entry.as_ref(), &shard_errors);
     Ok(axum::response::Redirect::to(&redirect_url).into_response())
 }
 
@@ -411,6 +595,7 @@ pub(super) async fn build_routing_revoke_compat_ui(
     Extension(api_state): Extension<HarvestApiState>,
     Form(form): Form<BuildRoutingCompatForm>,
 ) -> Result<axum::response::Response, AutumnError> {
+    let request = CompatRequest::from_form(&form);
     let pool = api_state.storage_pool().map_err(map_error)?;
     // Fan out revoke to all shards; collect errors rather than aborting.
     let mut any_revoked = false;
@@ -418,7 +603,7 @@ pub(super) async fn build_routing_revoke_compat_ui(
     for (shard_id, shard_pool) in pool.iter_shards() {
         match acquire_conn(shard_pool).await {
             Ok(mut conn) => {
-                match revoke_compat(&mut conn, form.build_id.trim(), form.compatible_with.trim())
+                match revoke_compat(&mut conn, &request.build_id, &request.compatible_with)
                     .await
                     .map_err(map_error)
                 {
@@ -436,7 +621,7 @@ pub(super) async fn build_routing_revoke_compat_ui(
     };
     if let Ok(mut conn) = acquire_conn(pool.default_pool()).await {
         let error_summary = shard_errors.join("; ");
-        let target = format!("{}→{}", form.build_id.trim(), form.compatible_with.trim());
+        let target = request.target();
         let _ = insert_audit(
             &mut conn,
             &NewAuditRecord {
@@ -444,7 +629,7 @@ pub(super) async fn build_routing_revoke_compat_ui(
                 operation: OP_BUILD_COMPAT_REVOKE,
                 target_type: TARGET_BUILD_ROUTING,
                 target_id: Some(target.as_str()),
-                route_or_command: "POST /ui/build-routing/revoke-compat",
+                route_or_command: BUILD_COMPAT_REVOKE_UI_ROUTE,
                 request_id: None,
                 idempotency_key: None,
                 status: audit_status,
@@ -459,23 +644,8 @@ pub(super) async fn build_routing_revoke_compat_ui(
         )
         .await;
     }
-    let flash = if !shard_errors.is_empty() {
-        url_encode(&format!(
-            "Partial failure revoking compat: {}",
-            shard_errors.join("; ")
-        ))
-    } else if any_revoked {
-        url_encode(&format!(
-            "Revoked compatibility: '{}' → '{}'",
-            form.build_id, form.compatible_with
-        ))
-    } else {
-        url_encode(&format!(
-            "No compatibility declaration found for '{}' → '{}'",
-            form.build_id, form.compatible_with
-        ))
-    };
-    Ok(axum::response::Redirect::to(&format!("../build-routing?flash={flash}")).into_response())
+    let redirect_url = revoked_redirect(&form, any_revoked, &shard_errors);
+    Ok(axum::response::Redirect::to(&redirect_url).into_response())
 }
 
 pub(super) async fn build_routing_retire_ui(
@@ -483,11 +653,8 @@ pub(super) async fn build_routing_retire_ui(
     Form(form): Form<BuildRoutingRetireForm>,
 ) -> Result<axum::response::Response, AutumnError> {
     if form.build_id.trim().is_empty() {
-        let flash = url_encode("build_id must not be empty");
-        return Ok(
-            axum::response::Redirect::to(&format!("../build-routing?flash={flash}"))
-                .into_response(),
-        );
+        let redirect_url = build_routing_flash_redirect("build_id must not be empty");
+        return Ok(axum::response::Redirect::to(&redirect_url).into_response());
     }
     let pool = api_state.storage_pool().map_err(map_error)?;
     let stale_threshold = api_state.worker_stale_threshold();
@@ -505,24 +672,8 @@ pub(super) async fn build_routing_retire_ui(
     }
     let merged = merge_reachability(per_shard_reach);
     let build_reach = merged.iter().find(|r| r.build_id == form.build_id.trim());
-
-    let flash = match build_reach {
-        Some(r) if !r.safe_to_retire => url_encode(&format!(
-            "Cannot retire build '{}': {} open executions, {} pending tasks remain",
-            form.build_id, r.open_executions, r.pending_tasks
-        )),
-        _ => {
-            // Build is safe to retire (or not found, meaning nothing is running on it).
-            // The retire action itself is a no-op at the DB level — the operator
-            // removes their old workers out-of-band. We surface a confirmation message.
-            url_encode(&format!(
-                "Build '{}' is safe to retire — no open executions or pending tasks remain. \
-                 You may now stop all workers running this build.",
-                form.build_id.trim()
-            ))
-        }
-    };
-    Ok(axum::response::Redirect::to(&format!("../build-routing?flash={flash}")).into_response())
+    let redirect_url = retire_redirect(&form, build_reach);
+    Ok(axum::response::Redirect::to(&redirect_url).into_response())
 }
 
 #[allow(clippy::too_many_arguments)]

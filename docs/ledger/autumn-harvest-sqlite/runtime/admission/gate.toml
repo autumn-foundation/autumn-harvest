@@ -1,20 +1,20 @@
-["SqliteRuntime::create_admission_gate"]
-driver = "per_request"
-backend = ["sqlite"]
-kind = ["read", "write"]
-tables = ["harvest_admission_gates"]
-measured = "unmeasured"
-
-["SqliteRuntime::lift_admission_gate"]
+["insert_gate"]
 driver = "per_request"
 backend = ["sqlite"]
 kind = ["write"]
-tables = ["harvest_admission_gates"]
+tables = ["harvest_admission_gates", "harvest_fleet_admission_gates"]
+measured = "unmeasured"
+
+["lift_gate"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_admission_gates", "harvest_fleet_admission_gates"]
 measured = "unmeasured"
 
 ["read_gates"]
 driver = "per_request"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_admission_gates"]
+tables = ["harvest_admission_gates", "harvest_fleet_admission_gates"]
 measured = "unmeasured"

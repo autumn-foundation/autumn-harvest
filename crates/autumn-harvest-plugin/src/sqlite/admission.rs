@@ -1,8 +1,8 @@
 //! The admin routes of the admission options on SQLite.
 //!
-//! Each route keeps its Postgres path, status codes and body. One file is
-//! one shard, so a row carries `shard_id: 0` and a view is always complete.
-//! Every route needs harvest admin, as on Postgres.
+//! Each route keeps its Postgres path, status codes and body. Each view
+//! reads every file of the request, and a row carries the shard of its file.
+//! See `super::fanout`. Every route needs harvest admin, as on Postgres.
 //!
 //! - `GET /admin/concurrency` counts the open runs of each key. A defer
 //!   holds no task on this backend, so `pending` is 0. Each type reports
@@ -29,7 +29,7 @@ use autumn_harvest::event_batch::PendingEventBatchRecord;
 use autumn_harvest::queue::{ConcurrencyKeyStats, ConcurrencyWorkflowStrategy};
 use autumn_harvest::quota::QuotaKeyUsage;
 use autumn_harvest::throttle::{ThrottleBacklogEntry, ThrottlePolicy, bucket_key};
-use autumn_harvest_sqlite::{SqliteReader, ThrottleBucket, ThrottleOverride};
+use autumn_harvest_sqlite::{SqliteError, SqliteReader, ThrottleBucket, ThrottleOverride};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use axum::Json;
@@ -41,19 +41,17 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use jiff::Timestamp;
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::HarvestSqlite;
 use super::api::{ApiState, map_error};
+use super::fanout::write_every_file;
+use super::forwarded::{ClearThrottleOverride, SetThrottleOverride};
 use super::ops::{Audit, audit};
+use super::rate_limits::PacingReply;
 use crate::api::{HarvestApiState, PacingOverrideResponse};
-
-/// The shard id of every row. One file is one shard.
-const SHARD: i32 = 0;
-
-/// The queue of every held start. This backend has one queue.
-const QUEUE: &str = "default";
 
 /// The namespace of the ids of the held starts. A fixed value keeps an id
 /// stable across reads.
@@ -90,6 +88,140 @@ pub fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .route("/batches/pending", get(pending_batches).route_layer(admin))
 }
 
+/// One admission view of a file: its rows and the reader call that gives
+/// them.
+pub trait AdmissionView: std::fmt::Debug + Clone + Send + Sync + 'static {
+    /// One stored row of the view.
+    type Row: Serialize + DeserializeOwned + Send + 'static;
+
+    /// The rows of the view in the file of `reader`, at `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    fn rows(
+        reader: &SqliteReader,
+        now: Timestamp,
+    ) -> Result<Vec<Self::Row>, autumn_harvest_sqlite::SqliteError>;
+}
+
+/// The held debounces of `GET /admin/debounce`.
+#[derive(Debug, Clone)]
+pub struct HeldDebounces;
+
+impl AdmissionView for HeldDebounces {
+    type Row = autumn_harvest_sqlite::HeldDebounce;
+
+    fn rows(reader: &SqliteReader, _: Timestamp) -> Result<Vec<Self::Row>, SqliteError> {
+        reader.held_debounces()
+    }
+}
+
+/// The held batches of `GET /batches/pending`.
+#[derive(Debug, Clone)]
+pub struct HeldBatches;
+
+impl AdmissionView for HeldBatches {
+    type Row = autumn_harvest_sqlite::HeldBatch;
+
+    fn rows(reader: &SqliteReader, _: Timestamp) -> Result<Vec<Self::Row>, SqliteError> {
+        reader.held_batches()
+    }
+}
+
+/// The deferred starts of `GET /admin/start-throttle`.
+#[derive(Debug, Clone)]
+pub struct ThrottleBacklogs;
+
+impl AdmissionView for ThrottleBacklogs {
+    type Row = autumn_harvest_sqlite::ThrottleBacklog;
+
+    fn rows(reader: &SqliteReader, now: Timestamp) -> Result<Vec<Self::Row>, SqliteError> {
+        reader.throttle_backlog(now)
+    }
+}
+
+/// The open runs of each key of `GET /admin/concurrency`.
+#[derive(Debug, Clone)]
+pub struct ConcurrencyUsages;
+
+impl AdmissionView for ConcurrencyUsages {
+    type Row = autumn_harvest_sqlite::ConcurrencyUsage;
+
+    fn rows(reader: &SqliteReader, _: Timestamp) -> Result<Vec<Self::Row>, SqliteError> {
+        reader.concurrency_usage()
+    }
+}
+
+/// The stock of each quota key of `GET /admin/quotas`.
+#[derive(Debug, Clone)]
+pub struct QuotaUsages;
+
+impl AdmissionView for QuotaUsages {
+    type Row = autumn_harvest_sqlite::QuotaUsage;
+
+    fn rows(reader: &SqliteReader, _: Timestamp) -> Result<Vec<Self::Row>, SqliteError> {
+        reader.quota_usage()
+    }
+}
+
+/// The read of the admission view `V` in one file, as a read-only front
+/// op. The owner of a slot of another host answers it through the inbox.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(bound = "")]
+pub struct ReadAdmission<V> {
+    /// The shard of the file, which each row names.
+    shard: i32,
+    /// The instant of the read.
+    now: Timestamp,
+    #[serde(skip)]
+    view: std::marker::PhantomData<fn() -> V>,
+}
+
+impl<V: AdmissionView> ReadAdmission<V> {
+    /// The read of `V` in the file of `shard` at `now`.
+    const fn of(shard: i32, now: Timestamp) -> Self {
+        Self {
+            shard,
+            now,
+            view: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<V: AdmissionView> super::front::Forward for ReadAdmission<V>
+where
+    Self: Into<super::front::FrontWrite>,
+{
+    type Output = Vec<(i32, V::Row)>;
+    const READ: bool = true;
+
+    /// A missing slot file holds no row.
+    fn absent(&self) -> Result<Self::Output, super::HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, super::HarvestSqliteError> {
+        let (shard, now) = (self.shard, self.now);
+        let rows = file.read(move |reader| V::rows(reader, now)).await?;
+        Ok(rows.into_iter().map(|row| (shard, row)).collect())
+    }
+}
+
+/// The rows of the admission view `V` in each file, with the shard of each
+/// row. A slot of another host answers through its owner. The first file
+/// that still fails fails the route, as each Postgres shard does on these
+/// routes.
+async fn read_all<V: AdmissionView>(
+    state: &ApiState,
+    now: Timestamp,
+) -> Result<Vec<(i32, V::Row)>, AutumnError>
+where
+    ReadAdmission<V>: Into<super::front::FrontWrite>,
+{
+    super::fanout::gather_owned(state, |shard| ReadAdmission::<V>::of(shard, now)).await
+}
+
 /// Run `read` on the read-only connection of the Harvest of the request.
 async fn read<T: Send + 'static>(
     state: &ApiState,
@@ -107,62 +239,72 @@ fn narrow(n: i64) -> i32 {
 
 /// `GET /admin/debounce`, sorted by type, then key.
 async fn debounce(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
-    let rows = read(&state, SqliteReader::held_debounces).await?;
-    let records: Vec<PendingDebounceRecord> = rows
+    let rows = read_all::<HeldDebounces>(&state, Timestamp::now()).await?;
+    let mut records: Vec<PendingDebounceRecord> = rows
         .into_iter()
-        .map(|row| PendingDebounceRecord {
+        .map(|(shard, row)| PendingDebounceRecord {
             id: held_id("debounce", &row.workflow_name, &row.debounce_key),
             workflow_name: row.workflow_name,
             debounce_key: row.debounce_key,
             workflow_id: row.workflow_id,
-            queue_name: QUEUE.to_string(),
+            queue_name: row.queue,
             effective_fire_at: row.effective_fire_at,
             max_fire_at: row.max_fire_at,
             pending_count: narrow(row.pending_count),
-            shard_id: SHARD,
+            shard_id: shard,
             created_at: row.created_at,
             updated_at: row.updated_at,
         })
         .collect();
+    records.sort_by(|a, b| {
+        a.workflow_name
+            .cmp(&b.workflow_name)
+            .then(a.debounce_key.cmp(&b.debounce_key))
+    });
     Ok(Json(json!(records)))
 }
 
 /// `GET /batches/pending`, sorted by type, then key.
 async fn pending_batches(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
-    let rows = read(&state, SqliteReader::held_batches).await?;
-    let records: Vec<PendingEventBatchRecord> = rows
+    let rows = read_all::<HeldBatches>(&state, Timestamp::now()).await?;
+    let mut records: Vec<PendingEventBatchRecord> = rows
         .into_iter()
-        .map(|row| PendingEventBatchRecord {
+        .map(|(shard, row)| PendingEventBatchRecord {
             id: held_id("batch", &row.workflow_name, &row.batch_key),
             workflow_name: row.workflow_name,
             batch_key: row.batch_key,
             workflow_id: row.workflow_id,
-            queue_name: QUEUE.to_string(),
+            queue_name: row.queue,
             current_size: narrow(row.current_size),
             max_size: narrow(row.max_size),
             fire_at: row.fire_at,
-            shard_id: SHARD,
+            shard_id: shard,
             created_at: row.created_at,
             updated_at: row.updated_at,
         })
         .collect();
+    records.sort_by(|a, b| {
+        a.workflow_name
+            .cmp(&b.workflow_name)
+            .then(a.batch_key.cmp(&b.batch_key))
+    });
     Ok(Json(json!(records)))
 }
 
 /// `GET /admin/start-throttle`, the largest backlog first.
 async fn throttle_backlog(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
     let now = Timestamp::now();
-    let rows = read(&state, move |reader| reader.throttle_backlog(now)).await?;
-    let entries: Vec<ThrottleBacklogEntry> = rows
+    let rows = read_all::<ThrottleBacklogs>(&state, now).await?;
+    let mut entries: Vec<ThrottleBacklogEntry> = rows
         .into_iter()
-        .map(|row| {
+        .map(|(shard, row)| {
             let bucket = row.bucket;
             ThrottleBacklogEntry {
                 workflow_name: row.workflow_name,
                 throttle_key: row.throttle_key,
                 deferred_count: row.deferred_count,
                 oldest_deferred_at: row.oldest_deferred_at,
-                shard_id: SHARD,
+                shard_id: shard,
                 declared_refill_rate: bucket.map(|b| b.refill_rate),
                 declared_burst: bucket.map(|b| b.burst),
                 override_refill_rate: bucket.and_then(|b| b.override_refill_rate),
@@ -174,6 +316,12 @@ async fn throttle_backlog(State(state): State<ApiState>) -> Result<Json<Value>, 
             }
         })
         .collect();
+    entries.sort_by(|a, b| {
+        b.deferred_count
+            .cmp(&a.deferred_count)
+            .then(a.workflow_name.cmp(&b.workflow_name))
+            .then(a.throttle_key.cmp(&b.throttle_key))
+    });
     Ok(Json(json!(entries)))
 }
 
@@ -190,9 +338,21 @@ async fn concurrency(State(state): State<ApiState>) -> Result<Json<Value>, Autum
             .await
             .map_err(crate::api::map_error)?,
     );
-    let rows = read(&state, SqliteReader::concurrency_usage).await?;
+    // Each file counts its own open runs of a key. The sum over the files
+    // is the count of the key, as the Postgres merge sums its shards.
+    let mut usage: BTreeMap<(String, String), i64> = BTreeMap::new();
+    for (_, row) in read_all::<ConcurrencyUsages>(&state, Timestamp::now()).await? {
+        *usage
+            .entry((row.concurrency_key, row.workflow_name))
+            .or_insert(0) += row.open_runs;
+    }
     let mut groups: BTreeMap<String, ConcurrencyKeyStats> = BTreeMap::new();
-    for row in rows {
+    for ((concurrency_key, workflow_name), open_runs) in usage {
+        let row = autumn_harvest_sqlite::ConcurrencyUsage {
+            concurrency_key,
+            workflow_name,
+            open_runs,
+        };
         let code = handle
             .workflow_info(&row.workflow_name)
             .and_then(|info| info.concurrency);
@@ -229,12 +389,39 @@ async fn concurrency(State(state): State<ApiState>) -> Result<Json<Value>, Autum
 
 /// `GET /admin/quotas`, in the Postgres body.
 ///
-/// The shared steps of the Postgres route build each entry. The file is
-/// one shard, so each key lists shard `0`. Each `dead_letters` counts the
-/// stored dead letters of the key.
+/// The shared steps of the Postgres route build each entry. Each file
+/// reports its rows under its shard. Each `dead_letters` counts the stored
+/// dead letters of the key. A file that cannot be read makes the body
+/// `partial`, as on Postgres.
 async fn quotas(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
     let handle = state.handle()?;
-    let rows = read(&state, SqliteReader::quota_usage).await?;
+    // A slot of another host answers through its owner. A file that still
+    // fails makes the body `partial`.
+    let now = Timestamp::now();
+    let observations =
+        super::fanout::observe_owned(&state, |shard| ReadAdmission::<QuotaUsages>::of(shard, now))
+            .await
+            .into_iter()
+            .map(|observation| crate::shard_fanout::ShardObservation {
+                shard_id: observation.shard_id,
+                rows: observation
+                    .rows
+                    .into_iter()
+                    .map(|(shard, row)| {
+                        let usage = QuotaKeyUsage {
+                            workflow_name: row.workflow_name,
+                            quota_key: row.quota_key,
+                            active_executions: row.active_executions,
+                            history_bytes: row.history_bytes,
+                            dead_letters: row.dead_letters,
+                        };
+                        (shard, usage)
+                    })
+                    .collect(),
+                error: observation.error,
+            })
+            .collect();
+    let collected = crate::shard_fanout::collect_fanout_rows(observations);
     let stored = super::type_defaults::stored_overrides(&state)
         .await
         .map_err(|error| error.to_string());
@@ -243,25 +430,12 @@ async fn quotas(State(state): State<ApiState>) -> Result<Json<Value>, AutumnErro
         crate::api::cached_quota_overrides(names, &handle.catalog().run_defaults)
     });
     let policy_of = |name: &str| handle.workflow_info(name).and_then(|info| info.quota);
-    let rows: Vec<(i32, QuotaKeyUsage)> = rows
-        .into_iter()
-        .map(|row| {
-            let usage = QuotaKeyUsage {
-                workflow_name: row.workflow_name,
-                quota_key: row.quota_key,
-                active_executions: row.active_executions,
-                history_bytes: row.history_bytes,
-                dead_letters: row.dead_letters,
-            };
-            (SHARD, usage)
-        })
-        .collect();
     Ok(Json(json!({
-        "quotas": crate::api::merge_quota_rows(rows, &policy_of, &overrides),
+        "quotas": crate::api::merge_quota_rows(collected.rows, &policy_of, &overrides),
         "workflow_types": crate::api::quota_workflow_types(names, &policy_of, &overrides),
         "override_source": source,
-        "status": crate::shard_fanout::FanoutStatus::Complete,
-        "unavailable_shards": [],
+        "status": collected.status,
+        "unavailable_shards": collected.unavailable_shards,
     })))
 }
 
@@ -364,7 +538,8 @@ const SET_ROUTE: &str = "POST /admin/start-throttle/{workflow_name}/override";
 const CLEAR_ROUTE: &str = "DELETE /admin/start-throttle/{workflow_name}/override";
 
 /// `POST /admin/start-throttle/{workflow_name}/override`. It sets or
-/// replaces the override. Each call adds one audit row.
+/// replaces the override in every file, as the Postgres route writes every
+/// shard. Each call adds one audit row, failed when it missed a file.
 async fn set_override(
     State(state): State<ApiState>,
     Path(NameParams { workflow_name }): Path<NameParams>,
@@ -379,21 +554,23 @@ async fn set_override(
         target_id: Some(&target),
         route: SET_ROUTE,
     };
-    audit(
-        &state,
-        &headers,
-        &row,
-        outcome.as_ref().err().map(ToString::to_string),
-    )
-    .await;
-    outcome.map(|body| Json(body).into_response())
+    audit(&state, &headers, &row, summary_of(&outcome)).await;
+    outcome.map(PacingReply::into_response)
+}
+
+/// The error summary of the audit row of an override write.
+fn summary_of(outcome: &Result<PacingReply, AutumnError>) -> Option<String> {
+    match outcome {
+        Ok(reply) => reply.summary(),
+        Err(error) => Some(error.to_string()),
+    }
 }
 
 async fn set_override_inner(
     state: &ApiState,
     workflow_name: &str,
     body: Result<Json<OverrideBody>, JsonRejection>,
-) -> Result<PacingOverrideResponse, AutumnError> {
+) -> Result<PacingReply, AutumnError> {
     let Json(body) = body.map_err(|rejection| {
         AutumnError::bad_request_msg(format!("invalid request body: {}", rejection.body_text()))
     })?;
@@ -407,17 +584,24 @@ async fn set_override_inner(
         return Err(AutumnError::bad_request_msg(reason));
     }
     let policy = static_throttle(&handle, workflow_name)?;
-    let name = workflow_name.to_string();
-    let bucket = handle
-        .run(move |runtime| runtime.set_throttle_override(&name, pacing))
-        .await
-        .map_err(map_error)?
-        .map_err(|error| map_error(error.into()))?;
-    Ok(override_body(workflow_name, &policy, Some(bucket)))
+    let write = SetThrottleOverride {
+        workflow_name: workflow_name.to_owned(),
+        pacing,
+    };
+    let applied = write_every_file(state, true, |_, file| {
+        let write = write.clone();
+        async move { file.forward(write).await }
+    })
+    .await;
+    Ok(PacingReply::of(&applied, |answers| {
+        override_body(workflow_name, &policy, answers.first().map(|(_, b)| *b))
+    }))
 }
 
 /// `DELETE /admin/start-throttle/{workflow_name}/override`. It is
-/// idempotent: a type with no override reports its declared pacing.
+/// idempotent: a type with no override reports its declared pacing. The
+/// clear reaches every file, as the Postgres route clears every shard. A
+/// slot with no file holds no override, so the clear opens none.
 async fn clear_override(
     State(state): State<ApiState>,
     Path(NameParams { workflow_name }): Path<NameParams>,
@@ -431,29 +615,28 @@ async fn clear_override(
         target_id: Some(&target),
         route: CLEAR_ROUTE,
     };
-    audit(
-        &state,
-        &headers,
-        &row,
-        outcome.as_ref().err().map(ToString::to_string),
-    )
-    .await;
-    outcome.map(|body| Json(body).into_response())
+    audit(&state, &headers, &row, summary_of(&outcome)).await;
+    outcome.map(PacingReply::into_response)
 }
 
 async fn clear_override_inner(
     state: &ApiState,
     workflow_name: &str,
-) -> Result<PacingOverrideResponse, AutumnError> {
+) -> Result<PacingReply, AutumnError> {
     let handle = state.handle()?;
     let policy = static_throttle(&handle, workflow_name)?;
-    let name = workflow_name.to_string();
-    let bucket = handle
-        .run(move |runtime| runtime.clear_throttle_override(&name))
-        .await
-        .map_err(map_error)?
-        .map_err(|error| map_error(error.into()))?;
-    Ok(override_body(workflow_name, &policy, bucket))
+    let write = ClearThrottleOverride {
+        workflow_name: workflow_name.to_owned(),
+    };
+    let applied = write_every_file(state, false, |_, file| {
+        let write = write.clone();
+        async move { file.forward(write).await }
+    })
+    .await;
+    Ok(PacingReply::of(&applied, |answers| {
+        let bucket = answers.iter().find_map(|(_, bucket)| *bucket);
+        override_body(workflow_name, &policy, bucket)
+    }))
 }
 
 #[cfg(test)]

@@ -1,0 +1,36 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/codec_keys.rs`. See `docs/ledger/README.md`.
+
+["active_key"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_codec_key_state"]
+measured = "unmeasured"
+
+["open_file"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_codec_key_state"]
+measured = "unmeasured"
+
+["read_key_state"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_codec_key_state"]
+measured = "unmeasured"
+
+["write_activation"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_codec_key_state"]
+measured = "unmeasured"
+
+["write_retired"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_codec_key_state"]
+measured = "unmeasured"

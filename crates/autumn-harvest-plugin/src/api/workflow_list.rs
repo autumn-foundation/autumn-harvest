@@ -32,17 +32,13 @@ pub(super) async fn list_workflows(
     use axum::response::IntoResponse as _;
     let pairs = crate::strict_query::decode_or_autumn_error(raw_query.as_deref())?;
     let filters = parse_workflow_filters(&pairs)?;
-    // `no_progress_minutes` (stalled-workflow discovery) and `history_bloat_min_events`
-    // (history-bloat discovery) are mutually exclusive discovery paths. Each sorts by a different
-    // value (staleness vs. current history size) that the other loader ignores. Letting one win
-    // would silently drop the other filter. Reject the combination with a clear `400`, as the
-    // pagination combo below does (never a silent, mis-filtered page).
-    if filters.no_progress_minutes.is_some() && filters.history_bloat_min_events.is_some() {
-        return Err(AutumnError::bad_request_msg(
-            "no_progress_minutes and history_bloat_min_events are two separate discovery paths \
-             (stalled-workflow vs. history-bloat) and cannot be combined in one request",
-        ));
-    }
+    // The two discovery paths sort by different values, and the history size sort has no keyset
+    // cursor. The shared check refuses each combination with a clear `400`, on both backends.
+    super::list_keys::check_discovery_paths(
+        filters.no_progress_minutes.is_some(),
+        filters.history_bloat_min_events.is_some(),
+        filters.paginated,
+    )?;
     if filters.no_progress_minutes.is_some() {
         // Stalled-workflow discovery. The happy path returns a bare array, with no cursor
         // pagination. An unreachable shard degrades it to the `{ workflows, status,
@@ -61,15 +57,7 @@ pub(super) async fn list_workflows(
         // size; see `load_history_bloat_workflows`. It is a separate param from
         // `min_history_events`, so that filter still composes with `state=`/pagination; see
         // `WorkflowFilters::min_history_events`. The sort value is computed, with no keyset column.
-        // So cursor pagination fails up front with a clear `400`, never a silent, wrongly-ordered
-        // page.
-        if filters.paginated {
-            return Err(AutumnError::bad_request_msg(
-                "history_bloat_min_events is not supported together with cursor/page_size/order \
-                 pagination; results are sorted by current history size, which has no keyset \
-                 cursor",
-            ));
-        }
+        // So the shared check above refuses cursor pagination with a clear `400`.
         let page = load_history_bloat_workflows_from_shards(&api_state, &filters).await?;
         return Ok(fanout_list_json(
             "workflows",
@@ -743,57 +731,6 @@ pub fn parse_workflow_filters(pairs: &[(String, String)]) -> Result<WorkflowFilt
                     filters.severity = Some(trimmed.to_string());
                 }
             }
-            "search_attr" => {
-                let (raw_key, raw_val) = value.split_once(':').ok_or_else(|| {
-                    AutumnError::bad_request_msg(format!(
-                        "invalid search_attr '{value}'; expected 'key:value'"
-                    ))
-                })?;
-                let attr_key = raw_key.trim();
-                if attr_key.is_empty() {
-                    return Err(AutumnError::bad_request_msg(format!(
-                        "search_attr '{value}' is missing a key"
-                    )));
-                }
-                let mut object = serde_json::Map::with_capacity(1);
-                object.insert(attr_key.to_string(), Value::String(raw_val.to_string()));
-                filters.search_attrs.push(Value::Object(object));
-            }
-            // Typed comparison/set predicates. Repeatable; ANDed.
-            "search_attr_filter" => {
-                let predicate = parse_search_attr_filter(value)?;
-                filters.search_attr_predicates.push(predicate);
-            }
-            "filter" => {
-                // An empty value is absent, the same as `state=` or `owner=`.
-                if value.trim().is_empty() {
-                    continue;
-                }
-                // The index rule reads all values together, after the loop.
-                let expr = crate::visibility_query::parse_unanchored(value).map_err(|message| {
-                    AutumnError::bad_request_msg(format!("invalid filter: {message}"))
-                })?;
-                // The predicate limit applies to the request, not to each value.
-                let total = filters
-                    .filter
-                    .iter()
-                    .chain(std::iter::once(&expr))
-                    .map(crate::visibility_query::predicate_count)
-                    .sum::<usize>();
-                if total > crate::visibility_query::MAX_PREDICATES {
-                    return Err(AutumnError::bad_request_msg(format!(
-                        "invalid filter: the filter values hold more than {} predicates",
-                        crate::visibility_query::MAX_PREDICATES
-                    )));
-                }
-                filters.filter.push(expr);
-            }
-            "failure_cause" => {
-                let trimmed = value.trim();
-                if !trimmed.is_empty() {
-                    filters.failure_cause = Some(trimmed.to_string());
-                }
-            }
             "no_progress_minutes" => {
                 let parsed = value.parse::<i64>().map_err(|_| {
                     AutumnError::bad_request_msg(format!(
@@ -819,79 +756,6 @@ pub fn parse_workflow_filters(pairs: &[(String, String)]) -> Result<WorkflowFilt
             "legal_hold" => {
                 filters.legal_hold = value.trim().eq_ignore_ascii_case("true");
             }
-            "start_source" => {
-                // Bounded provenance filter. Accept any known `StartSource` variant or the literal
-                // "unknown" (matches NULL / pre-upgrade rows). A blank/whitespace-only value is
-                // treated as absent (no filter), matching the state/workflow_name/ owner siblings.
-                // A non-empty *invalid* value is rejected with a 400 (never a silent empty match,
-                // never a 500). `from_str` maps unrecognized input to `Unknown`, so a non-"unknown"
-                // value that parses to `Unknown` is an invalid source string.
-                let trimmed = value.trim().to_ascii_lowercase();
-                if !trimmed.is_empty() {
-                    let parsed = autumn_harvest::StartSource::from_str(&trimmed);
-                    if parsed == autumn_harvest::StartSource::Unknown && trimmed != "unknown" {
-                        return Err(AutumnError::bad_request_msg(format!(
-                            "invalid start_source '{trimmed}'; expected a known source or 'unknown'"
-                        )));
-                    }
-                    filters.start_source = Some(trimmed);
-                }
-            }
-            "min_history_events" => {
-                let parsed = value.trim().parse::<u64>().map_err(|_| {
-                    AutumnError::bad_request_msg(format!(
-                        "invalid min_history_events '{value}'; expected a non-negative integer"
-                    ))
-                })?;
-                filters.min_history_events = Some(parsed);
-            }
-            "history_bloat_min_events" => {
-                // Deliberately a distinct query param from `min_history_events` above — see the
-                // field doc comment on `WorkflowFilters::history_bloat_min_events`.
-                let parsed = value.trim().parse::<u64>().map_err(|_| {
-                    AutumnError::bad_request_msg(format!(
-                        "invalid history_bloat_min_events '{value}'; expected a non-negative integer"
-                    ))
-                })?;
-                filters.history_bloat_min_events = Some(parsed);
-            }
-            // ── Time-range, prefix, and pagination params ────────
-            "started_after" => {
-                let dt = autumn_harvest::time::parse::rfc3339(value.trim())
-                    .map_err(|_| {
-                        AutumnError::bad_request_msg(format!(
-                            "invalid started_after '{value}'; expected RFC 3339 (e.g. 2026-01-01T00:00:00Z)"
-                        ))
-                    })?;
-                filters.started_after = Some(dt);
-            }
-            "started_before" => {
-                let dt = autumn_harvest::time::parse::rfc3339(value.trim())
-                    .map_err(|_| {
-                        AutumnError::bad_request_msg(format!(
-                            "invalid started_before '{value}'; expected RFC 3339 (e.g. 2026-01-01T00:00:00Z)"
-                        ))
-                    })?;
-                filters.started_before = Some(dt);
-            }
-            "exec_id_prefix" => {
-                let trimmed = value.trim();
-                if !trimmed.is_empty() {
-                    filters.exec_id_prefix = Some(trimmed.to_string());
-                }
-            }
-            "order" => {
-                filters.order = match value.trim().to_ascii_lowercase().as_str() {
-                    "asc" => WorkflowSortOrder::Asc,
-                    "desc" => WorkflowSortOrder::Desc,
-                    other => {
-                        return Err(AutumnError::bad_request_msg(format!(
-                            "invalid order '{other}'; expected 'asc' or 'desc'"
-                        )));
-                    }
-                };
-                filters.paginated = true;
-            }
             "page_size" => {
                 let parsed = value.trim().parse::<i64>().map_err(|_| {
                     AutumnError::bad_request_msg(format!(
@@ -908,14 +772,15 @@ pub fn parse_workflow_filters(pairs: &[(String, String)]) -> Result<WorkflowFilt
                 filters.cursor = Some(decoded);
                 filters.paginated = true;
             }
-            _ => {
-                // Ignore unknown query parameters so future additions stay non-breaking.
+            other => {
+                // The keys that both backends serve. An unknown key is
+                // ignored, so a future key stays non-breaking.
+                super::list_keys::parse_list_key(&mut filters, other, value)?;
             }
         }
     }
 
-    crate::visibility_query::check_anchor(&filters.filter)
-        .map_err(|message| AutumnError::bad_request_msg(format!("invalid filter: {message}")))?;
+    super::list_keys::check_filter_anchor(&filters)?;
 
     // `page_size` overrides `limit` whenever it is present, whatever the
     // order of the two parameters in the query string.

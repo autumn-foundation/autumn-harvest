@@ -13,6 +13,8 @@
 //! [`runtime`](crate::runtime) module does exactly this — see the atomicity
 //! discussion there).
 
+use std::collections::HashMap;
+
 use autumn_harvest::timeout_rules::{TimeoutKind, classify_workflow_timeout};
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -33,6 +35,9 @@ pub struct ActivityAttempt {
 }
 
 // ── Executions ───────────────────────────────────────────────────────────────
+
+/// The task queue of a run with no queue, the Postgres column default.
+pub const DEFAULT_QUEUE: &str = "default";
 
 /// The timeout and retry settings of one run (issue #2029).
 ///
@@ -68,6 +73,24 @@ pub struct RunConfig {
     /// The epoch-millisecond chain deadline. It is anchored at the start of
     /// the first run of the chain. `None` = no chain deadline.
     pub chain_deadline_at: Option<i64>,
+    /// The task queue of the run. `None` stores `default`, the Postgres
+    /// column default. A successor, a retry and a child copy it.
+    pub queue_name: Option<String>,
+    /// The worker build of the run.
+    pub build: RunBuild,
+}
+
+/// The worker build of a new run, as the Postgres start paths pick it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RunBuild {
+    /// The build of a fresh start: the build policy of the queue of the
+    /// run picks it, by the new execution id. A queue with no policy gives
+    /// no build.
+    #[default]
+    Policy,
+    /// The build of the source run. A successor, a reset and a child keep
+    /// it. `None` = any build.
+    Kept(Option<String>),
 }
 
 /// Insert a `RUNNING` row with no timeout and no retry. The unit tests use it.
@@ -96,12 +119,17 @@ pub fn insert_execution_with_config(
     input: &Value,
     config: &RunConfig,
 ) -> SqliteResult<()> {
+    let build = match &config.build {
+        RunBuild::Policy => crate::build_routing::assigned_build(conn, config.queue(), exec_id)?,
+        RunBuild::Kept(build) => build.clone(),
+    };
     conn.prepare_cached(
         "INSERT INTO harvest_executions (exec_id, workflow_name, workflow_id, input_json, state, \
            execution_timeout_ms, deadline_at, start_at, workflow_attempt, retry_policy_json, \
            retry_of_exec_id, sla_ms, sla_deadline_at, tenant, start_pending, \
-           chain_execution_timeout_ms, chain_deadline_at) \
-         VALUES (?1, ?2, ?3, ?4, 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, ?14, ?15)",
+           chain_execution_timeout_ms, chain_deadline_at, queue_name, assigned_build_id) \
+         VALUES (?1, ?2, ?3, harvest_encode_column(?4), 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, \
+           ?12, ?13, 1, ?14, ?15, COALESCE(?16, 'default'), ?17)",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -119,6 +147,8 @@ pub fn insert_execution_with_config(
         config.tenant,
         config.chain_execution_timeout_ms,
         config.chain_deadline_at,
+        config.queue_name,
+        build,
     ])?;
     Ok(())
 }
@@ -149,6 +179,32 @@ pub fn insert_child_execution(
 }
 
 impl RunConfig {
+    /// This config with the verified tenant and the queue of a caller
+    /// start. The run stores both.
+    #[must_use]
+    pub fn of_caller(self, tenant: Option<&str>, queue: Option<&str>) -> Self {
+        Self {
+            tenant: tenant.map(str::to_owned),
+            queue_name: queue.map(str::to_owned),
+            ..self
+        }
+    }
+
+    /// The queue of the run. A config with no queue runs on
+    /// [`DEFAULT_QUEUE`], the Postgres column default.
+    pub fn queue(&self) -> &str {
+        self.queue_name.as_deref().unwrap_or(DEFAULT_QUEUE)
+    }
+
+    /// The stored build of the run. `None` for a run that any build runs,
+    /// and for a config whose build the insert picks.
+    pub fn assigned_build(&self) -> Option<&str> {
+        match &self.build {
+            RunBuild::Kept(build) => build.as_deref(),
+            RunBuild::Policy => None,
+        }
+    }
+
     /// The timeout and the deadline that a workflow context gets, so
     /// `ctx.deadline()` reads the same values on a drive, an update and a
     /// query.
@@ -225,6 +281,8 @@ pub struct CycleRow {
     /// The `WorkflowStarted` time in epoch microseconds. A canary probe
     /// measures its round trip from it. An old row has none.
     pub started_at: Option<i64>,
+    /// The ambient context headers of the run. `None` = the run has none.
+    pub context_headers: Option<HashMap<String, String>>,
 }
 
 /// Read the [`CycleRow`] of `exec_id`.
@@ -235,9 +293,11 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
         .prepare_cached(
             "SELECT state, execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
              retry_policy_json, retry_of_exec_id, local_retry_at, cancel_reason, \
-             cancel_from_seq, input_json, workflow_name, workflow_id, parent_exec_id, \
-             sla_ms, sla_deadline_at, start_pending, tenant, chain_execution_timeout_ms, \
-             chain_deadline_at, started_at \
+             cancel_from_seq, harvest_decode_column(input_json), workflow_name, workflow_id, \
+             parent_exec_id, sla_ms, sla_deadline_at, start_pending, tenant, \
+             chain_execution_timeout_ms, \
+             chain_deadline_at, started_at, harvest_decode_column(context_headers), queue_name, \
+             assigned_build_id \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -256,6 +316,8 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
                     r.get::<_, Option<String>>(17)?,
                     r.get::<_, Option<i64>>(18)?,
                     r.get::<_, Option<i64>>(19)?,
+                    r.get::<_, String>(22)?,
+                    r.get::<_, Option<String>>(23)?,
                 ),
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<i64>>(9)?,
@@ -265,6 +327,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
                 r.get::<_, Option<String>>(13)?,
                 r.get::<_, bool>(16)?,
                 r.get::<_, Option<i64>>(20)?,
+                r.get::<_, Option<String>>(21)?,
             ))
         })
         .optional()?
@@ -280,6 +343,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
         parent,
         start_pending,
         started_at,
+        context_headers,
     ) = row;
     let parent = parent
         .map(|id| {
@@ -297,27 +361,123 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
         parent,
         start_pending,
         started_at,
+        context_headers: parse_context_headers(context_headers.as_deref())?,
     })
 }
 
-/// Clear the start marker of `exec_id`. Returns `true` when this call
-/// cleared it.
+/// The header map of the stored cell `text`. `None` = the run has none.
 ///
-/// Only one call clears the marker of a run, so the start metric of the run
-/// is recorded once. A run of an older file has no marker and returns
-/// `false`.
+/// # Errors
+///
+/// Returns a corrupt-row error when the cell is not a JSON object of
+/// strings.
+pub fn parse_context_headers(text: Option<&str>) -> SqliteResult<Option<HashMap<String, String>>> {
+    text.map(|text| serde_json::from_str(text).map_err(|_| SqliteError::corrupt("context_headers")))
+        .transpose()
+}
+
+/// The ambient context headers of `exec_id`, decoded by the codec function
+/// of `conn`. `None` = the run has none.
+///
+/// An unknown id is [`SqliteError::ExecutionNotFound`].
+///
+/// # Errors
+///
+/// Returns a corrupt-row error for a cell that does not parse, and the codec
+/// error for a cell that does not decode.
+pub fn context_headers(
+    conn: &Connection,
+    exec_id: ExecutionId,
+) -> SqliteResult<Option<HashMap<String, String>>> {
+    let text: Option<String> = conn
+        .prepare_cached(
+            "SELECT harvest_decode_column(context_headers) FROM harvest_executions \
+             WHERE exec_id = ?1",
+        )?
+        .query_row(params![exec_id.to_string()], |r| r.get(0))
+        .optional()?
+        .ok_or(SqliteError::ExecutionNotFound(exec_id))?;
+    parse_context_headers(text.as_deref())
+}
+
+/// The stored header cell of `exec_id`, as the file holds it. A codec
+/// envelope stays an envelope. `None` = the run has none.
+///
+/// An unknown id is [`SqliteError::ExecutionNotFound`].
+///
+/// # Errors
+///
+/// Returns a corrupt-row error for a cell that is not JSON.
+pub fn stored_context_headers(
+    conn: &Connection,
+    exec_id: ExecutionId,
+) -> SqliteResult<Option<Value>> {
+    let text: Option<String> = conn
+        .prepare_cached("SELECT context_headers FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row(params![exec_id.to_string()], |r| r.get(0))
+        .optional()?
+        .ok_or(SqliteError::ExecutionNotFound(exec_id))?;
+    parse_stored_headers(text.as_deref())
+}
+
+/// The stored header cell `text` as JSON. `None` = the run has none.
+///
+/// # Errors
+///
+/// Returns a corrupt-row error for a cell that is not JSON.
+pub fn parse_stored_headers(text: Option<&str>) -> SqliteResult<Option<Value>> {
+    text.map(|text| serde_json::from_str(text).map_err(|_| SqliteError::corrupt("context_headers")))
+        .transpose()
+}
+
+/// The header map of a stored cell in clear. An envelope is `None`, so a
+/// reader with no key never takes it for headers.
+#[must_use]
+pub fn clear_headers(stored: Option<&Value>) -> Option<HashMap<String, String>> {
+    stored
+        .filter(|cell| !autumn_harvest::payload_codec::is_codec_envelope(cell))
+        .and_then(|cell| serde_json::from_value(cell.clone()).ok())
+}
+
+/// Copy the ambient context headers of `from` to `to`. A child inherits the
+/// headers of its parent this way, as on Postgres.
 ///
 /// # Errors
 ///
 /// Returns [`SqliteError::Sqlite`] if the update fails.
-pub fn take_start_pending(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<bool> {
-    let changed = conn
+pub fn copy_context_headers(
+    conn: &Connection,
+    from: ExecutionId,
+    to: ExecutionId,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_executions SET context_headers = \
+           (SELECT context_headers FROM harvest_executions WHERE exec_id = ?1) \
+         WHERE exec_id = ?2",
+    )?
+    .execute(params![from.to_string(), to.to_string()])?;
+    Ok(())
+}
+
+/// Clear the start marker of `exec_id`. Returns the queue of the run when
+/// this call cleared the marker.
+///
+/// Only one call clears the marker of a run, so the start metric of the run
+/// is recorded once. The metric names the queue of the run, so the write
+/// returns it. A run of an older file has no marker and returns `None`.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`] if the update fails.
+pub fn take_start_pending(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<String>> {
+    Ok(conn
         .prepare_cached(
             "UPDATE harvest_executions SET start_pending = 0 \
-             WHERE exec_id = ?1 AND start_pending = 1",
+             WHERE exec_id = ?1 AND start_pending = 1 \
+             RETURNING queue_name",
         )?
-        .execute(params![exec_id.to_string()])?;
-    Ok(changed == 1)
+        .query_row(params![exec_id.to_string()], |r| r.get(0))
+        .optional()?)
 }
 
 /// The history length that a stored `cancel_from_seq` names.
@@ -339,6 +499,8 @@ type RunConfigColumns = (
     Option<String>,
     Option<i64>,
     Option<i64>,
+    String,
+    Option<String>,
 );
 
 /// Build a [`RunConfig`] from its stored columns.
@@ -356,6 +518,8 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         tenant,
         chain_execution_timeout_ms,
         chain_deadline_at,
+        queue_name,
+        assigned_build_id,
     ) = columns;
     let retry_of = retry_of
         .map(|id| {
@@ -376,6 +540,8 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         tenant,
         chain_execution_timeout_ms,
         chain_deadline_at,
+        queue_name: Some(queue_name),
+        build: RunBuild::Kept(assigned_build_id),
     })
 }
 
@@ -385,7 +551,8 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
         .prepare_cached(
             "SELECT execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
              retry_policy_json, retry_of_exec_id, local_retry_at, sla_ms, sla_deadline_at, \
-             tenant, chain_execution_timeout_ms, chain_deadline_at \
+             tenant, chain_execution_timeout_ms, chain_deadline_at, queue_name, \
+             assigned_build_id \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -402,6 +569,8 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
                 r.get::<_, Option<String>>(9)?,
                 r.get::<_, Option<i64>>(10)?,
                 r.get::<_, Option<i64>>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, Option<String>>(13)?,
             ))
         })
         .optional()?
@@ -450,6 +619,95 @@ pub fn other_tenant_holds_key(
 pub fn set_local_retry_at(conn: &Connection, exec_id: ExecutionId, at: i64) -> SqliteResult<()> {
     conn.prepare_cached("UPDATE harvest_executions SET local_retry_at = ?2 WHERE exec_id = ?1")?
         .execute(params![exec_id.to_string(), at])?;
+    Ok(())
+}
+
+/// One replay divergence that blocks a run, as the Postgres worker records it.
+#[derive(Debug, Clone, Copy)]
+pub struct NdBlock<'a> {
+    /// The divergence error of the cycle. The row stores it as the reason.
+    pub reason: &'a str,
+    /// The diagnostic that the search attributes get.
+    pub details: &'a autumn_harvest::error::NonDeterministicDetails,
+    /// The end of the cycle in epoch milliseconds.
+    pub at_ms: i64,
+}
+
+/// Block the `RUNNING` run `exec_id` on a replay divergence.
+///
+/// One write stamps `nd_blocked_at`, stores the reason and adds one to
+/// `nd_block_count`. It sets `local_retry_at` to the end of the backoff, so
+/// no cycle runs before it. The shared backoff rule reads the count before
+/// this block. The search attributes get the diagnostic. The state and the
+/// history do not change.
+///
+/// Returns the backoff, or `None` when the run is not `RUNNING`.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn block_for_non_determinism(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    block: NdBlock<'_>,
+) -> SqliteResult<Option<std::time::Duration>> {
+    let count: Option<i32> = conn
+        .prepare_cached(
+            "SELECT nd_block_count FROM harvest_executions \
+             WHERE exec_id = ?1 AND state = 'RUNNING'",
+        )?
+        .query_row(params![exec_id.to_string()], |row| row.get(0))
+        .optional()?;
+    let Some(count) = count else {
+        return Ok(None);
+    };
+    let backoff = autumn_harvest::nd_block::backoff_jittered(
+        count,
+        autumn_harvest::nd_block::execution_stream_seed(exec_id.as_uuid()),
+    );
+    let backoff_ms = i64::try_from(backoff.as_millis()).unwrap_or(i64::MAX);
+    conn.prepare_cached(
+        "UPDATE harvest_executions SET nd_blocked_at = ?2, nd_block_reason = ?3, \
+           nd_block_count = nd_block_count + 1, local_retry_at = ?4 \
+         WHERE exec_id = ?1 AND state = 'RUNNING'",
+    )?
+    .execute(params![
+        exec_id.to_string(),
+        block.at_ms.saturating_mul(1_000),
+        block.reason,
+        block.at_ms.saturating_add(backoff_ms)
+    ])?;
+    upsert_search_attrs(
+        conn,
+        exec_id,
+        &autumn_harvest::nd_block::search_attrs_patch(block.details),
+    )?;
+    Ok(Some(backoff))
+}
+
+/// Clear the block of `exec_id` and its search-attrs diagnostic.
+///
+/// A row that is not blocked keeps its search attributes. An old row can
+/// hold a business attribute under a key that the diagnostic now uses.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn clear_nd_block(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<()> {
+    let cleared = conn
+        .prepare_cached(
+            "UPDATE harvest_executions SET nd_blocked_at = NULL, nd_block_reason = NULL, \
+               nd_block_count = 0 \
+             WHERE exec_id = ?1 AND nd_blocked_at IS NOT NULL",
+        )?
+        .execute(params![exec_id.to_string()])?;
+    if cleared > 0 {
+        upsert_search_attrs(
+            conn,
+            exec_id,
+            &autumn_harvest::nd_block::search_attrs_clear_patch(),
+        )?;
+    }
     Ok(())
 }
 
@@ -511,9 +769,21 @@ pub fn execution_exists(conn: &Connection, exec_id: ExecutionId) -> SqliteResult
 
 pub fn execution_input(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Value> {
     let raw: String = conn
-        .prepare_cached("SELECT input_json FROM harvest_executions WHERE exec_id = ?1")?
+        .prepare_cached(
+            "SELECT harvest_decode_column(input_json) FROM harvest_executions WHERE exec_id = ?1",
+        )?
         .query_row(params![exec_id.to_string()], |row| row.get(0))?;
     Ok(serde_json::from_str(&raw)?)
+}
+
+/// The stored text of the input cell of `exec_id`, as the file holds it.
+///
+/// A codec envelope stays an envelope. A caller with no codec function
+/// decodes it with `codec::decode_stored_column`.
+pub fn stored_execution_input(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<String> {
+    Ok(conn
+        .prepare_cached("SELECT input_json FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row(params![exec_id.to_string()], |row| row.get(0))?)
 }
 
 /// The stored state of `exec_id`.
@@ -530,7 +800,9 @@ pub fn execution_state(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<
 
 pub fn execution_output(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<Value>> {
     let raw: Option<String> = conn
-        .prepare_cached("SELECT output_json FROM harvest_executions WHERE exec_id = ?1")?
+        .prepare_cached(
+            "SELECT harvest_decode_column(output_json) FROM harvest_executions WHERE exec_id = ?1",
+        )?
         .query_row(params![exec_id.to_string()], |row| row.get(0))?;
     match raw {
         Some(s) => Ok(Some(serde_json::from_str(&s)?)),
@@ -548,6 +820,25 @@ pub fn workflow_name_of(conn: &Connection, exec_id: ExecutionId) -> SqliteResult
     Ok(conn
         .prepare_cached("SELECT workflow_name FROM harvest_executions WHERE exec_id = ?1")?
         .query_row(params![exec_id.to_string()], |row| row.get(0))?)
+}
+
+/// The workflow type and the queue of `exec_id`. A workflow metric names
+/// both, as on Postgres.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`] if the read fails, or for an unknown id.
+pub fn name_and_queue_of(
+    conn: &Connection,
+    exec_id: ExecutionId,
+) -> SqliteResult<(String, String)> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT workflow_name, queue_name FROM harvest_executions WHERE exec_id = ?1",
+        )?
+        .query_row(params![exec_id.to_string()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?)
 }
 
 /// The run-scoped business `workflow_id` recorded at start (issue #698).
@@ -744,6 +1035,26 @@ pub fn stamp_start_source(
     Ok(())
 }
 
+/// Copy the start source and its reference of `from` to `to`. A retry
+/// keeps both, as the Postgres retry does.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn copy_start_source(
+    conn: &Connection,
+    from: ExecutionId,
+    to: ExecutionId,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_executions SET (start_source, start_source_ref) = \
+           (SELECT start_source, start_source_ref FROM harvest_executions WHERE exec_id = ?1) \
+         WHERE exec_id = ?2",
+    )?
+    .execute(params![from.to_string(), to.to_string()])?;
+    Ok(())
+}
+
 /// Store a cooperative cancel request on a `RUNNING` row (issue #2021).
 ///
 /// The first request wins. A repeat call changes nothing. The row also keeps
@@ -793,7 +1104,8 @@ pub fn set_terminal_with_reason(
 
 pub fn set_completed(conn: &Connection, exec_id: ExecutionId, output: &Value) -> SqliteResult<()> {
     conn.prepare_cached(
-        "UPDATE harvest_executions SET state = 'COMPLETED', output_json = ?2, closed_at = ?3 \
+        "UPDATE harvest_executions SET state = 'COMPLETED', \
+           output_json = harvest_encode_column(?2), closed_at = ?3 \
          WHERE exec_id = ?1",
     )?
     .execute(params![
@@ -801,6 +1113,8 @@ pub fn set_completed(conn: &Connection, exec_id: ExecutionId, output: &Value) ->
         serde_json::to_string(output)?,
         now_micros()
     ])?;
+    // A completed or failed run keeps no block, as on Postgres.
+    clear_nd_block(conn, exec_id)?;
     release_run(conn, exec_id)
 }
 
@@ -824,6 +1138,7 @@ pub fn set_failed(conn: &Connection, exec_id: ExecutionId, error: &str) -> Sqlit
          WHERE exec_id = ?1",
     )?
     .execute(params![exec_id.to_string(), error, now_micros()])?;
+    clear_nd_block(conn, exec_id)?;
     release_run(conn, exec_id)
 }
 
@@ -848,34 +1163,60 @@ fn now_micros() -> i64 {
     jiff::Timestamp::now().as_microsecond()
 }
 
-/// Store the start time, the memo and the search attributes of a new run
-/// (issue #2027).
+/// The caller fields that a new run stores beside its start time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StartFields<'a> {
+    /// The memo (issue #2027).
+    pub memo: Option<&'a Value>,
+    /// The search attributes (issue #2027).
+    pub search_attrs: Option<&'a serde_json::Map<String, Value>>,
+    /// The per-run completion-callback targets, as the start request gave
+    /// them.
+    pub completion_callbacks: Option<&'a Value>,
+    /// The ambient context headers. `None` stores no headers.
+    pub context_headers: Option<&'a HashMap<String, String>>,
+}
+
+/// Store the start time and the caller fields of a new run.
 pub fn set_start_fields(
     conn: &Connection,
     exec_id: ExecutionId,
     started_at: i64,
-    memo: Option<&Value>,
-    search_attrs: Option<&serde_json::Map<String, Value>>,
+    fields: StartFields<'_>,
 ) -> SqliteResult<()> {
     conn.prepare_cached(
-        "UPDATE harvest_executions SET started_at = ?2, memo = ?3, search_attrs = ?4 \
-         WHERE exec_id = ?1",
+        "UPDATE harvest_executions SET started_at = ?2, memo = harvest_encode_column(?3), \
+         search_attrs = ?4, completion_callbacks = ?5, \
+         context_headers = harvest_encode_column(?6) WHERE exec_id = ?1",
     )?
     .execute(params![
         exec_id.to_string(),
         started_at,
-        memo.map(serde_json::to_string).transpose()?,
-        search_attrs.map(serde_json::to_string).transpose()?
+        fields.memo.map(serde_json::to_string).transpose()?,
+        fields.search_attrs.map(serde_json::to_string).transpose()?,
+        fields
+            .completion_callbacks
+            .map(serde_json::to_string)
+            .transpose()?,
+        fields
+            .context_headers
+            .map(serde_json::to_string)
+            .transpose()?
     ])?;
     Ok(())
 }
 
 /// Copy the fields a successor inherits from `from` to `to`.
 ///
-/// They are the memo and the search attributes (issue #2027), the schedule
-/// (issue #2031) with its origin and slot, and the concurrency and quota
-/// keys. A continue-as-new and a workflow retry are the same logical run,
-/// as on Postgres.
+/// They are the memo and the search attributes (issue #2027), and the
+/// schedule (issue #2031) with its origin and slot. They are also the
+/// concurrency and quota keys, the completion-callback targets and the
+/// context headers. A continue-as-new and a workflow
+/// retry are the same logical run, as on Postgres.
+///
+/// The successor is a new write, so the memo takes the shared copy rule of
+/// Postgres. A clear legacy memo is encoded, and an encoded memo is wrapped
+/// once.
 pub fn copy_inherited_fields(
     conn: &Connection,
     from: ExecutionId,
@@ -884,9 +1225,10 @@ pub fn copy_inherited_fields(
     conn.prepare_cached(
         "UPDATE harvest_executions SET \
            (memo, search_attrs, schedule_name, concurrency_key, quota_key, \
-            schedule_origin, scheduled_for) = \
-           (SELECT memo, search_attrs, schedule_name, concurrency_key, quota_key, \
-                   schedule_origin, scheduled_for \
+            schedule_origin, scheduled_for, completion_callbacks, context_headers) = \
+           (SELECT harvest_recode_column(memo), search_attrs, schedule_name, concurrency_key, \
+                   quota_key, schedule_origin, scheduled_for, completion_callbacks, \
+                   context_headers \
               FROM harvest_executions WHERE exec_id = ?1) \
          WHERE exec_id = ?2",
     )?
@@ -1068,10 +1410,34 @@ pub fn append_event_seq(
     event: &WorkflowEvent,
 ) -> SqliteResult<i64> {
     let seq = next_seq(conn, exec_id)?;
-    // The codec function encodes each payload field.
+    // The codec function encodes each payload field, then moves each field
+    // over the offload threshold to the payload store.
     conn.prepare_cached(
         "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
          VALUES (?1, ?2, harvest_encode_event(?3), ?4)",
+    )?
+    .execute(params![
+        exec_id.to_string(),
+        seq,
+        serde_json::to_string(event)?,
+        now_micros()
+    ])?;
+    Ok(seq)
+}
+
+/// [`append_event_seq`], but each payload field stays inline at any size.
+///
+/// The result writer records a reference that is already out of line. The
+/// Postgres worker skips the offload of that event in the same way.
+pub fn append_event_seq_inline(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    event: &WorkflowEvent,
+) -> SqliteResult<i64> {
+    let seq = next_seq(conn, exec_id)?;
+    conn.prepare_cached(
+        "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
+         VALUES (?1, ?2, harvest_encode_event_inline(?3), ?4)",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -1145,7 +1511,7 @@ pub fn load_history_with_codecs(
 /// Only a run that ends with `WorkflowContinuedAsNew` has one. A reuse-policy
 /// seal shares the `CONTINUED_AS_NEW` state but writes no such event.
 pub fn successor_of(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<ExecutionId>> {
-    Ok(match last_event(conn, exec_id)? {
+    Ok(match terminal_event(conn, exec_id)? {
         Some(WorkflowEvent::WorkflowContinuedAsNew { new_exec_id, .. }) => Some(new_exec_id),
         _ => None,
     })
@@ -1167,21 +1533,38 @@ pub fn successor(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option
 /// The retry that the failed `exec_id` started, if any (issue #2029). Only a
 /// run that ends with `WorkflowRetryScheduled` has one.
 pub fn retry_of(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<ExecutionId>> {
-    Ok(match last_event(conn, exec_id)? {
+    Ok(match terminal_event(conn, exec_id)? {
         Some(WorkflowEvent::WorkflowRetryScheduled { retry_exec_id, .. }) => Some(retry_exec_id),
         _ => None,
     })
 }
 
-fn last_event(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<WorkflowEvent>> {
-    let last: Option<String> = conn
-        .prepare_cached(
-            "SELECT harvest_decode_event(event_json) FROM harvest_events \
-             WHERE exec_id = ?1 ORDER BY seq DESC LIMIT 1",
-        )?
+/// The read of [`terminal_event`]. Its type list is
+/// [`RUN_END_EVENT_TYPES`](autumn_harvest::event::RUN_END_EVENT_TYPES), and a
+/// unit test holds the two equal.
+const TERMINAL_EVENT_SQL: &str = "SELECT harvest_decode_event(event_json) FROM harvest_events \
+     WHERE exec_id = ?1 AND json_extract(event_json, '$.type') IN \
+     ('WorkflowCompleted', 'WorkflowFailed', 'WorkflowCancelled', 'WorkflowContinuedAsNew', \
+     'WorkflowResetTerminated', 'WorkflowExecutionTimedOut', 'WorkflowRetryScheduled') \
+     ORDER BY seq DESC LIMIT 1";
+
+/// The last event of `exec_id` that ends the run, decoded. See
+/// [`WorkflowEvent::ends_run`].
+///
+/// A close appends `ChildWorkflowCascadeApplied` after the terminal, one for
+/// each live detached child. So the last row is not always the terminal.
+/// The filter reads the `type` key, which the codec and an erasure leave in
+/// clear. The scan walks the primary key back from the newest row, and stops
+/// at the first match.
+pub fn terminal_event(
+    conn: &Connection,
+    exec_id: ExecutionId,
+) -> SqliteResult<Option<WorkflowEvent>> {
+    let event: Option<String> = conn
+        .prepare_cached(TERMINAL_EVENT_SQL)?
         .query_row(params![exec_id.to_string()], |row| row.get(0))
         .optional()?;
-    Ok(last.map(|json| serde_json::from_str(&json)).transpose()?)
+    Ok(event.map(|json| serde_json::from_str(&json)).transpose()?)
 }
 
 /// True if history already holds an `ActivityScheduled` for `activity_id`.
@@ -1238,6 +1621,11 @@ pub fn pending_timer_arms(events: &[WorkflowEvent], timer_id: &str) -> i64 {
 
 // ── Activity attempt audit log ───────────────────────────────────────────────
 
+/// Record one attempt of `name` in the attempt log.
+///
+/// A success stores its output in the column form of the codecs of `conn`,
+/// as the Postgres task row stores an activity result. A failure keeps its
+/// error text in clear, as Postgres keeps failure text (issue #1920).
 pub fn record_attempt(
     conn: &Connection,
     exec_id: ExecutionId,
@@ -1246,30 +1634,61 @@ pub fn record_attempt(
     result: &Result<Value, String>,
 ) -> SqliteResult<()> {
     let (ok, detail) = match result {
-        Ok(v) => (1_i64, serde_json::to_string(v)?),
-        Err(e) => (0_i64, e.clone()),
+        Ok(v) => (true, serde_json::to_string(v)?),
+        Err(e) => (false, e.clone()),
     };
+    insert_attempt(conn, exec_id, name, attempt, ok, &detail, ok)
+}
+
+/// Record the success of a result writer. Its output is a stored-result
+/// reference, which holds no payload. So the row keeps it as it is, as the
+/// Postgres finalize keeps the reference.
+pub fn record_reference_attempt(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    name: &str,
+    attempt: u32,
+    reference: &Value,
+) -> SqliteResult<()> {
+    let detail = serde_json::to_string(reference)?;
+    insert_attempt(conn, exec_id, name, attempt, true, &detail, false)
+}
+
+/// Insert one attempt row. `encode` wraps `detail` in the column codec.
+fn insert_attempt(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    name: &str,
+    attempt: u32,
+    ok: bool,
+    detail: &str,
+    encode: bool,
+) -> SqliteResult<()> {
     conn.prepare_cached(
         "INSERT INTO harvest_activity_attempts (exec_id, name, attempt, ok, detail) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+         VALUES (?1, ?2, ?3, ?4, CASE WHEN ?6 THEN harvest_encode_column(?5) ELSE ?5 END)",
     )?
     .execute(params![
         exec_id.to_string(),
         name,
         i64::from(attempt),
-        ok,
-        detail
+        i64::from(ok),
+        detail,
+        encode
     ])?;
     Ok(())
 }
 
+/// The attempts of `name` in `exec`, in record order. Each output is
+/// decoded with the codecs of `conn`. A row written in clear reads as it is.
 pub fn load_attempts(
     conn: &Connection,
     exec_id: ExecutionId,
     name: &str,
 ) -> SqliteResult<Vec<ActivityAttempt>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT attempt, ok, detail FROM harvest_activity_attempts \
+        "SELECT attempt, ok, CASE WHEN ok = 1 THEN harvest_decode_column(detail) ELSE detail END \
+         FROM harvest_activity_attempts \
          WHERE exec_id = ?1 AND name = ?2 ORDER BY attempt_seq",
     )?;
     let rows = stmt.query_map(params![exec_id.to_string(), name], |row| {
@@ -1320,7 +1739,7 @@ pub fn stage_signal(
     conn.prepare_cached(
         "INSERT INTO harvest_signals \
          (exec_id, name, payload_json, delivered, received_at, idempotency_key) \
-         VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+         VALUES (?1, ?2, harvest_encode_column(?3), 0, ?4, ?5)",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -1450,6 +1869,47 @@ pub fn find_admitted_update(
     .transpose()
 }
 
+/// The deliveries that the history of one run holds from one `seq` on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Deliveries {
+    /// The `SignalReceived` events.
+    pub signals: u64,
+    /// The `UpdateCompleted` and `UpdateFailed` events.
+    pub update_results: u64,
+}
+
+/// Count the deliveries in the stored history of `exec_id` from `from_seq`
+/// on.
+///
+/// A drive reads it once its cycle ends. The rows from the mark of the
+/// cycle on are the rows that the cycle committed. A cycle that rolled back
+/// left none. The statement reads only those rows, through the primary key.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn deliveries_since(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    from_seq: i64,
+) -> SqliteResult<Deliveries> {
+    let (signals, update_results) = conn
+        .prepare_cached(DELIVERIES_SINCE_SQL)?
+        .query_row(params![exec_id.to_string(), from_seq], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+    Ok(Deliveries {
+        signals: u64::try_from(signals).unwrap_or(0),
+        update_results: u64::try_from(update_results).unwrap_or(0),
+    })
+}
+
+/// The statement of [`deliveries_since`].
+const DELIVERIES_SINCE_SQL: &str = "SELECT \
+     COALESCE(SUM(json_extract(event_json, '$.type') = 'SignalReceived'), 0), \
+     COALESCE(SUM(json_extract(event_json, '$.type') IN ('UpdateCompleted', 'UpdateFailed')), 0) \
+     FROM harvest_events WHERE exec_id = ?1 AND seq >= ?2";
+
 /// A staged signal awaiting delivery.
 pub struct PendingSignal {
     /// `harvest_signals.signal_seq`. Pass it to [`mark_signal_delivered`].
@@ -1464,7 +1924,8 @@ pub struct PendingSignal {
 
 /// The arrival-ordered read of [`for_each_pending_signal`]. An index serves the
 /// order, so the first row needs no sort of the whole backlog (issue #2020).
-pub const PENDING_SIGNALS_SQL: &str = "SELECT signal_seq, name, received_at, payload_json \
+pub const PENDING_SIGNALS_SQL: &str = "SELECT signal_seq, name, received_at, \
+     harvest_decode_column(payload_json) \
      FROM harvest_signals WHERE exec_id = ?1 AND delivered = 0 \
      ORDER BY received_at, signal_seq";
 
@@ -1566,6 +2027,80 @@ mod tests {
         );
     }
 
+    /// The terminal read skips the cascade records that a close appends
+    /// after the terminal, and its type list is the core list.
+    #[test]
+    fn terminal_event_skips_trailing_cascade_events() {
+        use autumn_harvest::ExecutionId;
+        use autumn_harvest::event::RUN_END_EVENT_TYPES;
+        use autumn_harvest::types::ParentClosePolicy;
+        use serde_json::json;
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::SCHEMA).unwrap();
+        crate::codec::install_identity(&conn).unwrap();
+        let exec = ExecutionId::new();
+        super::insert_execution(&conn, exec, "wf", "order-1", &json!(1)).unwrap();
+        assert!(super::terminal_event(&conn, exec).unwrap().is_none());
+
+        super::append_event(&conn, exec, &started()).unwrap();
+        assert!(
+            super::terminal_event(&conn, exec).unwrap().is_none(),
+            "a live run has no terminal"
+        );
+        let completed = WorkflowEvent::WorkflowCompleted {
+            output: json!({ "done": 1 }),
+        };
+        super::append_event(&conn, exec, &completed).unwrap();
+        for policy in [
+            ParentClosePolicy::RequestCancel,
+            ParentClosePolicy::Terminate,
+        ] {
+            super::append_event(
+                &conn,
+                exec,
+                &WorkflowEvent::ChildWorkflowCascadeApplied {
+                    child_id: ExecutionId::new(),
+                    policy,
+                    action: "request_cancel".to_string(),
+                },
+            )
+            .unwrap();
+        }
+        let terminal = super::terminal_event(&conn, exec).unwrap();
+        assert!(
+            matches!(
+                &terminal,
+                Some(WorkflowEvent::WorkflowCompleted { output }) if *output == json!({ "done": 1 })
+            ),
+            "{terminal:?}"
+        );
+
+        let listed = RUN_END_EVENT_TYPES
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(
+            super::TERMINAL_EVENT_SQL.contains(&format!("IN ({listed})")),
+            "the SQL list matches the core list: {}",
+            super::TERMINAL_EVENT_SQL
+        );
+
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", super::TERMINAL_EVENT_SQL))
+            .unwrap()
+            .query_map([exec.to_string()], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            plan,
+            ["SEARCH harvest_events USING INDEX sqlite_autoindex_harvest_events_1 (exec_id=?)"],
+            "the read walks the key of the run, with no sort"
+        );
+    }
+
     /// The one cycle read returns what the separate lookups return.
     #[test]
     fn the_cycle_row_matches_the_separate_lookups() {
@@ -1593,6 +2128,8 @@ mod tests {
             tenant: Some("acme".to_string()),
             chain_execution_timeout_ms: Some(60_000),
             chain_deadline_at: Some(61_000),
+            queue_name: Some("bulk".to_string()),
+            build: super::RunBuild::Kept(Some("v7".to_string())),
         };
         super::insert_execution(&conn, parent, "wf", "order-1", &json!({"n": 1})).unwrap();
         super::insert_child_execution(&conn, child, "kid", &json!([2]), (parent, None), &config)

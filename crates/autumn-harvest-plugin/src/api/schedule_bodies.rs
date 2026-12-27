@@ -5,7 +5,7 @@ use autumn_harvest::policy::{Schedule, default_schedule_jitter};
 use serde::{Deserialize, Serialize};
 
 /// Kind tag on a schedule entry returned by `GET /admin/schedules`.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ScheduleKind {
     Dag,

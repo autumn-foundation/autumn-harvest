@@ -35,6 +35,15 @@ use autumn_web::fleet_layout::FleetDbKey;
 use autumn_web::test::{TestApp, TestClient};
 use serde_json::{Value, json};
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
+#[path = "support/change_stream.rs"]
+mod change_stream;
+
+#[path = "sqlite_plugin_fleet/change_stream_parity.rs"]
+mod change_stream_parity;
+
 /// Names the tenant whose driver runs it.
 #[activity]
 async fn whoami(_ctx: &ActivityContext, _input: Value) -> Result<String, String> {
@@ -603,6 +612,74 @@ async fn the_rate_limit_routes_serve_each_tenant_file() {
     fx.fleet.close_all().await;
 }
 
+/// Post a gate of `tenant_flow` to `path`, and return its id.
+async fn gate_tenant_flow(client: &TestClient, path: &str, reason: &str) -> String {
+    let response = client
+        .post(path)
+        .json(&json!({
+            "scope_kind": "workflow_name",
+            "scope_value": "tenant_flow",
+            "reason": reason,
+        }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let body: Value = response.json();
+    body["id"].as_str().expect("a gate id").to_owned()
+}
+
+/// The status and the body of a start of `tenant_flow` on `tenant`.
+async fn try_start(client: &TestClient, tenant: &str) -> (u16, Value) {
+    let response = client
+        .post(&format!(
+            "/harvest/tenants/{tenant}/workflows/tenant_flow/start"
+        ))
+        .json(&json!({ "input": false }))
+        .send()
+        .await;
+    let status = response.status.as_u16();
+    (
+        status,
+        serde_json::from_slice(&response.body).unwrap_or(Value::Null),
+    )
+}
+
+/// A gate that the control route sets blocks a start in each tenant file.
+/// The one Postgres gate store binds a start of each tenant alike. A lift
+/// frees the start. A gate that a tenant route sets binds that tenant file
+/// only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_gate_blocks_a_start_in_each_tenant_file() {
+    let fx = boot("dev");
+    provision(&fx.fleet, &["acme", "bee"]).await;
+    let id = gate_tenant_flow(&fx.client, "/harvest/admin/gates", "freeze").await;
+    for tenant in ["acme", "bee"] {
+        assert_eq!(
+            try_start(&fx.client, tenant).await,
+            (
+                503,
+                json!({ "error": "admission blocked", "gate_id": id, "reason": "freeze" })
+            ),
+            "{tenant}"
+        );
+    }
+    fx.client
+        .delete(&format!("/harvest/admin/gates/{id}"))
+        .send()
+        .await
+        .assert_ok();
+    let exec = start(&fx.client, "acme", false).await;
+    completed(&fx.client, "acme", &exec).await;
+
+    let own = gate_tenant_flow(&fx.client, "/harvest/tenants/acme/admin/gates", "acme only").await;
+    let (status, body) = try_start(&fx.client, "acme").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["gate_id"], own.as_str(), "{body}");
+    let (status, body) = try_start(&fx.client, "bee").await;
+    assert_eq!(status, 201, "a tenant gate binds its own file only: {body}");
+    fx.fleet.close_all().await;
+}
+
 /// One request, sent to the control route and to the same route of tenant
 /// `acme`. Each tenant route reads its parameters by name, so it answers
 /// as the control route does. Returns the shared status.
@@ -1083,6 +1160,11 @@ async fn every_second(_ctx: &WorkflowContext, _n: Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Each test that sets `AUTUMN_HARVEST__SCHEDULER_ENABLED` holds this lock
+/// from the set to the remove. So one test never boots with the value of
+/// another.
+static SCHEDULER_SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// `harvest.scheduler_enabled = false` on a SQLite app (issue #2471): the
 /// boot upserts no code schedule and no slot fires.
 ///
@@ -1092,6 +1174,7 @@ async fn every_second(_ctx: &WorkflowContext, _n: Value) -> Result<(), String> {
 /// with the flag on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_disabled_scheduler_fires_no_code_schedule() {
+    let switch = SCHEDULER_SWITCH.lock().await;
     // SAFETY: no other test in this binary reads the variable concurrently
     // for a schedule. Each one tolerates either value.
     unsafe { std::env::set_var("AUTUMN_HARVEST__SCHEDULER_ENABLED", "false") };
@@ -1113,6 +1196,7 @@ async fn a_disabled_scheduler_fires_no_code_schedule() {
         .build();
     // SAFETY: as above. The boot read the variable already.
     unsafe { std::env::remove_var("AUTUMN_HARVEST__SCHEDULER_ENABLED") };
+    drop(switch);
 
     // Three slots pass. With the scheduler on, each one starts a run.
     tokio::time::sleep(Duration::from_millis(3200)).await;
@@ -1124,6 +1208,73 @@ async fn a_disabled_scheduler_fires_no_code_schedule() {
         .await
         .json();
     assert_eq!(runs, json!([]), "no slot fires");
+}
+
+/// A worker with `harvest.scheduler_enabled = false` never fires a
+/// schedule. So `GET /admin/shards/health` reports no scheduler on a file
+/// with an active schedule, although a live worker drives the file. Postgres
+/// reads the scheduler of the process, which is offline with the flag off.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_with_the_scheduler_off_is_no_scheduler_in_shard_health() {
+    let switch = SCHEDULER_SWITCH.lock().await;
+    // SAFETY: the lock keeps the other test that sets the variable out.
+    // Each other test tolerates either value.
+    unsafe { std::env::set_var("AUTUMN_HARVEST__SCHEDULER_ENABLED", "false") };
+    let dir = tempfile::tempdir().unwrap();
+    let control_db = dir.path().join("control.db");
+    let mut config = AutumnConfig::default();
+    config.database.url = Some(format!("sqlite://{}", control_db.display()));
+    let pool = autumn_web::db::create_pool(&DatabaseConfig {
+        url: config.database.url.clone(),
+        ..DatabaseConfig::default()
+    })
+    .expect("control pool")
+    .expect("a url gives a pool");
+    let client = TestApp::new()
+        .config(config)
+        .profile("dev")
+        .with_db(pool)
+        .plugin(
+            HarvestPlugin::new()
+                .workflows(workflows![every_second])
+                .worker(autumn_harvest::builder::WorkerConfig {
+                    worker_heartbeat_interval: Duration::from_millis(250),
+                    ..autumn_harvest::builder::WorkerConfig::default()
+                })
+                .sqlite_path(dir.path().join("app.harvest.db"))
+                .api("/harvest"),
+        )
+        .build();
+    // SAFETY: as above. The boot read the variable already.
+    unsafe { std::env::remove_var("AUTUMN_HARVEST__SCHEDULER_ENABLED") };
+    drop(switch);
+
+    let created = client
+        .post("/harvest/admin/schedules/workflow")
+        .json(&json!({ "workflow_name": "every_second", "schedule_expr": "interval:60" }))
+        .send()
+        .await;
+    created.assert_status(201);
+    let body = wait_for(&client, "/harvest/admin/shards/health", |body| {
+        body["shards"][0]["active_worker_count"] == 1
+            && body["shards"][0]["scheduler"]["schedule_count"] == 1
+    })
+    .await;
+    let shard = &body["shards"][0];
+    let scheduler = &shard["scheduler"];
+    assert_eq!(scheduler["enabled"], true, "{shard}");
+    assert_eq!(scheduler["running"], false, "{shard}");
+    assert_eq!(scheduler["ready"], false, "{shard}");
+    assert_eq!(scheduler["last_tick_at"], Value::Null, "{shard}");
+    assert_ne!(shard["readiness"], "ready", "{shard}");
+    let reasons: Vec<&str> = shard["reason_codes"]
+        .as_array()
+        .expect("a reason list")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(reasons.contains(&"scheduler_not_running"), "{shard}");
+    assert!(!reasons.contains(&"scheduler_stale"), "{shard}");
 }
 
 /// The outbox of a fleet app lives in the control database, and the control
@@ -2358,5 +2509,285 @@ async fn the_activity_cap_rewrite_reaches_each_tenant_file() {
         task_cap(&harvest_file(&fx.fleet, "globex"), &globex),
         Some(1)
     );
+    fx.fleet.close_all().await;
+}
+
+/// The source of the trigger of the erasure test. It returns its input.
+#[workflow]
+async fn fleet_trig_src(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// The target of the trigger of the erasure test. It returns its input.
+#[workflow]
+async fn fleet_trig_copy(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// Mirrors `erase_answer_lists_the_erased_trigger_target`. A tenant file
+/// has no slot, so the trigger target of a tenant run starts in the same
+/// tenant file. The tenant erase route reaches that target.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_erasure_reaches_the_trigger_target_in_the_tenant_file() {
+    const PII: &str = "alice@example.com";
+    let trigger = autumn_harvest::completion_trigger::CompletionTrigger::new(
+        "fleet_trig_src",
+        "fleet_trig_copy",
+    );
+    let fx = boot_plugin(
+        "dev",
+        "tenant",
+        &[],
+        HarvestPlugin::new()
+            .workflows(workflows![tenant_flow, fleet_trig_src, fleet_trig_copy])
+            .activities(activities![whoami])
+            .completion_triggers(vec![trigger.clone()])
+            .sqlite_per_tenant()
+            .api("/harvest"),
+    );
+    provision(&fx.fleet, &["acme"]).await;
+    let response = fx
+        .client
+        .post("/harvest/tenants/acme/workflows/fleet_trig_src/start")
+        .json(&json!({ "input": { "email": PII } }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let source = response.json::<Value>()["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    completed(&fx.client, "acme", &source).await;
+    let key = format!("completion-trigger-{}-{source}", trigger.id);
+    let file = harvest_file(&fx.fleet, "acme");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let target = loop {
+        let conn = rusqlite::Connection::open(&file).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT exec_id FROM harvest_executions WHERE workflow_id = ?1",
+                [&key],
+                |row| row.get(0),
+            )
+            .ok();
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no trigger target in the tenant file"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    completed(&fx.client, "acme", &target).await;
+
+    let response = fx
+        .client
+        .post(&format!(
+            "/harvest/tenants/acme/workflows/{source}/erase-payloads"
+        ))
+        .json(&json!({ "reason": "gdpr" }))
+        .send()
+        .await;
+
+    response.assert_ok();
+    let body: Value = response.json();
+    assert_eq!(
+        body["trigger_targets"][0]["trigger_id"],
+        json!(trigger.id.to_string()),
+        "{body}"
+    );
+    assert_eq!(
+        body["trigger_targets"][0]["outcome"]["execution_id"],
+        json!(target),
+        "{body}"
+    );
+    let conn = rusqlite::Connection::open(&file).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    let input: String = conn
+        .query_row(
+            "SELECT input_json FROM harvest_executions WHERE exec_id = ?1",
+            [&target],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!input.contains(PII), "the target keeps no PII: {input}");
+}
+
+/// Wait until the tenant file of `tenant` holds a `fleet_trig_copy` run
+/// with the workflow id `workflow_id`.
+async fn wait_for_trigger_target(fleet: &DatabaseFleet, tenant: &str, workflow_id: &str) {
+    let file = harvest_file(fleet, tenant);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let conn = rusqlite::Connection::open(&file).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT exec_id FROM harvest_executions WHERE workflow_id = ?1",
+                [workflow_id],
+                |row| row.get(0),
+            )
+            .ok();
+        if found.is_some() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no trigger target {workflow_id} in the file of {tenant}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A trigger that the control route creates reaches each tenant file. A
+/// tenant with a running Harvest takes it at the create. A tenant that
+/// opens later reads it from the control file at its open. The control
+/// list shows one row. Postgres writes the row to every shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_trigger_reaches_each_tenant_file() {
+    let fx = boot_plugin(
+        "dev",
+        "tenant",
+        &[],
+        HarvestPlugin::new()
+            .workflows(workflows![tenant_flow, fleet_trig_src, fleet_trig_copy])
+            .activities(activities![whoami])
+            .sqlite_per_tenant()
+            .api("/harvest"),
+    );
+    provision(&fx.fleet, &["acme"]).await;
+    let waiting = start(&fx.client, "acme", true).await;
+    let id = uuid::Uuid::new_v4();
+    let response = fx
+        .client
+        .post("/harvest/admin/completion-triggers")
+        .json(&json!({
+            "id": id,
+            "source_workflow_name": "fleet_trig_src",
+            "target_workflow_name": "fleet_trig_copy",
+        }))
+        .send()
+        .await;
+    response.assert_status(201);
+    assert_eq!(
+        list_len(&fx.client, "/harvest/admin/completion-triggers").await,
+        1
+    );
+    provision(&fx.fleet, &["globex"]).await;
+
+    for tenant in ["acme", "globex"] {
+        let response = fx
+            .client
+            .post(&format!(
+                "/harvest/tenants/{tenant}/workflows/fleet_trig_src/start"
+            ))
+            .json(&json!({ "input": { "tenant": tenant } }))
+            .send()
+            .await;
+        response.assert_status(201);
+        let source = response.json::<Value>()["execution_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        completed(&fx.client, tenant, &source).await;
+        let key = format!("completion-trigger-{id}-{source}");
+        wait_for_trigger_target(&fx.fleet, tenant, &key).await;
+    }
+    let response = fx
+        .client
+        .post(&format!(
+            "/harvest/tenants/acme/workflows/{waiting}/signal/go"
+        ))
+        .json(&json!(null))
+        .send()
+        .await;
+    assert!(response.status.is_success(), "{}", response.status);
+    fx.fleet.close_all().await;
+}
+
+/// Set by a test to release each `tenant_held` run.
+static TENANT_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets [`TENANT_RELEASED`] when it drops, so a failed test frees its
+/// driver.
+struct TenantRelease;
+
+impl Drop for TenantRelease {
+    fn drop(&mut self) {
+        TENANT_RELEASED.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Waits until a test sets [`TENANT_RELEASED`], so its task stays
+/// `RUNNING`.
+#[activity]
+async fn tenant_hold(_ctx: &ActivityContext, _input: Value) -> Result<(), String> {
+    while !TENANT_RELEASED.load(std::sync::atomic::Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+/// Runs one `tenant_hold` task.
+#[workflow]
+async fn tenant_held(ctx: &WorkflowContext, _input: Value) -> Result<(), String> {
+    ctx.execute_activity(&tenant_hold_info(), json!(null))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// A worker names the work of each tenant file that it drives. The detail
+/// lists the `RUNNING` task of a tenant run, and the pinned list names the
+/// run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_names_the_work_of_each_tenant_file_it_drives() {
+    TENANT_RELEASED.store(false, std::sync::atomic::Ordering::Release);
+    let _release = TenantRelease;
+    let fx = boot_plugin(
+        "dev",
+        "tenant",
+        &[],
+        plugin()
+            .workflows(workflows![tenant_held])
+            .activities(activities![tenant_hold])
+            .worker(autumn_harvest::builder::WorkerConfig {
+                worker_heartbeat_interval: Duration::from_millis(100),
+                ..autumn_harvest::builder::WorkerConfig::default()
+            }),
+    );
+    provision(&fx.fleet, &["acme"]).await;
+    let response = fx
+        .client
+        .post("/harvest/tenants/acme/workflows/tenant_held/start")
+        .json(&json!({ "input": null }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let body: Value = response.json();
+    let exec = body["execution_id"].as_str().unwrap().to_owned();
+    let rows = wait_for(&fx.client, "/harvest/workers", |body| {
+        body.as_array().is_some_and(|rows| !rows.is_empty())
+    })
+    .await;
+    let id = rows[0]["worker_id"].as_str().expect("an id").to_owned();
+
+    let pinned = wait_for(
+        &fx.client,
+        &format!("/harvest/workers/{id}/pinned"),
+        |body| body.as_array().is_some_and(|rows| !rows.is_empty()),
+    )
+    .await;
+    assert_eq!(pinned[0]["execution_id"], exec.as_str(), "{pinned}");
+    assert_eq!(pinned[0]["workflow_name"], "tenant_held", "{pinned}");
+    let detail = wait_for(&fx.client, &format!("/harvest/workers/{id}"), |body| {
+        body["active_task_ids"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty())
+    })
+    .await;
+    assert_eq!(detail["worker_id"], id.as_str(), "{detail}");
+    TENANT_RELEASED.store(true, std::sync::atomic::Ordering::Release);
     fx.fleet.close_all().await;
 }

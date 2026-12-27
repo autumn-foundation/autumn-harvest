@@ -815,3 +815,70 @@ pub fn batch_skip_reason(error: &WorkflowResetError) -> ResetSkipReason {
         },
     }
 }
+
+/// The search attributes of a fork, made from the search attributes of its
+/// source.
+///
+/// The fork drops each replay divergence key of
+/// [`DIVERGENCE_SEARCH_ATTRS`](crate::rerun_plan::DIVERGENCE_SEARCH_ATTRS).
+/// A reset is the escalation path of a run that a divergence blocks. So the
+/// source can still carry the diagnostic. The fork has never diverged, so it
+/// must not show a stale block reason. Every other key stays.
+///
+/// A source with no search attributes gives a fork with none. A value that
+/// is not an object holds no such key, so it stays as it is. Each backend
+/// calls this one rule when it writes a reset or fork row.
+#[must_use]
+pub fn fork_search_attrs(source: Option<serde_json::Value>) -> Option<serde_json::Value> {
+    match source {
+        Some(serde_json::Value::Object(mut attrs)) => {
+            for key in crate::rerun_plan::DIVERGENCE_SEARCH_ATTRS {
+                attrs.remove(key);
+            }
+            Some(serde_json::Value::Object(attrs))
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod fork_search_attrs_tests {
+    use super::fork_search_attrs;
+    use serde_json::json;
+
+    /// The six divergence keys go, and every other key stays.
+    #[test]
+    fn the_fork_drops_each_divergence_key() {
+        let source = json!({
+            "failure_cause": "non_determinism",
+            "event_index": 3,
+            "expected": "ActivityScheduled",
+            "actual": "TimerStarted",
+            "workflow_type": "wf",
+            "build_id": "v2",
+            "tenant": "acme",
+        });
+        assert_eq!(
+            fork_search_attrs(Some(source)),
+            Some(json!({ "tenant": "acme" }))
+        );
+    }
+
+    /// No attributes stay none. A source of only divergence keys gives an
+    /// empty object, as the Postgres search-attrs merge does.
+    #[test]
+    fn an_absent_or_emptied_source_keeps_its_shape() {
+        assert_eq!(fork_search_attrs(None), None);
+        assert_eq!(
+            fork_search_attrs(Some(json!({ "failure_cause": "non_determinism" }))),
+            Some(json!({}))
+        );
+    }
+
+    /// A value that is not an object holds no key, so it stays as it is.
+    #[test]
+    fn a_value_that_is_not_an_object_stays() {
+        assert_eq!(fork_search_attrs(Some(json!(["a"]))), Some(json!(["a"])));
+        assert_eq!(fork_search_attrs(Some(json!("x"))), Some(json!("x")));
+    }
+}

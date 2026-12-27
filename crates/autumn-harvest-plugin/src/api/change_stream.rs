@@ -3,7 +3,7 @@
 use super::auth::has_harvest_admin_access;
 use super::state::HarvestApiState;
 use crate::stream_core::{
-    WORKFLOW_CHANGES_CHANNEL_CAPACITY, WorkflowChangeSignal, run_change_stream,
+    WORKFLOW_CHANGES_CHANNEL_CAPACITY, WorkflowChangeSignal, run_change_stream, sse_response,
 };
 use autumn_harvest::types::ShardId;
 use autumn_web::error::AutumnError;
@@ -74,7 +74,7 @@ pub(super) async fn stream_workflow_changes(
     session: Option<axum::extract::Extension<Session>>,
 ) -> axum::response::Response {
     use autumn_harvest::notify::WorkflowEventWaitOutcome;
-    use axum::response::sse::{Event, KeepAlive, Sse};
+    use axum::response::sse::Event;
 
     if !has_harvest_admin_access(&api_state, session.map(|s| s.0)).await {
         return AutumnError::unauthorized_msg("authentication required").into_response();
@@ -124,7 +124,5 @@ pub(super) async fn stream_workflow_changes(
         run_change_stream(signal, keepalive, tx).await;
     });
 
-    Sse::new(rx)
-        .keep_alive(KeepAlive::new().interval(keepalive).text("ping"))
-        .into_response()
+    sse_response(rx, keepalive)
 }

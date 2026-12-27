@@ -9,9 +9,6 @@ use rusqlite::{Connection, params};
 
 use crate::error::SqliteResult;
 
-/// The queue of every run on this backend. One writer drains all work.
-const QUEUE: &str = "default";
-
 /// The condition of a run that can still breach.
 ///
 /// The partial index [`SLA_INDEX`] holds the same terms, and the scan repeats
@@ -46,7 +43,7 @@ const SCAN_SQL: &str = concat!(
     open_sla_terms!(),
     " AND state <> 'PAUSED' \
      AND sla_deadline_at < (COALESCE(closed_at, ?1) + 999) / 1000 \
-     RETURNING exec_id, workflow_name"
+     RETURNING exec_id, workflow_name, queue_name"
 );
 
 /// Flag each run that passed its SLA deadline, and return the count.
@@ -60,6 +57,7 @@ const SCAN_SQL: &str = concat!(
 ///
 /// The scan records `harvest.workflow.sla_breached` once for each flagged
 /// run. The `sla_breached = 0` guard and the one writer make it exactly once.
+/// The metric names the queue of the run, as the Postgres scanner does.
 ///
 /// The scan never ends, cancels or changes a run. It appends no event, so
 /// `harvest_events` is untouched and replay does not change.
@@ -76,17 +74,21 @@ pub fn enforce_breaches(
     let mut stmt = conn.prepare_cached(SCAN_SQL)?;
     let breached = stmt
         .query_map(params![now_us], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    for (exec_id, workflow_name) in &breached {
+    for (exec_id, workflow_name, queue) in &breached {
         tracing::warn!(
             exec_id = %exec_id,
             workflow_name = %workflow_name,
-            queue = QUEUE,
+            queue = %queue,
             "soft SLA deadline exceeded; the run continues to completion"
         );
-        metrics.record_workflow_sla_breach(workflow_name, QUEUE);
+        metrics.record_workflow_sla_breach(workflow_name, queue);
     }
     Ok(breached.len())
 }

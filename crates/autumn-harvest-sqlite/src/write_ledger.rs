@@ -11,8 +11,8 @@
 //! in a savepoint, so it commits whole inside the caller's transaction or
 //! on its own.
 //!
-//! Erasure on this backend is issue #2945. Until then [`destroy_key`] is the
-//! operation that such an erase calls.
+//! A payload erasure of a run calls [`destroy_key`], as the Postgres erasure
+//! does. It destroys the digest key and leaves a marker.
 //! [`SqliteRuntime::destroy_write_ledger_key`](crate::SqliteRuntime::destroy_write_ledger_key)
 //! runs it on a runtime (issue #3075). A retention purge deletes the key row
 //! with the run.
@@ -372,6 +372,32 @@ fn destroy_key_rows(conn: &Connection, execution: ExecutionId) -> SqliteResult<b
         .execute([&exec])?;
         Ok(deleted > 0)
     })
+}
+
+/// The staged entries of an attempt that another process ran, under the
+/// write ledger switch `config` of this driver.
+///
+/// The check of [`StagedWrites::from_wire`] runs first. An entry that names
+/// another run or another attempt drops the batch with a warning, and the
+/// completion still commits. A driver with the switch off stores nothing,
+/// as an inline attempt of that driver stages nothing.
+#[must_use]
+pub fn from_remote(
+    config: Option<&std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
+    attempt: autumn_harvest::write_ledger::AttemptIdentity<'_>,
+    writes: &[autumn_harvest::write_ledger::WireStagedWrite],
+) -> Option<StagedWrites> {
+    let config = config?;
+    match StagedWrites::from_wire(std::sync::Arc::clone(config), attempt, writes) {
+        Ok(staged) => staged,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "the staged write ledger entries of a remote attempt are refused"
+            );
+            None
+        }
+    }
 }
 
 /// Store the staged entries of one attempt, with their digests (issue

@@ -1,0 +1,178 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/sqlite/market.rs`. See `docs/ledger/README.md`.
+# Each query is diesel on the SQLite control database. The scan reads diesel
+# as Postgres, so `backend` lists both.
+
+["Market::claim_page"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::take_candidate"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::withdraw"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::give_back"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::give_back_unrun"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::heartbeat"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::relay_progress"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::beat_decision"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::withdraw_stalled"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::post_done"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::publish_row"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::rows_of"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::claimed_decisions"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::decision_of"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::running_rows"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::settled_keys"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::strike"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["add_column"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["ddl"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["has_column"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["make_table"]
+driver = "setup"
+backend = ["postgres", "sqlite"]
+kind = ["ddl"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["forget_runs"]
+driver = "per_request"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::admission_at"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::record_admission"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::refresh_builds"]
+driver = "per_tick"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::unclaim"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"

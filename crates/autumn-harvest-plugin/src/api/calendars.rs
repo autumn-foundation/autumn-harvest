@@ -113,7 +113,7 @@ pub(super) async fn create_calendar_handler(
             Ok(c) => c,
             Err(e) => {
                 // Connection failure: continue so later shards are attempted;
-                // collect the error to surface it if nothing succeeded.
+                // collect the error, which fails the create.
                 shard_errors.push(format!("shard {shard_id}: {e}"));
                 continue;
             }
@@ -142,6 +142,15 @@ pub(super) async fn create_calendar_handler(
             Err(e) => return Err(map_error(e)),
         }
     }
+    // A shard that the create missed has no calendar, so a schedule there
+    // excludes nothing. The create fails closed. A retry converges, because
+    // a shard that holds the calendar reports it as taken.
+    if !shard_errors.is_empty() {
+        return Err(AutumnError::service_unavailable_msg(format!(
+            "calendar create could not reach all shards; retry to converge: {}",
+            shard_errors.join("; ")
+        )));
+    }
     // At least one shard performed a fresh insert: this was a new calendar.
     if let Some(cal) = fresh_insert_cal {
         return Ok((StatusCode::CREATED, Json(CalendarResponse::from(cal))));
@@ -153,13 +162,6 @@ pub(super) async fn create_calendar_handler(
             body.name
         ))
         .with_status(axum::http::StatusCode::CONFLICT));
-    }
-    // Only connection errors (no shard was reached at all).
-    if !shard_errors.is_empty() {
-        return Err(AutumnError::service_unavailable_msg(format!(
-            "calendar create could not reach all shards; retry to converge: {}",
-            shard_errors.join("; ")
-        )));
     }
     Err(AutumnError::service_unavailable_msg("no shards available"))
 }

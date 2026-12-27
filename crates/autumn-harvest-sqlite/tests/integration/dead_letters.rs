@@ -735,3 +735,81 @@ async fn aggregate_groups_by_workflow_name_and_filters() {
         json!({ "workflow_name": "endless_loop" })
     );
 }
+
+// ── The status report reads ──────────────────────────────────────────────────
+
+/// The newest age rounds up to whole seconds, as the Postgres
+/// `DLQ_NEWEST_AGE_SQL` rounds it. An empty table has no age.
+#[tokio::test]
+async fn the_newest_dead_letter_age_rounds_up_to_whole_seconds() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    let exec = rt.start_workflow("waits_for_go", json!(0)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let reader = autumn_harvest_sqlite::SqliteReader::open(&path).unwrap();
+    let now = jiff::Timestamp::now();
+    assert_eq!(reader.dead_letter_newest_age_secs(now).unwrap(), None);
+
+    let id = insert_dead_letter(&path, exec, "boom");
+    let stamp = |micros: i64| {
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE harvest_dead_letters SET failed_at = ?2 WHERE id = ?1",
+                rusqlite::params![id.to_string(), micros],
+            )
+            .unwrap();
+    };
+    let at = now.as_microsecond();
+    stamp(at - 90_000_001);
+    assert_eq!(reader.dead_letter_newest_age_secs(now).unwrap(), Some(91));
+    stamp(at - 90_000_000);
+    assert_eq!(reader.dead_letter_newest_age_secs(now).unwrap(), Some(90));
+    stamp(at + 1_500_000);
+    assert_eq!(reader.dead_letter_newest_age_secs(now).unwrap(), Some(-1));
+    let newer = insert_dead_letter(&path, exec, "later");
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE harvest_dead_letters SET failed_at = ?2 WHERE id = ?1",
+            rusqlite::params![newer.to_string(), at - 5_000_000],
+        )
+        .unwrap();
+    stamp(at - 3_600_000_000);
+    assert_eq!(
+        reader.dead_letter_newest_age_secs(now).unwrap(),
+        Some(5),
+        "the newest row gives the age"
+    );
+}
+
+/// The stalled count reads the runs of the stalled list, and stops at its
+/// bound, as the Postgres status report counts at most its cap.
+#[tokio::test]
+async fn the_stalled_count_stops_at_its_bound() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    for _ in 0..3 {
+        let exec = rt.start_workflow("waits_for_go", json!(0)).unwrap();
+        rt.run_until_blocked(exec).await.unwrap();
+    }
+    let reader = autumn_harvest_sqlite::SqliteReader::open(&path).unwrap();
+    let now = jiff::Timestamp::now();
+    let query = |since: jiff::Timestamp| autumn_harvest_sqlite::StalledQuery {
+        filter: autumn_harvest_sqlite::ExecutionFilter::new(),
+        since,
+        now,
+        include_sleeping: false,
+    };
+    let later = now + jiff::SignedDuration::from_secs(60);
+    assert_eq!(reader.stalled(&query(later)).unwrap().len(), 3);
+    assert_eq!(reader.count_stalled(&query(later), 10).unwrap(), 3);
+    assert_eq!(reader.count_stalled(&query(later), 2).unwrap(), 2);
+    assert_eq!(reader.count_stalled(&query(later), 0).unwrap(), 0);
+    let earlier = now - jiff::SignedDuration::from_secs(3_600);
+    assert_eq!(
+        reader.count_stalled(&query(earlier), 10).unwrap(),
+        0,
+        "a run with a recent event is not stalled"
+    );
+}

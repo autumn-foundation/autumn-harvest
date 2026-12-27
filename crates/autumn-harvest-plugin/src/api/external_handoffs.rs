@@ -315,44 +315,70 @@ pub fn parse_external_handoff_query(
     parse_external_handoff_filters(&pairs)
 }
 
-/// The shard coverage of a store that holds one shard, `shard_id`.
+/// The rows and the shard coverage of one observation for each store file.
 ///
-/// A filter on another shard inspects nothing. It names that shard as
-/// unavailable, as the Postgres fan-out does for a shard with no pool.
+/// A filter on a shard that no file serves inspects nothing. It names that
+/// shard as unavailable, as the Postgres fan-out does for a shard with no
+/// pool. The rows come back in the Postgres order.
 #[cfg(feature = "sqlite")]
-fn one_shard_coverage(
-    shard_id: i32,
+fn observed_handoffs(
+    observations: Vec<crate::shard_fanout::ShardObservation<external_task::ExternalHandoffRow>>,
     target: Option<i32>,
-    matched: bool,
-) -> ExternalHandoffShardCoverage {
-    match target {
-        Some(target) if target != shard_id => ExternalHandoffShardCoverage {
-            inspected: Vec::new(),
-            matched: Vec::new(),
-            unavailable: vec![UnavailableShard {
-                shard_id: target,
-                reason: "shard pool is not configured".to_string(),
-            }],
-        },
-        _ => ExternalHandoffShardCoverage {
-            inspected: vec![shard_id],
-            matched: if matched { vec![shard_id] } else { Vec::new() },
-            unavailable: Vec::new(),
-        },
+) -> (
+    Vec<external_task::ExternalHandoffRow>,
+    ExternalHandoffShardCoverage,
+) {
+    let mut rows = Vec::new();
+    let mut coverage = ExternalHandoffShardCoverage {
+        inspected: Vec::new(),
+        matched: Vec::new(),
+        unavailable: Vec::new(),
+    };
+    let mut matched_target = false;
+    for observation in observations {
+        let shard_id = observation.shard_id;
+        if target.is_some_and(|target| target != shard_id) {
+            continue;
+        }
+        matched_target = true;
+        if let Some(reason) = observation.error {
+            coverage
+                .unavailable
+                .push(UnavailableShard { shard_id, reason });
+            continue;
+        }
+        coverage.inspected.push(shard_id);
+        if !observation.rows.is_empty() {
+            coverage.matched.push(shard_id);
+        }
+        rows.extend(observation.rows);
     }
+    if let Some(shard_id) = target
+        && !matched_target
+    {
+        coverage.unavailable.push(UnavailableShard {
+            shard_id,
+            reason: "shard pool is not configured".to_string(),
+        });
+    }
+    coverage.inspected.sort_unstable();
+    coverage.matched.sort_unstable();
+    coverage.unavailable.sort_by_key(|shard| shard.shard_id);
+    sort_external_handoff_rows(&mut rows);
+    (rows, coverage)
 }
 
-/// The list body of a store that holds one shard, `shard_id`.
+/// The list body of a store with one observation for each file.
 ///
-/// `rows` are the sorted rows that `filters` select, cut to the limit. The
-/// body has the Postgres shape, field for field.
+/// The body has the Postgres shape, field for field. The rows take the
+/// Postgres order, cut to the limit of `filters`.
 #[cfg(feature = "sqlite")]
-pub fn one_shard_handoff_list(
-    rows: Vec<external_task::ExternalHandoffRow>,
+pub fn fanout_handoff_list(
+    observations: Vec<crate::shard_fanout::ShardObservation<external_task::ExternalHandoffRow>>,
     filters: &external_task::ExternalHandoffFilters,
-    shard_id: i32,
 ) -> serde_json::Value {
-    let coverage = one_shard_coverage(shard_id, filters.shard_id, !rows.is_empty());
+    let (mut rows, coverage) = observed_handoffs(observations, filters.shard_id);
+    rows.truncate(usize::try_from(filters.limit).unwrap_or(usize::MAX));
     let body = ExternalHandoffListResponse {
         status: external_handoff_status(&coverage),
         items: rows
@@ -364,21 +390,27 @@ pub fn one_shard_handoff_list(
     serde_json::to_value(body).unwrap_or(serde_json::Value::Null)
 }
 
-/// The detail body of `token` in a store that holds one shard, `shard_id`.
+/// The detail body of `token` in a store with one observation for each file.
 ///
-/// A missing row is a `404`, as on Postgres when every shard answered.
+/// A missing row is a `404` when every file answered, and a `503` that
+/// names the unread files otherwise, as on Postgres.
 #[cfg(feature = "sqlite")]
-pub fn one_shard_handoff_detail(
-    row: Option<external_task::ExternalHandoffRow>,
+pub fn fanout_handoff_detail(
+    observations: Vec<crate::shard_fanout::ShardObservation<external_task::ExternalHandoffRow>>,
     token: autumn_harvest::types::ExternalActivityToken,
-    shard_id: i32,
 ) -> Result<serde_json::Value, AutumnError> {
-    let Some(row) = row else {
-        return Err(AutumnError::not_found_msg(format!(
-            "external handoff token {token}"
+    let (rows, coverage) = observed_handoffs(observations, None);
+    let Some(row) = rows.into_iter().next() else {
+        if coverage.unavailable.is_empty() {
+            return Err(AutumnError::not_found_msg(format!(
+                "external handoff token {token}"
+            )));
+        }
+        return Err(AutumnError::service_unavailable_msg(format!(
+            "external handoff token {token} was not found on inspected shards; unavailable shards: {}",
+            unavailable_shards_summary(&coverage.unavailable)
         )));
     };
-    let coverage = one_shard_coverage(shard_id, None, true);
     let body = ExternalHandoffDetailResponse {
         status: external_handoff_status(&coverage),
         item: ExternalHandoffResponse::from(row),

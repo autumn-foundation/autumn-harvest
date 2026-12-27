@@ -348,3 +348,37 @@ async fn a_booted_canary_probe_completes_and_reports_fresh() {
         "{report}"
     );
 }
+
+/// Mirrors `a_fired_probe_runs_on_its_probe_queue`. The probe of the
+/// `email` queue starts its run on `email`. This app sets no worker queue
+/// list and no task market, so its driver serves each queue. The test
+/// reads only the queue of the stored run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fired_probe_runs_on_its_probe_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = CanaryConfig::new(Duration::from_secs(10)).with_queues(vec!["email".to_owned()]);
+    let client = app(dir.path(), "dev", Some(config));
+    let handle = client
+        .state()
+        .extension::<HarvestSqlite>()
+        .expect("the startup hook installs the handle");
+    let probe = "__harvest_canary_probe__email";
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let run = loop {
+        let page = handle
+            .list(autumn_harvest_plugin::sqlite::ExecutionFilter::new().workflow_name(probe))
+            .await
+            .expect("list the probe runs");
+        if let Some(run) = page.executions.into_iter().next() {
+            break run;
+        }
+        assert!(Instant::now() < deadline, "no probe of {probe} fired");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert_eq!(
+        run.queue_name.value().map(String::as_str),
+        Some("email"),
+        "{run:?}"
+    );
+}

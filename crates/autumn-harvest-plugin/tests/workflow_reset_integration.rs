@@ -45,6 +45,9 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 fn init_sql() -> Vec<u8> {
     autumn_harvest::test_init_sql().as_bytes().to_vec()
 }
@@ -345,19 +348,36 @@ async fn reset_forks_200_event_execution_and_tears_down_source() {
         .await
         .expect("signal source");
 
-    let (status, body) = post_json(
+    let request = json!({
+        "reset_to_event_id": 100,
+        "reason": "bad deploy on day 26",
+        "operator_id": "oncall",
+        "signal_reapply": "buffer"
+    });
+    // A dry run plans the reset and writes nothing. The SQLite twin is
+    // `a_reset_makes_a_new_run_with_the_postgres_body`.
+    let (status, plan) = post_json(
         &app,
-        &format!("/workflows/{exec_id}/reset"),
-        json!({
-            "reset_to_event_id": 100,
-            "reason": "bad deploy on day 26",
-            "operator_id": "oncall",
-            "signal_reapply": "buffer"
-        }),
+        &format!("/workflows/{exec_id}/reset?dry_run=true"),
+        request.clone(),
     )
     .await;
+    assert_eq!(status, StatusCode::OK, "plan response: {plan}");
+    wire_contract::reset_plan_shape(&plan);
+    assert_eq!(plan["reset_to_event_id"], 100);
+    assert_eq!(plan["events_carried_over"], 101);
+    let planned_state: String = harvest_workflow_executions::table
+        .find(exec_id.as_uuid())
+        .select(harvest_workflow_executions::state)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(planned_state, "RUNNING", "a dry run changes nothing");
+
+    let (status, body) = post_json(&app, &format!("/workflows/{exec_id}/reset"), request).await;
 
     assert_eq!(status, StatusCode::CREATED, "reset response: {body}");
+    wire_contract::reset_shape(&body);
     assert_eq!(body["reset_from_exec_id"], exec_id.to_string());
     assert_eq!(body["reset_to_event_id"], 100);
     assert_eq!(body["events_carried_over"], 101);
@@ -560,6 +580,7 @@ async fn reset_rejects_unresolved_side_effect_boundary_with_hint() {
     .await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    wire_contract::reset_invalid_point_shape(&body);
     assert_eq!(body["nearest_valid_before"], 0);
     assert_eq!(body["nearest_valid_after"], Value::Null);
     assert_eq!(
@@ -847,6 +868,7 @@ async fn batch_reset_skips_an_erased_source_and_resets_the_rest() {
     let (status, body) = post_json(&app, "/workflows/batch_reset", batch_reset_body(false)).await;
 
     assert_eq!(status, StatusCode::OK, "body: {body}");
+    wire_contract::batch_reset_shape(&body);
     assert_eq!(body["total"], json!(2), "body: {body}");
     assert_eq!(body["reset_count"], json!(1), "body: {body}");
     assert_eq!(body["skipped_count"], json!(1), "body: {body}");
@@ -890,6 +912,7 @@ async fn batch_reset_preview_reports_an_erased_source_as_skipped() {
     let (status, body) = post_json(&app, "/workflows/batch_reset", batch_reset_body(true)).await;
 
     assert_eq!(status, StatusCode::OK, "body: {body}");
+    wire_contract::batch_reset_shape(&body);
     assert_eq!(body["total"], json!(2), "body: {body}");
     assert_eq!(body["reset_count"], json!(0), "body: {body}");
     assert_eq!(body["skipped_count"], json!(1), "body: {body}");

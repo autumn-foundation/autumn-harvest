@@ -7,9 +7,11 @@
 
 use std::collections::HashMap;
 
+use autumn_harvest::ExecutionId;
 use autumn_harvest::policy::OverlapPolicy;
 use autumn_harvest::schedule_plan::next_fire_after;
 use autumn_harvest::schedule_plan::overlap::ALLOW_ALL_MAX_STARTS_PER_TICK;
+use autumn_harvest::telemetry::{FIRE_ATTEMPT_CLAIMED, MetricsRecorder, WorkflowStatus};
 use autumn_harvest::workflow_retry::RetryPolicySource;
 use jiff::Timestamp;
 use rusqlite::Connection;
@@ -19,7 +21,6 @@ use crate::error::{SqliteError, SqliteResult};
 use crate::pause::PAUSED_STATE;
 use crate::schedule::{self, Decision, Due, Fired};
 use crate::schedule_tick::{self, Begin, Dispatch, Overlap, Run, Step, Tick};
-use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::SqliteRuntime;
@@ -27,6 +28,7 @@ use super::admission::{self, AdmissionPolicy, SlotGate};
 use super::cancel_seal::{
     CANCELLED_STATE, TERMINATED_STATE, fail_dropped_tasks, seal_with_cancel_event,
 };
+use super::completion::{Fire, TerminalEffects};
 use super::run_rows::RunFields;
 use super::spec::{ActivitySpec, stored_retry_json};
 use super::start_tx::{FreshRun, SlotStart, start_slot};
@@ -41,6 +43,9 @@ fn at(millis: i64) -> Timestamp {
     autumn_harvest::time::from_millisecond_clamped(millis)
 }
 
+/// Each run that an overlap cleanup sealed, with its terminal outcome.
+type Closed = Vec<(ExecutionId, WorkflowStatus)>;
+
 /// What one fire or drain did.
 #[derive(Default)]
 struct Outcome {
@@ -50,8 +55,13 @@ struct Outcome {
     runs: u32,
     /// The skip reason that the recorder counts, if the fire skipped its slot.
     skipped: Option<&'static str>,
-    /// `true` when it sealed a run, so the caches must drop it.
-    sealed: bool,
+    /// The number of slots that the start throttle held. The recorder
+    /// counts each one as a throttled start.
+    held: u32,
+    /// Each run that an overlap cleanup sealed, with its terminal outcome.
+    /// The caches drop each one, and the runtime records its terminal after
+    /// the commit.
+    closed: Closed,
 }
 
 impl Outcome {
@@ -69,8 +79,9 @@ struct Launcher<'a> {
     config: &'a store::RunConfig,
     admission: Option<&'a AdmissionPolicy>,
     now: i64,
-    /// How each run mints its exec id.
-    mint: IdMint<'a>,
+    /// How each run mints its exec id, and how an overlap cleanup fires
+    /// the completion triggers of a run that it seals.
+    effects: TerminalEffects<'a>,
 }
 
 /// What a start of one slot did.
@@ -85,7 +96,8 @@ impl Launcher<'_> {
     /// Start the slot `slot` of `due`, through the start throttle.
     fn start(&self, tx: &Connection, due: &Due, slot: i64) -> SqliteResult<Started> {
         let name = &due.workflow_name;
-        let slot_id = schedule::slot_workflow_id(name, slot);
+        let key = schedule::schedule_key(name, self.effects.mint.schedule_slot());
+        let slot_id = schedule::slot_workflow_id(&key, slot);
         let gate = admission::gate_slot(
             tx,
             self.admission,
@@ -96,6 +108,7 @@ impl Launcher<'_> {
                 retry: due.cfg.retry_policy.as_ref(),
                 origin: schedule::ORIGIN_SCHEDULED,
                 scheduled_for: Some(slot.saturating_mul(1000)),
+                queue: Some(&due.cfg.queue_name),
             },
             self.now,
         )?;
@@ -108,8 +121,11 @@ impl Launcher<'_> {
             fields: RunFields::default(),
             input_check: None,
             admission: self.admission,
-            gated: false,
-            mint: self.mint,
+            frozen_keys: None,
+            gated: None,
+            mint: self.effects.mint,
+            superseded: Fire::All(&self.effects),
+            metrics: self.effects.metrics,
         };
         let started = start_slot(tx, name, slot, &due.cfg.input, fresh)?;
         if !started.created
@@ -167,7 +183,7 @@ fn record_fired(
 }
 
 /// Cancel or terminate up to `limit` of the oldest runs of `due`. Returns
-/// the runs that no longer count, and whether a seal ran.
+/// the runs that no longer count, and each run that a seal closed.
 ///
 /// A `RUNNING` run gets a cancel request. Its next drive ends it, and the
 /// active count skips it at once. A `PAUSED` run runs no cycle, so a cancel
@@ -179,24 +195,35 @@ fn clean_up(
     limit: u32,
     terminate: bool,
     activities: &HashMap<String, ActivitySpec>,
-    now: i64,
-) -> SqliteResult<(i64, bool)> {
+    (now, fire): (i64, Fire<'_>),
+) -> SqliteResult<(i64, Closed)> {
     let mut freed = 0;
-    let mut sealed = false;
+    let mut closed = Vec::new();
     for (exec, state) in schedule::cleanup_targets(tx, &due.workflow_name, limit)? {
-        let done = if terminate {
-            sealed = true;
-            seal_with_cancel_event(tx, exec, TERMINATED_STATE, TERMINATE_OTHER_REASON, now)
+        let (done, status) = if terminate {
+            let done = seal_with_cancel_event(
+                tx,
+                exec,
+                TERMINATED_STATE,
+                TERMINATE_OTHER_REASON,
+                now,
+                fire,
+            );
+            (done, Some(WorkflowStatus::Terminated))
         } else if state == PAUSED_STATE {
-            sealed = true;
-            fail_dropped_tasks(tx, exec, activities).and_then(|()| {
-                seal_with_cancel_event(tx, exec, CANCELLED_STATE, CANCEL_OTHER_REASON, now)
-            })
+            let done = fail_dropped_tasks(tx, exec, activities).and_then(|()| {
+                seal_with_cancel_event(tx, exec, CANCELLED_STATE, CANCEL_OTHER_REASON, now, fire)
+            });
+            (done, Some(WorkflowStatus::Cancelled))
         } else {
-            store::request_cancel(tx, exec, CANCEL_OTHER_REASON)
+            // The next cycle of the run ends it and records its terminal.
+            (store::request_cancel(tx, exec, CANCEL_OTHER_REASON), None)
         };
         match done {
-            Ok(()) => freed += 1,
+            Ok(()) => {
+                freed += 1;
+                closed.extend(status.map(|status| (exec, status)));
+            }
             Err(error) => tracing::warn!(
                 schedule = %due.workflow_name,
                 %exec,
@@ -205,7 +232,7 @@ fn clean_up(
             ),
         }
     }
-    Ok((freed, sealed))
+    Ok((freed, closed))
 }
 
 /// The epoch milliseconds of `at`, or `None`.
@@ -225,6 +252,8 @@ impl SqliteRuntime {
     ///   registers it.
     /// - A quota refusal only logs a warning. The slot stays due, so a later
     ///   pass tries it again, as a later Postgres tick does.
+    /// - A stored input that does not decode only logs a warning, as on
+    ///   Postgres. The slot stays due, so a restored key fires it.
     /// - Any other error, such as a failed write, goes to `first_error`, as
     ///   a run's error does. So the caller sees that a due slot did not fire.
     pub(super) fn fire_due_schedules(
@@ -247,7 +276,13 @@ impl SqliteRuntime {
             };
             match result {
                 Ok(outcome) => {
-                    if outcome.sealed {
+                    if !outcome.closed.is_empty() {
+                        // No cycle ends a sealed run, so the fire records
+                        // its terminal, as the Postgres cancel and
+                        // terminate routes do for the tick.
+                        for &(exec, status) in &outcome.closed {
+                            self.record_call_seal(exec, status);
+                        }
                         self.forget_sealed_strikes()?;
                     }
                     started |= outcome.created;
@@ -260,7 +295,8 @@ impl SqliteRuntime {
                             | SqliteError::Corrupt(_)
                             | SqliteError::Json(_)
                             | SqliteError::QuotaExceeded { .. }
-                    ) {
+                    ) && !self.schedule_input_undecodable(&name)
+                    {
                         first_error.get_or_insert(err);
                     }
                 }
@@ -269,10 +305,22 @@ impl SqliteRuntime {
         Ok(started)
     }
 
+    /// Whether the stored input of the schedule `name` does not decode. Such
+    /// a row only logs a warning, as on Postgres. Its slot stays due, so a
+    /// restored key fires it.
+    fn schedule_input_undecodable(&self, name: &str) -> bool {
+        schedule::stored_input(&self.conn, name)
+            .ok()
+            .flatten()
+            .is_some_and(|cell| self.payload_codecs.decode_column(&cell).is_err())
+    }
+
     /// The start options of a run of the schedule `due`. The retry policy
-    /// of the schedule wins over the type policy, as on Postgres.
+    /// of the schedule wins over the type policy, and the run takes the
+    /// queue of the schedule, as on Postgres.
     fn slot_config(&self, due: &Due, now: i64) -> SqliteResult<store::RunConfig> {
         let mut config = self.start_config(&due.workflow_name, now)?;
+        config.queue_name = Some(due.cfg.queue_name.clone());
         if let Some(retry) = &due.cfg.retry_policy {
             config.retry_policy_json = Some(stored_retry_json(
                 retry,
@@ -308,25 +356,25 @@ impl SqliteRuntime {
             config: &config,
             admission,
             now,
-            mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+            effects: super::completion::terminal_effects!(self),
         };
         let tx = self.conn.transaction()?;
         // Read the row again inside the transaction, so the slot cannot fire
         // twice.
-        let Some(due) = schedule::load_due(&tx, name, now)? else {
+        let Some(due) = claim_due(self.metrics.as_ref(), &tx, name, now)? else {
             return Ok(Outcome::default());
         };
         // A matching gate skips the slot before the tick, as on Postgres.
-        // The skip records its decision and moves the schedule to its next
-        // slot after `now`.
-        let owner = admission.and_then(|p| p.owner);
-        if let Some(gate) = admission::gate::blocking_gate(&tx, name, owner)? {
-            let detail = json!({ "gate_id": gate.id.to_string(), "reason": gate.reason });
+        // The skip records its decision, counts the block and moves the
+        // schedule to its next slot after `now`.
+        let (owner, queue) = (admission.and_then(|p| p.owner), &*due.cfg.queue_name);
+        if let Some(gate) = admission::gate::due_gate!(self, &tx, name, queue, owner)? {
+            let detail = json!({ "gate_id": gate.id.to_string(), "reason": gate.reason.as_str() });
             decide(&tx, &due, "skipped", "admission_blocked", detail, now, now);
             let next = next_fire_after(&due.cfg.schedule, at(now));
             schedule::set_next(&tx, name, &due.cfg, millis(next))?;
             tx.commit()?;
-            self.record_fire(name, &Outcome::skipped("admission_blocked"));
+            self.record_gate_skip(name, &gate);
             return Ok(Outcome::default());
         }
         let calendar = due
@@ -398,11 +446,21 @@ impl SqliteRuntime {
         Ok(outcome)
     }
 
-    /// Count the runs and the skip of one committed fire or drain, as the
-    /// Postgres tick does.
+    /// Record the skip of a slot that `gate` blocks: the skip metric and
+    /// one `harvest.admission.blocked`, as on Postgres.
+    fn record_gate_skip(&self, name: &str, gate: &autumn_harvest::admission_gate::AdmissionGate) {
+        self.record_fire(name, &Outcome::skipped("admission_blocked"));
+        admission::gate::count_block(&*self.metrics, gate);
+    }
+
+    /// Count the runs, the held starts and the skip of one committed fire
+    /// or drain, as the Postgres tick does.
     fn record_fire(&self, name: &str, outcome: &Outcome) {
         for _ in 0..outcome.runs {
             self.metrics.record_schedule_run("workflow", name);
+        }
+        for _ in 0..outcome.held {
+            self.metrics.record_start_throttled(name);
         }
         if let Some(reason) = outcome.skipped {
             self.metrics
@@ -459,9 +517,12 @@ impl SqliteRuntime {
             return Ok(Outcome::default());
         };
         // A matching gate keeps the buffer for a later pass, as the Postgres
-        // drain does.
+        // drain does. Each held pass counts one `harvest.admission.blocked`,
+        // as on Postgres.
         let owner = admission.and_then(|p| p.owner);
-        if admission::gate::blocking_gate(&tx, name, owner)?.is_some() {
+        let queue = due.cfg.queue_name.as_str();
+        if let Some(gate) = admission::gate::due_gate!(self, &tx, name, queue, owner)? {
+            admission::gate::count_block(&*self.metrics, &gate);
             return Ok(Outcome::default());
         }
         let room = if due.cfg.overlap_policy == OverlapPolicy::AllowAll {
@@ -476,12 +537,13 @@ impl SqliteRuntime {
             config: &config,
             admission,
             now,
-            mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+            effects: super::completion::terminal_effects!(self),
         };
         let mut buffered = due.buffered.clone();
         let mut dispatched: u32 = 0;
         let mut created = false;
         let mut runs: u32 = 0;
+        let mut held: u32 = 0;
         let mut all_past_end = false;
         while i64::from(dispatched) < room && !buffered.is_empty() {
             let slot = buffered[0];
@@ -508,10 +570,13 @@ impl SqliteRuntime {
                 Err(error) => return Err(error),
             };
             dispatched += 1;
-            if let Started::Run(run) = started {
-                created |= run.created;
-                runs += u32::from(run.created);
-                record_fired(&tx, &due, &run, true, now, due.next_run_at.unwrap_or(now));
+            match started {
+                Started::Run(run) => {
+                    created |= run.created;
+                    runs += u32::from(run.created);
+                    record_fired(&tx, &due, &run, true, now, due.next_run_at.unwrap_or(now));
+                }
+                Started::Held => held += 1,
             }
         }
         let runs_started = due.runs_started.saturating_add(dispatched);
@@ -521,6 +586,7 @@ impl SqliteRuntime {
         let outcome = Outcome {
             created,
             runs,
+            held,
             ..Outcome::default()
         };
         self.record_fire(name, &outcome);
@@ -528,20 +594,39 @@ impl SqliteRuntime {
     }
 }
 
+/// Read the due row of `name` inside the fire transaction `tx`.
+///
+/// The transaction is the claim of the slot, so a due row records
+/// `harvest.schedule.fire_attempts` with the outcome `claimed`. The Postgres
+/// tick counts its claim before the gate and the tick too. One writer owns
+/// the file, so no tick here loses a race.
+fn claim_due(
+    metrics: &dyn MetricsRecorder,
+    tx: &Connection,
+    name: &str,
+    now: i64,
+) -> SqliteResult<Option<Due>> {
+    let due = schedule::load_due(tx, name, now)?;
+    if let Some(due) = &due {
+        metrics.record_schedule_fire_attempt(&due.workflow_name, FIRE_ATTEMPT_CLAIMED);
+    }
+    Ok(due)
+}
+
 /// Apply the overlap verdict `verdict` of `run`. Returns `None` when the
-/// slot does not fire now. Otherwise it returns the freed runs and whether
-/// a seal ran.
+/// slot does not fire now. Otherwise it returns the freed runs and each run
+/// that a seal closed.
 fn apply_overlap(
     tx: &Connection,
     due: &Due,
     run: &Run,
     verdict: Overlap,
     activities: &HashMap<String, ActivitySpec>,
-    now: i64,
-) -> SqliteResult<Option<(i64, bool)>> {
+    (now, fire): (i64, Fire<'_>),
+) -> SqliteResult<Option<(i64, Closed)>> {
     let name = &due.workflow_name;
     match verdict {
-        Overlap::Proceed => Ok(Some((0, false))),
+        Overlap::Proceed => Ok(Some((0, Vec::new()))),
         Overlap::Drop {
             reason,
             next,
@@ -573,8 +658,12 @@ fn apply_overlap(
             schedule::set_buffer(tx, due, &buffered, next)?;
             Ok(None)
         }
-        Overlap::Cancel(limit) => clean_up(tx, due, limit, false, activities, now).map(Some),
-        Overlap::Terminate(limit) => clean_up(tx, due, limit, true, activities, now).map(Some),
+        Overlap::Cancel(limit) => {
+            clean_up(tx, due, limit, false, activities, (now, fire)).map(Some)
+        }
+        Overlap::Terminate(limit) => {
+            clean_up(tx, due, limit, true, activities, (now, fire)).map(Some)
+        }
     }
 }
 
@@ -630,11 +719,19 @@ fn fire_run(
     };
     let mut outcome = Outcome::default();
     let verdict = schedule_tick::overlap(tick, run, running, &due.buffered);
-    let Some((freed, sealed)) = apply_overlap(tx, due, run, verdict, activities, now)? else {
+    let Some((freed, closed)) = apply_overlap(
+        tx,
+        due,
+        run,
+        verdict,
+        activities,
+        (now, Fire::All(&launcher.effects)),
+    )?
+    else {
         return Ok(outcome);
     };
     running -= freed;
-    outcome.sealed = sealed;
+    outcome.closed = closed;
 
     let mut dispatched: u32 = 0;
     let mut last_run_at = None;
@@ -668,12 +765,15 @@ fn fire_run(
         dispatched += 1;
         last_run_at = Some(effective.as_millisecond());
         last_fired = Some(original);
-        if let Started::Run(slot_run) = started {
-            outcome.created |= slot_run.created;
-            outcome.runs += u32::from(slot_run.created);
-            let next_slot =
-                next_fire_after(&due.cfg.schedule, original).map_or(now, Timestamp::as_millisecond);
-            record_fired(tx, due, &slot_run, false, now, next_slot);
+        match started {
+            Started::Run(slot_run) => {
+                outcome.created |= slot_run.created;
+                outcome.runs += u32::from(slot_run.created);
+                let next_slot = next_fire_after(&due.cfg.schedule, original)
+                    .map_or(now, Timestamp::as_millisecond);
+                record_fired(tx, due, &slot_run, false, now, next_slot);
+            }
+            Started::Held => outcome.held += 1,
         }
     }
 

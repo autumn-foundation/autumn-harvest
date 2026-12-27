@@ -14,6 +14,13 @@ kind = ["ddl"]
 tables = ["harvest_executions"]
 measured = "unmeasured"
 
+["add_assigned_build"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
 ["add_dispatch_task_columns"]
 driver = "setup"
 backend = ["sqlite"]
@@ -28,6 +35,13 @@ kind = ["ddl", "read"]
 tables = ["harvest_events"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schema.md"
+
+["add_remote_tasks"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl", "read"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
 
 ["add_run_config_columns"]
 driver = "setup"
@@ -114,4 +128,11 @@ driver = "setup"
 backend = ["sqlite"]
 kind = ["ddl", "read", "write"]
 tables = ["harvest_llm_ledger"]
+measured = "unmeasured"
+
+["add_inbox_applied_target"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl", "read"]
+tables = ["harvest_inbox_applied"]
 measured = "unmeasured"

@@ -15,3 +15,11 @@ kind = ["read"]
 tables = ["harvest_completion_triggers"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["restore_shard"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_completion_triggers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"

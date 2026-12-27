@@ -32,7 +32,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT workflow_name FROM harvest_schedules WHERE paused = 0 AND auto_paused_at IS NULL AND exha...` | `harvest_schedules`: full scan of index `sqlite_autoindex_harvest_schedules_1` |
+| 1 | `SELECT workflow_name FROM harvest_schedules WHERE paused = 0 AND auto_paused_at IS NULL AND exhau...` | `harvest_schedules`: full scan of index `sqlite_autoindex_harvest_schedules_1` |
 
 ## `cleanup_targets`
 
@@ -40,7 +40,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT exec_id, state FROM harvest_executions WHERE schedule_name = ?1 AND state IN ('RUNNING', ...` | `harvest_executions`: Search on `idx_harvest_executions_schedule` |
+| 1 | `SELECT exec_id, state FROM harvest_executions WHERE schedule_name = ?1 AND state IN ('RUNNING', '...` | `harvest_executions`: Search on `idx_harvest_executions_schedule` |
 
 ## `clear_override`
 
@@ -56,9 +56,9 @@ Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_schedule_d
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT id, schedule_name, target_kind, decision, reason_code, detail_json, occurred_at, next_fir...` | `harvest_schedule_decisions`: no usable index |
+| 1 | `SELECT id, schedule_name, target_kind, decision, reason_code, detail_json, occurred_at, next_fire...` | `harvest_schedule_decisions`: no usable index |
 
-## `delete`
+## `delete_in`
 
 Statements: 3. Backend: SQLite. Tables with no usable index: none.
 
@@ -74,7 +74,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_schedules`
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT workflow_name FROM harvest_schedules WHERE paused = 0 AND auto_paused_at IS NULL AND exha...` | `harvest_schedules`: no usable index |
+| 1 | `SELECT workflow_name FROM harvest_schedules WHERE paused = 0 AND auto_paused_at IS NULL AND exhau...` | `harvest_schedules`: no usable index |
 
 ## `exhaust`
 
@@ -82,7 +82,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `UPDATE harvest_schedules SET exhausted_at = ?2, exhausted_reason = ?3, next_run_at = NULL, due_a...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 1 | `UPDATE harvest_schedules SET exhausted_at = ?2, exhausted_reason = ?3, next_run_at = NULL, due_at...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
 
 ## `finish_drain`
 
@@ -98,7 +98,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `UPDATE harvest_schedules SET next_run_at = ?2, due_at = ?3, runs_started = ?4, exhausted_at = CA...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 1 | `UPDATE harvest_schedules SET next_run_at = ?2, due_at = ?3, runs_started = ?4, exhausted_at = CAS...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
 
 ## `list`
 
@@ -106,9 +106,9 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT workflow_name, schedule_json, paused, next_run_at, last_run_at, max_active_runs, input_js...` | `harvest_schedules`: full scan of index `sqlite_autoindex_harvest_schedules_1` |
+| 1 | `SELECT workflow_name, schedule_json, paused, next_run_at, last_run_at, max_active_runs, input_jso...` | `harvest_schedules`: full scan of index `sqlite_autoindex_harvest_schedules_1` |
 
-## `load_code`
+## `load_stored_code`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
@@ -122,7 +122,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT input_json, overlap_policy, max_active_runs, paused, schedule_json, effective_json, runs_...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 1 | `SELECT input_json, overlap_policy, max_active_runs, paused, schedule_json, effective_json, runs_s...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
 
 ## `load_override`
 
@@ -138,8 +138,8 @@ Statements: 2. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT schedule_json, effective_json, next_run_at, runs_started, consecutive_failure_count, buff...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
-| 2 | `SELECT schedule_json, effective_json, next_run_at, runs_started, consecutive_failure_count, buff...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 1 | `SELECT schedule_json, effective_json, next_run_at, runs_started, consecutive_failure_count, buffe...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 2 | `SELECT schedule_json, effective_json, next_run_at, runs_started, consecutive_failure_count, buffe...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
 
 ## `on_run_closed`
 
@@ -147,10 +147,10 @@ Statements: 4. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT schedule_name, workflow_id, state, schedule_origin FROM harvest_executions WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
-| 2 | `UPDATE harvest_schedules SET consecutive_failure_count = 0, auto_paused_at = NULL WHERE workflow...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
-| 3 | `SELECT effective_json, schedule_json, consecutive_failure_count FROM harvest_schedules WHERE wor...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
-| 4 | `UPDATE harvest_schedules SET consecutive_failure_count = ?2, auto_paused_at = ?3 WHERE workflow_...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 1 | `SELECT effective_json, schedule_json, consecutive_failure_count FROM harvest_schedules WHERE work...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 2 | `SELECT schedule_name, workflow_id, state, schedule_origin FROM harvest_executions WHERE exec_id = ?1` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+| 3 | `UPDATE harvest_schedules SET consecutive_failure_count = 0, auto_paused_at = NULL WHERE workflow_...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 4 | `UPDATE harvest_schedules SET consecutive_failure_count = ?2, auto_paused_at = ?3 WHERE workflow_n...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
 
 ## `record_catchup_drops`
 
@@ -158,7 +158,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `UPDATE harvest_schedules SET last_catchup_dropped = ?2, last_catchup_at = ?3 WHERE workflow_name...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 1 | `UPDATE harvest_schedules SET last_catchup_dropped = ?2, last_catchup_at = ?3 WHERE workflow_name ...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
 
 ## `record_decision`
 
@@ -166,9 +166,9 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `INSERT INTO harvest_schedule_decisions (schedule_name, target_kind, decision, reason_code, detai...` | no table |
+| 1 | `INSERT INTO harvest_schedule_decisions (schedule_name, target_kind, decision, reason_code, detail...` | no table |
 
-## `replace_override`
+## `replace_override_in`
 
 Statements: 2. Backend: SQLite. Tables with no usable index: none.
 
@@ -199,7 +199,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `UPDATE harvest_schedules SET buffered_runs_json = ?2, next_run_at = ?3, due_at = ?4 WHERE workfl...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 1 | `UPDATE harvest_schedules SET buffered_runs_json = ?2, next_run_at = ?3, due_at = ?4 WHERE workflo...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
 
 ## `set_due_at`
 
@@ -217,16 +217,24 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `UPDATE harvest_schedules SET next_run_at = ?2, due_at = ?3 WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
 
-## `set_paused`
+## `set_paused_in`
 
 Statements: 4. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT schedule_json, paused, effective_json FROM harvest_schedules WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
-| 2 | `UPDATE harvest_schedules SET paused = 1, pause_reason = ?2 WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
-| 3 | `UPDATE harvest_schedules SET auto_paused_at = NULL, consecutive_failure_count = 0 WHERE workflow...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
-| 4 | `UPDATE harvest_schedules SET paused = 0, next_run_at = ?2, due_at = ?3, pause_reason = NULL WHER...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 2 | `UPDATE harvest_schedules SET auto_paused_at = NULL, consecutive_failure_count = 0 WHERE workflow_...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 3 | `UPDATE harvest_schedules SET paused = 0, next_run_at = ?2, due_at = ?3, pause_reason = NULL WHERE...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 4 | `UPDATE harvest_schedules SET paused = 1, pause_reason = ?2 WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+
+## `stored_code`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT code_json FROM harvest_schedules WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
 
 ## `write_row`
 
@@ -234,8 +242,9 @@ Statements: 5. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT schedule_json, next_run_at, runs_started, exhausted_at, buffered_runs_json FROM harvest_s...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
-| 2 | `INSERT INTO harvest_schedules (workflow_name, schedule_json, input_json, overlap_policy, max_act...` | no table |
-| 3 | `UPDATE harvest_schedules SET buffered_runs_json = ?2 WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
-| 4 | `UPDATE harvest_schedules SET exhausted_at = NULL, exhausted_reason = NULL WHERE workflow_name = ...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
-| 5 | `UPDATE harvest_schedules SET auto_paused_at = NULL WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 1 | `INSERT INTO harvest_schedules (workflow_name, schedule_json, input_json, overlap_policy, max_acti...` | no table |
+| 2 | `SELECT schedule_json, next_run_at, runs_started, exhausted_at, buffered_runs_json FROM harvest_sc...` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 3 | `UPDATE harvest_schedules SET auto_paused_at = NULL WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 4 | `UPDATE harvest_schedules SET buffered_runs_json = ?2 WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+| 5 | `UPDATE harvest_schedules SET exhausted_at = NULL, exhausted_reason = NULL WHERE workflow_name = ?1` | `harvest_schedules`: Search on `sqlite_autoindex_harvest_schedules_1` |
+

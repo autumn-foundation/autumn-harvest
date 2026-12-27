@@ -83,11 +83,9 @@ impl SqlitePolicyLog {
     fn prepare(conn: Connection) -> SqliteResult<Self> {
         // As in `SqliteRuntime::open`: wait for another writer, and keep a
         // commit across a crash.
-        conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;\n\
-             PRAGMA journal_mode = WAL;\n\
-             PRAGMA synchronous = FULL;",
-        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        crate::wal_mode::enter(&conn)?;
+        conn.execute_batch("PRAGMA synchronous = FULL;")?;
         conn.execute_batch(POLICY_SCHEMA)?;
         Ok(Self {
             conn: Mutex::new(conn),

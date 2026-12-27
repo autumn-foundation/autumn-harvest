@@ -407,6 +407,105 @@ async fn a_retention_pass_demotes_the_run_into_a_summary() {
     wire_contract::summaries_shape(&body);
 }
 
+// ── The completion trigger fire GC ──────────────────────────────────────────
+
+/// A summary age of one hour, with no history age, as the Postgres fire GC
+/// tests use.
+fn fire_gc_config(dry_run: bool) -> RetentionConfig {
+    RetentionConfig {
+        tick_interval_secs: 3600,
+        dry_run,
+        ..RetentionConfig::default()
+    }
+    .with_summary_retention(SummaryPolicy::for_duration(Duration::from_secs(3_600)))
+}
+
+/// Seed one fire of a run that no row holds, at `fired_at`. Returns the
+/// source id.
+fn seed_orphan_fire(dir: &Path, fired_at: Timestamp) -> String {
+    let source = ExecutionId::new().to_string();
+    raw(dir)
+        .execute(
+            "INSERT INTO harvest_completion_trigger_fires \
+               (source_exec_id, trigger_id, fired_at_us) VALUES (?1, 'trigger', ?2)",
+            rusqlite::params![source, fired_at.as_microsecond()],
+        )
+        .unwrap();
+    source
+}
+
+/// The source ids of the fire rows, in order.
+fn fire_sources(dir: &Path) -> Vec<String> {
+    let conn = raw(dir);
+    let mut stmt = conn
+        .prepare("SELECT source_exec_id FROM harvest_completion_trigger_fires ORDER BY 1")
+        .unwrap();
+    stmt.query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Ask for a pass, and wait for the end of a pass that started after `since`.
+async fn run_pass_after(client: &TestClient, since: Timestamp) -> Value {
+    client
+        .post("/harvest/admin/retention/run-now")
+        .send()
+        .await
+        .assert_ok();
+    eventually(client, "/admin/retention", |status, body| {
+        status == 200
+            && body["per_shard"][0]["ran_at"]
+                .as_str()
+                .and_then(|at| at.parse::<Timestamp>().ok())
+                .is_some_and(|at| at > since)
+    })
+    .await
+}
+
+/// A retention pass with a summary policy deletes a fire past the summary
+/// age, and keeps a young fire. The Postgres twin is
+/// `summary_gc_prunes_a_delivered_fire_past_the_horizon`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retention_pass_deletes_an_expired_trigger_fire() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), "dev", plugin().retention(fire_gc_config(false)));
+    let now = Timestamp::now();
+    seed_orphan_fire(dir.path(), now - SignedDuration::from_hours(48));
+    let young = seed_orphan_fire(dir.path(), now - SignedDuration::from_mins(5));
+
+    let status = run_pass_after(&client, Timestamp::now()).await;
+    assert_eq!(
+        status["per_shard"][0]["last_error"],
+        Value::Null,
+        "{status}"
+    );
+    assert_eq!(
+        fire_sources(dir.path()),
+        vec![young],
+        "only the young fire stays"
+    );
+}
+
+/// A dry run deletes no fire. The Postgres twin is
+/// `fire_gc_does_nothing_in_dry_run`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dry_run_retention_pass_keeps_an_expired_trigger_fire() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), "dev", plugin().retention(fire_gc_config(true)));
+    let old = seed_orphan_fire(
+        dir.path(),
+        Timestamp::now() - SignedDuration::from_hours(48),
+    );
+
+    run_pass_after(&client, Timestamp::now()).await;
+    assert_eq!(
+        fire_sources(dir.path()),
+        vec![old],
+        "a dry run keeps the fire"
+    );
+}
+
 /// An erasure of a run that only a summary keeps answers `200`. It
 /// tombstones the result and the search attributes of the summary.
 #[tokio::test(flavor = "multi_thread")]

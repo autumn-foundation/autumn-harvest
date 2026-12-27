@@ -76,6 +76,22 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT id, original_task_id, queue_name, task_type, exec_id, activity_name, input_json, error, attem...` | `harvest_dead_letters`: Full scan of index `idx_harvest_dead_letters_failed_at` |
 
+## `list_selected`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT id, original_task_id, queue_name, task_type, exec_id, activity_name, input_json, error, attem...` | `harvest_dead_letters`: Full scan of index `idx_harvest_dead_letters_failed_at`<br>`harvest_executions`: Search on `idx_harvest_executions_type_state` |
+
+## `newest_age_secs`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT MAX(failed_at) FROM harvest_dead_letters` | `harvest_dead_letters`: Search on covering index `idx_harvest_dead_letters_failed_at` |
+
 ## `redrive_run`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.

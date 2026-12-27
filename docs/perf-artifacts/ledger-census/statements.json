@@ -3423,6 +3423,63 @@
    }
   }
  },
+ "docs/ledger/autumn-harvest-sqlite/agent_policy_log.toml": {
+  "SqlitePolicyLog::prepare": {
+   "CREATE INDEX IF NOT EXISTS harvest_agent_policy_audit_kind_idx\nON harvest_agent_policy_audit (kind, policy, id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_agent_policies (\nkind TEXT NOT NULL CHECK (kind <> ''),\npolicy TEXT NOT NULL CHECK (policy <> ''),\nbody TEXT,\nrevision INTEGER NOT NULL CHECK (revision >= 1),\nupdated_by TEXT NOT NULL CHECK (updated_by <> ''),\nupdated_at_ms INTEGER NOT NULL,\nPRIMARY KEY (kind, policy)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_agent_policy_audit (\nid INTEGER PRIMARY KEY AUTOINCREMENT,\nkind TEXT NOT NULL CHECK (kind <> ''),\npolicy TEXT NOT NULL CHECK (policy <> ''),\nrevision INTEGER NOT NULL CHECK (revision >= 1),\naction TEXT NOT NULL CHECK (action IN ('set', 'reset')),\nactor TEXT NOT NULL CHECK (actor <> ''),\nold_body TEXT,\nnew_body TEXT,\nat_ms INTEGER NOT NULL\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  }
+ },
+ "docs/ledger/autumn-harvest-sqlite/agent_store.toml": {
+  "SqliteAgentStoreDb::prepare": {
+   "CREATE INDEX IF NOT EXISTS harvest_agent_transcripts_created_idx\nON harvest_agent_transcripts (created_at_ms);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS harvest_agent_transcripts_run_idx\nON harvest_agent_transcripts (session, run_id, created_at_ms DESC);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_agent_store_docs (\nstore TEXT NOT NULL CHECK (store IN ('episodes', 'memory')),\nscope TEXT NOT NULL CHECK (scope <> ''),\nversion INTEGER NOT NULL CHECK (version >= 1),\nbody BLOB NOT NULL,\nupdated_at_ms INTEGER NOT NULL,\nPRIMARY KEY (store, scope)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_agent_transcripts (\ndigest TEXT NOT NULL CHECK (digest <> ''),\nsession TEXT NOT NULL,\nrun_id TEXT NOT NULL,\nbody BLOB NOT NULL,\ncreated_at_ms INTEGER NOT NULL,\nPRIMARY KEY (digest, session)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  }
+ },
  "docs/ledger/autumn-harvest-sqlite/append_only.toml": {
   "with_guard_off": {
    "BEGIN DEFERRED": {
@@ -3433,6 +3490,20 @@
     "types": {}
    },
    "COMMIT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_event_rewrite_sanction (\nrewrite TEXT NOT NULL\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_events_append_only_guard\nBEFORE UPDATE ON harvest_events\nBEGIN\nSELECT RAISE(ABORT, 'harvest_events is append-only: the update changes a column other than event_json')\nWHERE NEW.rowid IS NOT OLD.rowid\nOR NEW.exec_id IS NOT OLD.exec_id\nOR NEW.seq IS NOT OLD.seq\nOR NEW.recorded_at IS NOT OLD.recorded_at;\nSELECT RAISE(ABORT, 'harvest_events is append-only: the update changes the event type')\nWHERE json_extract(NEW.event_json, '$.type') IS NOT json_extract(OLD.event_json, '$.type');\nSELECT RAISE(ABORT, 'harvest_events is append-only: the update rewrites event_json without a sanction')\nWHERE NEW.event_json IS NOT OLD.event_json\nAND NOT EXISTS (SELECT 1 FROM harvest_event_rewrite_sanction\nWHERE rewrite IN ('erase', 'codec_rotation'));\nEND;": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -3503,6 +3574,47 @@
     "types": {}
    },
    "UPDATE harvest_events SET event_json = replace(event_json, '\"step\":1', '\"step\":41') WHERE exec_id = ?1 AND event_json LIKE '%ActivityCompleted%' AND event_json LIKE '%\"step\":1%'": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  }
+ },
+ "docs/ledger/autumn-harvest-sqlite/audit_export.toml": {
+  "ensure_cursor_row": {
+   "CREATE INDEX IF NOT EXISTS harvest_audit_log_unexported_idx ON harvest_audit_log (occurred_at_us, id) WHERE export_seq IS NULL": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "upgrade": {
+   "CREATE INDEX IF NOT EXISTS harvest_audit_log_export_seq_idx\nON harvest_audit_log (export_seq, occurred_at_us)\nWHERE export_seq IS NOT NULL;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_audit_export_cursor (\nshard_id INTEGER PRIMARY KEY,\nlast_assigned_seq INTEGER NOT NULL DEFAULT 0,\nlast_acked_seq INTEGER NOT NULL DEFAULT 0,\nclaim_epoch INTEGER NOT NULL DEFAULT 0,\nlease_until_us INTEGER,\nnext_attempt_at_us INTEGER NOT NULL,\nconsecutive_failures INTEGER NOT NULL DEFAULT 0,\nlast_status INTEGER,\nlast_error TEXT,\nlast_delivered_at_us INTEGER,\nupdated_at_us INTEGER NOT NULL,\nretired_at_us INTEGER,\nchain_head BLOB,\nchain_start_seq INTEGER,\nchain_head_seq INTEGER,\nchain_newest_at_us INTEGER,\nchain_mac BLOB,\nCHECK (last_acked_seq >= 0 AND last_assigned_seq >= 0 AND consecutive_failures >= 0),\nCHECK (last_acked_seq <= last_assigned_seq)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_audit_purge_watermark (\nsingleton INTEGER PRIMARY KEY CHECK (singleton = 1),\nmax_purged_occurred_at_us INTEGER NOT NULL,\npurged_records INTEGER NOT NULL CHECK (purged_records >= 0),\nupdated_at_us INTEGER NOT NULL\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_audit_log_stamp_once_upd\nBEFORE UPDATE ON harvest_audit_log\nWHEN NOT (\nOLD.export_seq IS NULL AND NEW.export_seq IS NOT NULL\nAND OLD.chain_prev IS NULL AND OLD.chain_newest_before_us IS NULL\nAND OLD.chain_hash IS NULL AND OLD.chain_shard IS NULL\nAND NEW.id IS OLD.id AND NEW.occurred_at_us IS OLD.occurred_at_us\nAND NEW.actor IS OLD.actor AND NEW.operation IS OLD.operation\nAND NEW.target_type IS OLD.target_type AND NEW.target_id IS OLD.target_id\nAND NEW.route_or_command IS OLD.route_or_command\nAND NEW.request_id IS OLD.request_id\nAND NEW.idempotency_key IS OLD.idempotency_key\nAND NEW.status IS OLD.status AND NEW.error_summary IS OLD.error_summary\nAND NEW.shard_id IS OLD.shard_id AND NEW.source IS OLD.source\n)\nBEGIN\nSELECT RAISE(ABORT, 'harvest_audit_log rows do not change, except one export stamp');\nEND;": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -3709,6 +3821,187 @@
     "types": {}
    },
    "SELECT id, name, token_hash, scope, created_at_us, expires_at_us, last_used_at_us, revoked_at_us, created_by, tenant FROM harvest_api_tokens WHERE token_hash = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  }
+ },
+ "docs/ledger/autumn-harvest-sqlite/change_notes.toml": {
+  "install": {
+   "CREATE TEMP TABLE IF NOT EXISTS harvest_change_notes (\nexec_id TEXT NOT NULL,\nkind TEXT NOT NULL\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TEMP TRIGGER IF NOT EXISTS harvest_change_notes_attrs_trg\nAFTER UPDATE OF search_attrs ON harvest_executions\nBEGIN\nINSERT INTO harvest_change_notes (exec_id, kind) VALUES (NEW.exec_id, 'row');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TEMP TRIGGER IF NOT EXISTS harvest_change_notes_events_trg\nAFTER INSERT ON harvest_events\nBEGIN\nINSERT INTO harvest_change_notes (exec_id, kind) VALUES (NEW.exec_id, 'events');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TEMP TRIGGER IF NOT EXISTS harvest_change_notes_triage_trg\nAFTER UPDATE OF owner, severity, triage_note ON harvest_executions\nWHEN OLD.owner IS NOT NEW.owner\nOR OLD.severity IS NOT NEW.severity\nOR OLD.triage_note IS NOT NEW.triage_note\nBEGIN\nINSERT INTO harvest_change_notes (exec_id, kind) VALUES (NEW.exec_id, 'row');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  }
+ },
+ "docs/ledger/autumn-harvest-sqlite/completion_trigger.toml": {
+  "delete_outbox": {
+   "DELETE FROM harvest_completion_trigger_outbox WHERE id = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "insert_fire": {
+   "INSERT OR IGNORE INTO harvest_completion_trigger_fires (source_exec_id, trigger_id, fired_at_us, outcome, target_shard, target_workflow_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6)": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "insert_outbox": {
+   "INSERT INTO harvest_completion_trigger_outbox (id, source_exec_id, trigger_id, target_shard, target_workflow_name, target_workflow_id, target_input, queue_name, concurrency_key, concurrency_limit, priority, max_workflow_input_bytes, created_at_us, tenant) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, ?12, ?13)": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "list": {
+   "SELECT id, source_workflow_name, terminal_states, target_workflow_name, input_mapping, queue_name, is_static, created_at_us, updated_at_us, condition FROM harvest_completion_triggers ORDER BY created_at_us, id": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "load": {
+   "SELECT id, source_workflow_name, terminal_states, target_workflow_name, input_mapping, queue_name, is_static, created_at_us, updated_at_us, condition FROM harvest_completion_triggers WHERE id = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "load_by_source": {
+   "SELECT id, source_workflow_name, terminal_states, target_workflow_name, input_mapping, queue_name, is_static, created_at_us, updated_at_us, condition FROM harvest_completion_triggers WHERE source_workflow_name = ?1 ORDER BY created_at_us, id": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "load_fire": {
+   "SELECT outcome, target_shard, target_workflow_name, fired_at_us FROM harvest_completion_trigger_fires WHERE source_exec_id = ?1 AND trigger_id = ?2": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "load_source": {
+   "SELECT workflow_name, workflow_id, state, error, output_json, tenant, start_source, completion_callbacks, closed_at FROM harvest_executions WHERE exec_id = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "purge_expired_fires": {
+   "DELETE FROM harvest_completion_trigger_fires WHERE source_exec_id = ?1 AND trigger_id = ?2": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "SELECT f.fired_at_us, f.source_exec_id, f.trigger_id FROM harvest_completion_trigger_fires f INDEXED BY idx_harvest_completion_trigger_fires_fired_at WHERE f.fired_at_us < ?1 AND (f.fired_at_us, f.source_exec_id, f.trigger_id) > (?2, ?3, ?4) AND NOT EXISTS ( SELECT 1 FROM harvest_completion_trigger_outbox o WHERE o.source_exec_id = f.source_exec_id AND o.trigger_id = f.trigger_id) AND NOT EXISTS ( SELECT 1 FROM harvest_executions e WHERE e.exec_id = f.source_exec_id) ORDER BY f.fired_at_us, f.source_exec_id, f.trigger_id LIMIT ?5": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "query_outbox": {
+   "SELECT id, source_exec_id, trigger_id, target_workflow_name, target_workflow_id, target_input, max_workflow_input_bytes, tenant FROM harvest_completion_trigger_outbox WHERE next_attempt_at <= ?1 ORDER BY next_attempt_at, created_at_us, rowid LIMIT ?2": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "SELECT id, source_exec_id, trigger_id, target_workflow_name, target_workflow_id, target_input, max_workflow_input_bytes, tenant FROM harvest_completion_trigger_outbox WHERE next_attempt_at IS NULL ORDER BY created_at_us, rowid LIMIT ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "SELECT id, source_exec_id, trigger_id, target_workflow_name, target_workflow_id, target_input, max_workflow_input_bytes, tenant FROM harvest_completion_trigger_outbox WHERE next_attempt_at IS NULL ORDER BY created_at_us, rowid LIMIT ?1 OFFSET ?2": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "set_fire_outcome": {
+   "UPDATE harvest_completion_trigger_fires SET outcome = ?3 WHERE source_exec_id = ?1 AND trigger_id = ?2": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "stamp_outbox_backoff": {
+   "UPDATE harvest_completion_trigger_outbox SET next_attempt_at = ?2 WHERE id = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "sync_static": {
+   "DELETE FROM harvest_completion_triggers WHERE is_static = 1 AND id NOT IN (SELECT value FROM json_each(?1))": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "write": {
+   "INSERT INTO harvest_completion_triggers (id, source_workflow_name, terminal_states, target_workflow_name, input_mapping, queue_name, is_static, created_at_us, updated_at_us, condition) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9) ON CONFLICT (id) DO UPDATE SET source_workflow_name = excluded.source_workflow_name, terminal_states = excluded.terminal_states, target_workflow_name = excluded.target_workflow_name, input_mapping = excluded.input_mapping, queue_name = excluded.queue_name, is_static = MAX(is_static, excluded.is_static), updated_at_us = excluded.updated_at_us, condition = excluded.condition": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -4086,6 +4379,52 @@
   },
   "timed_history": {
    "SELECT event_json, recorded_at FROM harvest_events WHERE exec_id = ?1 ORDER BY seq": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  }
+ },
+ "docs/ledger/autumn-harvest-sqlite/outbox.toml": {
+  "install": {
+   "CREATE INDEX IF NOT EXISTS harvest_events_external_outcome_idx ON harvest_events (exec_id, COALESCE(json_extract(event_json, '$.data.signal_id'), json_extract(event_json, '$.data.cancel_id'), json_extract(event_json, '$.data.await_id'))) WHERE json_extract(event_json, '$.type') IN ('ExternalSignalDelivered', 'ExternalSignalFailed', 'ExternalCancelDelivered', 'ExternalCancelFailed', 'ExternalAwaitResolved', 'ExternalAwaitFailed');": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS harvest_external_outbox_claim_idx\nON harvest_external_outbox_pending (requested_at, exec_id, seq);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS harvest_external_outbox_resolve_idx\nON harvest_external_outbox_pending (exec_id, request_type, correlation_id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_external_outbox_pending (\nexec_id TEXT NOT NULL,\nseq INTEGER NOT NULL,\nrequest_type TEXT NOT NULL CHECK (request_type IN (\n'ExternalSignalRequested', 'ExternalCancelRequested', 'ExternalAwaitRequested')),\ncorrelation_id TEXT NOT NULL,\nrequested_at INTEGER NOT NULL,\nPRIMARY KEY (exec_id, seq)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_external_outbox_request_trg AFTER INSERT ON harvest_events WHEN json_extract(NEW.event_json, '$.type') IN ('ExternalSignalRequested', 'ExternalCancelRequested', 'ExternalAwaitRequested') BEGIN INSERT OR IGNORE INTO harvest_external_outbox_pending (exec_id, seq, request_type, correlation_id, requested_at) SELECT NEW.exec_id, NEW.seq, json_extract(NEW.event_json, '$.type'), r.id, NEW.recorded_at FROM (SELECT COALESCE(json_extract(NEW.event_json, '$.data.signal_id'), json_extract(NEW.event_json, '$.data.cancel_id'), json_extract(NEW.event_json, '$.data.await_id')) AS id) AS r WHERE r.id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM harvest_events AS o WHERE o.exec_id = NEW.exec_id AND json_extract(o.event_json, '$.type') IN ('ExternalSignalDelivered', 'ExternalSignalFailed', 'ExternalCancelDelivered', 'ExternalCancelFailed', 'ExternalAwaitResolved', 'ExternalAwaitFailed') AND CASE json_extract(o.event_json, '$.type') WHEN 'ExternalSignalDelivered' THEN 'ExternalSignalRequested' WHEN 'ExternalSignalFailed' THEN 'ExternalSignalRequested' WHEN 'ExternalCancelDelivered' THEN 'ExternalCancelRequested' WHEN 'ExternalCancelFailed' THEN 'ExternalCancelRequested' WHEN 'ExternalAwaitResolved' THEN 'ExternalAwaitRequested' WHEN 'ExternalAwaitFailed' THEN 'ExternalAwaitRequested' END = json_extract(NEW.event_json, '$.type') AND COALESCE(json_extract(o.event_json, '$.data.signal_id'), json_extract(o.event_json, '$.data.cancel_id'), json_extract(o.event_json, '$.data.await_id')) = r.id); END;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_external_outbox_resolve_trg AFTER INSERT ON harvest_events WHEN json_extract(NEW.event_json, '$.type') IN ('ExternalSignalDelivered', 'ExternalSignalFailed', 'ExternalCancelDelivered', 'ExternalCancelFailed', 'ExternalAwaitResolved', 'ExternalAwaitFailed') BEGIN DELETE FROM harvest_external_outbox_pending WHERE exec_id = NEW.exec_id AND request_type = CASE json_extract(NEW.event_json, '$.type') WHEN 'ExternalSignalDelivered' THEN 'ExternalSignalRequested' WHEN 'ExternalSignalFailed' THEN 'ExternalSignalRequested' WHEN 'ExternalCancelDelivered' THEN 'ExternalCancelRequested' WHEN 'ExternalCancelFailed' THEN 'ExternalCancelRequested' WHEN 'ExternalAwaitResolved' THEN 'ExternalAwaitRequested' WHEN 'ExternalAwaitFailed' THEN 'ExternalAwaitRequested' END AND correlation_id = COALESCE(json_extract(NEW.event_json, '$.data.signal_id'), json_extract(NEW.event_json, '$.data.cancel_id'), json_extract(NEW.event_json, '$.data.await_id')); END;": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -4993,7 +5332,574 @@
  },
  "docs/ledger/autumn-harvest-sqlite/runtime/open.toml": {
   "SqliteRuntime::prepare": {
+   "-- A batch operation, as on Postgres. The row is the durable job state, so a\n-- job goes on after a reopen. Each drive pass dispatches one chunk of each\n-- open job. The times hold epoch microseconds. The table is new, so\n-- `CREATE TABLE IF NOT EXISTS` adds it to an older file.\nCREATE TABLE IF NOT EXISTS harvest_batch_jobs (\nid TEXT PRIMARY KEY,\naction TEXT NOT NULL, -- `Cancel`, `Terminate` or `Signal`.\nfilter_json TEXT NOT NULL, -- the `BatchFilter` as JSON.\nsignal_name TEXT, -- set for a `Signal` job only.\nsignal_payload_json TEXT,\nstatus TEXT NOT NULL DEFAULT 'Pending',\ntotal INTEGER NOT NULL DEFAULT 0, -- the targets at the first claim.\ncompleted INTEGER NOT NULL DEFAULT 0,\nfailed INTEGER NOT NULL DEFAULT 0,\nerrors_json TEXT NOT NULL DEFAULT '[]',\nprocessed_ids_json TEXT NOT NULL DEFAULT '[]', -- each dispatched run, so a\n-- later pass skips it.\ncreated_at INTEGER NOT NULL,\nupdated_at INTEGER NOT NULL,\nstarted_at INTEGER,\ncompleted_at INTEGER,\nidempotency_key TEXT,\ncreated_by TEXT\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- A delivery redrive deletes the `CALLBACK` row of its delivery, as the\n-- Postgres `idx_harvest_dl_original_task` serves it. `CREATE INDEX IF NOT\n-- EXISTS` adds it to an older file.\nCREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_original_task\nON harvest_dead_letters (original_task_id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- A pause counts the held tasks of its name, and a resume credits them. The\n-- task table keeps its `DONE` rows until retention, so these partial indexes\n-- hold only the `PENDING` rows. A hold then reads its backlog, not the whole\n-- history of the file.\nCREATE INDEX IF NOT EXISTS idx_harvest_tasks_pending_name\nON harvest_tasks (name) WHERE state = 'PENDING';": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- A purge deletes the attempts of a batch of runs by `exec_id` (issue\n-- #2031), as for `harvest_tasks` above.\nCREATE INDEX IF NOT EXISTS idx_harvest_activity_attempts_exec\nON harvest_activity_attempts (exec_id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- A purge deletes the references of a batch of runs by `exec_id`.\nCREATE INDEX IF NOT EXISTS idx_harvest_payload_refs_exec\nON harvest_payload_refs (exec_id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- A row changes once: the claim sets the three stamp columns of an\n-- unstamped row. Each other `UPDATE` fails. The guard names each other\n-- column, and a test in `schema.rs` checks that it names each one.\nCREATE TRIGGER IF NOT EXISTS harvest_write_ledger_stamp_once\nBEFORE UPDATE ON harvest_write_ledger\nWHEN OLD.export_seq IS NOT NULL\nOR NEW.export_seq IS NULL\nOR NEW.exec_id IS NOT OLD.exec_id\nOR NEW.activity_id IS NOT OLD.activity_id\nOR NEW.attempt IS NOT OLD.attempt\nOR NEW.entry_index IS NOT OLD.entry_index\nOR NEW.step IS NOT OLD.step\nOR NEW.activity_type IS NOT OLD.activity_type\nOR NEW.occurred_at_us IS NOT OLD.occurred_at_us\nOR NEW.call_exec_id IS NOT OLD.call_exec_id\nOR NEW.call_step IS NOT OLD.call_step\nOR NEW.call_id IS NOT OLD.call_id\nOR NEW.tool IS NOT OLD.tool\nOR NEW.outcome IS NOT OLD.outcome\nOR NEW.unknown_cause IS NOT OLD.unknown_cause\nOR NEW.unknown_attempt IS NOT OLD.unknown_attempt\nOR NEW.class_scope IS NOT OLD.class_scope\nOR NEW.class_code IS NOT OLD.class_code\nOR NEW.class_declared IS NOT OLD.class_declared\nOR NEW.class_basis IS NOT OLD.class_basis\nOR NEW.flags IS NOT OLD.flags\nOR NEW.residue IS NOT OLD.residue\nOR NEW.irreversible IS NOT OLD.irreversible\nOR NEW.violations IS NOT OLD.violations\nOR NEW.waiver IS NOT OLD.waiver\nOR NEW.compensation IS NOT OLD.compensation\nOR NEW.input_digest IS NOT OLD.input_digest\nOR NEW.output_digest IS NOT OLD.output_digest\nBEGIN\nSELECT RAISE(ABORT, 'harvest_write_ledger is append-only: the claim stamps a row once (issue #3072)');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- A run that ends breaks its `ACTIVE` sessions. A purge deletes the rows of\n-- a batch of runs.\nCREATE INDEX IF NOT EXISTS idx_harvest_sessions_exec\nON harvest_sessions (exec_id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- A terminal write and a purge find the rows of one run.\nCREATE INDEX IF NOT EXISTS idx_harvest_external_tasks_exec\nON harvest_external_tasks (exec_id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- A usage report reads the ledger in a window of `recorded_at`.\nCREATE INDEX IF NOT EXISTS idx_harvest_llm_ledger_recorded_at\nON harvest_llm_ledger (recorded_at);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- An acquire counts the `ACTIVE` sessions of its host.\nCREATE INDEX IF NOT EXISTS idx_harvest_sessions_host\nON harvest_sessions (host_worker_id, state);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- An operator admission gate, as on Postgres. Each start producer reads the\n-- active gates in its start transaction and refuses a matching new run. A\n-- lift sets `lifted_at`, so the row stays as an audit of the gate. The times\n-- hold epoch microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS`\n-- adds it to an older file.\nCREATE TABLE IF NOT EXISTS harvest_admission_gates (\nid TEXT PRIMARY KEY,\nscope_kind TEXT NOT NULL, -- `fleet`, `workflow_name`, `queue`, `shard_id` or `owner`.\nscope_value TEXT, -- NULL for a `fleet` gate.\nreason TEXT NOT NULL,\nmessage TEXT,\ncreated_at INTEGER NOT NULL,\ncreated_by TEXT NOT NULL,\nexpires_at INTEGER, -- NULL = no expiry.\nlifted_at INTEGER, -- NULL = not lifted.\nlifted_by TEXT\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- Cron and interval schedules (issue #2031). The workflow name is the key,\n-- as on Postgres. Each `poll_once` pass fires the rows whose slot is due.\nCREATE TABLE IF NOT EXISTS harvest_schedules (\nworkflow_name TEXT PRIMARY KEY,\nschedule_json TEXT NOT NULL, -- the `Schedule` spec as JSON\ninput_json TEXT NOT NULL, -- the input of each run\noverlap_policy TEXT NOT NULL, -- skip | allow_all\nmax_active_runs INTEGER NOT NULL, -- the run limit of `skip`\npaused INTEGER NOT NULL DEFAULT 0,\nnext_run_at INTEGER, -- the next slot in epoch milliseconds.\n-- NULL = never fires.\nlast_run_at INTEGER, -- the slot of the last started run in\n-- epoch milliseconds\ncode_json TEXT, -- the code `WorkflowSchedule` as JSON\n-- (issue #2390). The row holds the\n-- effective value; an override\n-- merges over this one.\npause_reason TEXT, -- the reason of the pause, while\n-- paused (issue #2471)\neffective_json TEXT, -- the effective `WorkflowSchedule`\n-- as JSON. NULL on an old row.\nbuffered_runs_json TEXT NOT NULL DEFAULT '[]', -- the buffered slots\nruns_started INTEGER NOT NULL DEFAULT 0,\nexhausted_at INTEGER, -- when a bound ended the schedule\nexhausted_reason TEXT, -- end_at_reached | max_runs_exhausted\nconsecutive_failure_count INTEGER NOT NULL DEFAULT 0,\nauto_paused_at INTEGER, -- when the failure limit paused it\ndue_at INTEGER, -- the jittered fire time of the\n-- next slot, for the wake time\nlast_catchup_dropped INTEGER NOT NULL DEFAULT 0,\nlast_catchup_at INTEGER\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- Each timer arm reads `MAX(arm_seq)` over every timer row (issue #2429). Fired\n-- rows stay until retention purges their run, so without this index each arm\n-- reads the whole table. The column exists in every file, so the base schema\n-- builds the index.\nCREATE INDEX IF NOT EXISTS idx_harvest_timers_arm_seq\nON harvest_timers (arm_seq);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- External (task-token) activity handoffs. One row per token. A dispatcher\n-- reads the `PENDING` rows and settles each token. The deadline also lives in\n-- `harvest_timers`, so it fires through the timer path. The table is new, so\n-- `CREATE TABLE IF NOT EXISTS` adds it to an older file.\nCREATE TABLE IF NOT EXISTS harvest_external_tasks (\ntoken TEXT PRIMARY KEY,\nexec_id TEXT NOT NULL,\nactivity_id TEXT NOT NULL,\nname TEXT NOT NULL, -- the activity name\nqueue TEXT NOT NULL,\ninput_json TEXT NOT NULL,\nstate TEXT NOT NULL, -- PENDING | COMPLETED | FAILED |\n-- TIMED_OUT | CANCELLED\ncreated_at INTEGER NOT NULL, -- epoch milliseconds\nupdated_at INTEGER NOT NULL, -- epoch milliseconds\ndeadline_at INTEGER NOT NULL -- the schedule-to-close deadline in\n-- epoch milliseconds\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- Named sets of excluded dates for calendar-aware schedules, as on\n-- Postgres. A built-in calendar cannot be deleted.\nCREATE TABLE IF NOT EXISTS harvest_calendars (\nname TEXT PRIMARY KEY,\ndescription TEXT,\nbuilt_in INTEGER NOT NULL DEFAULT 0,\ncreated_at INTEGER NOT NULL, -- epoch milliseconds\nupdated_at INTEGER NOT NULL -- epoch milliseconds\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- Non-unique index on `harvest_tasks(seq)` so `MAX(seq)` (the next-`seq` allocation\n-- read in `queue`, used on every enqueue and every zero-delay requeue-to-back) is\n-- satisfied from the index instead of a full-table scan (issue #1068, hardening item\n-- 3). The new zero-delay requeue-to-back (which reassigns a fresh `MAX(seq) + 1` on\n-- each immediate race retry) makes that read hotter, so the index keeps a busy retry\n-- loop cheap. `CREATE INDEX IF NOT EXISTS` is idempotent and non-unique \u2014 it runs on\n-- every open (including a pre-existing file) and never fails, so no separate additive\n-- migration is needed.\nCREATE INDEX IF NOT EXISTS idx_harvest_tasks_seq\nON harvest_tasks (seq);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe\n-- (issue #1068, `store::find_active_execution_by_key`). Deliberately NON-unique: a\n-- unique index would FAIL to build on reopen of any database file already holding\n-- duplicate active ids from the pre-#1068 always-fresh start behavior, breaking\n-- durability. The reuse matrix is instead enforced in the single-writer start\n-- transaction (there are no concurrent writers, so a lookup-then-decide is atomic).\n-- `CREATE INDEX IF NOT EXISTS` is idempotent and never fails on duplicate keys, so\n-- it is applied by the base SCHEMA on every open \u2014 including pre-existing files \u2014\n-- needing no separate additive migration.\nCREATE INDEX IF NOT EXISTS idx_harvest_executions_key\nON harvest_executions (workflow_name, workflow_id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- One row for each (source run, trigger) pair that a terminal resolved. The\n-- key makes each fire happen once. A NULL `outcome` is a fire. Another value\n-- names a resolved skip. The target columns record the target at fire time.\nCREATE TABLE IF NOT EXISTS harvest_completion_trigger_fires (\nsource_exec_id TEXT NOT NULL,\ntrigger_id TEXT NOT NULL,\nfired_at_us INTEGER NOT NULL,\noutcome TEXT,\ntarget_shard INTEGER,\ntarget_workflow_name TEXT,\nPRIMARY KEY (source_exec_id, trigger_id)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- One row. It mints a new `lock_seq` for each grant, so a token is never\n-- reused after a release.\nCREATE TABLE IF NOT EXISTS harvest_mutex_seq (\nid INTEGER PRIMARY KEY CHECK (id = 1),\nlast INTEGER NOT NULL\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The FIFO queue of runs that wait for a key. `waiter_seq` is the order.\nCREATE TABLE IF NOT EXISTS harvest_mutex_waiters (\nwaiter_seq INTEGER PRIMARY KEY AUTOINCREMENT,\nlock_key TEXT NOT NULL,\nwaiter_exec_id TEXT NOT NULL,\nUNIQUE (lock_key, waiter_exec_id)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The TLS key exchange policy that an operator stored, as on Postgres. The\n-- control file holds the one row. A NULL `key_exchange` means that the\n-- config of each process decides: a reset writes it. `revision` counts\n-- every set and reset, so it never goes back. `updated_at_us` holds epoch\n-- microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS` adds it\n-- to an older file. An older file holds no row, so its config decides.\nCREATE TABLE IF NOT EXISTS harvest_tls_policy (\nsingleton INTEGER PRIMARY KEY CHECK (singleton = 1),\nkey_exchange TEXT CHECK (key_exchange IN ('prefer-hybrid', 'require-pq')),\nrevision INTEGER NOT NULL CHECK (revision > 0),\nupdated_by TEXT NOT NULL CHECK (updated_by <> ''),\nupdated_at_us INTEGER NOT NULL\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The activity default overrides that an operator stored, as on Postgres.\n-- The control file holds them. A row overrides the code defaults of one\n-- activity, and a NULL column inherits the code value. Each CHECK keeps the\n-- Postgres bound, so the table refuses a value that the engine cannot read.\n-- A timeout stops at 100 years and a retry delay at 365 days. A count fits\n-- the Postgres `INTEGER` column. A value must also be an integer, as the\n-- Postgres column types require. The `_us` columns hold epoch\n-- microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS` adds it\n-- to an older file. An older file holds no row, so the code decides.\nCREATE TABLE IF NOT EXISTS harvest_activity_default_overrides (\nactivity_name TEXT PRIMARY KEY,\nretry_max_attempts INTEGER CHECK (retry_max_attempts IS NULL\nOR (typeof(retry_max_attempts) = 'integer'\nAND retry_max_attempts BETWEEN 1 AND 2147483647)),\nretry_initial_interval_ms INTEGER CHECK (retry_initial_interval_ms IS NULL\nOR (typeof(retry_initial_interval_ms) = 'integer'\nAND retry_initial_interval_ms BETWEEN 1 AND 31536000000)),\nretry_max_interval_ms INTEGER CHECK (retry_max_interval_ms IS NULL\nOR (typeof(retry_max_interval_ms) = 'integer'\nAND retry_max_interval_ms BETWEEN 1 AND 31536000000)),\nstart_to_close_ms INTEGER CHECK (start_to_close_ms IS NULL\nOR (typeof(start_to_close_ms) = 'integer'\nAND start_to_close_ms BETWEEN 1 AND 3153600000000)),\nheartbeat_timeout_ms INTEGER CHECK (heartbeat_timeout_ms IS NULL\nOR (typeof(heartbeat_timeout_ms) = 'integer'\nAND heartbeat_timeout_ms BETWEEN 1 AND 3153600000000)),\nschedule_to_start_ms INTEGER CHECK (schedule_to_start_ms IS NULL\nOR (typeof(schedule_to_start_ms) = 'integer'\nAND schedule_to_start_ms BETWEEN 1 AND 3153600000000)),\nschedule_to_close_ms INTEGER CHECK (schedule_to_close_ms IS NULL\nOR (typeof(schedule_to_close_ms) = 'integer'\nAND schedule_to_close_ms BETWEEN 1 AND 3153600000000)),\nmax_concurrent INTEGER CHECK (max_concurrent IS NULL\nOR (typeof(max_concurrent) = 'integer'\nAND max_concurrent BETWEEN 1 AND 2147483647)),\nreason TEXT,\nupdated_by TEXT NOT NULL,\ncreated_at_us INTEGER NOT NULL,\nupdated_at_us INTEGER NOT NULL,\nCHECK (retry_max_interval_ms >= retry_initial_interval_ms),\nCHECK (\nretry_max_attempts IS NOT NULL\nOR retry_initial_interval_ms IS NOT NULL\nOR retry_max_interval_ms IS NOT NULL\nOR start_to_close_ms IS NOT NULL\nOR heartbeat_timeout_ms IS NOT NULL\nOR schedule_to_start_ms IS NOT NULL\nOR schedule_to_close_ms IS NOT NULL\nOR max_concurrent IS NOT NULL\n)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The agent cost ledger (issue #2275), as on Postgres (issue #1996). One row\n-- per LLM call of a completed activity attempt. The runtime writes the rows in\n-- the transaction that appends the completion event. `event_seq` is the\n-- `seq` of that event, as `event_id` is on Postgres. A crash before the\n-- commit writes no row, so a re-run counts each call once. The table is new,\n-- so `CREATE TABLE IF NOT EXISTS` adds it to an older file. An older file\n-- with a narrower model check gets a rebuild in `migrate`.\nCREATE TABLE IF NOT EXISTS harvest_llm_ledger (\nexec_id TEXT NOT NULL,\nevent_seq INTEGER NOT NULL,\ncall_index INTEGER NOT NULL,\nactivity_name TEXT NOT NULL,\nmodel TEXT NOT NULL,\ninput_tokens INTEGER NOT NULL,\noutput_tokens INTEGER NOT NULL,\ncost_usd_micros INTEGER, -- millionths of a US dollar. NULL =\n-- unpriced.\nlatency_ms INTEGER NOT NULL,\nrecorded_at INTEGER NOT NULL, -- the epoch millisecond of the\n-- completion\nPRIMARY KEY (exec_id, event_seq, call_index),\n-- The bounds match the Postgres table and `llm_ledger.rs` in the core.\nCHECK (\ncall_index BETWEEN 0 AND 255\nAND input_tokens BETWEEN 0 AND 1000000000000\nAND output_tokens BETWEEN 0 AND 1000000000000\nAND (cost_usd_micros IS NULL OR cost_usd_micros BETWEEN 0 AND 1000000000000000)\nAND latency_ms BETWEEN 0 AND 10000000000\n),\n-- A model id is a token: no space, no control character, no NUL.\nCHECK (\nlength(CAST(model AS BLOB)) BETWEEN 1 AND 200\nAND model NOT GLOB '*[^A-Za-z0-9._:/@+~-]*'\n)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The applied set of the inbox on the control database. The driver of this\n-- file applies an inbox row and adds its row here in one transaction. So a\n-- second apply of the row reads the stored outcome and changes nothing.\n-- `outcome` holds the JSON of the outcome. `applied_at` holds epoch\n-- milliseconds. The table is new, so `CREATE TABLE IF NOT EXISTS` adds it to\n-- an older file.\nCREATE TABLE IF NOT EXISTS harvest_inbox_applied (\ndelivery_id TEXT PRIMARY KEY,\noutcome TEXT NOT NULL,\napplied_at INTEGER NOT NULL\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The assigned seq and the epoch never move back, so no seq and no epoch is\n-- used twice. A row is never deleted or replaced, because a new row would\n-- restart the seq at 0.\nCREATE TRIGGER IF NOT EXISTS harvest_write_ledger_cursor_forward\nBEFORE UPDATE ON harvest_write_ledger_cursor\nWHEN NEW.stream_id IS NOT OLD.stream_id\nOR NEW.shard_id IS NOT OLD.shard_id\nOR NEW.last_assigned_seq < OLD.last_assigned_seq\nOR NEW.claim_epoch < OLD.claim_epoch\nBEGIN\nSELECT RAISE(ABORT, 'harvest_write_ledger_cursor never moves back (issue #3072)');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The backfill log, as on Postgres. Each backfill of a schedule adds one\n-- row. The schedule routes show the newest row as `last_backfill`.\nCREATE TABLE IF NOT EXISTS harvest_backfill_log (\nid TEXT PRIMARY KEY, -- a UUID v4\nschedule_name TEXT NOT NULL,\nactor TEXT NOT NULL,\nsource TEXT NOT NULL,\nfrom_ts INTEGER NOT NULL, -- epoch microseconds\nto_ts INTEGER NOT NULL, -- epoch microseconds\ndry_run INTEGER NOT NULL,\ntotal INTEGER NOT NULL,\ndispatched INTEGER NOT NULL,\nskipped INTEGER NOT NULL,\nfailed INTEGER NOT NULL,\nstatus TEXT NOT NULL, -- dry_run | complete | partial\nerror_summary TEXT,\nstarted_at INTEGER NOT NULL, -- epoch microseconds\ncompleted_at INTEGER -- epoch microseconds\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The cascade of an erasure finds the summarized children of a run.\nCREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_parent\nON harvest_execution_summaries (parent_exec_id) WHERE parent_exec_id IS NOT NULL;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The claim scan reads the unstamped rows in time order.\nCREATE INDEX IF NOT EXISTS harvest_write_ledger_unexported_idx\nON harvest_write_ledger (occurred_at_us, exec_id, activity_id, attempt, entry_index)\nWHERE export_seq IS NULL;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The code schedules that left this file in slot mode. One row per\n-- workflow name keeps the operator state of the old row, so each target\n-- slot takes it once. See `schedule_handoff`.\nCREATE TABLE IF NOT EXISTS harvest_schedule_handoffs (\nworkflow_name TEXT PRIMARY KEY,\nhandoff_id TEXT NOT NULL, -- a UUID v4, one per move\npaused INTEGER NOT NULL,\npause_reason TEXT,\noverride_fields_json TEXT, -- NULL when the old row had no\n-- override\noverride_reason TEXT,\noverride_by TEXT,\ntargets_json TEXT NOT NULL, -- the target slots, a JSON array\nhanded_at INTEGER NOT NULL -- epoch milliseconds\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The completion callback deliveries of this file, as on Postgres. A\n-- terminal writes one row for each matching target. The unique key keeps\n-- one row for each (run, target) pair, so a second terminal pass adds none.\n-- `payload` holds the column form of the envelope. `next_attempt_at` holds\n-- epoch milliseconds, as the wake reads them.\nCREATE TABLE IF NOT EXISTS harvest_completion_deliveries (\nid TEXT PRIMARY KEY,\nexec_id TEXT NOT NULL,\ncallback_index INTEGER NOT NULL,\nworkflow_name TEXT NOT NULL,\nworkflow_id TEXT NOT NULL,\ntarget_url TEXT NOT NULL,\nevent_filter TEXT NOT NULL,\nterminal_state TEXT NOT NULL,\npayload TEXT NOT NULL,\nstate TEXT NOT NULL DEFAULT 'PENDING', -- PENDING | INFLIGHT |\n-- DELIVERED | FAILED\nattempt INTEGER NOT NULL DEFAULT 0,\nmax_attempts INTEGER NOT NULL,\nretry_policy TEXT NOT NULL,\nnext_attempt_at INTEGER NOT NULL,\nlast_status INTEGER,\nlast_error TEXT,\ncreated_at_us INTEGER NOT NULL,\nupdated_at_us INTEGER NOT NULL,\ndelivered_at_us INTEGER,\nUNIQUE (exec_id, callback_index)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The completion triggers of this file, as on Postgres. A row starts a run of\n-- its target type when a run of its source type ends in one of its states.\n-- The JSON columns keep the Postgres JSON, so the fire plan of core reads\n-- both backends the same way. The `_us` columns hold epoch microseconds.\n-- The tables of this block are new, so `CREATE TABLE IF NOT EXISTS` adds\n-- them to an older file. An older file holds no row, so nothing fires.\nCREATE TABLE IF NOT EXISTS harvest_completion_triggers (\nid TEXT PRIMARY KEY,\nsource_workflow_name TEXT NOT NULL,\nterminal_states TEXT NOT NULL, -- a JSON list of state names.\ntarget_workflow_name TEXT NOT NULL,\ninput_mapping TEXT NOT NULL, -- the JSON of an `InputMapping`.\nqueue_name TEXT,\nis_static INTEGER NOT NULL DEFAULT 0 CHECK (is_static IN (0, 1)),\ncreated_at_us INTEGER NOT NULL,\nupdated_at_us INTEGER NOT NULL,\ncondition TEXT -- the JSON of the output guard. NULL =\n-- the trigger always fires.\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The cursor of the codec re-encryption sweep, as on Postgres. A file is one\n-- shard, so the table holds one row at most. `last_event_id` is the last\n-- `harvest_events` rowid that the pass examined. A cursor of another key is\n-- stale, and the next pass starts from the first row. The times hold epoch\n-- microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS` adds it to\n-- an older file.\nCREATE TABLE IF NOT EXISTS harvest_codec_rotation_cursor (\nshard_id INTEGER PRIMARY KEY,\nactive_key_id TEXT NOT NULL,\nlast_event_id INTEGER NOT NULL,\nrows_reencrypted INTEGER NOT NULL,\nunresolved_rows INTEGER NOT NULL,\ncompleted_at INTEGER, -- NULL until a census confirms the pass.\nupdated_at INTEGER NOT NULL,\nnext_revalidation_at INTEGER -- the next re-census of a completed pass.\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The dead letters of the runs of this file, as on Postgres. A history cap\n-- writes one row in the transaction of the seal. The delivery pump writes a\n-- `CALLBACK` row for a completion callback that it gives up. `failed_at`\n-- holds epoch microseconds. `workflow_name` and `quota_key` copy the run, so\n-- the quota stock never reads the run row. The table is new, so `CREATE\n-- TABLE IF NOT EXISTS` adds it to an older file.\nCREATE TABLE IF NOT EXISTS harvest_dead_letters (\nid TEXT PRIMARY KEY,\noriginal_task_id TEXT NOT NULL,\nqueue_name TEXT NOT NULL,\ntask_type TEXT NOT NULL, -- `workflow`, `activity` or `CALLBACK`.\nexec_id TEXT NOT NULL, -- the run of the task.\nactivity_name TEXT,\ninput_json TEXT NOT NULL, -- the stored input of the task.\nerror TEXT NOT NULL,\nattempts INTEGER NOT NULL,\nfailed_at INTEGER NOT NULL,\nowner TEXT,\nseverity TEXT,\nworkflow_name TEXT,\nquota_key TEXT\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The decision log of the schedule tick, as on Postgres. Each fire and each\n-- skip adds one row. The id orders the rows.\nCREATE TABLE IF NOT EXISTS harvest_schedule_decisions (\nid INTEGER PRIMARY KEY AUTOINCREMENT,\nschedule_name TEXT NOT NULL, -- the schedule, or the DAG\ntarget_kind TEXT NOT NULL, -- workflow | dag\ndecision TEXT NOT NULL, -- fired | skipped\nreason_code TEXT NOT NULL,\ndetail_json TEXT,\noccurred_at INTEGER NOT NULL, -- epoch milliseconds\nnext_fire_at INTEGER NOT NULL -- epoch milliseconds\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
    "-- The deferred throttled starts. A bucket admits its rows in `deferred_at`\n-- order, then `id` order.\nCREATE TABLE IF NOT EXISTS harvest_start_throttle (\nid INTEGER PRIMARY KEY AUTOINCREMENT,\nworkflow_name TEXT NOT NULL,\nthrottle_key TEXT NOT NULL,\nbucket_key TEXT NOT NULL,\nworkflow_id TEXT NOT NULL,\ninput TEXT NOT NULL,\nstart_options TEXT NOT NULL,\ndeferred_at INTEGER NOT NULL,\nexpires_at INTEGER -- NULL = no schedule_to_start\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The delivery cursor of the stream, one row per stream and shard. The\n-- shard is the shard of the file. Its shape follows the Postgres cursor.\n-- Each time is the epoch millisecond. The exporter provisions the row\n-- (issue #3074).\nCREATE TABLE IF NOT EXISTS harvest_write_ledger_cursor (\nstream_id TEXT NOT NULL,\nshard_id INTEGER NOT NULL,\nlast_assigned_seq INTEGER NOT NULL DEFAULT 0,\nlast_acked_seq INTEGER NOT NULL DEFAULT 0,\nclaim_epoch INTEGER NOT NULL DEFAULT 0,\nlease_until INTEGER,\nnext_attempt_at INTEGER NOT NULL DEFAULT 0,\nconsecutive_failures INTEGER NOT NULL DEFAULT 0,\nlast_status INTEGER,\nlast_error TEXT,\nlast_delivered_at INTEGER,\nupdated_at INTEGER NOT NULL DEFAULT 0,\nretired_at INTEGER,\nchain_head BLOB,\nchain_start_seq INTEGER,\nchain_head_seq INTEGER,\nchain_newest_at INTEGER,\nchain_mac BLOB,\nPRIMARY KEY (stream_id, shard_id),\nCHECK (\n(length(stream_id) BETWEEN 1 AND 64 AND stream_id NOT GLOB '*[^a-z0-9_.:-]*')\nAND shard_id >= 0\nAND last_acked_seq >= 0\nAND last_assigned_seq >= 0\nAND claim_epoch >= 0\nAND consecutive_failures >= 0\nAND last_acked_seq <= last_assigned_seq\nAND (chain_head IS NULL OR length(chain_head) = 32)\nAND (chain_mac IS NULL OR length(chain_mac) = 32)\n)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The delivery pump reads the due rows of one state.\nCREATE INDEX IF NOT EXISTS idx_harvest_completion_deliveries_due\nON harvest_completion_deliveries (state, next_attempt_at);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The delivery scan reads by seq. The index is unique, so no two rows of\n-- one file share a seq.\nCREATE UNIQUE INDEX IF NOT EXISTS harvest_write_ledger_export_seq_idx\nON harvest_write_ledger (export_seq)\nWHERE export_seq IS NOT NULL;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The dispatcher read: pending rows of one activity, by deadline.\nCREATE INDEX IF NOT EXISTS idx_harvest_external_tasks_pending\nON harvest_external_tasks (state, name, deadline_at);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The durable workflow log lines (issue #2468), as on Postgres (issue #790).\n-- `seq` is the call ordinal of a line, so a re-driven cycle stores it once.\n-- `seq = i64::MAX` is the truncation marker. The table is new, so\n-- `CREATE TABLE IF NOT EXISTS` adds it to an older file.\nCREATE TABLE IF NOT EXISTS harvest_workflow_logs (\nexec_id TEXT NOT NULL,\nseq INTEGER NOT NULL,\nlevel TEXT NOT NULL,\nmessage TEXT NOT NULL,\noccurred_at INTEGER NOT NULL, -- epoch microseconds\nPRIMARY KEY (exec_id, seq)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The durable workflow output stream chunks, as on Postgres (issue #1974).\n-- `stream_offset` is the call ordinal of a chunk. It orders the chunks, it is\n-- the resume cursor, and it is the dedup key of a re-driven cycle.\n-- `stream_offset = i64::MAX` is the truncation marker. A chunk is not an\n-- event, so replay never reads it. The table is new, so `CREATE TABLE IF NOT\n-- EXISTS` adds it to an older file.\nCREATE TABLE IF NOT EXISTS harvest_stream_chunks (\nexec_id TEXT NOT NULL,\nstream_offset INTEGER NOT NULL,\nchunk_json TEXT NOT NULL,\ncreated_at INTEGER NOT NULL, -- epoch microseconds\nPRIMARY KEY (exec_id, stream_offset)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The fire GC keeps a fire with an outbox row. It probes this index, as on\n-- Postgres.\nCREATE INDEX IF NOT EXISTS idx_harvest_completion_trigger_outbox_source_trigger\nON harvest_completion_trigger_outbox (source_exec_id, trigger_id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The list reads the newest rows first, and the bulk filters the oldest.\nCREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_failed_at\nON harvest_dead_letters (failed_at, id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The newest ownership epoch under which this file re-applied the DONE rows\n-- of the inbox. The first open under a newer epoch re-applies each row that\n-- the applied set lacks. The table is new, so `CREATE TABLE IF NOT EXISTS`\n-- adds it to an older file. An older file holds no row and reads as 0.\nCREATE TABLE IF NOT EXISTS harvest_inbox_reapplied (\nid INTEGER PRIMARY KEY CHECK (id = 1),\nepoch INTEGER NOT NULL\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The open event batches. One row per (workflow_name, batch_key). The run of\n-- a batch gets the buffered payloads as one JSON array, in arrival order.\nCREATE TABLE IF NOT EXISTS harvest_event_batches (\nworkflow_name TEXT NOT NULL,\nbatch_key TEXT NOT NULL,\nworkflow_id TEXT NOT NULL, -- the id of the first admission\nbuffered_payloads TEXT NOT NULL, -- a JSON array\nstart_options TEXT NOT NULL, -- the options of the first admission\nfire_at INTEGER NOT NULL, -- fixed by the first admission\nmax_size INTEGER NOT NULL,\ncreated_at INTEGER NOT NULL,\nupdated_at INTEGER NOT NULL, -- the last admission\nPRIMARY KEY (workflow_name, batch_key)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The operator holds on an activity type and on a queue, as on Postgres.\n-- A row holds the `PENDING` tasks of its name until a resume deletes it.\n-- `paused_at` holds epoch microseconds. Postgres also stores the shard scope\n-- of a hold. This backend has one shard, so every hold is fleet-wide. The\n-- tables are new, so `CREATE TABLE IF NOT EXISTS` adds them to an older file.\nCREATE TABLE IF NOT EXISTS harvest_activity_pauses (\nactivity_name TEXT PRIMARY KEY,\nreason TEXT NOT NULL,\npaused_by TEXT NOT NULL,\npaused_at INTEGER NOT NULL\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The pending debounced starts. One row per (workflow_name, debounce_key).\n-- A new admission moves the fire time and keeps the last input. The fire\n-- starts the run and deletes the row in one transaction. Times are epoch\n-- milliseconds.\nCREATE TABLE IF NOT EXISTS harvest_debounce (\nworkflow_name TEXT NOT NULL,\ndebounce_key TEXT NOT NULL,\nworkflow_id TEXT NOT NULL, -- the id of the first admission\nlast_input TEXT NOT NULL,\nstart_options TEXT NOT NULL, -- the reuse policy, memo and search\n-- attributes of the last admission\neffective_fire_at INTEGER NOT NULL,\nmax_fire_at INTEGER NOT NULL, -- the cap that max_wait sets\npending_count INTEGER NOT NULL,\ncreated_at INTEGER NOT NULL,\nupdated_at INTEGER NOT NULL, -- the last admission\nPRIMARY KEY (workflow_name, debounce_key)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The purge and the redrive filter read the rows of one run.\nCREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_exec\nON harvest_dead_letters (exec_id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The queue gauges of `GET /admin/metrics` count the live tasks of each\n-- queue. This partial index holds only those rows, as the Postgres live\n-- index does, so a scrape never reads the `DONE` history.\nCREATE INDEX IF NOT EXISTS idx_harvest_tasks_live_queue\nON harvest_tasks (queue) WHERE state IN ('PENDING', 'RUNNING');": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The quota stock counts the rows of one type and key.\nCREATE INDEX IF NOT EXISTS idx_harvest_dead_letters_quota\nON harvest_dead_letters (workflow_name, quota_key) WHERE quota_key IS NOT NULL;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The references of each run to its payload blobs, as the\n-- Postgres `harvest_payload_refs`. The result writer adds one row per stored\n-- result, in the transaction of its completion event. A fork adds a row for\n-- each blob that its copied history names. A purge deletes the rows of its\n-- runs, and a blob with no row left goes from the store. The table is new,\n-- so `CREATE TABLE IF NOT EXISTS` adds it to an older file.\nCREATE TABLE IF NOT EXISTS harvest_payload_refs (\nblob_key TEXT NOT NULL,\nexec_id TEXT NOT NULL,\nstore_id TEXT NOT NULL,\nbyte_len INTEGER NOT NULL,\ncreated_at INTEGER NOT NULL, -- epoch milliseconds\nPRIMARY KEY (blob_key, exec_id)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The relay reads the due rows, the oldest first.\nCREATE INDEX IF NOT EXISTS idx_harvest_completion_trigger_outbox_next_attempt\nON harvest_completion_trigger_outbox (next_attempt_at, created_at_us);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The run-default overrides that an operator stored, as on Postgres. The\n-- control file holds them. A row overrides the code defaults of one workflow\n-- type, and a NULL column inherits the code value. Each CHECK keeps the\n-- Postgres bound, so the table refuses a value that the engine cannot read.\n-- One such row would fail the load of every override. A value must also be\n-- an integer, as the Postgres column types require. The `_us` columns hold\n-- epoch microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS`\n-- adds it to an older file. An older file holds no row, so the code decides.\nCREATE TABLE IF NOT EXISTS harvest_run_default_overrides (\nworkflow_name TEXT PRIMARY KEY,\nsla_secs INTEGER CHECK (sla_secs IS NULL\nOR (typeof(sla_secs) = 'integer' AND sla_secs > 0)),\nexecution_timeout_secs INTEGER CHECK (execution_timeout_secs IS NULL\nOR (typeof(execution_timeout_secs) = 'integer' AND execution_timeout_secs > 0)),\nchain_execution_timeout_secs INTEGER CHECK (chain_execution_timeout_secs IS NULL\nOR (typeof(chain_execution_timeout_secs) = 'integer'\nAND chain_execution_timeout_secs > 0)),\nconcurrency_limit INTEGER CHECK (concurrency_limit IS NULL\nOR (typeof(concurrency_limit) = 'integer'\nAND concurrency_limit BETWEEN 1 AND 2147483647)),\nquota_max_active_executions INTEGER CHECK (quota_max_active_executions IS NULL\nOR (typeof(quota_max_active_executions) = 'integer'\nAND quota_max_active_executions BETWEEN 1 AND 4294967295)),\nquota_max_history_bytes INTEGER CHECK (quota_max_history_bytes IS NULL\nOR (typeof(quota_max_history_bytes) = 'integer' AND quota_max_history_bytes > 0)),\nquota_max_dead_letters INTEGER CHECK (quota_max_dead_letters IS NULL\nOR (typeof(quota_max_dead_letters) = 'integer'\nAND quota_max_dead_letters BETWEEN 1 AND 4294967295)),\nretry_max_attempts INTEGER CHECK (retry_max_attempts IS NULL\nOR (typeof(retry_max_attempts) = 'integer'\nAND retry_max_attempts BETWEEN 1 AND 2147483647)),\nretry_initial_interval_ms INTEGER CHECK (retry_initial_interval_ms IS NULL\nOR (typeof(retry_initial_interval_ms) = 'integer'\nAND retry_initial_interval_ms BETWEEN 1 AND 31536000000)),\nretry_max_interval_ms INTEGER CHECK (retry_max_interval_ms IS NULL\nOR (typeof(retry_max_interval_ms) = 'integer'\nAND retry_max_interval_ms BETWEEN 1 AND 31536000000)),\nreason TEXT,\nupdated_by TEXT NOT NULL,\ncreated_at_us INTEGER NOT NULL,\nupdated_at_us INTEGER NOT NULL,\nCHECK (retry_max_interval_ms >= retry_initial_interval_ms),\nCHECK (\nsla_secs IS NOT NULL\nOR execution_timeout_secs IS NOT NULL\nOR chain_execution_timeout_secs IS NOT NULL\nOR concurrency_limit IS NOT NULL\nOR quota_max_active_executions IS NOT NULL\nOR quota_max_history_bytes IS NOT NULL\nOR quota_max_dead_letters IS NOT NULL\nOR retry_max_attempts IS NOT NULL\nOR retry_initial_interval_ms IS NOT NULL\nOR retry_max_interval_ms IS NOT NULL\n)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The schedule handoffs that this file took. One row per handoff id, so a\n-- reopen applies no handoff twice.\nCREATE TABLE IF NOT EXISTS harvest_schedule_handoff_takes (\nhandoff_id TEXT PRIMARY KEY,\nworkflow_name TEXT NOT NULL,\ntaken_at INTEGER NOT NULL -- epoch milliseconds\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The sealed digest key of each run. A row with no root and no key marks a\n-- destroyed key, so a later insert adds no fresh key. `created_at` is the\n-- epoch millisecond. A key row never changes.\nCREATE TABLE IF NOT EXISTS harvest_write_ledger_keys (\nexec_id TEXT PRIMARY KEY,\nroot_id TEXT,\nsealed_key BLOB,\ncreated_at INTEGER NOT NULL,\nCHECK (\nlength(exec_id) = 36\nAND (root_id IS NULL) = (sealed_key IS NULL)\nAND (root_id IS NULL OR (length(root_id) BETWEEN 1 AND 64 AND root_id NOT GLOB '*[^a-z0-9_.:-]*'))\nAND (sealed_key IS NULL OR (typeof(sealed_key) = 'blob' AND length(sealed_key) = 32))\n)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The shard of the file in the ledger stream: one row, drawn at random when\n-- the file is created. A receiver dedupes on the stream, the shard and the\n-- seq. A deleted and re-created file restarts its seq at 1, so its new shard\n-- keeps its records apart from the old ones. The row never changes.\nCREATE TABLE IF NOT EXISTS harvest_write_ledger_file (\nid INTEGER PRIMARY KEY CHECK (id = 1),\nshard_id INTEGER NOT NULL CHECK (shard_id BETWEEN 1 AND 2147483647),\ncreated_at INTEGER NOT NULL\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The slot identity of this file. A fleet claims it once, and each id that\n-- the file mints encodes the slot. A slot fits in the 16 bits of an id, and\n-- the top value is the UNENCODED mark. The row never changes, so a claim as\n-- another slot is refused. The table is new, so `CREATE TABLE IF NOT EXISTS`\n-- adds it to an older file. An older file holds no row and mints UNENCODED\n-- ids, as before.\nCREATE TABLE IF NOT EXISTS harvest_shard_identity (\nid INTEGER PRIMARY KEY CHECK (id = 1),\nslot INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 65534),\nkey_name TEXT NOT NULL\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The state filter of a listing (issue #2027). It indexes the same expression\n-- the filter tests, so the planner can use it. The filter compares bytes, so a\n-- value in the wrong storage class still matches. Without the index, a filter\n-- on `state` reads past `input_json` on every row, which is slow when the\n-- inputs are large. The index is non-unique and idempotent, so it builds on\n-- every open of an older file.\nCREATE INDEX IF NOT EXISTS idx_harvest_executions_state\nON harvest_executions (cast(state as blob));": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The summary GC and the keyset list read the rows in this order.\nCREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_completed\nON harvest_execution_summaries (completed_at, exec_id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The summary GC deletes the fires rows by age, as on Postgres.\nCREATE INDEX IF NOT EXISTS idx_harvest_completion_trigger_fires_fired_at\nON harvest_completion_trigger_fires (fired_at_us);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The summary tier of retention, as on Postgres. A purge with a summary\n-- policy writes one row for each run that it removes, in the transaction of\n-- the delete. The times hold epoch microseconds. `result` and `error` stay\n-- NULL unless the policy captures the payload. A file is one shard, so the\n-- table has no shard column. The table is new, so `CREATE TABLE IF NOT\n-- EXISTS` adds it to an older file.\nCREATE TABLE IF NOT EXISTS harvest_execution_summaries (\nexec_id TEXT PRIMARY KEY,\nworkflow_name TEXT NOT NULL,\nworkflow_id TEXT NOT NULL,\nstate TEXT NOT NULL,\nstarted_at INTEGER NOT NULL,\ncompleted_at INTEGER NOT NULL,\nduration_ms INTEGER,\nsearch_attrs TEXT,\nresult TEXT,\nerror TEXT,\nparent_exec_id TEXT,\nsummarized_at INTEGER NOT NULL\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The target starts that wait for a retry, as on Postgres. A full quota at\n-- the target puts a start here. `target_input` holds the column form of the\n-- input. `next_attempt_at` holds epoch milliseconds, as the wake reads\n-- them. NULL means that the row is due at once. `tenant` is the tenant of\n-- the source run, and the target run gets it.\nCREATE TABLE IF NOT EXISTS harvest_completion_trigger_outbox (\nid TEXT PRIMARY KEY,\nsource_exec_id TEXT NOT NULL,\ntrigger_id TEXT NOT NULL,\ntarget_shard INTEGER NOT NULL,\ntarget_workflow_name TEXT NOT NULL,\ntarget_workflow_id TEXT NOT NULL,\ntarget_input TEXT NOT NULL,\nqueue_name TEXT,\nconcurrency_key TEXT,\nconcurrency_limit INTEGER,\npriority TEXT NOT NULL,\nmax_workflow_input_bytes INTEGER NOT NULL,\ncreated_at_us INTEGER NOT NULL,\nnext_attempt_at INTEGER,\ntenant TEXT\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The tasks of one run, by state and then in claim order. The claim reads\n-- the oldest `PENDING` task of a run. A run keeps its `DONE` rows, so an\n-- index on `exec_id` alone made each claim read every task of the run and\n-- sort the ready ones. With this index a claim seeks to its first row.\n--\n-- The `exec_id` prefix also serves each statement that names only the run.\n-- A purge deletes the tasks of a batch of runs by `exec_id` (issue #2031).\n-- Without an index, each batch scans the whole table, so a large purge is\n-- quadratic. So the older index on `exec_id` alone has no use left, and the\n-- schema drops it. The columns exist in every file, so the base schema\n-- builds the index on each open. The first open of an older file builds it\n-- once from the stored tasks.\nCREATE INDEX IF NOT EXISTS idx_harvest_tasks_exec_state_seq\nON harvest_tasks (exec_id, state, seq);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The terminal hook reads the triggers of one source type.\nCREATE INDEX IF NOT EXISTS idx_harvest_completion_triggers_source\nON harvest_completion_triggers (source_workflow_name);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The token bucket of each start throttle key. `tokens` is the balance at\n-- `last_refilled_at`. A read adds the refill since then, up to `burst`. An\n-- operator override replaces the rate or the burst until it expires.\nCREATE TABLE IF NOT EXISTS harvest_start_throttle_buckets (\nbucket_key TEXT PRIMARY KEY,\ntokens REAL NOT NULL,\nrefill_rate REAL NOT NULL, -- tokens per second\nburst REAL NOT NULL,\nlast_refilled_at INTEGER NOT NULL,\noverride_refill_rate REAL, -- NULL = the declared rate\noverride_burst REAL, -- NULL = the declared burst\noverride_expires_at INTEGER, -- NULL = no override\ncreated_at INTEGER, -- epoch milliseconds\nupdated_at INTEGER, -- the last operator or config write\nbaseline_set_at INTEGER, -- the last permanent operator baseline\nlast_registered_at INTEGER -- the last registration\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The token buckets of the activity rate limits, as on Postgres. The first\n-- schedule of a key adds its row with a full bucket. A claim takes one token.\n-- An operator override replaces the rate or the burst until it expires. The\n-- times are epoch milliseconds. An old row has no create or update time.\nCREATE TABLE IF NOT EXISTS harvest_rate_limit_buckets (\nbucket_key TEXT PRIMARY KEY,\ntokens REAL NOT NULL,\nrefill_rate REAL NOT NULL, -- tokens per second\nburst REAL NOT NULL,\nlast_refilled_at INTEGER NOT NULL,\noverride_refill_rate REAL, -- NULL = the declared rate\noverride_burst REAL, -- NULL = the declared burst\noverride_expires_at INTEGER, -- NULL = no override\ncreated_at INTEGER,\nupdated_at INTEGER, -- the last operator or config write\nbaseline_set_at INTEGER, -- the last permanent operator baseline\nlast_registered_at INTEGER -- the last registration\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The worker sessions, as on Postgres. A row is `ACTIVE`, `BROKEN` or\n-- `COMPLETED`. The times are epoch milliseconds. The table is new, so\n-- `CREATE TABLE IF NOT EXISTS` adds it to an older file.\nCREATE TABLE IF NOT EXISTS harvest_sessions (\nsession_id TEXT PRIMARY KEY,\nexec_id TEXT NOT NULL,\nhost_worker_id TEXT NOT NULL,\nqueue TEXT NOT NULL,\nstate TEXT NOT NULL,\ncreated_at INTEGER NOT NULL,\nexpires_at INTEGER NOT NULL,\nbroken_at INTEGER,\nbroken_reason TEXT,\ncompleted_at INTEGER\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The workflow mutex (issue #2029). A lock row means the key is held. Each\n-- grant and each release runs in one write transaction of the single writer.\nCREATE TABLE IF NOT EXISTS harvest_mutex_locks (\nlock_key TEXT PRIMARY KEY,\nholder_exec_id TEXT NOT NULL,\nlock_seq INTEGER NOT NULL -- the fencing token of the grant\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- The write ledger of agent writes (issue #3072, epic #2972 phase 5). The\n-- Postgres migration `20261214173135_harvest_write_ledger` holds the same\n-- tables. `write_ledger/row.rs` in the core crate maps an entry to these\n-- columns, so both backends store one shape.\n--\n-- A row holds codes, ids, times and keyed 32-byte digests only. A code is 1\n-- to 64 bytes of `a-z`, `0-9`, `_`, `.`, `:` and `-`. An id is 1 to 128\n-- bytes of ASCII letters, digits, `_`, `.`, `:`, `/` and `-`. A list column\n-- holds at most 16 tags or codes, with one space between two of them. A tag\n-- is `kind` or `kind=code`. GLOB cannot check the length of each tag, so\n-- the decode in the core crate checks it on each read.\n--\n-- `flags` packs four booleans: 1 retriable, 2 confined, 4 reconcilable and\n-- 8 truncated. `occurred_at_us` is the epoch microsecond, the precision of\n-- the Postgres `timestamptz`.\nCREATE TABLE IF NOT EXISTS harvest_write_ledger (\nexec_id TEXT NOT NULL,\nactivity_id TEXT NOT NULL,\nattempt INTEGER NOT NULL,\nentry_index INTEGER NOT NULL,\nstep TEXT NOT NULL,\nactivity_type TEXT NOT NULL,\noccurred_at_us INTEGER NOT NULL,\ncall_exec_id TEXT,\ncall_step INTEGER,\ncall_id TEXT,\ntool TEXT,\noutcome TEXT,\nunknown_cause TEXT,\nunknown_attempt INTEGER,\nclass_scope TEXT,\nclass_code TEXT,\nclass_declared TEXT,\nclass_basis TEXT,\nflags INTEGER NOT NULL,\nresidue TEXT NOT NULL,\nirreversible TEXT NOT NULL,\nviolations TEXT NOT NULL,\nwaiver TEXT,\ncompensation TEXT,\ninput_digest BLOB,\noutput_digest BLOB,\n-- The stamp of the claim (issue #3074). All three stay NULL until the\n-- claim stamps the row once.\nexport_seq INTEGER,\nchain_prev BLOB,\nchain_hash BLOB,\nPRIMARY KEY (exec_id, activity_id, attempt, entry_index),\nCHECK (\nlength(exec_id) = 36 AND length(activity_id) = 36\nAND (call_exec_id IS NULL OR length(call_exec_id) = 36)\nAND attempt BETWEEN 0 AND 4294967295\nAND entry_index BETWEEN 0 AND 63\nAND (call_step IS NULL OR call_step BETWEEN 0 AND 4294967295)\nAND (unknown_attempt IS NULL OR unknown_attempt BETWEEN 0 AND 4294967295)\nAND flags BETWEEN 0 AND 15\nAND typeof(occurred_at_us) = 'integer'\n),\nCHECK (step IN ('call', 'compensation', 'timeout', 'cancel')),\nCHECK (\n(length(activity_type) BETWEEN 1 AND 64 AND activity_type NOT GLOB '*[^a-z0-9_.:-]*')\nAND (outcome IS NULL OR (length(outcome) BETWEEN 1 AND 64 AND outcome NOT GLOB '*[^a-z0-9_.:-]*'))\nAND (unknown_cause IS NULL OR (length(unknown_cause) BETWEEN 1 AND 64 AND unknown_cause NOT GLOB '*[^a-z0-9_.:-]*'))\nAND (class_scope IS NULL OR (length(class_scope) BETWEEN 1 AND 64 AND class_scope NOT GLOB '*[^a-z0-9_.:-]*'))\nAND (class_code IS NULL OR (length(class_code) BETWEEN 1 AND 64 AND class_code NOT GLOB '*[^a-z0-9_.:-]*'))\nAND (class_declared IS NULL OR (length(class_declared) BETWEEN 1 AND 64 AND class_declared NOT GLOB '*[^a-z0-9_.:-]*'))\nAND (class_basis IS NULL OR (length(class_basis) BETWEEN 1 AND 64 AND class_basis NOT GLOB '*[^a-z0-9_.:-]*'))\nAND (waiver IS NULL OR (length(waiver) BETWEEN 1 AND 64 AND waiver NOT GLOB '*[^a-z0-9_.:-]*'))\n),\nCHECK (\n(call_id IS NULL OR (length(call_id) BETWEEN 1 AND 128 AND call_id NOT GLOB '*[^A-Za-z0-9_.:/-]*'))\nAND (tool IS NULL OR (length(tool) BETWEEN 1 AND 128 AND tool NOT GLOB '*[^A-Za-z0-9_.:/-]*'))\n),\nCHECK (\n(residue = '' OR (length(residue) <= 2079\nAND residue NOT GLOB '*[^a-z0-9_.:= -]*'\nAND residue NOT GLOB ' *' AND residue NOT GLOB '* ' AND residue NOT GLOB '* *'\nAND residue NOT GLOB '=*' AND residue NOT GLOB '*=' AND residue NOT GLOB '* =*'\nAND residue NOT GLOB '*= *' AND residue NOT GLOB '*==*'\nAND length(residue) - length(replace(residue, ' ', '')) <= 15))\nAND (irreversible = '' OR (length(irreversible) <= 2079\nAND irreversible NOT GLOB '*[^a-z0-9_.:= -]*'\nAND irreversible NOT GLOB ' *' AND irreversible NOT GLOB '* ' AND irreversible NOT GLOB '* *'\nAND irreversible NOT GLOB '=*' AND irreversible NOT GLOB '*=' AND irreversible NOT GLOB '* =*'\nAND irreversible NOT GLOB '*= *' AND irreversible NOT GLOB '*==*'\nAND length(irreversible) - length(replace(irreversible, ' ', '')) <= 15))\nAND (violations = '' OR (length(violations) <= 1039\nAND violations NOT GLOB '*[^a-z0-9_.: -]*'\nAND violations NOT GLOB ' *' AND violations NOT GLOB '* '\nAND violations NOT GLOB '* *'\nAND length(violations) - length(replace(violations, ' ', '')) <= 15))\nAND (compensation IS NULL OR (length(compensation) BETWEEN 1 AND 129\nAND compensation NOT GLOB '*[^a-z0-9_.:=-]*'\nAND compensation NOT GLOB '=*' AND compensation NOT GLOB '*='\nAND compensation NOT GLOB '*=*=*'))\n),\n-- A call reference is whole or absent. So is an unknown outcome and a\n-- class. A class bit needs a class, and the reconcilable bit needs an\n-- unknown outcome.\nCHECK (\n((call_exec_id IS NULL) = (call_step IS NULL) AND (call_step IS NULL) = (call_id IS NULL))\nAND (unknown_cause IS NULL) = (unknown_attempt IS NULL)\nAND ((class_scope IS NULL) = (class_code IS NULL)\nAND (class_code IS NULL) = (class_basis IS NULL))\nAND (class_scope IS NOT NULL OR (class_declared IS NULL AND (flags & 3) = 0))\nAND (unknown_cause IS NOT NULL OR (flags & 4) = 0)\n),\n-- Only a call step holds a digest, and a digest is 32 bytes.\nCHECK (\n(input_digest IS NULL OR (step = 'call' AND typeof(input_digest) = 'blob'\nAND length(input_digest) = 32))\nAND (output_digest IS NULL OR (step = 'call' AND typeof(output_digest) = 'blob'\nAND length(output_digest) = 32))\n),\n-- The stamp is whole or absent, and its seq starts at 1.\nCHECK (\n(export_seq IS NULL) = (chain_prev IS NULL)\nAND (chain_prev IS NULL) = (chain_hash IS NULL)\nAND (export_seq IS NULL OR export_seq >= 1)\nAND (chain_prev IS NULL OR (typeof(chain_prev) = 'blob' AND length(chain_prev) = 32))\nAND (chain_hash IS NULL OR (typeof(chain_hash) = 'blob' AND length(chain_hash) = 32))\n)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- Without this, every exec_id/delivered-scoped query here (the signal read,\n-- delete_undelivered_signals_for_execution) scans the whole table, unlike\n-- harvest_timers, whose (exec_id, timer_id) PRIMARY KEY already covers this.\n-- The trailing columns serve the arrival order of the signal read (issue\n-- #2020). Without them, the read sorts the whole backlog before its first row.\n-- It replaces the (exec_id, delivered) index of earlier files. Both statements\n-- are idempotent and run on every open, so no separate migration is needed.\nCREATE INDEX IF NOT EXISTS idx_harvest_signals_exec_arrival\nON harvest_signals (exec_id, delivered, received_at, signal_seq);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "-- `INSERT OR REPLACE` deletes the old row and fires no `UPDATE` trigger.\nCREATE TRIGGER IF NOT EXISTS harvest_write_ledger_no_replace\nBEFORE INSERT ON harvest_write_ledger\nWHEN EXISTS (SELECT 1 FROM harvest_write_ledger\nWHERE exec_id = NEW.exec_id AND activity_id = NEW.activity_id\nAND attempt = NEW.attempt AND entry_index = NEW.entry_index)\nBEGIN\nSELECT RAISE(ABORT, 'harvest_write_ledger is append-only: a row is never replaced (issue #3072)');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_admission_gates_open\nON harvest_admission_gates (created_at) WHERE lifted_at IS NULL;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_backfill_log_schedule\nON harvest_backfill_log (schedule_name, started_at);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_batch_jobs_created_at\nON harvest_batch_jobs (created_at);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_batch_jobs_status\nON harvest_batch_jobs (status, created_at);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_debounce_fire\nON harvest_debounce (effective_fire_at);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_entity_state_exec\nON harvest_entity_state (exec_id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_event_batches_fire\nON harvest_event_batches (fire_at);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_key\nON harvest_execution_summaries (workflow_name, workflow_id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_mutex_locks_holder\nON harvest_mutex_locks (holder_exec_id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_mutex_waiters_exec\nON harvest_mutex_waiters (waiter_exec_id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_schedule_decisions_name\nON harvest_schedule_decisions (schedule_name, id);": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5013,12 +5919,201 @@
      {}
     ],
     "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_tasks_pending_queue\nON harvest_tasks (queue) WHERE state = 'PENDING';": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_activity_attempts (\nattempt_seq INTEGER PRIMARY KEY AUTOINCREMENT,\nexec_id TEXT NOT NULL,\nname TEXT NOT NULL,\nattempt INTEGER NOT NULL,\nok INTEGER NOT NULL, -- 1 = success, 0 = failure\ndetail TEXT NOT NULL -- output JSON on success, error on failure\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_calendar_exclusions (\ncalendar_name TEXT NOT NULL REFERENCES harvest_calendars(name) ON DELETE CASCADE,\nexcluded_date TEXT NOT NULL, -- YYYY-MM-DD\nPRIMARY KEY (calendar_name, excluded_date)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_entity_state (\nworkflow_name TEXT NOT NULL,\nworkflow_id TEXT NOT NULL,\nexec_id TEXT NOT NULL,\nseq INTEGER NOT NULL,\nevent_rowid INTEGER NOT NULL,\ndeleted INTEGER NOT NULL DEFAULT 0,\nsnapshot TEXT NOT NULL,\nupdated_at INTEGER NOT NULL,\nPRIMARY KEY (workflow_name, workflow_id)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_event_rewrite_sanction (\nrewrite TEXT NOT NULL\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_events (\nexec_id TEXT NOT NULL,\nseq INTEGER NOT NULL,\nevent_json TEXT NOT NULL,\nrecorded_at INTEGER, -- the append time in epoch microseconds\n-- (issue #2489). NULL on a row written\n-- before that issue. Replay never reads it.\nPRIMARY KEY (exec_id, seq)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_executions (\nexec_id TEXT PRIMARY KEY,\nworkflow_name TEXT NOT NULL,\nworkflow_id TEXT NOT NULL DEFAULT '', -- the run-scoped BUSINESS workflow id\n-- (issue #698, Codex #1069 P2 runtime.rs:780):\n-- the value `ctx.info().workflow_id` reports,\n-- documented for minting idempotency keys.\n-- Persisted at start and re-read into the\n-- WorkflowContext on EVERY drive cycle, so it is\n-- STABLE across replays (never regenerated).\n-- Defaults to the `exec_id` string form when the\n-- caller supplies none, so it is never empty and\n-- distinct per run (mirrors the Postgres worker,\n-- which injects StartWorkflowParams.workflow_id).\ninput_json TEXT NOT NULL,\nstate TEXT NOT NULL, -- RUNNING | PAUSED | COMPLETED | FAILED |\n-- CANCELLED | TERMINATED | TIMED_OUT |\n-- CONTINUED_AS_NEW\noutput_json TEXT,\nerror TEXT,\ncancel_reason TEXT, -- a cooperative cancel request (issue #2021).\n-- NULL until `cancel` stores a request. The\n-- drive reads it only while the run is\n-- RUNNING. A terminal run keeps the value.\ncancel_from_seq INTEGER, -- the history length when `cancel` stored\n-- the request (issue #2021). It bounds the\n-- events that a cleanup can add.\nparent_exec_id TEXT, -- the parent run of a child (issue #2026)\nparent_close_policy TEXT, -- NULL for an awaited child; the policy of a\n-- detached child\nstarted_at INTEGER, -- the `WorkflowStarted` time in epoch\n-- microseconds (issue #2027). NULL on a row\n-- written before that issue.\nclosed_at INTEGER, -- the time of the first terminal write in\n-- epoch microseconds (issue #2027). NULL while the\n-- run is open.\nsearch_attrs TEXT, -- the search attributes as a JSON object\n-- (issue #2027). NULL until a start or an\n-- upsert sets one.\nmemo TEXT, -- the start memo as JSON (issue #2027). No\n-- command changes it after the start.\nexecution_timeout_ms INTEGER, -- the declared execution_timeout (issue\n-- #2029). NULL = no timeout. A successor\n-- re-anchors its deadline with it.\ndeadline_at INTEGER, -- the epoch-millisecond deadline of this run\n-- (issue #2029). NULL = no deadline.\nstart_at INTEGER, -- the earliest epoch-millisecond a drive may\n-- run this run (issue #2029). A retry\n-- successor waits for its backoff here.\nworkflow_attempt INTEGER NOT NULL DEFAULT 1, -- the 1-based workflow retry attempt\n-- (issue #2029).\nretry_policy_json TEXT, -- the frozen workflow-level RetryPolicy\n-- (issue #2029). NULL = no retry.\nretry_of_exec_id TEXT, -- the failed run that this retry replaces\n-- (issue #2029).\nlocal_retry_at INTEGER, -- the epoch-millisecond end of a local\n-- activity's retry backoff (issue #2029).\n-- A drive before it waits.\nschedule_name TEXT, -- the schedule that started this run\n-- (issue #2031). A successor copies it.\n-- NULL = not a scheduled run.\nconcurrency_key TEXT, -- the resolved concurrency key. A\n-- successor copies it. NULL = no key.\nquota_key TEXT, -- the resolved quota key. A successor\n-- copies it. NULL = no key.\npaused_at INTEGER, -- the pause time in epoch microseconds.\n-- NULL while the run is not PAUSED.\npause_reason TEXT, -- the operator reason of the pause, if any.\npause_actor TEXT, -- who paused the run. NULL while the run\n-- is not PAUSED.\nstart_source TEXT, -- how the run started: `reset`, `fork`\n-- or `batch`. NULL for an ordinary start.\nstart_source_ref TEXT, -- the run that this run started from. NULL\n-- for an ordinary start.\nschedule_origin TEXT, -- how a schedule started this run:\n-- `scheduled`, `backfill` or\n-- `manual_trigger`. NULL for another run.\nscheduled_for INTEGER, -- the slot of a schedule run in epoch\n-- microseconds. NULL for a manual trigger.\nowner TEXT, -- the triage owner tag. NULL = not set.\nseverity TEXT, -- the triage severity tag. NULL = not set.\ntriage_note TEXT, -- the triage note. NULL = not set.\nlegal_hold_set_at INTEGER, -- the hold time in epoch microseconds.\n-- NULL = no hold. A held run is not purged.\nlegal_hold_until INTEGER, -- the hold end in epoch microseconds.\n-- NULL = the hold has no end.\nlegal_hold_reason TEXT, -- the reason of the hold, if any.\nlegal_hold_actor TEXT, -- who set the hold.\nsla_ms INTEGER, -- the soft SLA budget in milliseconds,\n-- clamped to the execution timeout.\n-- NULL = no SLA. A successor re-anchors\n-- its SLA deadline with it.\nsla_deadline_at INTEGER, -- the epoch-millisecond SLA deadline.\n-- NULL = no SLA. A pause moves it.\nsla_breached INTEGER NOT NULL DEFAULT 0, -- 1 once a drive pass saw the run\n-- pass its SLA deadline. Each run\n-- breaches at most once.\nsla_breached_at INTEGER, -- the time of the breach scan in epoch\n-- microseconds. NULL = no breach.\nstart_pending INTEGER NOT NULL DEFAULT 0, -- 1 until the start metric of the\n-- run is recorded. Each start writes 1.\n-- The first cycle sets it to 0, so a\n-- reopen does not count the run again.\ntenant TEXT, -- the verified tenant of the run (issue\n-- #1977). NULL = no tenant. A derived\n-- run copies it. History never holds it.\nchain_execution_timeout_ms INTEGER, -- the chain lifetime cap in milliseconds.\n-- NULL = no chain cap. A retry and a\n-- continue-as-new copy it.\nchain_deadline_at INTEGER, -- the epoch-millisecond chain deadline,\n-- anchored at the first run of the chain.\n-- NULL = no chain deadline. A pause never\n-- moves it.\ncompletion_callbacks TEXT, -- the per-run callback targets as a JSON\n-- list, as the start request gave them.\n-- NULL = only the builder defaults apply.\nnd_blocked_at INTEGER, -- the time of the last replay divergence\n-- that blocked the run, in epoch\n-- microseconds. NULL = not blocked.\nnd_block_reason TEXT, -- the divergence error of that block.\nnd_block_count INTEGER NOT NULL DEFAULT 0, -- the blocks since the last clean\n-- cycle. It sets the backoff.\ncontext_headers TEXT -- the ambient context headers as a JSON\n-- object of strings. NULL = no headers.\n-- A child and each successor copy it. An\n-- erasure clears it.\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_queue_pauses (\nqueue_name TEXT PRIMARY KEY,\nreason TEXT NOT NULL,\npaused_by TEXT NOT NULL,\npaused_at INTEGER NOT NULL\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_schedule_overrides (\nworkflow_name TEXT PRIMARY KEY,\nfields_json TEXT NOT NULL, -- the override fields as JSON\nreason TEXT,\nupdated_by TEXT NOT NULL,\ncreated_at INTEGER NOT NULL, -- epoch milliseconds\nupdated_at INTEGER NOT NULL -- epoch milliseconds\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_signals (\nsignal_seq INTEGER PRIMARY KEY AUTOINCREMENT,\nexec_id TEXT NOT NULL,\nname TEXT NOT NULL,\npayload_json TEXT NOT NULL,\ndelivered INTEGER NOT NULL DEFAULT 0,\nreceived_at INTEGER NOT NULL DEFAULT 0, -- absolute epoch-millisecond the signal arrived\nidempotency_key TEXT -- the caller's dedupe key (issue #2028).\n-- NULL = no key. `migrate` builds the\n-- unique index on (exec_id, key).\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_tasks (\ntask_id TEXT PRIMARY KEY,\nexec_id TEXT NOT NULL,\nactivity_id TEXT NOT NULL, -- the scheduled ActivityExecId\nname TEXT NOT NULL,\ninput_json TEXT NOT NULL,\nqueue TEXT NOT NULL,\nstate TEXT NOT NULL, -- PENDING | RUNNING | DONE\nattempt INTEGER NOT NULL, -- attempts consumed so far\nrun_at INTEGER NOT NULL, -- earliest epoch-millisecond this may run\nseq INTEGER NOT NULL, -- FIFO ordering within the queue\nmax_attempts INTEGER, -- per-call retry cap from the command's\n-- retry_policy_override (issue #1069 P2);\n-- NULL = use the registered ActivitySpec default\nretry_policy_json TEXT, -- the WHOLE serialized RetryPolicy from the\n-- command's retry_policy_override (issue #1069 P2,\n-- Codex runtime.rs:985) \u2014 initial_interval,\n-- backoff_coefficient, max_interval,\n-- non_retryable_errors, jitter \u2014 so the worker\n-- honors backoff timing and non-retryable\n-- classification, not just max_attempts.\n-- NULL = raw-path task (no declared policy):\n-- immediate requeue, no policy non-retryable list.\nstart_to_close_ms INTEGER, -- per-activity start-to-close budget in\n-- milliseconds from the command's\n-- start_to_close_override (issue #1069 P2);\n-- NULL = no budget (unbounded, prior behavior).\n-- Enforced as a post-execution outcome by the\n-- worker: a body whose real wall-clock runtime\n-- exceeds it records a terminal ActivityTimedOut\n-- { StartToClose } instead of ActivityCompleted,\n-- byte-equivalent to what the Postgres timeout\n-- scanner durably records.\nscheduled_at INTEGER NOT NULL, -- ABSOLUTE epoch-millisecond the ScheduleActivity\n-- command was persisted (== the initial `run_at`).\n-- The STABLE anchor for the activity's total\n-- (cross-retry) schedule_to_close deadline (issue\n-- #378, Codex #1069 P2 runtime.rs:944): unlike\n-- `run_at`, it is NEVER mutated by a retry requeue,\n-- so it always denotes when the activity was first\n-- scheduled. The FROZEN absolute deadline derived from\n-- it lives in `schedule_to_close_at` below (issue\n-- #1068).\nschedule_to_close_at INTEGER, -- The FROZEN absolute (epoch-millisecond) total\n-- (cross-retry) schedule_to_close deadline for this\n-- task (issue #1068): `scheduled_at +\n-- default_schedule_to_close`. NULL = no total cap\n-- (the activity declared no schedule_to_close, or was\n-- raw-registered). Resolved ONCE and frozen \u2014 at\n-- schedule time when the activity is already registered\n-- (`defaults_frozen = 1`), else at first CLAIM for a\n-- LATE-registered activity \u2014 so an in-flight run's\n-- deadline is IMMUTABLE and a crash/reopen or a\n-- re-registration under a changed spec cannot alter it,\n-- mirroring the Postgres engine (which freezes the\n-- deadline onto the task-queue row). Anchoring to\n-- `scheduled_at` (never claim time) keeps the wall-clock\n-- budget measured from when the activity was first\n-- scheduled, so a wait for late registration does not\n-- extend it.\ndefaults_frozen INTEGER NOT NULL DEFAULT 0, -- Whether the four resolved-default scalars\n-- (`retry_policy_json`, `max_attempts`,\n-- `start_to_close_ms`, `schedule_to_close_at`) have\n-- been RESOLVED onto this row (issue #1068). 0 = not\n-- yet resolved (the activity was scheduled before its\n-- body/`ActivityInfo` was registered) \u2014 the CLAIM path\n-- resolves them from the now-present registered spec,\n-- persists them, and sets this to 1. 1 = frozen: read\n-- the four columns VERBATIM (a NULL means resolved-to-\n-- None) and NEVER re-consult the mutable registry for\n-- them. The activity BODY is always resolved from the\n-- registry regardless \u2014 only the policy/deadline\n-- scalars are frozen. `DEFAULT 0` so a row created by\n-- the additive migration (pre-#1068) is treated as\n-- unresolved and gets frozen on its next claim.\nheartbeat_details TEXT, -- The latest heartbeat payload as JSON (issue\n-- #2024). NULL = no heartbeat yet. A retry or a\n-- reopen reads it back as the checkpoint.\nlast_error TEXT, -- The previous attempt's error message (issue\n-- #2024). `ActivityContext::previous_failure`\n-- reads it. NULL on the first attempt.\nsession_id TEXT, -- The worker session of a session task. NULL\n-- for an ordinary task.\nsession_worker_id TEXT, -- The host that holds the pin of a session task.\n-- NULL for an acquire and an ordinary task.\nschedule_to_start_at INTEGER, -- The epoch millisecond after which a task that\n-- never started times out. The acquire of a\n-- session sets it. NULL = no bound.\nreclaims INTEGER NOT NULL DEFAULT 0, -- How many times a reclaim put this row back\n-- from RUNNING to PENDING (issue #3016). A\n-- reclaimed body may have run, and a reclaim\n-- consumes no attempt. So the worker reports\n-- `attempt + reclaims` as\n-- `ActivityContext::earlier_starts`. The count\n-- only grows.\nheartbeat_timeout_ms INTEGER, -- The frozen heartbeat timeout. An attempt\n-- that sends no heartbeat in it times out.\n-- NULL = no heartbeat timeout.\nschedule_to_start_ms INTEGER, -- The frozen start budget. Each requeue for a\n-- retry sets `schedule_to_start_at` again from\n-- it. NULL = the bound does not move.\nconcurrency_key TEXT, -- The key of a concurrency cap. NULL = no cap.\nconcurrency_cap INTEGER, -- The most RUNNING rows of the key, across all\n-- runs.\nrate_limit_key TEXT, -- The key of the token bucket in\n-- `harvest_rate_limit_buckets`. NULL = no limit.\nrequired_capabilities TEXT, -- The `requires` string of the activity. A\n-- worker runs the row only when its labels\n-- meet it. NULL = any worker.\nparked INTEGER NOT NULL DEFAULT 0, -- 1 = the labels of this worker do not meet\n-- `required_capabilities`. A claim then skips\n-- the row until its start or close deadline.\n-- A change of labels clears it.\nstart_credit_ms INTEGER NOT NULL DEFAULT 0, -- The hold time that a resume credits to a\n-- start budget that is not set yet. The first\n-- claim adds it to the start deadline.\nclose_credit_ms INTEGER NOT NULL DEFAULT 0, -- The pause span that a workflow resume\n-- credits to a total deadline that is not set\n-- yet. The first claim adds it to that deadline.\nrate_deferred INTEGER NOT NULL DEFAULT 0, -- 1 = the rate limit gate moved `run_at` to the\n-- next token. The gate only meets a due row, so\n-- such a row has no backoff left. A pacing change\n-- wakes it. A claim and each other move of\n-- `run_at` clear it.\nresult_writer INTEGER NOT NULL DEFAULT 0 -- 1 = a fan-out with the result writer scheduled\n-- the task. The worker then stores\n-- the result in the PayloadStore, and history\n-- records a reference.\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_timers (\ntimer_id TEXT NOT NULL,\nexec_id TEXT NOT NULL,\nfire_at INTEGER NOT NULL, -- absolute epoch-millisecond (issue #1069 P2:\n-- sub-second precision so a timer never fires\n-- before its true deadline)\nfired INTEGER NOT NULL DEFAULT 0,\narm_seq INTEGER NOT NULL DEFAULT 0, -- monotonic arm order (issue #1069 P2);\n-- the deterministic tie-breaker for equal\n-- fire_at deadlines, so multiple timers armed\n-- in one batch (a join! of two timers) FIRE in\n-- TimerStarted-append order, which the core\n-- matcher requires to replay\nPRIMARY KEY (exec_id, timer_id)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TEMP TABLE IF NOT EXISTS harvest_sealed_runs (exec_id TEXT NOT NULL);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TEMP TABLE IF NOT EXISTS harvest_superseded_runs (\nworkflow_name TEXT NOT NULL,\nended INTEGER NOT NULL\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TEMP TRIGGER IF NOT EXISTS harvest_sealed_runs_trg\nAFTER UPDATE OF state ON harvest_executions\nWHEN OLD.state IN ('RUNNING', 'PAUSED') AND NEW.state NOT IN ('RUNNING', 'PAUSED')\nBEGIN\nINSERT INTO harvest_sealed_runs (exec_id) VALUES (NEW.exec_id);\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_entity_state_projection_trg\nAFTER INSERT ON harvest_events\nWHEN json_extract(NEW.event_json, '$.type') = 'SideEffectRecorded'\nAND json_extract(NEW.event_json, '$.data.kind') = 'EntityState'\nBEGIN\nINSERT INTO harvest_entity_state\n(workflow_name, workflow_id, exec_id, seq, event_rowid, deleted,\nsnapshot, updated_at)\nSELECT x.workflow_name, x.workflow_id, NEW.exec_id, NEW.seq, NEW.rowid,\ncoalesce(json_extract(NEW.event_json, '$.data.name')\n= 'harvest.entity.deleted', 0),\ncoalesce(NEW.event_json -> '$.data.value', 'null'),\nCAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER)\nFROM harvest_executions x\nWHERE x.exec_id = NEW.exec_id\nON CONFLICT (workflow_name, workflow_id) DO UPDATE\nSET exec_id = excluded.exec_id,\nseq = excluded.seq,\nevent_rowid = excluded.event_rowid,\ndeleted = excluded.deleted,\nsnapshot = excluded.snapshot,\nupdated_at = excluded.updated_at\nWHERE (exec_id = excluded.exec_id AND seq < excluded.seq)\nOR (exec_id <> excluded.exec_id AND event_rowid < excluded.event_rowid);\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_events_append_only_guard\nBEFORE UPDATE ON harvest_events\nBEGIN\nSELECT RAISE(ABORT, 'harvest_events is append-only: the update changes a column other than event_json')\nWHERE NEW.rowid IS NOT OLD.rowid\nOR NEW.exec_id IS NOT OLD.exec_id\nOR NEW.seq IS NOT OLD.seq\nOR NEW.recorded_at IS NOT OLD.recorded_at;\nSELECT RAISE(ABORT, 'harvest_events is append-only: the update changes the event type')\nWHERE json_extract(NEW.event_json, '$.type') IS NOT json_extract(OLD.event_json, '$.type');\nSELECT RAISE(ABORT, 'harvest_events is append-only: the update rewrites event_json without a sanction')\nWHERE NEW.event_json IS NOT OLD.event_json\nAND NOT EXISTS (SELECT 1 FROM harvest_event_rewrite_sanction\nWHERE rewrite IN ('erase', 'codec_rotation'));\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_events_append_only_ins\nBEFORE INSERT ON harvest_events\nWHEN EXISTS (SELECT 1 FROM harvest_events\nWHERE exec_id = NEW.exec_id AND seq = NEW.seq)\nBEGIN\nSELECT RAISE(ABORT, 'harvest_events is append-only (issue #2031)');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_shard_identity_immutable\nBEFORE UPDATE ON harvest_shard_identity\nBEGIN\nSELECT RAISE(ABORT, 'harvest_shard_identity rows are immutable');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_cursor_keep\nBEFORE DELETE ON harvest_write_ledger_cursor\nBEGIN\nSELECT RAISE(ABORT, 'harvest_write_ledger_cursor: a cursor row is never deleted (issue #3072)');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_cursor_no_replace\nBEFORE INSERT ON harvest_write_ledger_cursor\nWHEN EXISTS (SELECT 1 FROM harvest_write_ledger_cursor\nWHERE stream_id = NEW.stream_id AND shard_id = NEW.shard_id)\nBEGIN\nSELECT RAISE(ABORT, 'harvest_write_ledger_cursor: a cursor row is never deleted (issue #3072)');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_file_immutable_del\nBEFORE DELETE ON harvest_write_ledger_file\nBEGIN\nSELECT RAISE(ABORT, 'harvest_write_ledger_file is append-only: the shard of a file never changes');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_file_immutable_upd\nBEFORE UPDATE ON harvest_write_ledger_file\nBEGIN\nSELECT RAISE(ABORT, 'harvest_write_ledger_file is append-only: the shard of a file never changes');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_file_once\nBEFORE INSERT ON harvest_write_ledger_file\nWHEN EXISTS (SELECT 1 FROM harvest_write_ledger_file)\nBEGIN\nSELECT RAISE(IGNORE);\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_keys_immutable_ins\nBEFORE INSERT ON harvest_write_ledger_keys\nWHEN EXISTS (SELECT 1 FROM harvest_write_ledger_keys WHERE exec_id = NEW.exec_id)\nBEGIN\nSELECT RAISE(ABORT, 'harvest_write_ledger_keys is append-only: a key row never changes (issue #3072)');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_write_ledger_keys_immutable_upd\nBEFORE UPDATE ON harvest_write_ledger_keys\nBEGIN\nSELECT RAISE(ABORT, 'harvest_write_ledger_keys is append-only: a key row never changes (issue #3072)');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE UNIQUE INDEX IF NOT EXISTS idx_harvest_batch_jobs_idempotency_key\nON harvest_batch_jobs (idempotency_key) WHERE idempotency_key IS NOT NULL;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
    }
   }
  },
  "docs/ledger/autumn-harvest-sqlite/schedule.toml": {
   "active_runs": {
-   "SELECT (SELECT COUNT(*) FROM harvest_executions WHERE (workflow_name = ?1 OR schedule_name = ?1) AND state = 'RUNNING' AND cancel_reason IS NULL AND (deadline_at IS NULL OR deadline_at > ?2)) + (SELECT COUNT(*) FROM harvest_start_throttle WHERE workflow_name = ?1 AND (expires_at IS NULL OR expires_at > ?2))": {
+   "SELECT (SELECT COUNT(*) FROM harvest_executions WHERE (workflow_name = ?1 OR schedule_name = ?1) AND state IN ('RUNNING', 'PAUSED') AND cancel_reason IS NULL AND (state = 'PAUSED' OR ((deadline_at IS NULL OR deadline_at > ?2) AND (chain_deadline_at IS NULL OR chain_deadline_at > ?2)))) + (SELECT COUNT(*) FROM harvest_start_throttle WHERE workflow_name = ?1 AND (expires_at IS NULL OR expires_at > ?2))": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5026,8 +6121,17 @@
     "types": {}
    }
   },
-  "advance": {
-   "UPDATE harvest_schedules SET next_run_at = ?2, last_run_at = CASE WHEN ?3 THEN ?4 ELSE last_run_at END WHERE workflow_name = ?1": {
+  "buffered_names": {
+   "SELECT workflow_name FROM harvest_schedules WHERE paused = 0 AND auto_paused_at IS NULL AND exhausted_at IS NULL AND buffered_runs_json <> '[]' ORDER BY workflow_name": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "cleanup_targets": {
+   "SELECT exec_id, state FROM harvest_executions WHERE schedule_name = ?1 AND state IN ('RUNNING', 'PAUSED') AND cancel_reason IS NULL AND workflow_id NOT LIKE 'manual-%' ORDER BY started_at, exec_id LIMIT ?2": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5044,7 +6148,23 @@
     "types": {}
    }
   },
-  "delete": {
+  "decisions": {
+   "SELECT id, schedule_name, target_kind, decision, reason_code, detail_json, occurred_at, next_fire_at FROM harvest_schedule_decisions WHERE (?1 IS NULL OR schedule_name = ?1) AND (?2 IS NULL OR occurred_at >= ?2) AND (?3 IS NULL OR decision = ?3) AND (?4 IS NULL OR reason_code = ?4) ORDER BY occurred_at DESC, id DESC LIMIT ?5": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "delete_in": {
+   "DELETE FROM harvest_backfill_log WHERE schedule_name = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
    "DELETE FROM harvest_schedule_overrides WHERE workflow_name = ?1": {
     "backend": "sqlite",
     "literals": [
@@ -5061,7 +6181,34 @@
    }
   },
   "due_names": {
-   "SELECT workflow_name FROM harvest_schedules WHERE paused = 0 AND next_run_at <= ?1 ORDER BY next_run_at, workflow_name": {
+   "SELECT workflow_name FROM harvest_schedules WHERE paused = 0 AND auto_paused_at IS NULL AND exhausted_at IS NULL AND next_run_at <= ?1 ORDER BY next_run_at, workflow_name": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "exhaust": {
+   "UPDATE harvest_schedules SET exhausted_at = ?2, exhausted_reason = ?3, next_run_at = NULL, due_at = NULL WHERE workflow_name = ?1 AND exhausted_at IS NULL": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "finish_drain": {
+   "UPDATE harvest_schedules SET buffered_runs_json = ?2, runs_started = ?3 WHERE workflow_name = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "finish_fire": {
+   "UPDATE harvest_schedules SET next_run_at = ?2, due_at = ?3, runs_started = ?4, exhausted_at = CASE WHEN ?5 IS NULL THEN NULL ELSE ?6 END, exhausted_reason = ?5, last_run_at = COALESCE(?7, last_run_at) WHERE workflow_name = ?1": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5070,14 +6217,7 @@
    }
   },
   "list": {
-   "SELECT workflow_name, schedule_json, paused, next_run_at, last_run_at, max_active_runs FROM harvest_schedules ORDER BY workflow_name": {
-    "backend": "sqlite",
-    "literals": [
-     {}
-    ],
-    "types": {}
-   },
-   "SELECT workflow_name, schedule_json, paused, next_run_at, last_run_at, max_active_runs, input_json, overlap_policy, pause_reason FROM harvest_schedules ORDER BY workflow_name": {
+   "SELECT workflow_name, schedule_json, paused, next_run_at, last_run_at, max_active_runs, input_json, overlap_policy, pause_reason, effective_json, buffered_runs_json, runs_started, exhausted_at, exhausted_reason, consecutive_failure_count, auto_paused_at, last_catchup_dropped, last_catchup_at FROM harvest_schedules ORDER BY workflow_name": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5094,17 +6234,8 @@
     "types": {}
    }
   },
-  "load_due": {
-   "SELECT schedule_json, input_json, overlap_policy, max_active_runs, next_run_at FROM harvest_schedules WHERE workflow_name = ?1 AND paused = 0 AND next_run_at <= ?2": {
-    "backend": "sqlite",
-    "literals": [
-     {}
-    ],
-    "types": {}
-   }
-  },
   "load_manual": {
-   "SELECT input_json, overlap_policy, max_active_runs, paused FROM harvest_schedules WHERE workflow_name = ?1": {
+   "SELECT input_json, overlap_policy, max_active_runs, paused, schedule_json, effective_json, runs_started, exhausted_at FROM harvest_schedules WHERE workflow_name = ?1": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5121,7 +6252,71 @@
     "types": {}
    }
   },
-  "set_override": {
+  "load_row": {
+   "SELECT schedule_json, effective_json, next_run_at, runs_started, consecutive_failure_count, buffered_runs_json FROM harvest_schedules WHERE workflow_name = ?1 AND paused = 0 AND auto_paused_at IS NULL AND exhausted_at IS NULL AND buffered_runs_json <> '[]' AND ?2 = ?2": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "SELECT schedule_json, effective_json, next_run_at, runs_started, consecutive_failure_count, buffered_runs_json FROM harvest_schedules WHERE workflow_name = ?1 AND paused = 0 AND auto_paused_at IS NULL AND exhausted_at IS NULL AND next_run_at <= ?2": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "on_run_closed": {
+   "SELECT effective_json, schedule_json, consecutive_failure_count FROM harvest_schedules WHERE workflow_name = ?1 AND auto_paused_at IS NULL": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "SELECT schedule_name, workflow_id, state, schedule_origin FROM harvest_executions WHERE exec_id = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "UPDATE harvest_schedules SET consecutive_failure_count = 0, auto_paused_at = NULL WHERE workflow_name = ?1 AND (consecutive_failure_count > 0 OR auto_paused_at IS NOT NULL)": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "UPDATE harvest_schedules SET consecutive_failure_count = ?2, auto_paused_at = ?3 WHERE workflow_name = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "record_catchup_drops": {
+   "UPDATE harvest_schedules SET last_catchup_dropped = ?2, last_catchup_at = ?3 WHERE workflow_name = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "record_decision": {
+   "INSERT INTO harvest_schedule_decisions (schedule_name, target_kind, decision, reason_code, detail_json, occurred_at, next_fire_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "replace_override_in": {
    "INSERT INTO harvest_schedule_overrides (workflow_name, fields_json, reason, updated_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5) ON CONFLICT (workflow_name) DO UPDATE SET fields_json = excluded.fields_json, reason = excluded.reason, updated_by = excluded.updated_by, updated_at = excluded.updated_at": {
     "backend": "sqlite",
     "literals": [
@@ -5137,29 +6332,58 @@
     "types": {}
    }
   },
-  "set_paused": {
-   "SELECT schedule_json, paused FROM harvest_schedules WHERE workflow_name = ?1": {
+  "reserve_manual_run": {
+   "UPDATE harvest_schedules SET runs_started = runs_started + 1 WHERE workflow_name = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "set_buffer": {
+   "UPDATE harvest_schedules SET buffered_runs_json = ?2, next_run_at = ?3, due_at = ?4 WHERE workflow_name = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "set_due_at": {
+   "UPDATE harvest_schedules SET due_at = ?2 WHERE workflow_name = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "set_next": {
+   "UPDATE harvest_schedules SET next_run_at = ?2, due_at = ?3 WHERE workflow_name = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "set_paused_in": {
+   "SELECT schedule_json, paused, effective_json FROM harvest_schedules WHERE workflow_name = ?1": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "UPDATE harvest_schedules SET paused = 0, next_run_at = ?2 WHERE workflow_name = ?1": {
+   "UPDATE harvest_schedules SET auto_paused_at = NULL, consecutive_failure_count = 0 WHERE workflow_name = ?1": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "UPDATE harvest_schedules SET paused = 0, next_run_at = ?2, pause_reason = NULL WHERE workflow_name = ?1": {
-    "backend": "sqlite",
-    "literals": [
-     {}
-    ],
-    "types": {}
-   },
-   "UPDATE harvest_schedules SET paused = 1 WHERE workflow_name = ?1": {
+   "UPDATE harvest_schedules SET paused = 0, next_run_at = ?2, due_at = ?3, pause_reason = NULL WHERE workflow_name = ?1": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5174,15 +6398,88 @@
     "types": {}
    }
   },
+  "stored_code": {
+   "SELECT code_json FROM harvest_schedules WHERE workflow_name = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
   "write_row": {
-   "INSERT INTO harvest_schedules (workflow_name, schedule_json, input_json, overlap_policy, max_active_runs, paused, next_run_at, code_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (workflow_name) DO UPDATE SET schedule_json = excluded.schedule_json, input_json = excluded.input_json, overlap_policy = excluded.overlap_policy, max_active_runs = excluded.max_active_runs, next_run_at = excluded.next_run_at, code_json = excluded.code_json": {
+   "INSERT INTO harvest_schedules (workflow_name, schedule_json, input_json, overlap_policy, max_active_runs, paused, next_run_at, code_json, effective_json, due_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT (workflow_name) DO UPDATE SET schedule_json = excluded.schedule_json, input_json = excluded.input_json, overlap_policy = excluded.overlap_policy, max_active_runs = excluded.max_active_runs, next_run_at = excluded.next_run_at, code_json = excluded.code_json, effective_json = excluded.effective_json, due_at = excluded.due_at": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT schedule_json, next_run_at FROM harvest_schedules WHERE workflow_name = ?1": {
+   "SELECT schedule_json, next_run_at, runs_started, exhausted_at, buffered_runs_json FROM harvest_schedules WHERE workflow_name = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "UPDATE harvest_schedules SET auto_paused_at = NULL WHERE workflow_name = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "UPDATE harvest_schedules SET buffered_runs_json = ?2 WHERE workflow_name = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "UPDATE harvest_schedules SET exhausted_at = NULL, exhausted_reason = NULL WHERE workflow_name = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  }
+ },
+ "docs/ledger/autumn-harvest-sqlite/schedule_handoff.toml": {
+  "hand_off": {
+   "INSERT OR REPLACE INTO harvest_schedule_handoffs (workflow_name, handoff_id, paused, pause_reason, override_fields_json, override_reason, override_by, targets_json, handed_at) SELECT s.workflow_name, ?2, s.paused, s.pause_reason, o.fields_json, o.reason, o.updated_by, ?3, ?4 FROM harvest_schedules s LEFT JOIN harvest_schedule_overrides o ON o.workflow_name = s.workflow_name WHERE s.workflow_name = ?1": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "list": {
+   "SELECT workflow_name, handoff_id, paused, pause_reason, override_fields_json, override_reason, override_by, targets_json, handed_at FROM harvest_schedule_handoffs ORDER BY workflow_name": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "take": {
+   "INSERT INTO harvest_schedule_handoff_takes (handoff_id, workflow_name, taken_at) VALUES (?1, ?2, ?3)": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "SELECT EXISTS (SELECT 1 FROM harvest_schedule_handoff_takes WHERE handoff_id = ?1)": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "SELECT EXISTS (SELECT 1 FROM harvest_schedules WHERE workflow_name = ?1)": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5192,7 +6489,58 @@
   }
  },
  "docs/ledger/autumn-harvest-sqlite/schema.toml": {
+  "add_admission_keys": {
+   "CREATE INDEX IF NOT EXISTS idx_harvest_executions_concurrency ON harvest_executions (workflow_name, concurrency_key) WHERE concurrency_key IS NOT NULL;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_executions_quota ON harvest_executions (workflow_name, quota_key) WHERE quota_key IS NOT NULL;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
   "add_column_if_absent": {
+   "ALTER TABLE harvest_audit_log ADD COLUMN chain_hash BLOB": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_audit_log ADD COLUMN chain_newest_before_us INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_audit_log ADD COLUMN chain_prev BLOB": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_audit_log ADD COLUMN chain_shard INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_audit_log ADD COLUMN export_seq INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
    "ALTER TABLE harvest_events ADD COLUMN recorded_at INTEGER": {
     "backend": "sqlite",
     "literals": [
@@ -5214,7 +6562,42 @@
     ],
     "types": {}
    },
+   "ALTER TABLE harvest_executions ADD COLUMN chain_deadline_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN chain_execution_timeout_ms INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
    "ALTER TABLE harvest_executions ADD COLUMN closed_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN completion_callbacks TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN concurrency_key TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN context_headers TEXT": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5235,6 +6618,34 @@
     ],
     "types": {}
    },
+   "ALTER TABLE harvest_executions ADD COLUMN legal_hold_actor TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN legal_hold_reason TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN legal_hold_set_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN legal_hold_until INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
    "ALTER TABLE harvest_executions ADD COLUMN local_retry_at INTEGER": {
     "backend": "sqlite",
     "literals": [
@@ -5249,6 +6660,34 @@
     ],
     "types": {}
    },
+   "ALTER TABLE harvest_executions ADD COLUMN nd_block_count INTEGER NOT NULL DEFAULT 0": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN nd_block_reason TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN nd_blocked_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN owner TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
    "ALTER TABLE harvest_executions ADD COLUMN parent_close_policy TEXT": {
     "backend": "sqlite",
     "literals": [
@@ -5257,6 +6696,34 @@
     "types": {}
    },
    "ALTER TABLE harvest_executions ADD COLUMN parent_exec_id TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN pause_actor TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN pause_reason TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN paused_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN quota_key TEXT": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5284,7 +6751,56 @@
     ],
     "types": {}
    },
+   "ALTER TABLE harvest_executions ADD COLUMN schedule_origin TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN scheduled_for INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
    "ALTER TABLE harvest_executions ADD COLUMN search_attrs TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN severity TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN sla_breached INTEGER NOT NULL DEFAULT 0": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN sla_breached_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN sla_deadline_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN sla_ms INTEGER": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5298,7 +6814,42 @@
     ],
     "types": {}
    },
+   "ALTER TABLE harvest_executions ADD COLUMN start_pending INTEGER NOT NULL DEFAULT 0": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN start_source TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN start_source_ref TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
    "ALTER TABLE harvest_executions ADD COLUMN started_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN tenant TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_executions ADD COLUMN triage_note TEXT": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5312,7 +6863,119 @@
     ],
     "types": {}
    },
+   "ALTER TABLE harvest_rate_limit_buckets ADD COLUMN baseline_set_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_rate_limit_buckets ADD COLUMN created_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_rate_limit_buckets ADD COLUMN last_registered_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_rate_limit_buckets ADD COLUMN override_burst REAL": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_rate_limit_buckets ADD COLUMN override_expires_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_rate_limit_buckets ADD COLUMN override_refill_rate REAL": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_rate_limit_buckets ADD COLUMN updated_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_schedules ADD COLUMN auto_paused_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_schedules ADD COLUMN buffered_runs_json TEXT NOT NULL DEFAULT '[]'": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
    "ALTER TABLE harvest_schedules ADD COLUMN code_json TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_schedules ADD COLUMN consecutive_failure_count INTEGER NOT NULL DEFAULT 0": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_schedules ADD COLUMN due_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_schedules ADD COLUMN effective_json TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_schedules ADD COLUMN exhausted_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_schedules ADD COLUMN exhausted_reason TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_schedules ADD COLUMN last_catchup_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_schedules ADD COLUMN last_catchup_dropped INTEGER NOT NULL DEFAULT 0": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5326,7 +6989,63 @@
     ],
     "types": {}
    },
+   "ALTER TABLE harvest_schedules ADD COLUMN runs_started INTEGER NOT NULL DEFAULT 0": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
    "ALTER TABLE harvest_signals ADD COLUMN idempotency_key TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_start_throttle_buckets ADD COLUMN baseline_set_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_start_throttle_buckets ADD COLUMN created_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_start_throttle_buckets ADD COLUMN last_registered_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_start_throttle_buckets ADD COLUMN updated_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_tasks ADD COLUMN close_credit_ms INTEGER NOT NULL DEFAULT 0": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_tasks ADD COLUMN concurrency_cap INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_tasks ADD COLUMN concurrency_key TEXT": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5347,7 +7066,35 @@
     ],
     "types": {}
    },
+   "ALTER TABLE harvest_tasks ADD COLUMN heartbeat_timeout_ms INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
    "ALTER TABLE harvest_tasks ADD COLUMN last_error TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_tasks ADD COLUMN parked INTEGER NOT NULL DEFAULT 0": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_tasks ADD COLUMN rate_deferred INTEGER NOT NULL DEFAULT 0": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_tasks ADD COLUMN rate_limit_key TEXT": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5361,7 +7108,72 @@
     ],
     "types": {}
    },
+   "ALTER TABLE harvest_tasks ADD COLUMN required_capabilities TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_tasks ADD COLUMN result_writer INTEGER NOT NULL DEFAULT 0": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
    "ALTER TABLE harvest_tasks ADD COLUMN schedule_to_close_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_tasks ADD COLUMN schedule_to_start_at INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_tasks ADD COLUMN schedule_to_start_ms INTEGER": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_tasks ADD COLUMN session_id TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_tasks ADD COLUMN session_worker_id TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_tasks ADD COLUMN start_credit_ms INTEGER NOT NULL DEFAULT 0": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "add_dispatch_task_columns": {
+   "CREATE INDEX IF NOT EXISTS idx_harvest_tasks_parked ON harvest_tasks (task_id) WHERE parked = 1;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_tasks_running_key ON harvest_tasks (concurrency_key) WHERE state = 'RUNNING' AND concurrency_key IS NOT NULL;": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5371,6 +7183,15 @@
   },
   "add_recorded_at": {
    "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'harvest_events')": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "add_run_config_columns": {
+   "CREATE INDEX IF NOT EXISTS idx_harvest_executions_retry_of ON harvest_executions (retry_of_exec_id) WHERE retry_of_exec_id IS NOT NULL;": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5417,6 +7238,24 @@
     "types": {}
    },
    "CREATE UNIQUE INDEX IF NOT EXISTS uq_harvest_signals_idem ON harvest_signals (exec_id, idempotency_key) WHERE idempotency_key IS NOT NULL;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "add_sla_columns": {
+   "CREATE INDEX IF NOT EXISTS idx_harvest_executions_sla_deadline ON harvest_executions (sla_deadline_at) WHERE sla_breached = 0 AND sla_deadline_at IS NOT NULL AND (closed_at IS NULL OR closed_at > sla_deadline_at * 1000);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
+  "add_start_source_columns": {
+   "CREATE INDEX IF NOT EXISTS idx_harvest_executions_fork_source ON harvest_executions (start_source_ref) WHERE start_source = 'fork';": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5471,6 +7310,13 @@
    }
   },
   "migrate": {
+   "CREATE INDEX IF NOT EXISTS idx_harvest_executions_canary ON harvest_executions (closed_at DESC) WHERE substr(workflow_name, 1, 22) = '__harvest_canary_probe';": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
    "CREATE INDEX IF NOT EXISTS idx_harvest_executions_closed ON harvest_executions (closed_at, exec_id) WHERE closed_at IS NOT NULL;": {
     "backend": "sqlite",
     "literals": [
@@ -5879,9 +7725,97 @@
    }
   }
  },
+ "docs/ledger/autumn-harvest-sqlite/swarm_board.toml": {
+  "apply_schema": {
+   "CREATE INDEX IF NOT EXISTS harvest_swarm_items_board_idx\nON harvest_swarm_items (swarm, status, lane, item);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS harvest_swarm_items_holder_idx\nON harvest_swarm_items (swarm, holder) WHERE status = 'claimed';": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS harvest_swarm_posts_channel_idx\nON harvest_swarm_posts (swarm, channel, seq);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_swarm_counters (\nswarm TEXT PRIMARY KEY CHECK (swarm <> ''),\nposts INTEGER NOT NULL DEFAULT 0 CHECK (posts >= 0),\nmerges INTEGER NOT NULL DEFAULT 0 CHECK (merges >= 0)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_swarm_items (\nswarm TEXT NOT NULL CHECK (swarm <> ''),\nitem TEXT NOT NULL CHECK (item <> ''),\nlane TEXT NOT NULL CHECK (lane <> ''),\ntitle TEXT NOT NULL,\nbody TEXT NOT NULL,\nstatus TEXT NOT NULL CHECK (status IN ('open', 'claimed', 'merged', 'dropped')),\nholder TEXT,\nepoch INTEGER NOT NULL CHECK (epoch >= 0),\nlease_until_ms INTEGER NOT NULL,\nbase_version INTEGER NOT NULL CHECK (base_version >= 0),\nbase_snapshot TEXT NOT NULL,\nrev INTEGER NOT NULL CHECK (rev >= 1),\ncreated_by TEXT NOT NULL CHECK (created_by <> ''),\ncreated_at_ms INTEGER NOT NULL,\nupdated_at_ms INTEGER NOT NULL,\nPRIMARY KEY (swarm, item),\nCHECK (status <> 'claimed' OR holder IS NOT NULL),\nCHECK (status <> 'open' OR holder IS NULL)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_swarm_mains (\nswarm TEXT PRIMARY KEY CHECK (swarm <> ''),\nversion INTEGER NOT NULL CHECK (version >= 1),\nsnapshot TEXT NOT NULL,\nscore INTEGER NOT NULL,\nitem TEXT,\nauthor TEXT,\nupdated_at_ms INTEGER NOT NULL\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_swarm_merges (\nswarm TEXT NOT NULL CHECK (swarm <> ''),\nseq INTEGER NOT NULL CHECK (seq >= 1),\nsubmit_key TEXT NOT NULL CHECK (submit_key <> ''),\nitem TEXT NOT NULL,\nholder TEXT NOT NULL,\nepoch INTEGER NOT NULL CHECK (epoch >= 0),\nbase_version INTEGER NOT NULL CHECK (base_version >= 0),\nmain_version INTEGER NOT NULL CHECK (main_version >= 0),\nverdict TEXT NOT NULL CHECK (verdict IN (\n'merged', 'rejected', 'conflict', 'fenced', 'judge_failed', 'contended')),\ncandidate_score INTEGER,\nmain_score INTEGER,\nmerged_version INTEGER,\nsnapshot TEXT,\ndetail TEXT NOT NULL,\ncreated_at_ms INTEGER NOT NULL,\nPRIMARY KEY (swarm, seq),\nUNIQUE (swarm, submit_key),\nCHECK ((verdict = 'merged') = (merged_version IS NOT NULL)),\nCHECK ((verdict = 'merged') = (snapshot IS NOT NULL))\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TABLE IF NOT EXISTS harvest_swarm_posts (\nswarm TEXT NOT NULL CHECK (swarm <> ''),\nseq INTEGER NOT NULL CHECK (seq >= 1),\npost_key TEXT NOT NULL CHECK (post_key <> ''),\nchannel TEXT NOT NULL CHECK (channel <> ''),\nauthor TEXT NOT NULL CHECK (author <> ''),\nbody TEXT NOT NULL,\ncreated_at_ms INTEGER NOT NULL,\nPRIMARY KEY (swarm, seq),\nUNIQUE (swarm, post_key)\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_swarm_merges_immutable_ins\nBEFORE INSERT ON harvest_swarm_merges\nWHEN EXISTS (SELECT 1 FROM harvest_swarm_merges\nWHERE swarm = NEW.swarm AND (seq = NEW.seq OR submit_key = NEW.submit_key))\nBEGIN\nSELECT RAISE(ABORT, 'harvest_swarm_merges is append-only (issue #2814)');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_swarm_merges_immutable_upd\nBEFORE UPDATE ON harvest_swarm_merges\nBEGIN\nSELECT RAISE(ABORT, 'harvest_swarm_merges is append-only (issue #2814)');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_swarm_posts_immutable_ins\nBEFORE INSERT ON harvest_swarm_posts\nWHEN EXISTS (SELECT 1 FROM harvest_swarm_posts\nWHERE swarm = NEW.swarm AND (seq = NEW.seq OR post_key = NEW.post_key))\nBEGIN\nSELECT RAISE(ABORT, 'harvest_swarm_posts is append-only (issue #2814)');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE TRIGGER IF NOT EXISTS harvest_swarm_posts_immutable_upd\nBEFORE UPDATE ON harvest_swarm_posts\nBEGIN\nSELECT RAISE(ABORT, 'harvest_swarm_posts is append-only (issue #2814)');\nEND;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  }
+ },
  "docs/ledger/autumn-harvest-sqlite/visibility.toml": {
   "present_columns": {
-   "SELECT name FROM pragma_table_info('harvest_executions')": {
+   "SELECT * FROM harvest_executions LIMIT 0": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5890,147 +7824,168 @@
    }
   },
   "query": {
-   "SELECT rowid, exec_id, workflow_name, NULL, state, NULL, NULL, NULL, NULL FROM harvest_executions WHERE rowid < ?1 AND typeof(NULL) = 'integer' AND NULL >= ?2 ORDER BY rowid DESC LIMIT ?3": {
+   "SELECT rowid, exec_id, workflow_name, NULL, state, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM harvest_executions WHERE rowid < ?1 AND typeof(NULL) = 'integer' AND NULL >= ?2 ORDER BY rowid DESC LIMIT ?3": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, NULL, state, NULL, NULL, NULL, NULL, input_json, output_json, error FROM harvest_executions WHERE rowid < ?1 AND cast(workflow_name as blob) = cast(?2 as blob) ORDER BY rowid DESC LIMIT ?3": {
+   "SELECT rowid, exec_id, workflow_name, NULL, state, NULL, NULL, NULL, NULL, NULL, NULL, NULL, input_json, output_json, error, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM harvest_executions WHERE rowid < ?1 AND cast(workflow_name as blob) = cast(?2 as blob) ORDER BY rowid DESC LIMIT ?3": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(search_attrs) = 'text' AND json_valid(search_attrs) AND json_type(search_attrs) = 'object' THEN search_attrs END) WHERE key = ?2 AND type = 'false') ORDER BY rowid DESC LIMIT ?3": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(search_attrs) = 'text' AND json_valid(search_attrs) AND json_type(search_attrs) = 'object' THEN search_attrs END) WHERE key = ?2 AND type = 'false') ORDER BY rowid DESC LIMIT ?3": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(search_attrs) = 'text' AND json_valid(search_attrs) AND json_type(search_attrs) = 'object' THEN search_attrs END) WHERE key = ?2 AND type = 'null') ORDER BY rowid DESC LIMIT ?3": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(search_attrs) = 'text' AND json_valid(search_attrs) AND json_type(search_attrs) = 'object' THEN search_attrs END) WHERE key = ?2 AND type = 'null') ORDER BY rowid DESC LIMIT ?3": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(search_attrs) = 'text' AND json_valid(search_attrs) AND json_type(search_attrs) = 'object' THEN search_attrs END) WHERE key = ?2 AND type = 'text' AND atom = ?3) AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(search_attrs) = 'text' AND json_valid(search_attrs) AND json_type(search_attrs) = 'object' THEN search_attrs END) WHERE key = ?4 AND type IN ('integer', 'real') AND atom = ?5) ORDER BY rowid DESC LIMIT ?6": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(search_attrs) = 'text' AND json_valid(search_attrs) AND json_type(search_attrs) = 'object' THEN search_attrs END) WHERE key = ?2 AND type = 'text' AND atom = ?3) AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(search_attrs) = 'text' AND json_valid(search_attrs) AND json_type(search_attrs) = 'object' THEN search_attrs END) WHERE key = ?4 AND type IN ('integer', 'real') AND atom = ?5) ORDER BY rowid DESC LIMIT ?6": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(search_attrs) = 'text' AND json_valid(search_attrs) AND json_type(search_attrs) = 'object' THEN search_attrs END) WHERE key = ?2 AND type = 'text' AND atom = ?3) ORDER BY rowid DESC LIMIT ?4": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(search_attrs) = 'text' AND json_valid(search_attrs) AND json_type(search_attrs) = 'object' THEN search_attrs END) WHERE key = ?2 AND type = 'text' AND atom = ?3) ORDER BY rowid DESC LIMIT ?4": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(search_attrs) = 'text' AND json_valid(search_attrs) AND json_type(search_attrs) = 'object' THEN search_attrs END) WHERE key = ?2 AND type = 'true') ORDER BY rowid DESC LIMIT ?3": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(search_attrs) = 'text' AND json_valid(search_attrs) AND json_type(search_attrs) = 'object' THEN search_attrs END) WHERE key = ?2 AND type = 'true') ORDER BY rowid DESC LIMIT ?3": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(search_attrs) = 'text' AND json_valid(search_attrs) AND json_type(search_attrs) = 'object' THEN search_attrs END) WHERE key = ?2 AND type IN ('integer', 'real') AND atom = ?3) ORDER BY rowid DESC LIMIT ?4": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(search_attrs) = 'text' AND json_valid(search_attrs) AND json_type(search_attrs) = 'object' THEN search_attrs END) WHERE key = ?2 AND type IN ('integer', 'real') AND atom = ?3) ORDER BY rowid DESC LIMIT ?4": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 AND cast(+state as blob) IN (cast(?2 as blob), cast(?3 as blob)) ORDER BY rowid DESC LIMIT ?4": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND cast(+state as blob) IN (cast(?2 as blob), cast(?3 as blob)) ORDER BY rowid DESC LIMIT ?4": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 AND cast(state as blob) IN (cast(?2 as blob)) AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(search_attrs) = 'text' AND json_valid(search_attrs) AND json_type(search_attrs) = 'object' THEN search_attrs END) WHERE key = ?3 AND type = 'text' AND atom = ?4) ORDER BY rowid DESC LIMIT ?5": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND cast(state as blob) IN (cast(?2 as blob)) AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(search_attrs) = 'text' AND json_valid(search_attrs) AND json_type(search_attrs) = 'object' THEN search_attrs END) WHERE key = ?3 AND type = 'text' AND atom = ?4) ORDER BY rowid DESC LIMIT ?5": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 AND cast(state as blob) IN (cast(?2 as blob)) ORDER BY rowid DESC LIMIT ?3": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND cast(state as blob) IN (cast(?2 as blob)) ORDER BY rowid DESC LIMIT ?3": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 AND cast(workflow_id as blob) = cast(?2 as blob) ORDER BY rowid DESC LIMIT ?3": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND cast(workflow_id as blob) = cast(?2 as blob) ORDER BY rowid DESC LIMIT ?3": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 AND cast(workflow_name as blob) = cast(?2 as blob) AND substr(cast(workflow_id as blob), 1, ?3) = cast(?4 as blob) ORDER BY rowid DESC LIMIT ?5": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND cast(workflow_name as blob) = cast(?2 as blob) AND cast(workflow_id as blob) = cast(?3 as blob) ORDER BY rowid DESC LIMIT ?4": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 AND cast(workflow_name as blob) = cast(?2 as blob) ORDER BY rowid DESC LIMIT ?3": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND cast(workflow_name as blob) = cast(?2 as blob) AND substr(cast(workflow_id as blob), 1, ?3) = cast(?4 as blob) ORDER BY rowid DESC LIMIT ?5": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 AND exec_id = ?2 ORDER BY rowid DESC LIMIT ?3": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND cast(workflow_name as blob) = cast(?2 as blob) ORDER BY rowid DESC LIMIT ?3": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 AND substr(cast(workflow_id as blob), 1, ?2) = cast(?3 as blob) ORDER BY rowid DESC LIMIT ?4": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND exec_id = ?2 ORDER BY rowid DESC LIMIT ?3": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 AND typeof(started_at) = 'integer' AND started_at < ?2 ORDER BY rowid DESC LIMIT ?3": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND nd_blocked_at IS NOT NULL AND cast(state as blob) = cast('RUNNING' as blob) ORDER BY rowid DESC LIMIT ?2": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 AND typeof(started_at) = 'integer' AND started_at >= ?2 ORDER BY rowid DESC LIMIT ?3": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND substr(cast(workflow_id as blob), 1, ?2) = cast(?3 as blob) ORDER BY rowid DESC LIMIT ?4": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo FROM harvest_executions WHERE rowid < ?1 ORDER BY rowid DESC LIMIT ?2": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND substr(workflow_name, 1, 22) <> '__harvest_canary_probe' ORDER BY rowid DESC LIMIT ?2": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, input_json, output_json, error FROM harvest_executions WHERE rowid < ?1 AND exec_id = ?2 ORDER BY rowid DESC LIMIT ?3": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND typeof(started_at) = 'integer' AND started_at < ?2 ORDER BY rowid DESC LIMIT ?3": {
     "backend": "sqlite",
     "literals": [
      {}
     ],
     "types": {}
    },
-   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, input_json, output_json, error FROM harvest_executions WHERE rowid < ?1 ORDER BY rowid DESC LIMIT ?2": {
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 AND typeof(started_at) = 'integer' AND started_at >= ?2 ORDER BY rowid DESC LIMIT ?3": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count FROM harvest_executions WHERE rowid < ?1 ORDER BY rowid DESC LIMIT ?2": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count, input_json, output_json, error, start_source, start_source_ref, owner, severity, triage_note, legal_hold_set_at, legal_hold_until, legal_hold_reason, legal_hold_actor, sla_ms, sla_deadline_at, sla_breached, sla_breached_at, tenant FROM harvest_executions WHERE rowid < ?1 AND exec_id = ?2 ORDER BY rowid DESC LIMIT ?3": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "SELECT rowid, exec_id, workflow_name, workflow_id, state, started_at, closed_at, search_attrs, memo, nd_blocked_at, nd_block_reason, nd_block_count, input_json, output_json, error, start_source, start_source_ref, owner, severity, triage_note, legal_hold_set_at, legal_hold_until, legal_hold_reason, legal_hold_actor, sla_ms, sla_deadline_at, sla_breached, sla_breached_at, tenant FROM harvest_executions WHERE rowid < ?1 ORDER BY rowid DESC LIMIT ?2": {
     "backend": "sqlite",
     "literals": [
      {}

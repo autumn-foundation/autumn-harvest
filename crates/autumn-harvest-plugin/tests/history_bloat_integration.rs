@@ -394,6 +394,9 @@ async fn history_bloat_min_events_returns_live_executions_sorted_by_size_descend
         .find(|r| r["workflow_id"] == "hb-medium")
         .expect("hb-medium row");
     assert_eq!(history_event_count_of(medium_row), 5);
+    // A bloat row flattens the run, so it carries its `start_source`. The
+    // SQLite twin is `each_list_row_carries_the_start_source`.
+    assert_eq!(large_row["start_source"], "api", "{large_row}");
 }
 
 /// `history_bloat_min_events=0` is a defined boundary, not a "disabled"

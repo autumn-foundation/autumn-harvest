@@ -32,8 +32,8 @@ use std::fmt::Write as _;
 /// mean.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct SetFairnessWeightRequest {
-    weight: f64,
+pub struct SetFairnessWeightRequest {
+    pub weight: f64,
 }
 
 /// The claim state of one fairness key on one shard.
@@ -85,7 +85,7 @@ async fn prepare_fairness_weight_targets(
 
 /// The audit context of a fairness weight write: the key, the weight, and
 /// the shards that the write did not reach.
-fn fairness_weight_audit_context(
+pub fn fairness_weight_audit_context(
     fairness_key: &str,
     weight: Option<f64>,
     failures: &[String],

@@ -1,9 +1,8 @@
 //! Each operator override field that Postgres honors, on the `SQLite` backend.
 //!
 //! An override is a [`WorkflowSchedulePatch`] that wins over the code value of
-//! a schedule. Each test mirrors a Postgres override or update test. Only
-//! `queue_name` stays refused. The tests use a settable clock, so no test
-//! sleeps.
+//! a schedule. Each test mirrors a Postgres override or update test. The
+//! tests use a settable clock, so no test sleeps.
 
 // The `#[workflow]` macro reads the unused `_n` input through its expansion.
 #![allow(clippy::used_underscore_binding)]
@@ -22,8 +21,8 @@ use autumn_harvest::prelude::*;
 use autumn_harvest::schedule_patch::WorkflowSchedulePatch;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_sqlite::{
-    ExecutionFilter, ExecutionSummary, ScheduleDecision, ScheduleSummary, SqliteError,
-    SqliteRuntime, Stored, schedule_id,
+    ExecutionFilter, ExecutionSummary, ScheduleDecision, ScheduleSummary, SqliteRuntime, Stored,
+    schedule_id,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -154,8 +153,8 @@ const fn retry_policy() -> RetryPolicy {
     }
 }
 
-// Each field that Postgres honors is stored, read back and applied. Only
-// `queue_name` is refused, by name, and the refusal writes nothing.
+// Each field that Postgres honors is stored, read back and applied. The
+// queue is one of them.
 #[tokio::test]
 async fn each_honored_override_field_is_stored_and_applied() {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
@@ -227,21 +226,19 @@ async fn each_honored_override_field_is_stored_and_applied() {
         queue_name: Some("other".to_string()),
         ..WorkflowSchedulePatch::default()
     };
-    let err = rt
+    let effective = rt
         .set_schedule_override("echo", &queue, "ops", None)
-        .unwrap_err();
-    assert!(
-        matches!(&err, SqliteError::Unsupported(m) if m.starts_with("WorkflowSchedulePatch.queue_name ")),
-        "{err}"
-    );
+        .expect("Postgres honors the override queue");
+    assert_eq!(effective.queue_name, "other");
     assert_eq!(
         rt.schedule_override("echo")
             .unwrap()
             .unwrap()
             .fields
-            .max_runs,
-        Some(Some(9)),
-        "the refusal writes nothing"
+            .queue_name
+            .as_deref(),
+        Some("other"),
+        "a replace of the override stores the queue"
     );
 }
 

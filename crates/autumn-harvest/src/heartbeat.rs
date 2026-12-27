@@ -47,8 +47,11 @@ use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::deadpool::Pool;
 
 /// The time between two drains of the heartbeat channel.
-#[cfg(feature = "db")]
-const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+///
+/// A failed flush keeps its checkpoint, so it is also the time between two
+/// tries of that checkpoint. The `SQLite` worker retries an unsaved
+/// checkpoint at the same interval.
+pub const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What the flusher does after one flush.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

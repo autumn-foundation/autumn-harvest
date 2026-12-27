@@ -33,12 +33,15 @@
 //! fails closed, so one misconfigured worker cannot take pinned work.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(feature = "db")]
 use std::time::Duration;
 
 use jiff::Timestamp;
 use uuid::Uuid;
 
-use crate::error::{HarvestError, HarvestResult, database_error};
+#[cfg(feature = "db")]
+use crate::error::database_error;
+use crate::error::{HarvestError, HarvestResult};
 use crate::types::ExecutionId;
 
 // ── BuildCompatibilitySet ─────────────────────────────────────────────────────
@@ -710,12 +713,9 @@ async fn update_build_ramp_with_id(
     }
     // The row already held this ramp, the guard aborted this generation, or
     // the queue has no base policy yet.
-    let policy = get_build_policy(conn, queue_name).await?.ok_or_else(|| {
-        HarvestError::Config(format!(
-            "cannot set a build ramp for queue '{queue_name}': no base build policy is \
-             registered for this queue yet — call set_build_policy first"
-        ))
-    })?;
+    let policy = get_build_policy(conn, queue_name)
+        .await?
+        .ok_or_else(|| no_base_policy_error(queue_name))?;
     let stored = ramp_generation_id(ramp_id, queue_name, &policy.build_id, target_build_id);
     let caller_target = ramp_caller_target_id(ramp_id, queue_name, target_build_id);
     if ramp_generation_aborted(conn, queue_name, &[stored, ramp_id, caller_target]).await? {
@@ -885,10 +885,20 @@ async fn request_retired(
     Ok(row.retired)
 }
 
+/// The error for a ramp on a queue with no base policy.
+///
+/// The management API returns it as `409 Conflict`.
+#[must_use]
+pub fn no_base_policy_error(queue_name: &str) -> HarvestError {
+    HarvestError::Config(format!(
+        "cannot set a build ramp for queue '{queue_name}': no base build policy is \
+         registered for this queue yet — call set_build_policy first"
+    ))
+}
+
 /// The error for a policy write that a later write superseded on the pool.
 ///
 /// The management API returns it as `409 Conflict`.
-#[cfg(feature = "db")]
 #[must_use]
 pub fn superseded_policy_error(queue_name: &str) -> HarvestError {
     HarvestError::Config(format!(
@@ -900,7 +910,6 @@ pub fn superseded_policy_error(queue_name: &str) -> HarvestError {
 /// The error for a ramp write that would install an aborted generation.
 ///
 /// The management API returns it as `409 Conflict`.
-#[cfg(feature = "db")]
 #[must_use]
 pub fn aborted_generation_error(queue_name: &str, target_build_id: &str) -> HarvestError {
     HarvestError::Config(format!(

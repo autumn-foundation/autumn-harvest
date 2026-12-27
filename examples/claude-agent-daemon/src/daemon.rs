@@ -1808,6 +1808,16 @@ async fn drive_one(
         Ok(RunState::WaitingWorkflow(other)) => {
             note(blocked, exec, format!("waiting for run {other}"), None);
         }
+        // A session sends no request to another slot file, but the match
+        // must stay exhaustive. The relay delivers such a request.
+        Ok(RunState::WaitingDelivery) => {
+            note(
+                blocked,
+                exec,
+                "waiting for a relayed delivery".to_string(),
+                None,
+            );
+        }
         // A session sends no external activity, but the match must stay
         // exhaustive. A settle of the token wakes it.
         Ok(RunState::WaitingExternal(token)) => {
@@ -1830,6 +1840,10 @@ async fn drive_one(
         // A paused session stays live. A resume lets a later tick drive it.
         Ok(RunState::Paused) => {
             note(blocked, exec, "paused".to_string(), None);
+        }
+        // A held queue keeps the session live. A release lets a later tick drive it.
+        Ok(RunState::QueueHeld(queue)) => {
+            note(blocked, exec, format!("queue `{queue}` is held"), None);
         }
         Ok(RunState::Completed(output)) => {
             retire(blocked, live, exec);

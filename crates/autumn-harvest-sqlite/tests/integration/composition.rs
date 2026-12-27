@@ -1355,6 +1355,46 @@ async fn a_signal_reports_unknown_and_terminal_targets() {
     assert_replays(&rt, terminal, "signal_reports").await;
 }
 
+/// A single file is the whole deployment. So a request resolves in the
+/// caller transaction, and an unknown target fails `target_unknown` at
+/// once. No request stays in the outbox. This is the single-shard case of
+/// the Postgres `inline_delivery_allowed`.
+#[tokio::test]
+async fn a_single_file_keeps_inline_delivery_and_immediate_target_unknown() {
+    let mut rt = runtime();
+    let target = rt.start_workflow("waits_for_go", json!(0)).unwrap();
+    rt.run_until_blocked(target).await.unwrap();
+    let live = rt.start_workflow("signal_reports", json!(target)).unwrap();
+    let unknown = rt
+        .start_workflow("signal_reports", json!(ExecutionId::new()))
+        .unwrap();
+    let cancel = rt
+        .start_workflow("cancel_reports", json!(ExecutionId::new()))
+        .unwrap();
+
+    let state = rt.run_until_blocked(live).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!("delivered")),
+        "{state:?}"
+    );
+    for caller in [unknown, cancel] {
+        let state = rt.run_until_blocked(caller).await.unwrap();
+        assert!(
+            matches!(state, RunState::Completed(ref v) if v == &json!("target_unknown")),
+            "{state:?}"
+        );
+    }
+    assert!(
+        rt.external_requests(100).unwrap().is_empty(),
+        "a single file leaves no pending request"
+    );
+    rt.run_until_idle().await.unwrap();
+    assert_replays(&rt, live, "signal_reports").await;
+    assert_replays(&rt, unknown, "signal_reports").await;
+    assert_replays(&rt, cancel, "cancel_reports").await;
+    assert_replays(&rt, target, "waits_for_go").await;
+}
+
 #[tokio::test]
 async fn a_signal_by_workflow_id_reaches_the_current_run() {
     let mut rt = runtime();
@@ -1877,6 +1917,42 @@ async fn a_reuse_seal_of_a_running_child_fails_its_parent() {
         json!("child workflow cancelled: superseded by a TerminateIfRunning start (#1068)")
     );
     assert_replays(&rt, parent, "parent_reports_waiter").await;
+}
+
+/// A reuse seal closes an awaited child at the runtime clock. A child
+/// timeout that the clock has not reached does not fire.
+#[tokio::test]
+async fn a_reuse_seal_closes_an_awaited_child_at_the_runtime_clock() {
+    let mut rt = runtime();
+    let clock = Arc::new(AtomicI64::new(1_767_225_600_000));
+    let read = Arc::clone(&clock);
+    rt.set_clock(move || jiff::Timestamp::from_millisecond(read.load(Ordering::SeqCst)).unwrap());
+    let parent = rt.start_workflow("parent_child_timeout", json!(0)).unwrap();
+    rt.run_until_blocked(parent).await.unwrap();
+    let child = children_of(&rt, parent)[0];
+
+    clock.fetch_add(1_000, Ordering::SeqCst);
+    rt.start_workflow_with_reuse_policy(
+        "waits_for_go",
+        &child.to_string(),
+        json!(0),
+        WorkflowIdReusePolicy::TerminateIfRunning,
+    )
+    .unwrap();
+
+    let history = rt.load_history(parent).unwrap();
+    assert!(
+        !history
+            .iter()
+            .any(|e| matches!(e, WorkflowEvent::TimerFired { .. })),
+        "the child timeout is not due: {history:#?}"
+    );
+    let state = rt.run_until_blocked(parent).await.unwrap();
+    assert!(
+        matches!(state, RunState::Failed(ref m) if m.contains("superseded by a TerminateIfRunning")),
+        "{state:?}"
+    );
+    assert_replays(&rt, parent, "parent_child_timeout").await;
 }
 
 /// An await reports a run that a reuse seal superseded by its last terminal.

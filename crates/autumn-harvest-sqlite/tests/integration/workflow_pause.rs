@@ -890,6 +890,7 @@ async fn signal_with_start_attaches_to_a_paused_run() {
             signal_payload: json!(4),
             idempotency_key: None,
             tenant: None,
+            queue: None,
         })
         .unwrap();
     assert_eq!(outcome.exec_id, exec);

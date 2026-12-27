@@ -136,6 +136,16 @@ fn llm_loop(ctx: &WorkflowContext, input: Value) -> BoxFut<'_> {
     })
 }
 
+/// Run one child of the type `input.child` with `input`. Return its output.
+fn llm_parent(ctx: &WorkflowContext, input: Value) -> BoxFut<'_> {
+    Box::pin(async move {
+        let child = input["child"].as_str().unwrap_or_default().to_owned();
+        ctx.spawn_child_workflow_raw(&child, input)
+            .await
+            .map_err(|error| error.to_string())
+    })
+}
+
 fn leaked(prefix: &str) -> &'static str {
     Box::leak(format!("{prefix}_{}", Uuid::new_v4().simple()).into_boxed_str())
 }
@@ -263,6 +273,8 @@ struct Harness {
     name: &'static str,
     /// A second workflow type with the same policy.
     other: &'static str,
+    /// A workflow type with no quota. It runs one child of `name`.
+    parent: &'static str,
     metrics: Arc<RejectedMetrics>,
     registry: Arc<HandlerRegistry>,
     worker: Arc<autumn_harvest::worker::Worker>,
@@ -275,6 +287,7 @@ impl Harness {
         let (url, container) = setup_test_database_url_or_env().await;
         let name = leaked(prefix);
         let other = leaked(&format!("{prefix}_other"));
+        let parent = leaked(&format!("{prefix}_parent"));
         let metrics = Arc::new(RejectedMetrics::default());
         let telemetry = Arc::new(
             autumn_harvest::telemetry::TelemetryConfig::builder()
@@ -285,6 +298,7 @@ impl Harness {
             vec![
                 wf_info(name, llm_loop, quota),
                 wf_info(other, llm_loop, quota),
+                wf_info(parent, llm_parent, None),
             ],
             vec![act_info(STEP, llm_step)],
             autumn_harvest::context::empty_shared_state(),
@@ -296,6 +310,7 @@ impl Harness {
             url,
             name,
             other,
+            parent,
             metrics,
             registry,
             worker,
@@ -330,6 +345,22 @@ impl Harness {
         )
         .await
         .expect("start run")
+        .exec_id
+    }
+
+    /// Start one parent run. Its child of the type `name` runs `steps` steps,
+    /// each with the given usage.
+    async fn start_parent(&self, steps: u64, step: Value) -> ExecutionId {
+        let mut conn = connect(&self.url).await;
+        let input = json!({ "steps": steps, "step": step, "tenant": "acme", "child": self.name });
+        let workflow_id = format!("llm-{}", Uuid::new_v4().simple());
+        start_or_load_workflow_execution(
+            &mut conn,
+            params(self.parent, &workflow_id, ExecutionId::new(), input),
+            None,
+        )
+        .await
+        .expect("start parent run")
         .exec_id
     }
 
@@ -714,5 +745,33 @@ async fn an_unresolvable_key_fails_open_for_the_tenant_caps_only() {
     let (_, output) = harness.run(None, 10, hundred_tokens()).await;
     assert_eq!(output["ran"], 3, "{output}");
     assert_eq!(refused(&output), Some("run_llm_tokens"));
+    harness.stop().await;
+}
+
+/// A child run reads the LLM caps of its own type. The parent type has no
+/// quota. SQLite twins: `admission::llm_budget::a_child_run_budget_stops_its_llm_steps`
+/// inline, and `remote_llm_budget::a_remote_step_of_a_decider_only_child_is_refused_past_its_token_cap`
+/// for a child type that only the decider registers.
+#[tokio::test]
+async fn a_child_run_budget_stops_its_llm_steps() {
+    let _serial = TEST_SERIAL.lock().await;
+    let policy = QuotaPolicy::new("tenant")
+        .with_max_run_llm_tokens(250)
+        .with_max_run_llm_cost_usd_micros(2_500);
+    let harness = Harness::new("llm_child_cap", Some(policy)).await;
+
+    // 100 tokens a step: 0, 100 and 200 pass. 300 reaches the token cap.
+    let parent = harness.start_parent(10, hundred_tokens()).await;
+    let output = harness.output(parent).await;
+    assert_eq!(output["ran"], 3, "{output}");
+    assert_eq!(refused(&output), Some("run_llm_tokens"));
+
+    // 1,000 micro-dollars a step: 0, 1,000 and 2,000 pass. 3,000 reaches
+    // the cost cap.
+    let step = json!({ "input_tokens": 1, "output_tokens": 1, "cost_usd_micros": 1_000 });
+    let parent = harness.start_parent(10, step).await;
+    let output = harness.output(parent).await;
+    assert_eq!(output["ran"], 3, "{output}");
+    assert_eq!(refused(&output), Some("run_llm_cost_usd_micros"));
     harness.stop().await;
 }

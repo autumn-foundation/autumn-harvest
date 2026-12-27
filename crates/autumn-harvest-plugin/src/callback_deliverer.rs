@@ -1,11 +1,12 @@
 //! Default outbound HTTP transport for durable completion callbacks (issue #605).
 //!
-//! `autumn-harvest` core is deliberately Postgres-only and ships no HTTP
-//! client — [`autumn_harvest::completion_callback::CompletionCallbackDeliverer`]
-//! is a thin transport seam (mirrors `PayloadStore`/`HistoryArchiver`).
-//! [`ReqwestCallbackDeliverer`] is the batteries-included implementation the
-//! plugin auto-wires when an embedder configures completion callbacks
-//! without supplying their own deliverer.
+//! `autumn-harvest` core ships no HTTP client.
+//! [`autumn_harvest::completion_callback::CompletionCallbackDeliverer`] is a
+//! thin transport seam, as `PayloadStore` and `HistoryArchiver` are.
+//! [`ReqwestCallbackDeliverer`] is the default implementation. The plugin
+//! wires it on both backends when an embedder configures completion
+//! callbacks with no deliverer of their own. The Postgres scanner and the
+//! `SQLite` delivery pump each send through it.
 
 use autumn_harvest::completion_callback::{
     CompletionCallbackDeliverer, DeliverFuture, DeliveryAttempt, parse_retry_after,

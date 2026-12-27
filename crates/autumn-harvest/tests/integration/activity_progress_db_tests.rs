@@ -413,6 +413,75 @@ async fn a_retried_attempt_tags_its_chunks_with_the_new_attempt() {
     assert_eq!(second["data"]["attempt_seen"], 2);
 }
 
+fn wf_local(ctx: &WorkflowContext, _input: Value) -> BoxFut<'_> {
+    Box::pin(async move {
+        ctx.execute_local_activity_raw("local_live_step", json!({}), None, None)
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Sends two chunks from a local activity.
+fn local_live_step(ctx: &ActivityContext, _input: Value) -> BoxFut<'_> {
+    Box::pin(async move {
+        ctx.publish_progress(json!({"text": LIVE_MARKER, "n": 0}))
+            .map_err(|e| e.to_string())?;
+        ctx.publish_progress(json!({"text": LIVE_MARKER, "n": 1}))
+            .map_err(|e| e.to_string())?;
+        Ok(json!("spoken"))
+    })
+}
+
+/// A local activity runs inline in the workflow task, and its context has
+/// no progress sink. So its chunks drop, and the progress channel of the
+/// run stays quiet. SQLite twins, inline and on a remote decider:
+/// `remote_progress::an_inline_local_activity_hands_no_chunk_to_its_sink` and
+/// `remote_progress::a_remote_decided_local_activity_hands_no_chunk_to_a_sink`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_activity_sends_no_live_chunk() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let queue = unique_queue("live-local");
+    let registry = registry(
+        vec![wf_info("activity_progress_local", wf_local)],
+        vec![activity_info(
+            "local_live_step",
+            queue,
+            true,
+            None,
+            local_live_step,
+        )],
+    );
+    let mut conn = connect(&url).await;
+    let exec_id = start(&mut conn, "activity_progress_local", queue).await;
+    let mut listener = WorkflowProgressListener::connect(&url, exec_id.as_uuid())
+        .await
+        .expect("listen");
+    let pool = build_pool(&url);
+    let worker = worker(queue, registry);
+    let handle = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        let pool = pool.clone();
+        async move { worker.run(&pool).await }
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while state(&mut conn, exec_id).await != "COMPLETED" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run did not complete"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let outcome = listener
+        .wait_for_progress_timeout(Duration::from_secs(1))
+        .await;
+    handle.abort();
+    assert!(
+        matches!(outcome, Ok(ProgressWaitOutcome::TimedOut)),
+        "a local activity sends no chunk: {outcome:?}"
+    );
+}
+
 // ── the Postgres sink ────────────────────────────────────────────────────────
 
 /// A pool of one connection. `wait` bounds each acquire.

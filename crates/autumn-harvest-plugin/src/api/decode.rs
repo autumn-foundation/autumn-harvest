@@ -323,24 +323,96 @@ pub fn decode_error_field(codecs: &PayloadCodecs, error: &mut String) -> LossyDe
     outcome
 }
 
+/// The payload-bearing fields of one run row, on the response copy of a read.
+///
+/// Each backend implements it for its own row copy. The Postgres copy is a
+/// [`WorkflowExecution`]. The SQLite copy is the JSON object of a describe
+/// body. [`decode_run_payload_fields`] holds the one decode rule of both. A
+/// new payload field needs a new method here, so no backend can skip it.
+pub trait RunPayloadFields {
+    /// The input cell. It is a codec column.
+    fn input_cell(&mut self) -> Option<&mut Value>;
+    /// The output cell. It is a codec column.
+    fn output_cell(&mut self) -> Option<&mut Value>;
+    /// The memo cell. It is a codec column.
+    fn memo_cell(&mut self) -> Option<&mut Value>;
+    /// The search attributes. A value can hold an envelope at any depth.
+    fn search_attrs_value(&mut self) -> Option<&mut Value>;
+    /// The error text. Only a whole envelope string decodes.
+    fn error_text(&mut self) -> Option<&mut String>;
+}
+
+impl RunPayloadFields for WorkflowExecution {
+    fn input_cell(&mut self) -> Option<&mut Value> {
+        Some(&mut self.input)
+    }
+
+    fn output_cell(&mut self) -> Option<&mut Value> {
+        self.output.as_mut()
+    }
+
+    fn memo_cell(&mut self) -> Option<&mut Value> {
+        self.memo.as_mut()
+    }
+
+    fn search_attrs_value(&mut self) -> Option<&mut Value> {
+        self.search_attrs.as_mut()
+    }
+
+    fn error_text(&mut self) -> Option<&mut String> {
+        self.error.as_mut()
+    }
+}
+
+/// Tolerantly decode the payload-bearing fields of a run row copy for an admin read response.
+///
+/// The codec columns go through [`PayloadCodecs::decode_column_lossy`]. The search attributes go
+/// through [`PayloadCodecs::decode_value_lossy`]. The TEXT `error` goes through
+/// [`decode_error_field`]. Returns the merged outcome. Both backends call it.
+pub fn decode_run_payload_fields(
+    run: &mut impl RunPayloadFields,
+    codecs: &PayloadCodecs,
+) -> LossyDecodeOutcome {
+    let mut outcome = LossyDecodeOutcome::default();
+    if let Some(input) = run.input_cell() {
+        outcome = outcome.merged(codecs.decode_column_lossy(input));
+    }
+    if let Some(output) = run.output_cell() {
+        outcome = outcome.merged(codecs.decode_column_lossy(output));
+    }
+    if let Some(memo) = run.memo_cell() {
+        outcome = outcome.merged(codecs.decode_column_lossy(memo));
+    }
+    if let Some(search_attrs) = run.search_attrs_value() {
+        outcome = outcome.merged(codecs.decode_value_lossy(search_attrs));
+    }
+    if let Some(error) = run.error_text() {
+        outcome = outcome.merged(decode_error_field(codecs, error));
+    }
+    outcome
+}
+
 /// Tolerantly decode the payload-bearing fields of a workflow execution row copy for an admin read
-/// response. JSONB columns walk through [`PayloadCodecs::decode_value_lossy`]; the TEXT `error`
-/// column goes through [`decode_error_field`]. Returns the merged outcome.
+/// response. See [`decode_run_payload_fields`]. Returns the merged outcome.
 pub fn decode_workflow_execution_fields(
     execution: &mut WorkflowExecution,
     codecs: &PayloadCodecs,
 ) -> LossyDecodeOutcome {
-    let mut outcome = codecs.decode_column_lossy(&mut execution.input);
-    if let Some(output) = execution.output.as_mut() {
+    decode_run_payload_fields(execution, codecs)
+}
+
+/// Tolerantly decode the `output` and the `error` of a compact result for an admin read response.
+///
+/// The output is a codec column. The error is text. The result routes of both backends call it.
+pub fn decode_workflow_result_fields(
+    result: &mut autumn_harvest::WorkflowResult,
+    codecs: &PayloadCodecs,
+) -> LossyDecodeOutcome {
+    let mut outcome = LossyDecodeOutcome::default();
+    if let Some(output) = result.output.as_mut() {
         outcome = outcome.merged(codecs.decode_column_lossy(output));
     }
-    if let Some(memo) = execution.memo.as_mut() {
-        outcome = outcome.merged(codecs.decode_column_lossy(memo));
-    }
-    if let Some(search_attrs) = execution.search_attrs.as_mut() {
-        outcome = outcome.merged(codecs.decode_value_lossy(search_attrs));
-    }
-    if let Some(error) = execution.error.as_mut() {
+    if let Some(error) = result.error.as_mut() {
         outcome = outcome.merged(decode_error_field(codecs, error));
     }
     outcome

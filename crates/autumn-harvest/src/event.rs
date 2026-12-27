@@ -39,6 +39,22 @@ fn default_error_type() -> String {
 pub const ABANDONED_DISPATCH_REASON: &str =
     "dispatch abandoned: the workflow failed in the same decision cycle";
 
+/// The type names of the events that record the end of a run: each event
+/// for which [`WorkflowEvent::ends_run`] is true.
+///
+/// A store that filters history by the `type` key uses this list. So it
+/// finds the terminal of a run past the trailing `ChildWorkflowCascadeApplied`
+/// events that a close writes.
+pub const RUN_END_EVENT_TYPES: [&str; 7] = [
+    "WorkflowCompleted",
+    "WorkflowFailed",
+    "WorkflowCancelled",
+    "WorkflowContinuedAsNew",
+    "WorkflowResetTerminated",
+    "WorkflowExecutionTimedOut",
+    "WorkflowRetryScheduled",
+];
+
 /// Which deterministic built-in produced a [`WorkflowEvent::SideEffectRecorded`]
 /// event (issue #384).
 ///
@@ -1221,6 +1237,33 @@ impl WorkflowEvent {
                 // durable linkage record. The failed run is sealed. Its workflow
                 // function never consumes the event on replay.
                 | Self::WorkflowRetryScheduled { .. }
+        )
+    }
+
+    /// Whether this event records the end of its run: a terminal seal, or the
+    /// retry link that a failed run writes after its seal.
+    ///
+    /// It is each terminal lifecycle event except
+    /// `ChildWorkflowCascadeApplied`. A close appends that event after the
+    /// terminal, one for each live detached child. So the last event of a run
+    /// is not always its terminal. A reader that needs the terminal takes the
+    /// last event for which this is true. [`RUN_END_EVENT_TYPES`] lists their
+    /// type names.
+    #[must_use]
+    pub const fn ends_run(&self) -> bool {
+        self.is_terminal_lifecycle() && !matches!(self, Self::ChildWorkflowCascadeApplied { .. })
+    }
+
+    /// Whether this event is an operator pause or resume marker (issue
+    /// #383).
+    ///
+    /// Command-dispatch replay passes over each marker. So an event that
+    /// follows a marker in history replays as if the marker were absent.
+    #[must_use]
+    pub const fn is_pause_lifecycle(&self) -> bool {
+        matches!(
+            self,
+            Self::WorkflowExecutionPaused { .. } | Self::WorkflowExecutionResumed { .. }
         )
     }
 
@@ -2481,6 +2524,62 @@ mod tests {
                 event.type_name()
             );
         }
+    }
+
+    /// `RUN_END_EVENT_TYPES` names exactly the events that end a run. The
+    /// cascade record trails the terminal, so it is not one of them.
+    #[test]
+    fn run_end_event_types_name_each_event_that_ends_a_run() {
+        let exec = ExecutionId::new();
+        let lifecycle: Vec<WorkflowEvent> = vec![
+            WorkflowEvent::WorkflowCompleted {
+                output: serde_json::Value::Null,
+            },
+            WorkflowEvent::workflow_failed("boom"),
+            WorkflowEvent::WorkflowCancelled {
+                reason: "operator".into(),
+            },
+            WorkflowEvent::WorkflowContinuedAsNew {
+                new_exec_id: exec,
+                input: serde_json::Value::Null,
+                new_workflow_type: None,
+            },
+            WorkflowEvent::WorkflowResetTerminated {
+                reset_to_exec_id: exec,
+                reason: "reset".into(),
+                operator_id: "op".into(),
+            },
+            WorkflowEvent::WorkflowExecutionTimedOut {
+                deadline: Timestamp::now(),
+                timed_out_at: Timestamp::now(),
+            },
+            WorkflowEvent::ChildWorkflowCascadeApplied {
+                child_id: exec,
+                policy: crate::types::ParentClosePolicy::RequestCancel,
+                action: "request_cancel".into(),
+            },
+            WorkflowEvent::WorkflowRetryScheduled {
+                retry_exec_id: exec,
+                attempt: 2,
+                fire_at: Timestamp::now(),
+            },
+        ];
+        let mut ends: Vec<&str> = lifecycle
+            .iter()
+            .filter(|event| event.ends_run())
+            .map(WorkflowEvent::type_name)
+            .collect();
+        let mut listed = RUN_END_EVENT_TYPES.to_vec();
+        ends.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(ends, listed);
+        assert!(
+            !lifecycle[6].ends_run(),
+            "the cascade record trails the terminal"
+        );
+        assert!(
+            !WorkflowEvent::workflow_started(serde_json::Value::Null, Timestamp::now()).ends_run()
+        );
     }
 
     #[test]

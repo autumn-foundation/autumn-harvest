@@ -1690,7 +1690,7 @@ async fn load_task_rows(
     // A SQLite app reads its own file (issue #2471).
     #[cfg(feature = "sqlite")]
     if let Some(handle) = sqlite_handle(api_state)? {
-        return sqlite_tasks::load_task(api_state, &handle, catalog, task_id).await;
+        return sqlite_tasks::load_task(api_state, &handle, catalog, task_id, decode).await;
     }
     let exec_id = crate::api::parse_execution_id(task_id).map_err(|_| RpcError::not_found())?;
     // The shard that hosts the run now, which a rebalance can change.
@@ -2038,7 +2038,10 @@ mod sqlite_tasks {
         HarvestApiState, INTERNAL_ERROR, INVALID_PARAMS, RpcError, RpcResult, SignalWait,
         TaskCatalog, TaskSnapshot, input_request_key, live_run_guards_start_row, ttl_ms,
     };
-    use crate::sqlite::mcp::{history_head, live_run, open_waits, queued_signals, read_run};
+    use super::{HeaderMap, PayloadCodecs};
+    use crate::sqlite::mcp::{
+        decode_task_run, history_head, live_run, open_waits, queued_signals, read_run,
+    };
     use crate::sqlite::{HarvestSqlite, HarvestSqliteError};
     use autumn_harvest_sqlite::SqliteError;
     use serde_json::{Value, json};
@@ -2051,11 +2054,15 @@ mod sqlite_tasks {
     ///
     /// A malformed id, an unknown id and a run outside the catalog all get
     /// the same error, so the route is no existence oracle.
+    ///
+    /// With `decode`, the payload fields of the live run are decoded, and the
+    /// read is audited, as on Postgres.
     pub(super) async fn load_task(
         flags: &HarvestApiState,
         handle: &HarvestSqlite,
         catalog: &TaskCatalog,
         task_id: &str,
+        decode: Option<(&PayloadCodecs, &HeaderMap)>,
     ) -> Result<(TaskSnapshot, bool), RpcError> {
         let exec = crate::api::parse_execution_id(task_id).map_err(|_| RpcError::not_found())?;
         let origin = read_run(handle, exec)
@@ -2065,9 +2072,12 @@ mod sqlite_tasks {
         if !catalog.serves(&origin.workflow_name) {
             return Err(RpcError::not_found());
         }
-        let live = live_run(handle, origin.clone())
+        let mut live = live_run(handle, origin.clone())
             .await
             .map_err(|e| internal(&e))?;
+        if let Some(decode) = decode {
+            decode_task_run(flags, handle, &mut live, exec, decode).await;
+        }
         let live_served = catalog.serves(&live.workflow_name);
         let (ttl_completed_at, ttl_workflow) = if live_run_guards_start_row(
             (&origin.workflow_name, &origin.workflow_id),

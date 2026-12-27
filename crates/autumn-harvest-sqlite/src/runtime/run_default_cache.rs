@@ -111,6 +111,29 @@ impl SqliteRuntime {
         )
     }
 
+    /// Raise the stored concurrency limit of one batch of the open runs of
+    /// `workflow_name` on this file to `limit`.
+    ///
+    /// `control` is the path of the control file, which holds the override.
+    /// `None` means that this file is the control file. `code` is the code
+    /// policy of the type. Returns the count of raised runs, or `None` when
+    /// a newer change replaced `limit`. See [`crate::run_defaults::raise_batch`].
+    ///
+    /// # Errors
+    ///
+    /// [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the control
+    /// file does not open, else as [`crate::run_defaults::raise_batch`].
+    pub fn concurrency_raise_batch(
+        &self,
+        control: Option<&std::path::Path>,
+        workflow_name: &str,
+        code: autumn_harvest::concurrency::ConcurrencyPolicy,
+        limit: u32,
+    ) -> SqliteResult<Option<u64>> {
+        let store = open_control(control)?;
+        crate::run_defaults::raise_batch(&self.conn, store.as_ref(), workflow_name, code, limit)
+    }
+
     /// Reload a cache that this runtime owns, when it is stale.
     ///
     /// A failed reload keeps the last snapshot and logs a warning, as the

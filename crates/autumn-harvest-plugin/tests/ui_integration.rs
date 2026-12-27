@@ -626,6 +626,48 @@ async fn ui_lists_workflows_across_shards() {
     );
 }
 
+/// A shard that cannot be read makes the run list partial. The page keeps
+/// the rows of the other shards and names the down shard in a banner. Twin
+/// of the SQLite `a_slot_of_another_host_makes_the_schedule_reads_partial`.
+#[tokio::test]
+async fn ui_workflows_partial_shard_banner() {
+    let (good_url, _container) = setup_test_database_url().await;
+    let exec_on_zero =
+        insert_workflow_on_url(&good_url, ShardId::new(0), "workflow_on_zero", "ui-zero").await;
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_test_pool(&good_url));
+    pools.insert(
+        ShardId::new(1),
+        build_test_pool("postgres://invalid:5432/nonexistent"),
+    );
+    let api_state = HarvestApiState::new();
+    api_state.install_storage_pool(HarvestDbPool::sharded(ShardedDbPool::from_map(
+        pools,
+        ShardId::new(0),
+    )));
+    api_state.install(HarvestApiRuntime::new(
+        echo_registry(),
+        Arc::new(HashMap::new()),
+        Arc::new(Vec::new()),
+        None,
+        vec!["default".to_string()],
+        SchedulerMonitor::offline(),
+        HarvestRetentionRuntime::disabled(autumn_harvest::RetentionConfig::default()),
+        ShardRouter::new(
+            vec![ShardId::new(0), ShardId::new(1)],
+            vec![ShardId::new(0), ShardId::new(1)],
+            ShardId::new(0),
+        ),
+    ));
+    let app = harvest_ui_router(api_state);
+
+    let (status, html) = fetch_html(&app, "/workflows").await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(html.contains(&exec_on_zero.to_string()), "{html}");
+    assert!(html.contains("Partial results"), "{html}");
+    assert!(html.contains("Unavailable shard(s): 1"), "{html}");
+}
+
 // ---------------------------------------------------------------------------
 // Workers page tests
 // ---------------------------------------------------------------------------

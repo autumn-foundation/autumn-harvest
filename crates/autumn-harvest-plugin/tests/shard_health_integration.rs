@@ -28,6 +28,9 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 type HarvestApiApp = axum::Router;
 type ThreeShardUrls = (String, String, String);
 
@@ -448,6 +451,7 @@ async fn single_shard_ready_state_uses_shard_zero_response_shape() {
     let (status, body) = get_json(&app, "/admin/shards/health").await;
 
     assert_eq!(status, StatusCode::OK);
+    wire_contract::shard_health_shape(&body);
     assert_eq!(body["overall_readiness"], "ready");
     let shard = find_shard(&body, 0);
     assert_eq!(shard["readiness"], "ready");

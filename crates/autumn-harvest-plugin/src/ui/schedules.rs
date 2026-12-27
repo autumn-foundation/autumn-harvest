@@ -31,54 +31,54 @@ pub struct ScheduleListParams {
     // handler ever runs. That discards every other filter already on the
     // URL.
     #[serde(default)]
-    pub(super) page: Option<String>,
+    pub page: Option<String>,
     #[serde(default)]
-    pub(super) limit: Option<String>,
+    pub limit: Option<String>,
     #[serde(default)]
-    pub(super) target: Option<String>,
+    pub target: Option<String>,
     /// "Workflow", "Dag", or empty/absent for All.
     #[serde(default)]
-    pub(super) kind: Option<String>,
+    pub kind: Option<String>,
     /// "Paused", "Active", or empty/absent for All.
     #[serde(default)]
-    pub(super) paused: Option<String>,
+    pub paused: Option<String>,
     /// "Unhealthy", "Healthy", or empty/absent for All (issue #951).
     #[serde(default)]
-    pub(super) health: Option<String>,
+    pub health: Option<String>,
     #[serde(default)]
-    pub(super) shard_id: Option<String>,
+    pub shard_id: Option<String>,
     // `refresh` is `String`, not `u64` — same fix as `page`/`limit` above
     // (issue #1604), reusing `parse_refresh_query_field` (issue #1630).
     #[serde(default)]
-    pub(super) refresh: Option<String>,
+    pub refresh: Option<String>,
     #[serde(default)]
-    pub(super) flash: Option<String>,
+    pub flash: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
-pub(super) struct ScheduleBulkParams {
+pub struct ScheduleBulkParams {
     #[serde(default)]
-    pub(super) target: Option<String>,
+    pub target: Option<String>,
     #[serde(default)]
-    pub(super) kind: Option<String>,
+    pub kind: Option<String>,
     #[serde(default)]
-    pub(super) paused: Option<String>,
+    pub paused: Option<String>,
     /// Health filter carried through a bulk action so "pause all matching"
     /// means the same set the operator is looking at (issue #951).
     #[serde(default)]
-    pub(super) health: Option<String>,
+    pub health: Option<String>,
     #[serde(default)]
-    pub(super) shard_id: Option<String>,
+    pub shard_id: Option<String>,
     /// The filtered list-page path to redirect back to after the action,
     /// including an unresolved invalid value's raw text. Without it, the
     /// redirect always lands on a bare, unfiltered `schedules?flash=…`
     /// (#1437). See `schedule_bulk_redirect_to`.
     #[serde(default)]
-    pub(super) return_to: Option<String>,
+    pub return_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum ScheduleKindFilter {
+pub enum ScheduleKindFilter {
     #[default]
     All,
     Workflow,
@@ -265,7 +265,7 @@ pub(super) fn schedule_health(row: &HarvestSchedule) -> ScheduleHealth {
 
 /// Filter the list by health (issue #951 AC3): "show me only what is wrong".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum ScheduleHealthFilter {
+pub enum ScheduleHealthFilter {
     #[default]
     All,
     Unhealthy,
@@ -302,7 +302,7 @@ impl ScheduleHealthFilter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum SchedulePausedFilter {
+pub enum SchedulePausedFilter {
     #[default]
     All,
     Paused,
@@ -331,16 +331,16 @@ impl SchedulePausedFilter {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct ScheduleUiFilters {
-    pub(super) target: Option<String>,
-    pub(super) kind: ScheduleKindFilter,
-    pub(super) paused: SchedulePausedFilter,
-    pub(super) health: ScheduleHealthFilter,
-    pub(super) shard_id: Option<i32>,
+pub struct ScheduleUiFilters {
+    pub target: Option<String>,
+    pub kind: ScheduleKindFilter,
+    pub paused: SchedulePausedFilter,
+    pub health: ScheduleHealthFilter,
+    pub shard_id: Option<i32>,
 }
 
 impl ScheduleUiFilters {
-    pub(super) fn matches(&self, shard_id: ShardId, row: &HarvestSchedule) -> bool {
+    pub fn matches(&self, shard_id: ShardId, row: &HarvestSchedule) -> bool {
         let name = row
             .workflow_name
             .as_deref()

@@ -30,6 +30,7 @@ use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::types::ExecutionId;
 use autumn_harvest_plugin::HarvestPlugin;
 use autumn_harvest_plugin::tenant::VerifiedTenant;
+use autumn_harvest_sqlite::{AuditFilter, SqliteAuthStore};
 use autumn_web::reexports::axum;
 use autumn_web::test::{TestApp, TestClient};
 use axum::extract::Request;
@@ -434,6 +435,64 @@ async fn a_tenant_bound_caller_reads_only_its_own_archives() {
             assert!(!answer.text.contains(MARKER), "{answer:?}");
         }
     }
+}
+
+/// The `error_summary` of each `authz.deny` row in the Harvest file.
+fn deny_summaries(dir: &Path) -> Vec<String> {
+    SqliteAuthStore::open(dir.join("harvest.db"))
+        .unwrap()
+        .list_audit(&AuditFilter {
+            operation: Some("authz.deny".to_owned()),
+            limit: 500,
+            ..AuditFilter::default()
+        })
+        .unwrap()
+        .into_iter()
+        .map(|row| row.error_summary.unwrap_or_default())
+        .collect()
+}
+
+/// Mirrors `a_refused_archive_writes_one_deny_row`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_archive_writes_one_deny_row() {
+    for (tenant, denied) in [(Some("acme"), 0), (Some("globex"), 1), (None, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let id = ExecutionId::new();
+        let client = tenant_app(
+            dir.path(),
+            FakeArchiver::serving(doc_of_tenant(id, tenant)),
+            "acme",
+        );
+        let answer = get(&client, &api_path(&id)).await;
+        let summaries = deny_summaries(dir.path());
+        assert_eq!(
+            summaries.len(),
+            denied,
+            "archive of {tenant:?}: {summaries:?}"
+        );
+        if denied == 1 {
+            assert_eq!(answer.status, 404, "{answer:?}");
+            assert!(
+                summaries[0].contains("archive belongs to another tenant"),
+                "{summaries:?}"
+            );
+            assert!(!answer.text.contains("globex"), "{answer:?}");
+        }
+    }
+}
+
+/// Mirrors `a_missing_archive_writes_no_deny_row`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_archive_writes_no_deny_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = tenant_app(
+        dir.path(),
+        FakeArchiver::serving(doc_of_tenant(ExecutionId::new(), Some("acme"))),
+        "acme",
+    );
+    let answer = get(&client, &api_path(&ExecutionId::new())).await;
+    assert_eq!(answer.status, 404, "{answer:?}");
+    assert_eq!(deny_summaries(dir.path()), Vec::<String>::new());
 }
 
 /// Mirrors `an_unbound_admin_reads_the_archive_of_any_tenant`.

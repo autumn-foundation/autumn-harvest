@@ -202,7 +202,8 @@ fn runtime(path: &std::path::Path, store: &Arc<MemStore>, threshold: u64) -> Sql
         store,
         threshold,
         Arc::new(NoOpMetrics),
-    ))));
+    ))))
+    .unwrap();
     rt.register_workflow(&writer_fan_out_info());
     rt.register_activity(&make_blob_info());
     rt
@@ -443,11 +444,13 @@ async fn a_zero_threshold_records_a_reference_and_not_an_envelope() {
 
 /// A stored result is out of line, so the result cap does not apply to it,
 /// as on Postgres. The control run without the writer fails on the cap.
+/// The offload threshold is over the result size, so the control result
+/// stays inline. A result over the threshold would go to the store.
 #[tokio::test]
 async fn a_stored_result_skips_the_result_cap() {
     let (_dir, path) = temp_db();
     let store = Arc::new(MemStore::default());
-    let mut rt = runtime(&path, &store, 1024 * 1024);
+    let mut rt = runtime(&path, &store, 4 * 1024 * 1024);
     let size = 3 * 1024 * 1024;
     let (exec, output) =
         run_fan_out(&mut rt, json!({ "n": 1, "size": size, "writer": true })).await;
@@ -551,7 +554,8 @@ async fn run_slow_upload(
         Arc::new(store),
         1024 * 1024,
         Arc::new(NoOpMetrics),
-    ))));
+    ))))
+    .unwrap();
     rt.register_workflow(&writer_fan_out_info());
     rt.register_activity(info);
     let (exec, output) = run_fan_out(

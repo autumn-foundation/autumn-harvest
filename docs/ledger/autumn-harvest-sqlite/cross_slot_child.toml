@@ -1,0 +1,104 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/cross_slot_child.rs`. See `docs/ledger/README.md`.
+
+["record"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = []
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/cross_slot_child.md"
+
+["request_cancel"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/cross_slot_child.md"
+
+["any"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/cross_slot_child.md"
+
+["has_parent"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/cross_slot_child.md"
+
+["of_parent"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/cross_slot_child.md"
+
+["due"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_cross_shard_children", "harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/cross_slot_child.md"
+
+["spec_of"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/cross_slot_child.md"
+
+["mark_started"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/cross_slot_child.md"
+
+["clear_cancel"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/cross_slot_child.md"
+
+["retire"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/cross_slot_child.md"
+
+["claim"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/cross_slot_child.md"
+
+["attempt_failed"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_cross_shard_children"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/cross_slot_child.md"
+
+["start_on_target"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = []
+tables = []
+measured = "unmeasured"

@@ -1,6 +1,7 @@
 //! One decision cycle and its failure seals.
 
 use autumn_harvest::frame::boxed;
+use autumn_harvest::telemetry::WorkflowStatus;
 use autumn_harvest::timeout_rules::TimeoutKind;
 use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent, WorkflowHistoryPolicy};
 use serde_json::Value;
@@ -14,6 +15,7 @@ use super::SqliteRuntime;
 use super::admission;
 use super::cancel_seal::TIMED_OUT_STATE;
 use super::commands::is_dispatch;
+use super::completion::Fire;
 use super::outcome::{RunState, UNSUPPORTED_FEATURE_ERROR_TYPE};
 use super::run_rows::{
     ChainMode, RunFields, delete_open_rows, insert_run, start_retry, successor_config,
@@ -48,10 +50,16 @@ impl SqliteRuntime {
         now: i64,
         failure_now: &(dyn Fn() -> i64 + Send + Sync),
     ) -> SqliteResult<RunState> {
+        // A drive dropped mid-cycle can leave the watch of its cycle. That
+        // cycle committed nothing, so this drive starts with no watch.
+        self.cycle_watch = None;
         // The cycle future holds the workflow drive. On the heap, it adds only
         // a pointer to each caller frame in a debug build (issue #2752).
         let result = boxed(|| self.drive_one_cycle_inner(exec, now, failure_now)).await;
         let result = self.seal_after_error(exec, result, now, failure_now);
+        // A seal after an error can deliver the signals of the cycle, so
+        // the watch reads the history after the seal.
+        self.record_cycle_watch(&result, failure_now());
         // The cycle, or a seal after it, can seal other runs too, such as a
         // cancel target or a detached child (issue #2026). No drive reaches a
         // sealed run again, so forget their strikes after the last seal.
@@ -63,13 +71,23 @@ impl SqliteRuntime {
     ///
     /// The drive's error still returns to the caller, so the drive that seals
     /// the run reports why.
-    fn seal_after_error(
+    pub(super) fn seal_after_error(
         &mut self,
         exec: ExecutionId,
         result: SqliteResult<RunState>,
         now: i64,
         failure_now: &(dyn Fn() -> i64 + Send + Sync),
     ) -> SqliteResult<RunState> {
+        if let Err(SqliteError::InvalidSessionInput { reason, .. }) = &result {
+            return self.fail_for_session_input(exec, reason.clone(), now, failure_now());
+        }
+        // A child whose quota key is over its cap fails its parent. The
+        // Postgres worker fails the run with the same admission error.
+        if let Err(error) = &result
+            && super::admission::is_quota_key_refusal(error)
+        {
+            return self.fail_for_admission_refusal(exec, error.to_string(), now, failure_now());
+        }
         if let Err(SqliteError::Unsupported(message)) = &result
             && let Err(seal_error) = self.seal_unsupported(exec, message, now, failure_now())
         {
@@ -89,7 +107,9 @@ impl SqliteRuntime {
             && let Some((reason, _)) = store::cancel_request(&self.conn, exec)?
         {
             tracing::warn!(%exec, ?error, "a pending cancel ends a run the drive cannot advance");
-            return self.seal_cancelled(exec, &reason, None, failure_now());
+            let sealed = self.seal_cancelled(exec, &reason, None, failure_now())?;
+            self.record_seal_after_error(exec, WorkflowStatus::Cancelled);
+            return Ok(sealed);
         }
         result
     }
@@ -112,18 +132,26 @@ impl SqliteRuntime {
     ) -> SqliteResult<RunState> {
         let tx = self.conn.transaction()?;
         failure.ingest.apply(&tx, exec)?;
+        let effects = super::completion::terminal_effects!(self);
         let drain = TerminalDrain {
             registry: composition::Registry {
                 workflows: &self.workflows,
                 policies: &self.workflow_policies,
                 ceilings: self.run_ceilings,
+                fire: Fire::All(&effects),
+                metrics: effects.metrics,
+                delivery: super::delivery_of(
+                    self.shard_identity.as_ref(),
+                    self.fleet_occupancy.is_some(),
+                ),
+                frozen: self.remote_decisions.frozen.as_ref(),
             },
             history: failure.history,
             cycle: TerminalCycle::Failing,
             now: clock.decided_at,
             log_policy: self.log_policy,
         };
-        persist_terminal_pending_commands(&tx, &drain, exec, pending.iter().copied())?;
+        let losers = persist_terminal_pending_commands(&tx, &drain, exec, pending.iter().copied())?;
         let cascade = if failure.retry.is_some() {
             0
         } else {
@@ -143,29 +171,103 @@ impl SqliteRuntime {
                 retry.config.clone(),
                 &retry.plan,
                 IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+                effects.metrics,
             )?;
         } else {
-            composition::close_execution(&tx, exec, &failure.terminal, clock.decided_at)?;
+            composition::close_execution(
+                &tx,
+                exec,
+                &failure.terminal,
+                clock.decided_at,
+                Fire::All(&effects),
+            )?;
         }
         tx.commit()?;
+        self.deliver_progress(exec, pending.iter().copied());
+        losers.record(self.metrics.as_ref());
+        // A scheduled retry counts once, after its commit, as the Postgres
+        // terminal persist counts it.
+        if let Some(retry) = &failure.retry {
+            self.metrics
+                .record_workflow_retry(retry.workflow_name, retry.config.queue());
+        }
         Ok(RunState::Failed(failure.message.clone()))
+    }
+
+    /// Block `exec` on a replay divergence, and return the divergence.
+    ///
+    /// One transaction records the block on the run row. The caller has
+    /// discarded the cycle, so no event and no command of the cycle persist.
+    /// The detection counter records each divergence. The block counter
+    /// records only a block that the row stored, as on Postgres.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::NonDeterministic`] after the block commits, or
+    /// a persistence error.
+    pub(super) fn block_for_non_determinism(
+        &mut self,
+        exec: ExecutionId,
+        (workflow_name, queue): (&str, &str),
+        error: String,
+        details: &autumn_harvest::error::NonDeterministicDetails,
+        at_ms: i64,
+    ) -> SqliteResult<RunState> {
+        let tx = self.conn.transaction()?;
+        let block = store::NdBlock {
+            reason: &error,
+            details,
+            at_ms,
+        };
+        let backoff = store::block_for_non_determinism(&tx, exec, block)?;
+        tx.commit()?;
+        // This runtime has no build id, so each counter names no build.
+        let build = autumn_harvest::telemetry::build_id_label("");
+        self.metrics
+            .record_workflow_non_determinism(workflow_name, &build);
+        if let Some(backoff) = backoff {
+            self.metrics
+                .record_workflow_nondeterministic_block_for_build(workflow_name, queue, &build);
+            tracing::warn!(
+                execution_id = %exec,
+                workflow = workflow_name,
+                backoff_ms = backoff.as_millis(),
+                event_index = ?details.event_index,
+                expected = ?details.expected,
+                actual = ?details.actual,
+                "harvest: replay non-determinism detected; execution blocked \
+                 non-terminally; roll back or fix the offending build to resume \
+                 (see docs/runbooks/nondeterminism-block.md)"
+            );
+        }
+        Err(SqliteError::NonDeterministic {
+            execution_id: exec,
+            details: error,
+        })
     }
 
     /// End `exec` at a history cap outside a drive cycle.
     ///
     /// A pending cancel wins over the cap (issue #2021). The close can cascade,
     /// so the strikes of every sealed run go too (issue #2026).
+    ///
+    /// No cycle ends the run, so the call records its terminal after the
+    /// seal. It records no duration and no history size, as the Postgres
+    /// history ceiling scan records none.
     pub(super) fn end_run_at_cap(
         &mut self,
         exec: ExecutionId,
         reason: &HistoryCapReason,
         now: i64,
     ) -> SqliteResult<()> {
-        if let Some((cancel, _)) = store::cancel_request(&self.conn, exec)? {
+        let status = if let Some((cancel, _)) = store::cancel_request(&self.conn, exec)? {
             self.seal_cancelled(exec, &cancel, None, now)?;
+            WorkflowStatus::Cancelled
         } else {
             self.fail_for_history_cap(exec, reason, now, now)?;
-        }
+            WorkflowStatus::Failed
+        };
+        self.record_call_seal(exec, status);
         self.forget_sealed_strikes()
     }
 
@@ -173,23 +275,51 @@ impl SqliteRuntime {
     /// #2026). The map holds only runs with a recent panic, so it stays small.
     ///
     /// The cache entry of each run that this connection sealed goes too. A
-    /// parked workflow of an ended run must not stay in memory.
+    /// parked workflow of an ended run must not stay in memory. Each run that
+    /// a committed start superseded is counted here, after the commit.
     pub(super) fn forget_sealed_strikes(&mut self) -> SqliteResult<()> {
         for exec in super::sealed_runs::drain(&self.conn)? {
             self.history_cache.forget(exec);
         }
-        if self.workflow_panic_strikes.is_empty() {
+        self.count_superseded()?;
+        if self.workflow_panic_strikes.is_empty() && self.workflow_task_timeout_strikes.is_empty() {
             return Ok(());
         }
-        let mut sealed = Vec::new();
-        for exec in self.workflow_panic_strikes.keys() {
-            let state = composition::state_of(&self.conn, *exec)?;
+        // The cut strikes of a sealed run go too, as the panic strikes do.
+        let struck: std::collections::HashSet<ExecutionId> = self
+            .workflow_panic_strikes
+            .keys()
+            .chain(self.workflow_task_timeout_strikes.keys())
+            .copied()
+            .collect();
+        for exec in struck {
+            let state = composition::state_of(&self.conn, exec)?;
             if !state.as_deref().is_some_and(crate::pause::is_live) {
-                sealed.push(*exec);
+                self.workflow_panic_strikes.remove(&exec);
+                self.workflow_task_timeout_strikes.remove(&exec);
             }
         }
-        for exec in sealed {
-            self.workflow_panic_strikes.remove(&exec);
+        Ok(())
+    }
+
+    /// Count each run that a committed start superseded or replaced, as the
+    /// Postgres `emit_start_cancel_metrics` does after its commit.
+    ///
+    /// A run that the start ended at once counts its cancelled end here, as
+    /// [`Self::record_call_seal`] counts it. A running run that a supersede
+    /// asks to cancel counts its end at its next cycle. Only a supersede
+    /// counts `harvest.concurrency.superseded`, as on Postgres.
+    fn count_superseded(&self) -> SqliteResult<()> {
+        for run in super::superseded_runs::drain(&self.conn)? {
+            if run.ended {
+                self.record_call_seal(run.exec, WorkflowStatus::Cancelled);
+            }
+            if run.shed {
+                autumn_harvest::telemetry::emit_concurrency_superseded(
+                    self.metrics.as_ref(),
+                    std::slice::from_ref(&run.workflow_name),
+                );
+            }
         }
         Ok(())
     }
@@ -252,16 +382,9 @@ impl SqliteRuntime {
         (deadline, kind): (i64, TimeoutKind),
         now: i64,
     ) -> SqliteResult<RunState> {
-        let workflow_name = store::workflow_name_of(&self.conn, exec)?;
-        let timeout_type = match kind {
-            TimeoutKind::Chain => autumn_harvest::TimeoutType::WorkflowChain,
-            TimeoutKind::Run => autumn_harvest::TimeoutType::WorkflowExecution,
-        };
-        let error = autumn_harvest::HarvestError::Timeout {
-            timeout_type,
-            task_name: workflow_name.clone(),
-        }
-        .to_string();
+        let (workflow_name, queue) = store::name_and_queue_of(&self.conn, exec)?;
+        // The decider of a remote cycle freezes trigger targets for this text.
+        let error = super::sealed_close::timeout_error(&workflow_name, kind);
         let at = autumn_harvest::time::from_millisecond_clamped;
         let tx = self.conn.transaction()?;
         let event = WorkflowEvent::WorkflowExecutionTimedOut {
@@ -270,16 +393,20 @@ impl SqliteRuntime {
         };
         store::append_event(&tx, exec, &event)?;
         store::set_terminal_with_reason(&tx, exec, TIMED_OUT_STATE, &error)?;
+        // A timed-out run keeps no block, as on Postgres. A cancel and a
+        // terminate keep it, and a reader of the marker filters on a live state.
+        store::clear_nd_block(&tx, exec)?;
         // A late signal or update seals without a drive, so no reclaim ran.
         // A drive dropped mid-body can leave a `RUNNING` row with no owner.
         queue::reclaim_running_for_execution(&tx, exec)?;
         delete_open_rows(&tx, exec)?;
         // The run closes like any terminal run (issue #2026). A parent sees the
         // timeout, and the detached children get their policy, as on Postgres.
-        composition::close_execution(&tx, exec, &event, now)?;
+        let effects = super::completion::terminal_effects!(self);
+        composition::close_execution(&tx, exec, &event, now, Fire::All(&effects))?;
         tx.commit()?;
         self.forget_sealed_strikes()?;
-        self.record_timeout(&workflow_name, kind);
+        self.record_timeout(&workflow_name, &queue, kind);
         tracing::warn!(%exec, %error, "workflow passed its deadline");
         Ok(RunState::TimedOut(error))
     }
@@ -301,6 +428,93 @@ impl SqliteRuntime {
         let event = WorkflowEvent::workflow_failed(error.clone());
         self.seal_failed_with(exec, &event, &error, now, closed_at, DeadLetter::Write)?;
         Ok(RunState::Failed(error))
+    }
+
+    /// Fail `exec` because the input of its session acquire is not a session
+    /// id.
+    ///
+    /// The Postgres worker fails the task and the run with `reason`. It
+    /// writes no dead letter and starts no retry. This seal does the same.
+    /// The claim left the acquire task `RUNNING`, so the seal first returns
+    /// it to `PENDING`, and the seal then removes it.
+    fn fail_for_session_input(
+        &mut self,
+        exec: ExecutionId,
+        reason: String,
+        now: i64,
+        closed_at: i64,
+    ) -> SqliteResult<RunState> {
+        tracing::warn!(%exec, error = %reason, "a session acquire input is not a session id");
+        queue::reclaim_running_for_execution(&self.conn, exec)?;
+        let event = WorkflowEvent::workflow_failed(reason.clone());
+        self.seal_failed(exec, &event, &reason, now, closed_at)?;
+        Ok(RunState::Failed(reason))
+    }
+
+    /// Fail `exec` because a new run of its cycle has a quota key over its
+    /// cap.
+    ///
+    /// The cycle rolled back, so no child start persists. The Postgres
+    /// worker fails the task and the run with the admission error. It writes
+    /// no dead letter and starts no retry. This seal does the same.
+    pub(super) fn fail_for_admission_refusal(
+        &mut self,
+        exec: ExecutionId,
+        reason: String,
+        now: i64,
+        closed_at: i64,
+    ) -> SqliteResult<RunState> {
+        tracing::warn!(%exec, error = %reason, "a new run of the cycle was refused; failing the run");
+        let event = WorkflowEvent::workflow_failed(reason.clone());
+        self.seal_failed(exec, &event, &reason, now, closed_at)?;
+        Ok(RunState::Failed(reason))
+    }
+
+    /// Fail `exec` because the result of a local body that ran did not
+    /// encode. `reason` is the codec error.
+    ///
+    /// The Postgres worker fails the task and the run with the codec error.
+    /// It writes no dead letter and starts no retry. This seal does the
+    /// same. So the run holds no result of the body, and no later cycle runs
+    /// the body again.
+    pub(super) fn fail_for_unsealed_local(
+        &mut self,
+        exec: ExecutionId,
+        reason: &str,
+        now: i64,
+        closed_at: i64,
+    ) -> SqliteResult<RunState> {
+        tracing::warn!(%exec, error = %reason, "a local result did not encode; failing the run");
+        let event = WorkflowEvent::workflow_failed(reason.to_owned());
+        self.seal_failed(exec, &event, reason, now, closed_at)?;
+        Ok(RunState::Failed(reason.to_owned()))
+    }
+
+    /// Fail `exec` as a poison pill with `error`, and write its dead letter
+    /// in the same transaction. The Postgres reclaimer fails the run of a
+    /// quarantined workflow task the same way.
+    pub(super) fn fail_as_poison_pill(
+        &mut self,
+        exec: ExecutionId,
+        error: &str,
+        now: i64,
+    ) -> SqliteResult<RunState> {
+        tracing::warn!(%exec, %error, "a decision of the run crashed its claimants; failing the run");
+        let event = WorkflowEvent::workflow_failed(error.to_owned());
+        self.seal_failed_with(exec, &event, error, now, now, DeadLetter::Write)?;
+        Ok(RunState::Failed(error.to_owned()))
+    }
+
+    /// [`seal_failed`](Self::seal_failed) at `now`, with the dead letter of
+    /// the run in the same transaction.
+    pub(super) fn seal_failed_with_dead_letter(
+        &mut self,
+        exec: ExecutionId,
+        event: &WorkflowEvent,
+        error: &str,
+        now: i64,
+    ) -> SqliteResult<()> {
+        self.seal_failed_with(exec, event, error, now, now, DeadLetter::Write)
     }
 
     /// Plan the staged signals of `exec` within the room the history caps
@@ -369,10 +583,33 @@ impl SqliteRuntime {
         // age out (issue #2031). So remove the work no one can use any more
         // now, as the `TerminateIfRunning` seal does.
         delete_open_rows(&tx, exec)?;
-        composition::close_execution(&tx, exec, event, closed_at)?;
+        let effects = super::completion::terminal_effects!(self);
+        composition::close_execution(&tx, exec, event, closed_at, Fire::All(&effects))?;
         tx.commit()?;
         self.workflow_panic_strikes.remove(&exec);
+        self.workflow_task_timeout_strikes.remove(&exec);
         Ok(())
+    }
+
+    /// The run settings of a cross-type successor, from its own type. A
+    /// type that a remote verdict froze wins, see `frozen_or`. `None` for a
+    /// same-type successor, which keeps the settings of its run.
+    fn successor_type_config(
+        &self,
+        successor_run: &Successor,
+        now: i64,
+    ) -> SqliteResult<Option<store::RunConfig>> {
+        if successor_run.keys.is_none() {
+            return Ok(None);
+        }
+        let config = successor_run.frozen.as_ref().map_or_else(
+            || self.start_config(&successor_run.workflow_name, now),
+            |run| {
+                let policy = super::WorkflowPolicy::thawed(run);
+                super::spec::fresh_run_config(Some(&policy), self.run_ceilings, now)
+            },
+        )?;
+        Ok(Some(config))
     }
 
     /// Seal `exec` `CONTINUED_AS_NEW` and start its successor, in one
@@ -418,27 +655,30 @@ impl SqliteRuntime {
         // The successor keeps the slot of the file, as a Postgres successor
         // keeps the shard of its row.
         let successor = self.id_mint().exec_id();
-        // A cross-type successor starts with the settings of its own type.
-        let type_config = successor_run
-            .keys
-            .as_ref()
-            .map(|_| self.start_config(&successor_run.workflow_name, now))
-            .transpose()?;
+        let type_config = self.successor_type_config(successor_run, now)?;
         let tx = self.conn.transaction()?;
         ingest.apply(&tx, exec)?;
         let history = store::load_history(&tx, exec)?;
+        let effects = super::completion::terminal_effects!(self);
         let drain = TerminalDrain {
             registry: composition::Registry {
                 workflows: &self.workflows,
                 policies: &self.workflow_policies,
                 ceilings: self.run_ceilings,
+                fire: Fire::All(&effects),
+                metrics: effects.metrics,
+                delivery: super::delivery_of(
+                    self.shard_identity.as_ref(),
+                    self.fleet_occupancy.is_some(),
+                ),
+                frozen: self.remote_decisions.frozen.as_ref(),
             },
             history: &history,
             cycle: TerminalCycle::Completing,
             now,
             log_policy: self.log_policy,
         };
-        persist_terminal_pending_commands(
+        let losers = persist_terminal_pending_commands(
             &tx,
             &drain,
             exec,
@@ -453,21 +693,28 @@ impl SqliteRuntime {
                 new_workflow_type: successor_run.named_type.clone(),
             },
         )?;
+        crate::remote_task::close_running(&tx, exec)?;
         queue::delete_pending_tasks_for_execution(&tx, exec)?;
         queue::delete_unfired_timers_for_execution(&tx, exec)?;
         let prior = store::run_config(&tx, exec)?;
         let config = match type_config {
             // A cross-type successor keeps the tenant of its run (issue #1977).
             // The chain cap belongs to the chain, not to a type. So it keeps
-            // both chain values verbatim, as on Postgres.
+            // both chain values verbatim, as on Postgres. It keeps the queue
+            // of its run and its build, as the Postgres successor does.
             Some(config) => store::RunConfig {
                 tenant: prior.tenant,
+                queue_name: prior.queue_name,
+                build: prior.build,
                 chain_execution_timeout_ms: prior.chain_execution_timeout_ms,
                 chain_deadline_at: prior.chain_deadline_at,
                 ..config
             },
             None => successor_config(prior, now, None, 1, None, ChainMode::Continue),
         };
+        // The recovered cycle clears the block before the successor copies
+        // the search attributes, so the successor gets no stale diagnostic.
+        store::clear_nd_block(&tx, exec)?;
         store::seal_execution(&tx, exec, SEALED_STATE)?;
         insert_run(
             &tx,
@@ -481,17 +728,30 @@ impl SqliteRuntime {
                 fields: RunFields::default(),
                 input_check: None,
                 admission: None,
-                gated: false,
+                frozen_keys: None,
+                gated: None,
                 mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+                superseded: Fire::Off,
+                metrics: &*self.metrics,
             },
         )?;
         // The successor keeps the admission keys. It is exempt from the quota.
         store::copy_inherited_fields(&tx, exec, successor)?;
+        // A successor has its own source. It names its predecessor, as on
+        // Postgres, and never keeps the source of the predecessor.
+        store::stamp_start_source(
+            &tx,
+            successor,
+            autumn_harvest::types::StartSource::ContinueAsNew.as_str(),
+            Some(&exec.to_string()),
+        )?;
         if let Some(keys) = &successor_run.keys {
             admission::record_keys(&tx, successor, keys)?;
         }
         queue::move_undelivered_signals(&tx, exec, successor)?;
         tx.commit()?;
+        self.deliver_progress(exec, pending);
+        losers.record(self.metrics.as_ref());
         Ok(RunState::ContinuedAsNew(successor))
     }
 }

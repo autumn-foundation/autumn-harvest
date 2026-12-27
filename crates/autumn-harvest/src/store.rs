@@ -90,6 +90,58 @@ type WorkflowChildProjection = (
     Option<String>,
 );
 
+/// The columns of a [`WorkflowChildRow`], in the order of
+/// [`WorkflowChildProjection`]. Each child read selects them.
+const WORKFLOW_CHILD_COLUMNS: (
+    harvest_workflow_executions::id,
+    harvest_workflow_executions::workflow_name,
+    harvest_workflow_executions::state,
+    harvest_workflow_executions::started_at,
+    harvest_workflow_executions::completed_at,
+    harvest_workflow_executions::error,
+    harvest_workflow_executions::shard_id,
+    harvest_workflow_executions::parent_close_policy,
+) = (
+    harvest_workflow_executions::id,
+    harvest_workflow_executions::workflow_name,
+    harvest_workflow_executions::state,
+    harvest_workflow_executions::started_at,
+    harvest_workflow_executions::completed_at,
+    harvest_workflow_executions::error,
+    harvest_workflow_executions::shard_id,
+    harvest_workflow_executions::parent_close_policy,
+);
+
+/// The child rows of `rows`, each at `depth`.
+fn workflow_child_rows(rows: Vec<WorkflowChildProjection>, depth: u8) -> Vec<WorkflowChildRow> {
+    rows.into_iter()
+        .map(
+            |(
+                id,
+                workflow_name,
+                state,
+                started_at,
+                completed_at,
+                error,
+                shard_id,
+                parent_close_policy,
+            )| {
+                workflow_child_row_from_parts(
+                    id,
+                    workflow_name,
+                    state,
+                    started_at.to_jiff(),
+                    completed_at.map(crate::time::sql::SqlTimestamp::to_jiff),
+                    error,
+                    shard_id,
+                    depth,
+                    parent_close_policy.as_deref(),
+                )
+            },
+        )
+        .collect()
+}
+
 /// The identity codec registry used by every non-codec-aware call site.
 ///
 /// A `PayloadCodecs::default()` allocates an `Arc<RwLock<_>>` and a `String`
@@ -2200,14 +2252,16 @@ pub async fn load_history_page(
 /// Callers that need cross-shard discovery should call this once per shard and
 /// merge the rows after applying any global ordering/pagination.
 ///
-/// Clone-class note: the filter chain, the `.select(...)` list, and the row
-/// mapping below repeat verbatim in [`load_workflow_children_multi`]. Apply
-/// any change to the status, name, cursor, or limit filter to both
-/// functions.
+/// Clone-class note: the filter chain below repeats verbatim in
+/// [`load_workflow_children_multi`]. Apply any change to the status, name,
+/// cursor, or limit filter to both functions. Each child read shares
+/// [`WORKFLOW_CHILD_COLUMNS`] and [`workflow_child_rows`], since
+/// [`load_workflow_children_by_id`] made a third copy of them.
 ///
-/// Two instances only, introduced together in PR #1183. No missed-fix has
-/// occurred on either copy since. The merge-evidence bar (rule of three, or
-/// a missed-fix) is not met yet, so the duplication stays.
+/// The filter chain has two instances only, introduced together in PR
+/// #1183. No missed-fix has occurred on either copy since. The
+/// merge-evidence bar (rule of three, or a missed-fix) is not met yet, so
+/// that duplication stays.
 ///
 /// # Errors
 ///
@@ -2246,47 +2300,11 @@ pub async fn load_workflow_children(
     }
 
     query
-        .select((
-            harvest_workflow_executions::id,
-            harvest_workflow_executions::workflow_name,
-            harvest_workflow_executions::state,
-            harvest_workflow_executions::started_at,
-            harvest_workflow_executions::completed_at,
-            harvest_workflow_executions::error,
-            harvest_workflow_executions::shard_id,
-            harvest_workflow_executions::parent_close_policy,
-        ))
+        .select(WORKFLOW_CHILD_COLUMNS)
         .load::<WorkflowChildProjection>(conn)
         .await
         .map_err(crate::error::database_error)
-        .map(|rows| {
-            rows.into_iter()
-                .map(
-                    |(
-                        id,
-                        workflow_name,
-                        state,
-                        started_at,
-                        completed_at,
-                        error,
-                        shard_id,
-                        parent_close_policy,
-                    )| {
-                        workflow_child_row_from_parts(
-                            id,
-                            workflow_name,
-                            state,
-                            started_at.to_jiff(),
-                            completed_at.map(crate::time::sql::SqlTimestamp::to_jiff),
-                            error,
-                            shard_id,
-                            depth,
-                            parent_close_policy.as_deref(),
-                        )
-                    },
-                )
-                .collect()
-        })
+        .map(|rows| workflow_child_rows(rows, depth))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2342,11 +2360,11 @@ fn workflow_child_row_from_parts(
 ///
 /// Returns an empty vec without querying when `parent_ids` is empty.
 ///
-/// Clone-class note: the filter chain, the `.select(...)` list, and the row
-/// mapping below repeat verbatim in [`load_workflow_children`]. Apply any
-/// change to the status, name, cursor, or limit filter to both functions.
-/// Two instances only, introduced together in PR #1183, so the
-/// merge-evidence bar is not met yet. See the note on `load_workflow_children`.
+/// Clone-class note: the filter chain below repeats verbatim in
+/// [`load_workflow_children`]. Apply any change to the status, name,
+/// cursor, or limit filter to both functions. Two instances only,
+/// introduced together in PR #1183, so the merge-evidence bar is not met
+/// yet. See the note on `load_workflow_children`.
 ///
 /// # Errors
 ///
@@ -2390,47 +2408,11 @@ pub async fn load_workflow_children_multi(
     }
 
     query
-        .select((
-            harvest_workflow_executions::id,
-            harvest_workflow_executions::workflow_name,
-            harvest_workflow_executions::state,
-            harvest_workflow_executions::started_at,
-            harvest_workflow_executions::completed_at,
-            harvest_workflow_executions::error,
-            harvest_workflow_executions::shard_id,
-            harvest_workflow_executions::parent_close_policy,
-        ))
+        .select(WORKFLOW_CHILD_COLUMNS)
         .load::<WorkflowChildProjection>(conn)
         .await
         .map_err(crate::error::database_error)
-        .map(|rows| {
-            rows.into_iter()
-                .map(
-                    |(
-                        id,
-                        workflow_name,
-                        state,
-                        started_at,
-                        completed_at,
-                        error,
-                        shard_id,
-                        parent_close_policy,
-                    )| {
-                        workflow_child_row_from_parts(
-                            id,
-                            workflow_name,
-                            state,
-                            started_at.to_jiff(),
-                            completed_at.map(crate::time::sql::SqlTimestamp::to_jiff),
-                            error,
-                            shard_id,
-                            depth,
-                            parent_close_policy.as_deref(),
-                        )
-                    },
-                )
-                .collect()
-        })
+        .map(|rows| workflow_child_rows(rows, depth))
 }
 
 // ── Cross-shard lineage tree loaders (issue #621) ────────────────────────────
@@ -2660,6 +2642,313 @@ pub async fn load_parents_with_summary_children(
         .await
         .map_err(crate::error::database_error)
         .map(|rows| rows.into_iter().flatten().collect())
+}
+
+/// One cross-shard child of a parent on this shard whose start the relay has
+/// not run yet.
+///
+/// The parent writes the relay row with its `ChildWorkflowStarted` event.
+/// No shard holds a row of the child until the relay creates it on its
+/// target shard. A lineage read shows the relay row in the meantime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCrossShardStart {
+    /// The id of the child. The relay creates the child under it.
+    pub child_exec_id: uuid::Uuid,
+    /// The parent, on this shard.
+    pub parent_exec_id: uuid::Uuid,
+    /// The workflow type of the child.
+    pub workflow_name: String,
+    /// The shard that the relay creates the child on.
+    pub target_shard: i32,
+    /// The close policy of a detached child. An awaited child has none.
+    pub parent_close_policy: Option<String>,
+    /// When the parent recorded the child.
+    pub created_at: jiff::Timestamp,
+}
+
+/// The SQL types of one [`PendingCrossShardStart`] row.
+type PendingCrossShardStartSql = (
+    diesel::sql_types::Uuid,
+    diesel::sql_types::Uuid,
+    diesel::sql_types::Text,
+    diesel::sql_types::Integer,
+    diesel::sql_types::Nullable<diesel::sql_types::Text>,
+    diesel::sql_types::Timestamptz,
+);
+
+/// The read of [`load_pending_cross_shard_starts`], unsent.
+///
+/// The order is total: `child_exec_id` is the key of the table. So a
+/// `LIMIT` cuts the same rows on each read.
+fn pending_cross_shard_starts_query(
+    parents: Vec<uuid::Uuid>,
+    limit: Option<i64>,
+) -> crate::schema::harvest_cross_shard_children::BoxedQuery<
+    'static,
+    diesel::pg::Pg,
+    PendingCrossShardStartSql,
+> {
+    use crate::schema::harvest_cross_shard_children as relay;
+
+    let query = relay::table
+        .filter(relay::status.eq(crate::shard::CrossShardChildStatus::PendingStart.as_db_str()))
+        .filter(relay::parent_exec_id.eq_any(parents))
+        .order((relay::created_at.asc(), relay::child_exec_id.asc()))
+        .select((
+            relay::child_exec_id,
+            relay::parent_exec_id,
+            relay::workflow_name,
+            relay::target_shard,
+            relay::parent_close_policy,
+            relay::created_at,
+        ))
+        .into_boxed();
+    match limit {
+        Some(limit) => query.limit(limit),
+        None => query,
+    }
+}
+
+/// Load the cross-shard children of `parent_ids` on this shard whose start
+/// the relay has not run yet, oldest record first, at most `limit`.
+///
+/// A tree read passes its fetch window as `limit`. A parent with a large
+/// relay backlog then costs the read one window, not the whole backlog.
+///
+/// The index `idx_harvest_cross_shard_children_parent` serves the parent
+/// filter, so the read visits the relay rows of `parent_ids` only. The
+/// SQLite schema has the same index.
+///
+/// Returns an empty vector without a query when `parent_ids` is empty or
+/// `limit` is not positive.
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] on query failure.
+pub async fn load_pending_cross_shard_starts(
+    conn: &mut AsyncPgConnection,
+    parent_ids: &[uuid::Uuid],
+    limit: Option<i64>,
+) -> HarvestResult<Vec<PendingCrossShardStart>> {
+    if parent_ids.is_empty() || limit.is_some_and(|limit| limit <= 0) {
+        return Ok(Vec::new());
+    }
+
+    pending_cross_shard_starts_query(parent_ids.to_vec(), limit)
+        .load::<(
+            uuid::Uuid,
+            uuid::Uuid,
+            String,
+            i32,
+            Option<String>,
+            crate::time::sql::SqlTimestamp,
+        )>(conn)
+        .await
+        .map_err(crate::error::database_error)
+        .map(|rows| rows.into_iter().map(pending_cross_shard_start).collect())
+}
+
+/// One window of the relay rows of a children page.
+///
+/// A children page lists its rows newest start first. A relay row stands in
+/// with its record time and its child id. The plugin lineage module sets
+/// these fields from the page, as it does for SQLite.
+#[derive(Debug, Clone)]
+pub struct PendingCrossShardStartPage {
+    /// The workflow type of each row, if the page filters by type.
+    pub workflow_name: Option<String>,
+    /// Each row comes before this key: an earlier record time, or the same
+    /// time and a lower child id.
+    pub before: Option<WorkflowChildCursor>,
+    /// The most rows of the window.
+    pub limit: i64,
+}
+
+/// The read of [`load_pending_cross_shard_starts_page`], unsent.
+///
+/// The order is the order of a children page, and it is total. So the key
+/// of the last row starts the next window.
+fn pending_cross_shard_starts_page_query(
+    parents: Vec<uuid::Uuid>,
+    page: &PendingCrossShardStartPage,
+) -> crate::schema::harvest_cross_shard_children::BoxedQuery<
+    'static,
+    diesel::pg::Pg,
+    PendingCrossShardStartSql,
+> {
+    use crate::schema::harvest_cross_shard_children as relay;
+
+    let mut query = relay::table
+        .filter(relay::status.eq(crate::shard::CrossShardChildStatus::PendingStart.as_db_str()))
+        .filter(relay::parent_exec_id.eq_any(parents))
+        .order((relay::created_at.desc(), relay::child_exec_id.desc()))
+        .select((
+            relay::child_exec_id,
+            relay::parent_exec_id,
+            relay::workflow_name,
+            relay::target_shard,
+            relay::parent_close_policy,
+            relay::created_at,
+        ))
+        .limit(page.limit)
+        .into_boxed();
+    if let Some(name) = &page.workflow_name {
+        query = query.filter(relay::workflow_name.eq(name.clone()));
+    }
+    if let Some(before) = &page.before {
+        query = query.filter(
+            relay::created_at
+                .lt(before.started_at.to_diesel())
+                .or(relay::created_at
+                    .eq(before.started_at.to_diesel())
+                    .and(relay::child_exec_id.lt(before.exec_id))),
+        );
+    }
+    query
+}
+
+/// Load one window of the cross-shard children of `parent_ids` on this
+/// shard whose start the relay has not run yet. The order is the order of
+/// a children page. See [`PendingCrossShardStartPage`].
+///
+/// A parent with a large relay backlog costs a children page one window
+/// of rows, not the whole backlog.
+///
+/// Returns an empty vector without a query when `parent_ids` is empty or
+/// the limit is not positive.
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] on query failure.
+pub async fn load_pending_cross_shard_starts_page(
+    conn: &mut AsyncPgConnection,
+    parent_ids: &[uuid::Uuid],
+    page: &PendingCrossShardStartPage,
+) -> HarvestResult<Vec<PendingCrossShardStart>> {
+    if parent_ids.is_empty() || page.limit <= 0 {
+        return Ok(Vec::new());
+    }
+
+    pending_cross_shard_starts_page_query(parent_ids.to_vec(), page)
+        .load::<(
+            uuid::Uuid,
+            uuid::Uuid,
+            String,
+            i32,
+            Option<String>,
+            crate::time::sql::SqlTimestamp,
+        )>(conn)
+        .await
+        .map_err(crate::error::database_error)
+        .map(|rows| rows.into_iter().map(pending_cross_shard_start).collect())
+}
+
+/// A [`PendingCrossShardStart`] from the columns of its row.
+fn pending_cross_shard_start(
+    (child_exec_id, parent_exec_id, workflow_name, target_shard, parent_close_policy, created_at): (
+        uuid::Uuid,
+        uuid::Uuid,
+        String,
+        i32,
+        Option<String>,
+        crate::time::sql::SqlTimestamp,
+    ),
+) -> PendingCrossShardStart {
+    PendingCrossShardStart {
+        child_exec_id,
+        parent_exec_id,
+        workflow_name,
+        target_shard,
+        parent_close_policy,
+        created_at: created_at.to_jiff(),
+    }
+}
+
+/// The child rows of the runs of `exec_ids` that this shard holds, in one
+/// query, at depth 0.
+///
+/// A children page reads the run of each unlisted relay row from the
+/// target shard of its child. The relay can create a child after the
+/// child read of its shard.
+///
+/// Returns an empty vector without a query when `exec_ids` is empty.
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] on query failure.
+pub async fn load_workflow_children_by_id(
+    conn: &mut AsyncPgConnection,
+    exec_ids: &[uuid::Uuid],
+) -> HarvestResult<Vec<WorkflowChildRow>> {
+    if exec_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    harvest_workflow_executions::table
+        .filter(harvest_workflow_executions::id.eq_any(exec_ids.to_vec()))
+        .select(WORKFLOW_CHILD_COLUMNS)
+        .load::<WorkflowChildProjection>(conn)
+        .await
+        .map_err(crate::error::database_error)
+        .map(|rows| workflow_child_rows(rows, 0))
+}
+
+/// The ids of `exec_ids` that this shard holds a run of, in one query.
+///
+/// A lineage tree level asks the target shard of each relay row that its
+/// window does not list whether the relay created the child already. One
+/// query per target shard replaces one query per row. A children page reads
+/// whole rows with [`load_workflow_children_by_id`] instead.
+///
+/// Returns an empty vector without a query when `exec_ids` is empty.
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] on query failure.
+pub async fn load_existing_execution_ids(
+    conn: &mut AsyncPgConnection,
+    exec_ids: &[uuid::Uuid],
+) -> HarvestResult<Vec<uuid::Uuid>> {
+    if exec_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    harvest_workflow_executions::table
+        .filter(harvest_workflow_executions::id.eq_any(exec_ids.to_vec()))
+        .select(harvest_workflow_executions::id)
+        .load::<uuid::Uuid>(conn)
+        .await
+        .map_err(crate::error::database_error)
+}
+
+/// The parents of `parent_ids` with at least one cross-shard child on this
+/// shard whose start the relay has not run yet.
+///
+/// The leaf probe of a tree read needs only the parents. The result is
+/// `DISTINCT`, so it is bounded by `parent_ids`, not by the relay backlog.
+///
+/// Returns an empty vector without a query when `parent_ids` is empty.
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] on query failure.
+pub async fn load_parents_with_pending_cross_shard_starts(
+    conn: &mut AsyncPgConnection,
+    parent_ids: &[uuid::Uuid],
+) -> HarvestResult<Vec<uuid::Uuid>> {
+    use crate::schema::harvest_cross_shard_children as relay;
+
+    if parent_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let parents: Vec<uuid::Uuid> = parent_ids.to_vec();
+    relay::table
+        .filter(relay::status.eq(crate::shard::CrossShardChildStatus::PendingStart.as_db_str()))
+        .filter(relay::parent_exec_id.eq_any(parents))
+        .select(relay::parent_exec_id)
+        .distinct()
+        .load::<uuid::Uuid>(conn)
+        .await
+        .map_err(crate::error::database_error)
 }
 
 /// Merge-patch the `search_attrs` JSONB column for a workflow execution.
@@ -3360,6 +3649,83 @@ mod tests {
     use crate::event::WorkflowEvent;
     use crate::types::{ActivityExecId, ExecutionId};
     use jiff::Timestamp;
+
+    /// A tree read bounds its relay rows with its fetch window. The read
+    /// carries the window as a `LIMIT` bind, after a total order, so a
+    /// large backlog costs one window and the cut is stable.
+    #[test]
+    fn the_pending_start_read_carries_its_window_as_a_limit() {
+        let parents = vec![uuid::Uuid::nil()];
+        let bounded = diesel::debug_query::<diesel::pg::Pg, _>(&pending_cross_shard_starts_query(
+            parents.clone(),
+            Some(4),
+        ))
+        .to_string();
+        assert!(
+            bounded.contains(
+                r#"ORDER BY "harvest_cross_shard_children"."created_at" ASC, "harvest_cross_shard_children"."child_exec_id" ASC LIMIT $3"#
+            ),
+            "{bounded}"
+        );
+        assert!(bounded.ends_with("4]"), "the window is the bind: {bounded}");
+
+        let unbounded = diesel::debug_query::<diesel::pg::Pg, _>(
+            &pending_cross_shard_starts_query(parents, None),
+        )
+        .to_string();
+        assert!(!unbounded.contains("LIMIT"), "{unbounded}");
+    }
+
+    /// A children page reads its relay rows newest first, past its cursor,
+    /// with its name filter and its window as the limit.
+    #[test]
+    fn the_pending_start_page_read_carries_its_cursor_filter_and_window() {
+        let parents = vec![uuid::Uuid::nil()];
+        let page = PendingCrossShardStartPage {
+            workflow_name: Some("child_wf".to_owned()),
+            before: Some(WorkflowChildCursor {
+                started_at: jiff::Timestamp::UNIX_EPOCH,
+                exec_id: uuid::Uuid::max(),
+            }),
+            limit: 2,
+        };
+        let sql = diesel::debug_query::<diesel::pg::Pg, _>(&pending_cross_shard_starts_page_query(
+            parents.clone(),
+            &page,
+        ))
+        .to_string();
+        assert!(
+            sql.contains(
+                r#"ORDER BY "harvest_cross_shard_children"."created_at" DESC, "harvest_cross_shard_children"."child_exec_id" DESC LIMIT $"#
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(r#""harvest_cross_shard_children"."workflow_name" = $"#),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(r#"("harvest_cross_shard_children"."created_at" < $"#)
+                && sql.contains(r#""harvest_cross_shard_children"."child_exec_id" < $"#),
+            "{sql}"
+        );
+        assert!(sql.contains("\"child_wf\""), "the name is a bind: {sql}");
+        assert!(sql.ends_with("2]"), "the window is the last bind: {sql}");
+
+        let plain =
+            diesel::debug_query::<diesel::pg::Pg, _>(&pending_cross_shard_starts_page_query(
+                parents,
+                &PendingCrossShardStartPage {
+                    workflow_name: None,
+                    before: None,
+                    limit: 3,
+                },
+            ))
+            .to_string();
+        assert!(!plain.contains(r#""workflow_name" ="#), "{plain}");
+        assert!(!plain.contains(r#""created_at" <"#), "{plain}");
+        assert!(plain.contains("LIMIT $"), "{plain}");
+    }
 
     #[test]
     fn stored_event_has_sequential_event_id() {

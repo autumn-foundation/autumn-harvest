@@ -1817,3 +1817,64 @@ async fn redrive_delivery_rejects_a_non_failed_delivery() {
         }
     );
 }
+
+/// A Postgres for one test: the database of `HARVEST_TEST_DATABASE_URL` when
+/// it is set, else a new container.
+async fn setup_env_or_container() -> (String, Option<ContainerAsync<Postgres>>) {
+    if let Ok(url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
+        return (url, None);
+    }
+    let (url, container) = setup().await;
+    (url, Some(container))
+}
+
+/// A stored value that does not decode as a list of targets delivers
+/// nothing, and the enqueue logs a warning. The warning names the run and
+/// never holds the value. The `SQLite` twin is in
+/// `completion_callback.rs` of the `SQLite` crate.
+#[tokio::test]
+async fn a_stored_value_that_does_not_parse_logs_a_warning() {
+    let _guard = TEST_SERIAL.lock().await;
+    let (url, _container) = setup_env_or_container().await;
+    let mut conn = connect(&url).await;
+    install_config(
+        Arc::new(ScriptedDeliverer::new(vec![DeliveryAttempt::success(200)])),
+        RetryPolicy::exponential(3, Duration::from_secs(1)),
+    );
+
+    for stored in [
+        r#""not a list https://api.example.com/x?token=s3cr3t""#,
+        r#"{"url":"https://api.example.com/x?token=s3cr3t"}"#,
+    ] {
+        let captured = FieldCapture::default();
+        let subscriber = tracing_subscriber::registry().with(captured.clone());
+        let tracing_guard = tracing::subscriber::set_default(subscriber);
+
+        let exec_id = ExecutionId::new();
+        insert_terminal_execution(
+            &mut conn,
+            exec_id,
+            &format!("cb-unparseable-{exec_id}"),
+            "COMPLETED",
+            Some("{}"),
+            None,
+            Some(stored),
+        )
+        .await;
+        evaluate_triggers_for_execution(&mut conn, exec_id, TerminalState::Completed, None)
+            .await
+            .expect("evaluate triggers");
+        drop(tracing_guard);
+
+        assert!(load_deliveries(&mut conn, exec_id).await.is_empty());
+        assert!(
+            captured.contains("completion_callbacks") && captured.contains(&exec_id.to_string()),
+            "the warning names the column and the run: {:?}",
+            captured.0.lock().unwrap()
+        );
+        assert!(
+            !captured.contains("s3cr3t"),
+            "the warning never holds the stored value"
+        );
+    }
+}

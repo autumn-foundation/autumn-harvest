@@ -518,19 +518,24 @@ pub fn admit_member(
 /// Returns `true` when the run may progress, as
 /// [`drain_ready`](crate::worker::drain_ready) does.
 ///
+/// `codecs` reads the input of an acquire, as the Postgres worker reads it.
+///
 /// # Errors
 ///
-/// Returns a database error, or [`SqliteError::Corrupt`] for an input or a
-/// task that does not name a session.
+/// Returns a database error, or [`SqliteError::Corrupt`] for a release that
+/// does not name a session. An acquire input that is not a session id
+/// returns [`SqliteError::InvalidSessionInput`], and the drive then fails
+/// the run.
 pub fn run_reserved(
     conn: &mut Connection,
     exec: ExecutionId,
     task: &ClaimedTask,
     host: SessionHost<'_>,
+    codecs: &autumn_harvest::payload_codec::PayloadCodecs,
     now: i64,
 ) -> SqliteResult<bool> {
     if task.name == SESSION_ACQUIRE_ACTIVITY_NAME {
-        return acquire(conn, exec, task, host, now);
+        return acquire(conn, exec, task, host, codecs, now);
     }
     debug_assert!(
         task.name == SESSION_RELEASE_ACTIVITY_NAME || is_drop_release(&task.name),
@@ -559,18 +564,25 @@ pub fn run_reserved(
     Ok(produced)
 }
 
+/// Run a claimed acquire.
+///
+/// The input of the task holds the session id. The claim already decoded a
+/// cell that decodes, and it left a cell that does not as stored. The
+/// shared rule reads both, as on Postgres. An input that is not a session
+/// id fails the run, and the task records no attempt.
 fn acquire(
     conn: &mut Connection,
     exec: ExecutionId,
     task: &ClaimedTask,
     host: SessionHost<'_>,
+    codecs: &autumn_harvest::payload_codec::PayloadCodecs,
     now: i64,
 ) -> SqliteResult<bool> {
-    let session: SessionId = task
-        .input
-        .as_str()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| SqliteError::corrupt("session acquire input"))?;
+    let session: SessionId = autumn_harvest::sessions::session_id_of_input(&task.input, codecs)
+        .ok_or_else(|| SqliteError::InvalidSessionInput {
+            execution_id: exec,
+            reason: autumn_harvest::sessions::INVALID_ACQUIRE_INPUT.to_owned(),
+        })?;
     let past_deadline = task.schedule_to_start_at.is_some_and(|at| now >= at);
     let tx = conn.transaction()?;
     let existing = read(&tx, session)?;

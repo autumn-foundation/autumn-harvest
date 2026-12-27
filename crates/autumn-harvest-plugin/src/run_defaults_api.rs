@@ -857,20 +857,6 @@ pub fn write_error(error: HarvestError) -> AutumnError {
     }
 }
 
-/// The report of the concurrency raise of a backend that stores no cap.
-///
-/// The SQLite backend defers one workflow task at a time and reads the
-/// limit at each claim. So a waiting start needs no raise. The report keeps
-/// the shape of the Postgres raise.
-#[cfg(feature = "sqlite")]
-pub const fn no_raise() -> ConcurrencyRaiseReport {
-    ConcurrencyRaiseReport {
-        raised_tasks: 0,
-        unavailable_shards: Vec::new(),
-        superseded: false,
-    }
-}
-
 /// Whether a `PATCH` reports a concurrency raise.
 ///
 /// It does when the request can change the limit of a type with a policy.

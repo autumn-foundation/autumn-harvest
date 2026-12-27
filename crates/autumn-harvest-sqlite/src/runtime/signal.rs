@@ -1,11 +1,12 @@
 //! Signal ingress.
 
 use autumn_harvest::ExecutionId;
+use autumn_harvest::types::StartSource;
 use jiff::Timestamp;
 use serde_json::Value;
 
+use super::completion::Fire;
 use crate::error::{SqliteError, SqliteResult};
-use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::SqliteRuntime;
@@ -20,6 +21,10 @@ impl SqliteRuntime {
     ///
     /// It is [`send_signal_idempotent`](Self::send_signal_idempotent) with no
     /// key, so every call stages a row.
+    ///
+    /// Each signal call stamps its arrival time from the runtime clock, as
+    /// [`set_clock`](Self::set_clock) sets it. The drive arms a deadline timer
+    /// on the same clock. So the ingest compares two times on one clock.
     ///
     /// # Errors
     ///
@@ -39,8 +44,8 @@ impl SqliteRuntime {
         payload: Value,
     ) -> SqliteResult<()> {
         let payload = capped("signal_payload", payload)?;
-        let now = (self.now_fn)().as_millisecond();
-        self.signal_execution(exec, name, &payload, None, Timestamp::now(), now)
+        let now = (self.now_fn)();
+        self.signal_execution(exec, name, &payload, None, now, now.as_millisecond())
             .map(|_staged| ())
     }
 
@@ -52,8 +57,8 @@ impl SqliteRuntime {
     /// wake-event ingest compares the staged `received_at` against a deadline
     /// timer's `fire_at` (issue #476). So, like the driver caveat on
     /// [`run_until_blocked_as_of`](Self::run_until_blocked_as_of), do **not** mix
-    /// a wall-clock `send_signal` with `*_as_of` drivers (or vice versa) for the
-    /// *same* execution. The two clocks are incomparable, so a signal's arrival
+    /// a runtime-clock `send_signal` with `*_as_of` drivers (or vice versa) for
+    /// the *same* execution. The two clocks are incomparable, so a signal's arrival
     /// could order surprisingly against the deadline. A pending signal only
     /// interleaves with a deadline timer that is already **due** at drive time.
     /// So a plain `wait_for_signal`, and any wait driven *before* its deadline,
@@ -107,8 +112,15 @@ impl SqliteRuntime {
         idempotency_key: Option<&str>,
     ) -> SqliteResult<bool> {
         let payload = capped("signal_payload", payload)?;
-        let now = (self.now_fn)().as_millisecond();
-        self.signal_execution(exec, name, &payload, idempotency_key, Timestamp::now(), now)
+        let now = (self.now_fn)();
+        self.signal_execution(
+            exec,
+            name,
+            &payload,
+            idempotency_key,
+            now,
+            now.as_millisecond(),
+        )
     }
 
     /// Signal the run that a `(workflow_name, workflow_id)` key names (issue
@@ -145,6 +157,7 @@ impl SqliteRuntime {
         let key = signal_key(name, &payload, idempotency_key)?;
         self.seal_key_if_overdue(workflow_name, workflow_id)?;
         let check = self.signal_check(workflow_name, name).cloned();
+        let received_at = (self.now_fn)();
         let tx = self.conn.transaction()?;
         if let Some(holder) = key_in_chain(&tx, workflow_name, workflow_id, name, key)? {
             return Ok(SignalDelivery {
@@ -157,15 +170,7 @@ impl SqliteRuntime {
                 workflow_name: workflow_name.to_string(),
                 workflow_id: workflow_id.to_string(),
             })?;
-        let delivered = stage_keyed(
-            &tx,
-            exec,
-            name,
-            &payload,
-            key,
-            Timestamp::now(),
-            check.as_ref(),
-        )?;
+        let delivered = stage_keyed(&tx, exec, name, &payload, key, received_at, check.as_ref())?;
         tx.commit()?;
         Ok(SignalDelivery {
             exec_id: exec,
@@ -224,6 +229,25 @@ impl SqliteRuntime {
         &mut self,
         request: SignalWithStart<'_>,
     ) -> SqliteResult<SignalWithStartOutcome> {
+        self.signal_with_start_sourced(request, StartSource::SignalWithStart, None)
+    }
+
+    /// [`signal_with_start`](Self::signal_with_start) for a start path with
+    /// its own source, as a webhook or a broker delegation on Postgres.
+    ///
+    /// A fresh run records `source`. Its reference is `source_ref`, else the
+    /// idempotency key, else the workflow id, as the Postgres core resolves
+    /// it. An attach records nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`signal_with_start`](Self::signal_with_start).
+    pub fn signal_with_start_sourced(
+        &mut self,
+        request: SignalWithStart<'_>,
+        source: StartSource,
+        source_ref: Option<&str>,
+    ) -> SqliteResult<SignalWithStartOutcome> {
         let SignalWithStart {
             workflow_name,
             workflow_id,
@@ -233,6 +257,7 @@ impl SqliteRuntime {
             signal_payload,
             idempotency_key,
             tenant,
+            queue,
         } = request;
         // The depth cap binds an attach too. Each check below recurses over a
         // payload, or drops it by recursion on a refusal.
@@ -250,9 +275,11 @@ impl SqliteRuntime {
         let key = signal_key(signal_name, &signal_payload, idempotency_key)?;
         // An overdue prior ends first, so the call replaces it.
         self.seal_key_if_overdue(workflow_name, workflow_id)?;
-        let now = (self.now_fn)().as_millisecond();
-        let mut config = self.start_config(workflow_name, now)?;
-        config.tenant = tenant.map(str::to_owned);
+        let clock = (self.now_fn)();
+        let now = clock.as_millisecond();
+        let config = self
+            .start_config(workflow_name, now)?
+            .of_caller(tenant, queue);
         // Checked only where they apply: the input when a run is created, the
         // signal after the key probe (issue #2467).
         let input_check = self.workflow_infos.get(workflow_name).cloned();
@@ -264,7 +291,7 @@ impl SqliteRuntime {
         let tx = self.conn.transaction()?;
         // The Postgres route checks the gate before its attach decision. So
         // a matching gate refuses an attach to a live run too.
-        super::admission::gate::check(&tx, workflow_name, owner)?;
+        super::admission::gate::check_in!(self, &tx, workflow_name, config.queue(), owner)?;
         if let Some(holder) = key_in_chain(&tx, workflow_name, workflow_id, signal_name, key)? {
             // A keyed replay must not hand a tenant the run of another
             // tenant. The refusal drops the transaction, so nothing commits.
@@ -275,6 +302,7 @@ impl SqliteRuntime {
                 signal_delivered: false,
             });
         }
+        let effects = super::completion::terminal_effects!(self);
         let started = start_in_tx(
             &tx,
             workflow_name,
@@ -285,15 +313,22 @@ impl SqliteRuntime {
             FreshRun {
                 config: &config,
                 started_at: now,
-                fields: RunFields::default(),
+                fields: RunFields {
+                    start_source: Some(source.as_str()),
+                    start_source_ref: Some(source_ref.or(idempotency_key).unwrap_or(workflow_id)),
+                    ..RunFields::default()
+                },
                 input_check: input_check.as_ref(),
                 admission: self
                     .workflow_policies
                     .get(workflow_name)
                     .as_ref()
                     .map(crate::runtime::WorkflowPolicy::admission),
-                gated: false,
-                mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+                frozen_keys: None,
+                gated: None,
+                mint: effects.mint,
+                superseded: Fire::All(&effects),
+                metrics: effects.metrics,
             },
         )?;
         if started.created {
@@ -305,10 +340,12 @@ impl SqliteRuntime {
             signal_name,
             &signal_payload,
             key,
-            Timestamp::now(),
+            clock,
             signal_check.as_ref(),
         )?;
         tx.commit()?;
+        // A replace can end a live prior. Its end counts after the commit.
+        self.forget_sealed_strikes()?;
         Ok(SignalWithStartOutcome {
             exec_id: started.exec_id,
             started_fresh: started.created,

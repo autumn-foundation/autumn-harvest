@@ -14,6 +14,7 @@ use autumn_harvest::audit::{
     self, OP_ACTIVITY_FAIL_NOW, OP_ACTIVITY_RETRY_NOW, OP_CALLBACK_REDRIVE, STATUS_FAILED,
     STATUS_SUCCEEDED, TARGET_ACTIVITY, TARGET_CALLBACK_DELIVERY,
 };
+use autumn_harvest::completion_callback::{DeliveryRedriveOutcome, DeliveryView};
 use autumn_harvest::queue;
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
@@ -306,7 +307,91 @@ pub(super) async fn list_completion_deliveries(
             .await
             .map_err(map_error)?;
 
-    Ok(Json(rows.into_iter().map(Into::into).collect()))
+    Ok(Json(delivery_rows(rows.into_iter().map(
+        autumn_harvest::completion_callback::DeliveryView::from,
+    ))))
+}
+
+/// The list body of the delivery views `views`. Both backends build it.
+pub fn delivery_rows(
+    views: impl IntoIterator<Item = DeliveryView>,
+) -> Vec<CompletionDeliveryResponse> {
+    views.into_iter().map(Into::into).collect()
+}
+
+/// The audit label of the redrive route.
+pub const REDRIVE_DELIVERY_ROUTE: &str =
+    "POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive";
+
+/// The `404` of a delivery that the run does not have. A delivery id that
+/// does not parse gets it too.
+pub fn unknown_delivery(delivery_id: &str) -> AutumnError {
+    AutumnError::not_found_msg(format!("unknown delivery_id: {delivery_id}"))
+}
+
+/// The audit status and summary of a redrive outcome.
+///
+/// Only a redrive succeeds. An unknown delivery and a delivery that is not
+/// `FAILED` change nothing, so their rows fail with the reason. Both
+/// backends write the same row.
+pub fn redrive_audit(
+    outcome: &DeliveryRedriveOutcome,
+    delivery_id: &str,
+) -> (&'static str, Option<String>) {
+    match outcome {
+        DeliveryRedriveOutcome::Redriven => (STATUS_SUCCEEDED, None),
+        DeliveryRedriveOutcome::NotFound => (
+            STATUS_FAILED,
+            Some(format!("unknown delivery_id: {delivery_id}")),
+        ),
+        DeliveryRedriveOutcome::NotFailed { current_state } => (
+            STATUS_FAILED,
+            Some(format!(
+                "completion delivery {delivery_id} is {current_state}, not FAILED"
+            )),
+        ),
+    }
+}
+
+/// The answer of a redrive outcome. Both backends build it.
+///
+/// # Errors
+///
+/// Returns the `404` of an unknown delivery.
+pub fn redrive_answer(
+    outcome: DeliveryRedriveOutcome,
+    execution_id: String,
+    delivery_id: String,
+) -> Result<
+    (
+        axum::http::StatusCode,
+        Json<RedriveCompletionDeliveryResponse>,
+    ),
+    AutumnError,
+> {
+    match outcome {
+        DeliveryRedriveOutcome::Redriven => Ok((
+            axum::http::StatusCode::ACCEPTED,
+            Json(RedriveCompletionDeliveryResponse {
+                ok: true,
+                execution_id,
+                delivery_id,
+                outcome: "redriven",
+                current_state: None,
+            }),
+        )),
+        DeliveryRedriveOutcome::NotFound => Err(unknown_delivery(&delivery_id)),
+        DeliveryRedriveOutcome::NotFailed { current_state } => Ok((
+            axum::http::StatusCode::OK,
+            Json(RedriveCompletionDeliveryResponse {
+                ok: false,
+                execution_id,
+                delivery_id,
+                outcome: "not_failed",
+                current_state: Some(current_state),
+            }),
+        )),
+    }
 }
 
 /// `POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive` — manually redrive a
@@ -315,6 +400,9 @@ pub(super) async fn list_completion_deliveries(
 /// retry budget) and clears its `harvest_dead_letters` entry; never touches
 /// `harvest_workflow_executions`. Idempotent-shaped: redriving a delivery that is not currently
 /// `FAILED` returns `200` with `outcome: "not_failed"` rather than erroring.
+///
+/// The audit row records the real outcome. A `404` and a `not_failed` answer each write a
+/// failed row, because nothing was redriven.
 pub(super) async fn redrive_completion_delivery(
     Extension(api_state): Extension<HarvestApiState>,
     Path((id, delivery_id)): Path<(String, String)>,
@@ -329,13 +417,10 @@ pub(super) async fn redrive_completion_delivery(
     use autumn_harvest::models::NewAuditRecord;
 
     let (actor, source, request_id) = audit_context(&headers, &api_state);
-    let route = "POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive";
 
     let exec_id = parse_execution_id(&id)?;
     let Ok(delivery_uuid) = uuid::Uuid::parse_str(&delivery_id) else {
-        return Err(AutumnError::not_found_msg(format!(
-            "unknown delivery_id: {delivery_id}"
-        )));
+        return Err(unknown_delivery(&delivery_id));
     };
 
     let mut conn = db_conn_for_execution(&api_state, exec_id).await?;
@@ -346,7 +431,7 @@ pub(super) async fn redrive_completion_delivery(
             .await;
 
     let (status, error_summary) = match &result {
-        Ok(_) => (STATUS_SUCCEEDED, None),
+        Ok(outcome) => redrive_audit(outcome, &delivery_id),
         Err(e) => (STATUS_FAILED, Some(e.to_string())),
     };
     let ar = NewAuditRecord {
@@ -354,7 +439,7 @@ pub(super) async fn redrive_completion_delivery(
         operation: OP_CALLBACK_REDRIVE,
         target_type: TARGET_CALLBACK_DELIVERY,
         target_id: Some(delivery_id.as_str()),
-        route_or_command: route,
+        route_or_command: REDRIVE_DELIVERY_ROUTE,
         request_id: request_id.as_deref(),
         idempotency_key: None,
         status,
@@ -364,31 +449,5 @@ pub(super) async fn redrive_completion_delivery(
     };
     let _ = audit::insert_audit(&mut conn, &ar).await;
 
-    match result.map_err(map_error)? {
-        autumn_harvest::completion_callback::DeliveryRedriveOutcome::Redriven => Ok((
-            axum::http::StatusCode::ACCEPTED,
-            Json(RedriveCompletionDeliveryResponse {
-                ok: true,
-                execution_id: exec_id_str,
-                delivery_id,
-                outcome: "redriven",
-                current_state: None,
-            }),
-        )),
-        autumn_harvest::completion_callback::DeliveryRedriveOutcome::NotFound => Err(
-            AutumnError::not_found_msg(format!("unknown delivery_id: {delivery_id}")),
-        ),
-        autumn_harvest::completion_callback::DeliveryRedriveOutcome::NotFailed {
-            current_state,
-        } => Ok((
-            axum::http::StatusCode::OK,
-            Json(RedriveCompletionDeliveryResponse {
-                ok: false,
-                execution_id: exec_id_str,
-                delivery_id,
-                outcome: "not_failed",
-                current_state: Some(current_state),
-            }),
-        )),
-    }
+    redrive_answer(result.map_err(map_error)?, exec_id_str, delivery_id)
 }

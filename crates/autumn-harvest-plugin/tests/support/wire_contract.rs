@@ -711,6 +711,30 @@ pub fn paused_queues_shape(body: &Value) {
     }
 }
 
+// ── POST /workflows/{id}/activities/{activity_exec_id}/retry-now ─────────────
+
+/// The retry-now answer. Only an advanced task names its new
+/// `next_retry_at`. A no-op answer has no such key.
+pub fn retry_now_shape(body: &Value) {
+    let mut fields = vec![
+        "ok",
+        "execution_id",
+        "activity_exec_id",
+        "queue",
+        "advanced",
+        "already_eligible",
+    ];
+    let advanced = body["advanced"].as_bool().expect("advanced is a bool");
+    if advanced {
+        fields.push("next_retry_at");
+        assert!(body["next_retry_at"].is_string(), "{body}");
+    }
+    has_exactly(body, &fields);
+    assert_eq!(body["ok"], true, "{body}");
+    assert!(body["already_eligible"].is_boolean(), "{body}");
+    assert!(body["queue"].is_string(), "{body}");
+}
+
 // ── Reset, batch operations and DAG retry ────────────────────────────────────
 
 /// `POST /workflows/{id}/reset`: the new run and the cleanup counts.
@@ -1919,6 +1943,19 @@ pub fn progress_end_frame_shape(frame: &SseFrame, reason: &str) {
     assert!(is_end_reason(reason), "{reason}");
 }
 
+/// The last frame of a progress stream whose wake source closed: a dropped
+/// `LISTEN` connection on Postgres, a stopped driver on SQLite. It has no
+/// `id:`, and the client connects again.
+pub fn listen_closed_frame_shape(frame: &SseFrame) {
+    assert_eq!(frame.event.as_deref(), Some("error"), "{frame:?}");
+    assert_eq!(frame.id, None, "an error frame has no id: {frame:?}");
+    assert_eq!(
+        frame_json(frame),
+        serde_json::json!({"error": "listen_connection_closed"}),
+        "{frame:?}"
+    );
+}
+
 /// One event frame of `GET /executions/{exec_id}/events/stream`. Its `id:`
 /// is the `event_id`, its `event:` is the event type, and its data is the
 /// inner payload, never the stored envelope.
@@ -1971,6 +2008,26 @@ pub fn stream_end_frame_shape(frame: &SseFrame, exec: &str) -> String {
     reason
 }
 
+/// The `400` body of `GET /executions/{exec_id}/events/stream` for a
+/// `Last-Event-ID` that is not an `event_id`: not a number, out of the
+/// `i32` range or negative.
+pub fn invalid_last_event_id_body_shape(body: &Value) {
+    has_exactly(body, &["error", "message"]);
+    assert_eq!(body["error"], "invalid_last_event_id", "{body}");
+    assert!(body["message"].is_string(), "{body}");
+}
+
+/// The `409` body of `GET /executions/{exec_id}/events/stream` for a client
+/// more than the buffer depth behind. Returns `drop_after_event_id`, the
+/// last row that the backfill read.
+pub fn slow_consumer_body_shape(body: &Value) -> i64 {
+    has_exactly(body, &["error", "drop_after_event_id"]);
+    assert_eq!(body["error"], "slow_consumer", "{body}");
+    body["drop_after_event_id"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("an event_id: {body}"))
+}
+
 /// A `changed` frame of `GET /workflows/changes/stream`. It has no `id:`,
 /// names no run and holds only the count of notifications.
 pub fn changed_frame_shape(frame: &SseFrame) -> u64 {
@@ -1994,4 +2051,625 @@ pub fn change_stream_error_shape(frame: &SseFrame) {
         serde_json::json!({"error": "listener_closed", "retry": true}),
         "{frame:?}"
     );
+}
+
+// ── GET and POST /admin/completion-triggers ──────────────────────────────────
+
+/// One completion trigger, as the list holds it and as a create returns it.
+///
+/// Each column of the Postgres row is a field. `queue_name` and `condition`
+/// are `null` when the trigger has none. Returns the trigger id.
+pub fn completion_trigger_view_shape(body: &Value) -> String {
+    has_exactly(
+        body,
+        &[
+            "id",
+            "source_workflow_name",
+            "terminal_states",
+            "target_workflow_name",
+            "input_mapping",
+            "queue_name",
+            "is_static",
+            "created_at",
+            "updated_at",
+            "condition",
+        ],
+    );
+    let id = body["id"].as_str().unwrap_or_default();
+    assert!(uuid::Uuid::parse_str(id).is_ok(), "a UUID id: {body}");
+    assert!(body["source_workflow_name"].is_string(), "{body}");
+    assert!(body["target_workflow_name"].is_string(), "{body}");
+    let states = body["terminal_states"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a list of states: {body}"));
+    assert!(states.iter().all(Value::is_string), "{body}");
+    assert!(body["input_mapping"]["type"].is_string(), "{body}");
+    assert!(
+        body["queue_name"].is_null() || body["queue_name"].is_string(),
+        "{body}"
+    );
+    assert!(body["is_static"].is_boolean(), "{body}");
+    for field in ["created_at", "updated_at"] {
+        let time = body[field].as_str().unwrap_or_default();
+        assert!(
+            time.parse::<jiff::Timestamp>().is_ok(),
+            "{field} is an RFC 3339 time: {body}"
+        );
+    }
+    assert!(
+        body["condition"].is_null() || body["condition"]["type"].is_string(),
+        "{body}"
+    );
+    id.to_owned()
+}
+
+// ── Completion-callback targets ──────────────────────────────────────────────
+
+/// A refused callback target: `422`, with the error, the URL and the
+/// reason. A start, a live fork and a rerun answer the same way.
+pub fn callback_target_rejected_shape(reply: &Reply, url: &str) {
+    assert_eq!(reply.status, 422, "{reply:?}");
+    let body = &reply.body;
+    has_exactly(body, &["error", "url", "rejection"]);
+    assert_eq!(
+        body["error"], "completion callback target rejected",
+        "{body}"
+    );
+    assert_eq!(body["url"], url, "{body}");
+    assert!(
+        body["rejection"]["code"].is_string(),
+        "the reason carries a code: {body}"
+    );
+}
+
+/// A start with a list of targets that does not decode: `400`, with the
+/// error and the decode message.
+pub fn malformed_callbacks_shape(reply: &Reply) {
+    assert_eq!(reply.status, 400, "{reply:?}");
+    let body = &reply.body;
+    has_exactly(body, &["error", "message"]);
+    assert_eq!(body["error"], "malformed completion_callbacks", "{body}");
+    assert!(body["message"].is_string(), "{body}");
+}
+
+/// A fork or a rerun of a run whose stored targets do not decode: `400`.
+/// The message names the column.
+pub fn unparseable_stored_callbacks_shape(reply: &Reply) {
+    assert_eq!(reply.status, 400, "{reply:?}");
+    assert!(
+        reply.body.to_string().contains("completion_callbacks"),
+        "{reply:?}"
+    );
+}
+
+// ── GET /workflows/{id}/completion-deliveries and the redrive ────────────────
+
+/// One completion delivery, as the list holds it.
+///
+/// `last_status`, `last_error` and `delivered_at` are absent, not `null`,
+/// when the row has none. Returns the delivery id.
+pub fn completion_delivery_shape(body: &Value) -> String {
+    let required = [
+        "delivery_id",
+        "callback_index",
+        "target_url",
+        "terminal_state",
+        "state",
+        "attempt",
+        "max_attempts",
+        "next_attempt_at",
+        "created_at",
+    ];
+    let optional = ["last_status", "last_error", "delivered_at"];
+    has_fields(body, &required);
+    for key in keys(body) {
+        assert!(
+            required.contains(&key) || optional.contains(&key),
+            "an unknown field {key}: {body}"
+        );
+    }
+    for field in optional {
+        assert!(
+            body.get(field).is_none_or(|value| !value.is_null()),
+            "{field} is absent, not null: {body}"
+        );
+    }
+    let id = body["delivery_id"].as_str().unwrap_or_default();
+    assert!(uuid::Uuid::parse_str(id).is_ok(), "a UUID id: {body}");
+    for field in ["callback_index", "attempt", "max_attempts"] {
+        assert!(body[field].is_i64(), "{field} is an integer: {body}");
+    }
+    for field in ["target_url", "terminal_state"] {
+        assert!(body[field].is_string(), "{field} is a string: {body}");
+    }
+    let state = body["state"].as_str().unwrap_or_default();
+    assert!(
+        ["PENDING", "INFLIGHT", "DELIVERED", "FAILED"].contains(&state),
+        "a delivery state: {body}"
+    );
+    for field in ["next_attempt_at", "created_at", "delivered_at"] {
+        if let Some(time) = body.get(field) {
+            assert!(
+                time.as_str()
+                    .unwrap_or_default()
+                    .parse::<jiff::Timestamp>()
+                    .is_ok(),
+                "{field} is an RFC 3339 time: {body}"
+            );
+        }
+    }
+    if let Some(status) = body.get("last_status") {
+        assert!(status.is_i64(), "{body}");
+    }
+    if let Some(error) = body.get("last_error") {
+        assert!(error.is_string(), "{body}");
+    }
+    id.to_owned()
+}
+
+/// A redrive answer. `outcome` is `redriven` with `202`, or `not_failed`
+/// with `200` and the current state of the row.
+pub fn redrive_response_shape(reply: &Reply, exec: &str, delivery_id: &str, outcome: &str) {
+    let body = &reply.body;
+    match outcome {
+        "redriven" => {
+            assert_eq!(reply.status, 202, "{reply:?}");
+            has_exactly(body, &["ok", "execution_id", "delivery_id", "outcome"]);
+            assert_eq!(body["ok"], true, "{body}");
+        }
+        "not_failed" => {
+            assert_eq!(reply.status, 200, "{reply:?}");
+            has_exactly(
+                body,
+                &[
+                    "ok",
+                    "execution_id",
+                    "delivery_id",
+                    "outcome",
+                    "current_state",
+                ],
+            );
+            assert_eq!(body["ok"], false, "{body}");
+            assert!(body["current_state"].is_string(), "{body}");
+        }
+        other => panic!("no redrive answer has the outcome {other}"),
+    }
+    assert_eq!(body["outcome"], outcome, "{body}");
+    assert_eq!(body["execution_id"], exec, "{body}");
+    assert_eq!(body["delivery_id"], delivery_id, "{body}");
+}
+
+/// A redrive of a delivery that the run does not have: `404`, with the
+/// Postgres text.
+pub fn redrive_unknown_delivery_shape(reply: &Reply, delivery_id: &str) {
+    assert_eq!(reply.status, 404, "{reply:?}");
+    assert!(
+        reply
+            .body
+            .to_string()
+            .contains(&format!("unknown delivery_id: {delivery_id}")),
+        "{reply:?}"
+    );
+}
+
+// ── GET /workflows/{id}/diagnose ─────────────────────────────────────────────
+
+/// A diagnosis answer. A terminal run carries `terminal_outcome` and no
+/// `blocked_on`. Any other run carries a typed `blocked_on` and no outcome.
+/// Returns the `blocked_on` type, or `terminal`.
+pub fn diagnose_response_shape(body: &Value) -> String {
+    has_fields(
+        body,
+        &[
+            "execution_id",
+            "workflow_id",
+            "workflow_name",
+            "state",
+            "health",
+            "summary",
+            "last_event_age_seconds",
+            "contributing_reason_codes",
+            "wait_set",
+        ],
+    );
+    let fields: Vec<&str> = body
+        .as_object()
+        .map(|fields| fields.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    for field in &fields {
+        assert!(
+            [
+                "execution_id",
+                "workflow_id",
+                "workflow_name",
+                "state",
+                "health",
+                "blocked_on",
+                "summary",
+                "last_event_age_seconds",
+                "last_event_at",
+                "terminal_outcome",
+                "contributing_reason_codes",
+                "wait_set",
+                "wait_set_reason",
+            ]
+            .contains(field),
+            "a diagnosis has no field '{field}': {body}"
+        );
+    }
+    let health = body["health"].as_str().expect("health is a string");
+    assert!(
+        [
+            "healthy",
+            "degraded",
+            "stalled",
+            "blocked_external",
+            "terminal"
+        ]
+        .contains(&health),
+        "an unknown health '{health}': {body}"
+    );
+    assert!(
+        body["summary"].is_string(),
+        "the summary is a string: {body}"
+    );
+    assert!(
+        body["last_event_age_seconds"].is_null() || body["last_event_age_seconds"].is_f64(),
+        "the event age is a number or null: {body}"
+    );
+    if let Some(at) = body.get("last_event_at") {
+        assert!(
+            at.as_str()
+                .unwrap_or_default()
+                .parse::<jiff::Timestamp>()
+                .is_ok(),
+            "last_event_at is an RFC 3339 time: {body}"
+        );
+    }
+    for code in body["contributing_reason_codes"]
+        .as_array()
+        .expect("contributing_reason_codes is a list")
+    {
+        assert!(code.is_string(), "a reason code is a string: {body}");
+    }
+    let wait_set = body["wait_set"].as_str().expect("wait_set is a string");
+    assert!(
+        ["replayed", "history_only", "not_consulted"].contains(&wait_set),
+        "an unknown wait_set '{wait_set}': {body}"
+    );
+    if let Some(reason) = body.get("wait_set_reason") {
+        assert!(reason.is_string(), "{body}");
+        assert_eq!(
+            wait_set, "history_only",
+            "only a degraded wait set has a reason: {body}"
+        );
+    }
+    if health == "terminal" {
+        assert!(body.get("blocked_on").is_none(), "{body}");
+        let outcome = &body["terminal_outcome"];
+        assert_eq!(outcome["state"], body["state"], "{body}");
+        return "terminal".to_owned();
+    }
+    assert!(body.get("terminal_outcome").is_none(), "{body}");
+    body["blocked_on"]["type"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a live run carries a typed blocked_on: {body}"))
+        .to_owned()
+}
+
+// ── GET /workers and the worker routes ──────────────────────────────────────
+
+/// The fields of one worker row, in name order.
+pub const WORKER_ROW_FIELDS: &[&str] = &[
+    "active_task_ids",
+    "build_id",
+    "deployment_name",
+    "drain_deadline_at",
+    "health",
+    "host",
+    "in_flight_count",
+    "in_use_sessions",
+    "labels",
+    "last_heartbeat_at",
+    "max_concurrency",
+    "max_concurrent_sessions",
+    "queues",
+    "shard_assignments",
+    "started_at",
+    "status",
+    "version",
+    "worker_id",
+];
+
+/// Whether `value` is an RFC 3339 time.
+fn is_time(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|raw| raw.parse::<jiff::Timestamp>().is_ok())
+}
+
+/// One row of `GET /workers` or the body of `GET /workers/{id}`.
+pub fn worker_row_shape(row: &Value) {
+    let object = row.as_object().expect("a worker row is an object");
+    let mut fields: Vec<&str> = object.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(fields, WORKER_ROW_FIELDS, "{row}");
+    assert!(row["worker_id"].is_string(), "{row}");
+    assert!(is_time(&row["started_at"]), "{row}");
+    assert!(is_time(&row["last_heartbeat_at"]), "{row}");
+    assert!(row["queues"].is_array(), "{row}");
+    for shard in row["shard_assignments"]
+        .as_array()
+        .expect("shard_assignments is a list")
+    {
+        assert!(shard.is_i64(), "a shard id is a number: {row}");
+    }
+    for field in [
+        "max_concurrency",
+        "in_flight_count",
+        "max_concurrent_sessions",
+        "in_use_sessions",
+    ] {
+        assert!(row[field].is_i64(), "{field} is a number: {row}");
+    }
+    assert!(row["host"].is_string(), "{row}");
+    assert!(row["build_id"].is_string(), "{row}");
+    assert!(row["labels"].is_object(), "{row}");
+    assert!(
+        ["Active", "Draining", "Stopped"].contains(&row["status"].as_str().unwrap_or_default()),
+        "{row}"
+    );
+    assert!(
+        ["healthy", "stale"].contains(&row["health"].as_str().unwrap_or_default()),
+        "{row}"
+    );
+    assert!(
+        row["drain_deadline_at"].is_null() || is_time(&row["drain_deadline_at"]),
+        "{row}"
+    );
+    assert!(row["active_task_ids"].is_array(), "{row}");
+}
+
+/// The body of `GET /workers/health` on a complete fan-out.
+pub fn fleet_health_shape(body: &Value) {
+    for field in ["healthy", "stale", "draining"] {
+        assert!(body[field].is_u64(), "{field} is a count: {body}");
+    }
+    assert!(body["by_queue"].is_object(), "{body}");
+    assert!(body["by_shard"].is_object(), "{body}");
+    assert!(body["status"].is_string(), "{body}");
+    assert!(body["unavailable_shards"].is_array(), "{body}");
+}
+
+/// The body of `POST /workers/{id}/drain` for a worker that exists.
+pub fn drain_response_shape(body: &Value) {
+    let object = body.as_object().expect("a drain answer is an object");
+    let mut fields: Vec<&str> = object.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "drain_deadline_at",
+            "in_flight_count",
+            "outcome",
+            "shard_ids",
+            "unavailable_shards",
+            "worker_id",
+        ],
+        "{body}"
+    );
+    assert!(
+        [
+            "accepted",
+            "already_draining",
+            "already_stopped",
+            "stale_worker",
+            "not_found"
+        ]
+        .contains(&body["outcome"].as_str().unwrap_or_default()),
+        "{body}"
+    );
+    assert!(body["in_flight_count"].is_i64(), "{body}");
+    assert!(body["shard_ids"].is_array(), "{body}");
+    assert!(body["unavailable_shards"].is_array(), "{body}");
+}
+
+/// One item of `GET /workers/drain-preview`.
+pub fn drain_preview_item_shape(item: &Value) {
+    let object = item.as_object().expect("a preview item is an object");
+    let mut fields: Vec<&str> = object.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "health",
+            "in_flight_count",
+            "queues",
+            "shard_ids",
+            "status",
+            "worker_id"
+        ],
+        "{item}"
+    );
+    assert!(item["queues"].is_array(), "{item}");
+    assert!(item["shard_ids"].is_array(), "{item}");
+}
+
+/// One row of `GET /workers/{id}/pinned`.
+pub fn pinned_row_shape(row: &Value) {
+    let object = row.as_object().expect("a pinned row is an object");
+    let mut fields: Vec<&str> = object.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "execution_id",
+            "queue_name",
+            "started_at",
+            "state",
+            "sticky_until",
+            "workflow_id",
+            "workflow_name",
+        ],
+        "{row}"
+    );
+    assert!(is_time(&row["started_at"]), "{row}");
+    assert!(is_time(&row["sticky_until"]), "{row}");
+    for field in [
+        "execution_id",
+        "workflow_name",
+        "workflow_id",
+        "state",
+        "queue_name",
+    ] {
+        assert!(row[field].is_string(), "{field} is a string: {row}");
+    }
+}
+
+// ── GET /admin/shards/health ─────────────────────────────────────────────────
+
+/// The fields of one row of `GET /admin/shards/health`, sorted.
+const SHARD_HEALTH_ROW_FIELDS: [&str; 16] = [
+    "active_worker_count",
+    "blocking_reasons",
+    "candidate",
+    "dlq",
+    "error_summary",
+    "last_health_sample_time",
+    "queue_depth",
+    "reachable",
+    "readiness",
+    "reason_codes",
+    "roles",
+    "scheduler",
+    "schema",
+    "shard_id",
+    "stale_worker_count",
+    "worker_coverage",
+];
+
+/// The body of `GET /admin/shards/health`: the five top-level fields of the
+/// Postgres contract, and one row per shard in ascending shard order.
+pub fn shard_health_shape(body: &Value) {
+    let object = body.as_object().expect("a health report is an object");
+    let mut fields: Vec<&str> = object.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "candidate_shard",
+            "freshness_window_secs",
+            "observed_at",
+            "overall_readiness",
+            "shards",
+        ],
+        "{body}"
+    );
+    assert!(is_time(&body["observed_at"]), "{body}");
+    assert!(body["freshness_window_secs"].is_u64(), "{body}");
+    let readiness = ["ready", "degraded", "unavailable"];
+    assert!(
+        readiness.contains(&body["overall_readiness"].as_str().unwrap_or_default()),
+        "{body}"
+    );
+    let rows = body["shards"].as_array().expect("shards is a list");
+    let ids: Vec<i64> = rows
+        .iter()
+        .filter_map(|row| row["shard_id"].as_i64())
+        .collect();
+    assert_eq!(ids.len(), rows.len(), "each row names its shard: {body}");
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{body}");
+    for row in rows {
+        let object = row.as_object().expect("a shard row is an object");
+        let mut fields: Vec<&str> = object.keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(fields, SHARD_HEALTH_ROW_FIELDS, "{row}");
+        assert!(
+            readiness.contains(&row["readiness"].as_str().unwrap_or_default()),
+            "{row}"
+        );
+        for field in ["schema", "scheduler", "queue_depth", "dlq"] {
+            assert!(row[field].is_object(), "{field} is an object: {row}");
+        }
+        assert!(row["schema"]["ready"].is_boolean(), "{row}");
+        assert!(row["scheduler"]["ready"].is_boolean(), "{row}");
+        assert!(row["queue_depth"]["total_pending"].is_i64(), "{row}");
+        assert!(row["queue_depth"]["by_queue"].is_object(), "{row}");
+        for field in [
+            "roles",
+            "worker_coverage",
+            "reason_codes",
+            "blocking_reasons",
+        ] {
+            assert!(row[field].is_array(), "{field} is a list: {row}");
+        }
+    }
+}
+
+// ── GET /admin/status ────────────────────────────────────────────────────────
+
+/// The five subsystem blocks of `GET /admin/status`, in their stable order,
+/// each with the fields of its headline numbers.
+const STATUS_SUBSYSTEMS: [(&str, &[&str]); 5] = [
+    (
+        "workers",
+        &[
+            "active",
+            "draining",
+            "outliers",
+            "outliers_total",
+            "total",
+            "unhealthy",
+        ],
+    ),
+    ("shards", &["degraded", "ready", "unavailable"]),
+    ("dead_letters", &["newest_entry_age_secs", "total"]),
+    ("queues", &["max_backlog", "max_backlog_queue"]),
+    ("stalled_workflows", &["count"]),
+];
+
+/// The body of `GET /admin/status`: the four top-level fields, and the five
+/// subsystem blocks in their stable order. A block names a drill-down path
+/// only when it is not healthy. The top-level verdict is the worst block.
+pub fn admin_status_shape(body: &Value) {
+    has_exactly(
+        body,
+        &["as_of", "status", "subsystems", "unavailable_shards"],
+    );
+    assert!(is_time(&body["as_of"]), "{body}");
+    let rank = |status: &Value| match status.as_str() {
+        Some("healthy") => 0,
+        Some("degraded") => 1,
+        Some("critical") => 2,
+        other => panic!("unknown verdict {other:?}: {body}"),
+    };
+    let blocks = body["subsystems"].as_array().expect("subsystems is a list");
+    assert_eq!(blocks.len(), STATUS_SUBSYSTEMS.len(), "{body}");
+    for (block, (name, metrics)) in blocks.iter().zip(STATUS_SUBSYSTEMS) {
+        let mut fields = vec!["drill_down", "name", "reason_codes", "status"];
+        fields.extend_from_slice(metrics);
+        has_exactly(block, &fields);
+        assert_eq!(block["name"], name, "{body}");
+        let healthy = rank(&block["status"]) == 0;
+        assert_eq!(block["drill_down"].is_null(), healthy, "{block}");
+        assert!(
+            block["reason_codes"]
+                .as_array()
+                .is_some_and(|codes| codes.iter().all(Value::is_string)),
+            "{block}"
+        );
+    }
+    let worst = blocks
+        .iter()
+        .map(|block| rank(&block["status"]))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(rank(&body["status"]), worst, "{body}");
+    for shard in body["unavailable_shards"]
+        .as_array()
+        .expect("unavailable_shards is a list")
+    {
+        has_exactly(shard, &["reason", "shard_id"]);
+        assert!(shard["shard_id"].is_i64(), "{shard}");
+    }
 }

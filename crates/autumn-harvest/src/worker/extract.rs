@@ -703,6 +703,10 @@ pub(super) struct LocalActivityCommandBatch {
 pub(super) enum LocalActivityInlineOutcome {
     /// The run reached a terminal event.
     Complete(Vec<WorkflowEvent>),
+    /// An operator paused the run while a body ran. The attempt goes after
+    /// the pause marker, and the pause still holds. The caller parks the
+    /// run, so no other body runs in the pause.
+    Paused(Vec<WorkflowEvent>),
     /// The history reached its event or byte cap. The caller fails the run.
     HistoryCapReached {
         events: Vec<WorkflowEvent>,

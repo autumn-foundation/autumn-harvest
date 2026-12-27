@@ -3,8 +3,8 @@
 //! Each row keeps the Postgres action, status, target, route, summary,
 //! shard and key. The Postgres handlers of `api/start.rs`,
 //! `api/signal_query.rs`, `api/by_id.rs`, `api/signal_with_start.rs` and
-//! `api/update_with_start.rs` write them. One file is one shard, so a
-//! Postgres row on a shard names shard `0` here.
+//! `api/update_with_start.rs` write them. Each file is one shard, so a
+//! Postgres row on a shard names the shard of the request file here.
 //!
 //! Each row is best effort, as the other rows of this backend are. A
 //! failed write logs a warning and leaves the answer of the route as it
@@ -24,8 +24,9 @@ use super::driver::{Admitted, Started};
 use super::ops::{Audit, AuditOutcome, audit_outcome};
 use super::{HarvestSqlite, HarvestSqliteError};
 
-/// The shard of a row that Postgres writes on the shard of the run.
-const SHARD: Option<i32> = Some(0);
+/// A row that Postgres writes on the shard of the run. The write names the
+/// shard of the request file, which is the file of the run.
+const ON_SHARD: bool = true;
 
 /// The operation, the route and the key of each row of one request.
 #[derive(Clone, Copy)]
@@ -47,31 +48,31 @@ pub(super) struct Row {
     pub(super) target: Option<String>,
     /// The error summary of a failed row.
     pub(super) summary: Option<String>,
-    /// The shard of the row, if Postgres names one.
-    pub(super) shard: Option<i32>,
+    /// `true` when the row names the shard of its run, as Postgres does.
+    pub(super) on_shard: bool,
     /// `false` when the row records no key, as the Postgres gate rows do.
     pub(super) keyed: bool,
 }
 
 impl Row {
     /// A failed row with `summary` on `target`.
-    pub(super) fn failed(target: Option<String>, summary: &str, shard: Option<i32>) -> Self {
+    pub(super) fn failed(target: Option<String>, summary: &str, on_shard: bool) -> Self {
         Self {
             status: STATUS_FAILED,
             target,
             summary: Some(summary.to_owned()),
-            shard,
+            on_shard,
             keyed: true,
         }
     }
 
     /// A succeeded row on `target`.
-    pub(super) const fn succeeded(target: String, shard: Option<i32>) -> Self {
+    pub(super) const fn succeeded(target: String, on_shard: bool) -> Self {
         Self {
             status: STATUS_SUCCEEDED,
             target: Some(target),
             summary: None,
-            shard,
+            on_shard,
             keyed: true,
         }
     }
@@ -84,7 +85,7 @@ impl Row {
             ..Self::failed(
                 Some(workflow_name.to_owned()),
                 "admission blocked by gate",
-                None,
+                false,
             )
         }
     }
@@ -102,7 +103,7 @@ impl WriteAudit<'_> {
         let outcome = AuditOutcome {
             status: row.status,
             summary: row.summary.as_deref(),
-            shard_id: row.shard,
+            shard_id: row.on_shard.then(|| super::fanout::request_shard(state)),
             idempotency_key: if row.keyed { self.key } else { None },
             actor: None,
             source: None,
@@ -118,7 +119,7 @@ impl WriteAudit<'_> {
         target: &str,
         summary: &str,
     ) {
-        let row = Row::failed(Some(target.to_owned()), summary, None);
+        let row = Row::failed(Some(target.to_owned()), summary, false);
         self.write(state, headers, &row).await;
     }
 }
@@ -191,7 +192,7 @@ pub(super) fn start_row(
         Ok(admitted) => admitted,
         Err(HarvestSqliteError::InvalidInput(_)) => {
             let target = Some(workflow_name.to_owned());
-            return Some(Row::failed(target, "input schema validation failed", None));
+            return Some(Row::failed(target, "input schema validation failed", false));
         }
         Err(HarvestSqliteError::Sqlite(SqliteError::InvalidAdmission(_))) => return None,
         Err(error) => return Some(shared_failure(workflow_name, error)),
@@ -204,7 +205,7 @@ pub(super) fn start_row(
         (Admission::Started(outcome), _) => outcome.exec_id.to_string(),
         (_, _) => return None,
     };
-    Some(Row::succeeded(target, SHARD))
+    Some(Row::succeeded(target, ON_SHARD))
 }
 
 /// The row of a signal-with-start, as `signal_with_start_checked` writes
@@ -214,10 +215,13 @@ pub(super) fn signal_with_start_row(
     result: &Result<Started<SignalWithStartOutcome>, HarvestSqliteError>,
 ) -> Option<Row> {
     match result {
-        Ok(started) => Some(Row::succeeded(started.outcome.exec_id.to_string(), SHARD)),
+        Ok(started) => Some(Row::succeeded(
+            started.outcome.exec_id.to_string(),
+            ON_SHARD,
+        )),
         Err(HarvestSqliteError::InvalidSignal(_)) => None,
         Err(HarvestSqliteError::InvalidInput(_)) => {
-            Some(Row::failed(None, "input validation failed", SHARD))
+            Some(Row::failed(None, "input validation failed", ON_SHARD))
         }
         Err(error) => Some(shared_failure(workflow_name, error)),
     }
@@ -233,9 +237,9 @@ pub(super) fn update_with_start_row(
     result: &Result<UpdateWithStartOutcome, HarvestSqliteError>,
 ) -> Row {
     let error = match result {
-        Ok(outcome) => return Row::succeeded(outcome.exec_id.to_string(), SHARD),
+        Ok(outcome) => return Row::succeeded(outcome.exec_id.to_string(), ON_SHARD),
         Err(HarvestSqliteError::InvalidInput(_)) => {
-            return Row::failed(None, "input validation failed", SHARD);
+            return Row::failed(None, "input validation failed", ON_SHARD);
         }
         Err(error) => error,
     };
@@ -243,16 +247,18 @@ pub(super) fn update_with_start_row(
         HarvestSqliteError::Sqlite(
             SqliteError::UpdateHandlerNotFound { execution_id, .. }
             | SqliteError::UpdateTimedOut { execution_id, .. },
-        ) => Row::succeeded(execution_id.to_string(), SHARD),
+        ) => Row::succeeded(execution_id.to_string(), ON_SHARD),
         HarvestSqliteError::Sqlite(SqliteError::UpdateInputInvalid { .. }) => {
-            Row::failed(None, "update payload validation failed", SHARD)
+            Row::failed(None, "update payload validation failed", ON_SHARD)
         }
         HarvestSqliteError::Sqlite(SqliteError::UpdateRejected { .. }) => {
-            Row::failed(None, "update validator rejected", SHARD)
+            Row::failed(None, "update validator rejected", ON_SHARD)
         }
-        HarvestSqliteError::Sqlite(SqliteError::WorkflowPaused { execution_id }) => {
-            Row::failed(Some(execution_id.to_string()), "workflow is paused", SHARD)
-        }
+        HarvestSqliteError::Sqlite(SqliteError::WorkflowPaused { execution_id }) => Row::failed(
+            Some(execution_id.to_string()),
+            "workflow is paused",
+            ON_SHARD,
+        ),
         other => shared_failure(workflow_name, other),
     }
 }
@@ -267,10 +273,10 @@ fn shared_failure(workflow_name: &str, error: &HarvestSqliteError) -> Row {
         }) => Row::failed(
             Some(existing_exec_id.to_string()),
             "workflow already exists",
-            SHARD,
+            ON_SHARD,
         ),
         HarvestSqliteError::Sqlite(SqliteError::QuotaExceeded { .. }) => {
-            Row::failed(name, "quota exceeded", SHARD)
+            Row::failed(name, "quota exceeded", ON_SHARD)
         }
         HarvestSqliteError::Sqlite(SqliteError::AdmissionBlocked { .. }) => {
             Row::gate_blocked(workflow_name)
@@ -278,8 +284,8 @@ fn shared_failure(workflow_name: &str, error: &HarvestSqliteError) -> Row {
         HarvestSqliteError::Sqlite(SqliteError::DeferrableStart {
             feature: "debounce",
             ..
-        }) => Row::failed(name, "debounced workflow: fresh start rejected", SHARD),
-        other => Row::failed(None, &other.to_string(), SHARD),
+        }) => Row::failed(name, "debounced workflow: fresh start rejected", ON_SHARD),
+        other => Row::failed(None, &other.to_string(), ON_SHARD),
     }
 }
 
@@ -304,8 +310,8 @@ impl Delivered {
     pub(super) fn row(&self) -> Option<Row> {
         let run = self.run?.to_string();
         Some(match &self.error {
-            None => Row::succeeded(run, None),
-            Some(error) => Row::failed(Some(run), error, None),
+            None => Row::succeeded(run, false),
+            Some(error) => Row::failed(Some(run), error, false),
         })
     }
 }
@@ -318,12 +324,12 @@ mod tests {
     fn a_gate_row_records_no_key_and_no_shard() {
         let row = Row::gate_blocked("flow");
         assert!(!row.keyed);
-        assert_eq!(row.shard, None);
+        assert!(!row.on_shard);
         assert_eq!(row.target.as_deref(), Some("flow"));
     }
 
     #[test]
-    fn a_conflict_names_the_existing_run_on_shard_zero() {
+    fn a_conflict_names_the_existing_run_on_its_shard() {
         let existing = ExecutionId::new();
         let error = HarvestSqliteError::Sqlite(SqliteError::AlreadyExists {
             existing_exec_id: existing,
@@ -332,7 +338,7 @@ mod tests {
         let row = shared_failure("flow", &error);
         assert_eq!(row.target, Some(existing.to_string()));
         assert_eq!(row.summary.as_deref(), Some("workflow already exists"));
-        assert_eq!(row.shard, Some(0));
+        assert!(row.on_shard);
     }
 
     #[test]

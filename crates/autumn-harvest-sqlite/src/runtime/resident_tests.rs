@@ -505,7 +505,14 @@ async fn a_seal_on_the_connection_drops_the_resident() {
     let blocked = rt.run_until_blocked(exec).await.unwrap();
     assert!(matches!(blocked, RunState::WaitingSignal(_)), "{blocked:?}");
     assert!(rt.history_cache.holds_resident(exec));
-    crate::composition::cancel_execution(&rt.conn, exec, "parent closed", 0).unwrap();
+    crate::composition::cancel_execution(
+        &rt.conn,
+        exec,
+        "parent closed",
+        0,
+        crate::runtime::Fire::Off,
+    )
+    .unwrap();
     assert!(rt.history_cache.holds_resident(exec), "no sweep ran yet");
     rt.forget_sealed_strikes().unwrap();
     assert!(!rt.history_cache.holds_resident(exec));
@@ -521,7 +528,8 @@ async fn a_rolled_back_seal_keeps_the_resident() {
     assert!(matches!(blocked, RunState::WaitingSignal(_)), "{blocked:?}");
     {
         let tx = rt.conn.transaction().unwrap();
-        crate::composition::cancel_execution(&tx, exec, "undone", 0).unwrap();
+        crate::composition::cancel_execution(&tx, exec, "undone", 0, crate::runtime::Fire::Off)
+            .unwrap();
         drop(tx);
     }
     rt.forget_sealed_strikes().unwrap();

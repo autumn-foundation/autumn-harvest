@@ -217,10 +217,10 @@ impl SqliteOverlayLog {
     fn prepare(mut conn: Connection) -> SqliteResult<Self> {
         // As in `SqliteRuntime::open`: wait for another writer, keep a commit
         // across a crash, and turn on the foreign key of the pointer.
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        crate::wal_mode::enter(&conn)?;
         conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;\n\
-             PRAGMA journal_mode = WAL;\n\
-             PRAGMA synchronous = FULL;\n\
+            "PRAGMA synchronous = FULL;\n\
              PRAGMA foreign_keys = ON;",
         )?;
         apply_schema(&mut conn)?;

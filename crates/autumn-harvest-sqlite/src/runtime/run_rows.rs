@@ -17,10 +17,12 @@ use super::start_tx::FreshRun;
 use super::support::duration_to_millis_ceil;
 
 /// Delete the pending tasks, unfired timers and staged signals of a sealed
-/// `exec`, inside the caller's transaction. No drive uses them again, and
+/// `exec`, inside the caller's transaction. Fail its running remote tasks,
+/// so a late result of the market changes nothing. No drive uses them again, and
 /// retention removes them only with the whole run (issue #2031). A keyed
 /// signal stays, so a retry of its key still dedupes (issue #2028).
 pub(super) fn delete_open_rows(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> {
+    crate::remote_task::close_running(conn, exec)?;
     queue::delete_pending_tasks_for_execution(conn, exec)?;
     queue::delete_unfired_timers_for_execution(conn, exec)?;
     queue::delete_undelivered_signals_for_execution(conn, exec)?;
@@ -52,20 +54,34 @@ pub(super) fn insert_fresh_execution(
         Some(id) => id.to_string(),
         None => fresh.mint.workflow_id(workflow_name, exec)?,
     };
-    // The keys come from the input before the insert takes it.
-    let keys = fresh.admission.map(|p| p.run_keys(&input)).transpose()?;
+    // The keys come from the input before the insert takes it. Keys that a
+    // remote verdict resolved win.
+    let keys = match fresh.frozen_keys {
+        Some(keys) => Some(keys.clone()),
+        None => fresh.admission.map(|p| p.run_keys(&input)).transpose()?,
+    };
     insert_run(conn, exec, workflow_name, &workflow_id, input, fresh)?;
     if let (Some(policy), Some(keys)) = (fresh.admission, &keys) {
-        admission::admit_run(conn, exec, workflow_name, policy, keys, true)?;
+        admission::admit_run(
+            conn,
+            fresh.metrics,
+            exec,
+            workflow_name,
+            policy,
+            keys,
+            Some((fresh.superseded, fresh.started_at)),
+        )?;
     }
     Ok(StartOutcome {
         exec_id: exec,
         created: true,
+        deduplicated: false,
     })
 }
 
-/// The memo and the search attributes that a new run starts with (issue
-/// #2027), and the tenant of a caller start (issue #1977).
+/// The fields that a new run starts with. These are the memo and the search
+/// attributes (issue #2027), the tenant of a caller start (issue #1977), the
+/// callback targets and the context headers.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct RunFields<'a> {
     pub(super) memo: Option<&'a Value>,
@@ -73,6 +89,19 @@ pub(super) struct RunFields<'a> {
     /// The verified tenant of a caller start. The start copies it into the
     /// [`store::RunConfig`] of the run, which stores it.
     pub(super) tenant: Option<&'a str>,
+    /// The per-run completion-callback targets of a caller start.
+    pub(super) completion_callbacks: Option<&'a Value>,
+    /// The ambient context headers of a caller start.
+    pub(super) context_headers: Option<&'a std::collections::HashMap<String, String>>,
+    /// The task queue of a caller start. The start copies it into the
+    /// [`store::RunConfig`] of the run, which stores it.
+    pub(super) queue: Option<&'a str>,
+    /// How the run started, as the Postgres `start_source` column records
+    /// it. `None` stores no source.
+    pub(super) start_source: Option<&'a str>,
+    /// The run or the key that the run started from, as the Postgres
+    /// `start_source_ref` column records it.
+    pub(super) start_source_ref: Option<&'a str>,
 }
 
 /// Insert a `RUNNING` row for `exec` and its `WorkflowStarted` event. A
@@ -105,9 +134,16 @@ pub(super) fn insert_run(
         conn,
         exec,
         started_at.as_microsecond(),
-        fresh.fields.memo,
-        fresh.fields.search_attrs,
+        store::StartFields {
+            memo: fresh.fields.memo,
+            search_attrs: fresh.fields.search_attrs,
+            completion_callbacks: fresh.fields.completion_callbacks,
+            context_headers: fresh.fields.context_headers,
+        },
     )?;
+    if let Some(source) = fresh.fields.start_source {
+        store::stamp_start_source(conn, exec, source, fresh.fields.start_source_ref)?;
+    }
     store::append_event(
         conn,
         exec,
@@ -176,6 +212,8 @@ pub(super) fn successor_config(
         tenant: config.tenant,
         chain_execution_timeout_ms: chain_ms,
         chain_deadline_at,
+        queue_name: config.queue_name,
+        build: config.build,
     }
 }
 
@@ -301,17 +339,23 @@ pub(super) fn start_retry(
     config: store::RunConfig,
     plan: &RetryPlan,
     mint: IdMint<'_>,
+    metrics: &dyn autumn_harvest::telemetry::MetricsRecorder,
 ) -> SqliteResult<()> {
     let successor = mint.exec_id();
     let input = store::execution_input(conn, exec)?;
-    let config = successor_config(
-        config,
-        plan.start_at,
-        Some(plan.start_at),
-        plan.attempt,
-        Some(exec),
-        ChainMode::Continue,
-    );
+    // A Postgres retry is a fresh start, so the build policy of its queue
+    // picks its build by the new execution id.
+    let config = store::RunConfig {
+        build: store::RunBuild::Policy,
+        ..successor_config(
+            config,
+            plan.start_at,
+            Some(plan.start_at),
+            plan.attempt,
+            Some(exec),
+            ChainMode::Continue,
+        )
+    };
     insert_run(
         conn,
         successor,
@@ -324,13 +368,19 @@ pub(super) fn start_retry(
             fields: RunFields::default(),
             input_check: None,
             admission: None,
-            gated: false,
+            frozen_keys: None,
+            gated: None,
             mint,
+            superseded: super::completion::Fire::Off,
+            metrics,
         },
     )?;
     // A retry is the same logical run. It keeps the memo, the search
     // attributes (issue #2027) and the schedule (issue #2031), as on Postgres.
     store::copy_inherited_fields(conn, exec, successor)?;
+    // A retry also keeps the start source and its reference, as on Postgres.
+    // It is not a new start of its own.
+    store::copy_start_source(conn, exec, successor)?;
     queue::move_all_signals_to_retry(conn, exec, successor)?;
     store::append_event(
         conn,

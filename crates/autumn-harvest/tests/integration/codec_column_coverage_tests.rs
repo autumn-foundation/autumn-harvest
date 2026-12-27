@@ -1682,6 +1682,22 @@ async fn fail_a_corrupt_activity_row(
     handler: autumn_harvest::info::WorkflowHandlerFn,
     corrupt_column: &'static str,
 ) -> Vec<(String, bool)> {
+    fail_a_corrupt_activity_row_behind(workflow_name, handler, corrupt_column, None)
+        .await
+        .0
+}
+
+/// [`fail_a_corrupt_activity_row`] with the breaker `breaker` on the second
+/// worker. Also returns the breaker snapshot of that worker.
+async fn fail_a_corrupt_activity_row_behind(
+    workflow_name: &'static str,
+    handler: autumn_harvest::info::WorkflowHandlerFn,
+    corrupt_column: &'static str,
+    breaker: Option<autumn_harvest::policy::CircuitBreakerPolicy>,
+) -> (
+    Vec<(String, bool)>,
+    Option<autumn_harvest::circuit_breaker::CircuitSnapshot>,
+) {
     let (url, _c) = setup_test_database_url_or_env().await;
     let wf_queue: &'static str =
         Box::leak(format!("cc-{}", Uuid::new_v4().simple()).into_boxed_str());
@@ -1736,15 +1752,16 @@ async fn fail_a_corrupt_activity_row(
 
     let labels = Arc::new(FailureLabels::default());
     let telemetry = Arc::new(TelemetryConfig::builder().metrics(labels.clone()).build());
-    let activity_worker = worker(
-        act_queue,
-        registry_with_telemetry(
-            Vec::new(),
-            vec![activity_info("cc_guarded", act_queue, guarded_activity)],
-            &codecs,
-            telemetry,
-        ),
+    let activity_registry = registry_with_telemetry(
+        Vec::new(),
+        vec![ActivityInfo {
+            circuit_breaker: breaker,
+            ..activity_info("cc_guarded", act_queue, guarded_activity)
+        }],
+        &codecs,
+        telemetry,
     );
+    let activity_worker = worker(act_queue, Arc::clone(&activity_registry));
     let run_activity = activity_worker.clone();
     let activity_pool = pool.clone();
     let activity_handle = tokio::spawn(async move {
@@ -1777,7 +1794,11 @@ async fn fail_a_corrupt_activity_row(
         0,
         "the handler never runs on ciphertext"
     );
-    labels.0.lock().unwrap().clone()
+    let snapshot = activity_registry
+        .circuit_breakers()
+        .snapshot("cc_guarded", std::time::Instant::now());
+    let recorded = labels.0.lock().unwrap().clone();
+    (recorded, snapshot)
 }
 
 #[tokio::test]
@@ -1803,6 +1824,25 @@ async fn a_decode_failure_the_policy_skips_is_counted_as_non_retryable() {
         ),
         "the policy lists PayloadDecodeFailed, so the metric says non-retryable: {labels:?}"
     );
+}
+
+/// A decode failure ends the attempt before its handler runs. The breaker
+/// hears a cancel, not a failure, so one breaker that one failure trips stays
+/// closed. The `SQLite` twin is `a_decode_failure_does_not_trip_the_breaker`.
+#[tokio::test]
+async fn a_decode_failure_does_not_trip_the_breaker() {
+    let policy = autumn_harvest::policy::CircuitBreakerPolicy::new(
+        1,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+    );
+    let (labels, snapshot) =
+        fail_a_corrupt_activity_row_behind("cc_guarded_cb_wf", wf_guarded, "input", Some(policy))
+            .await;
+    assert!(!labels.is_empty(), "the failed attempt is counted");
+    let snapshot = snapshot.expect("the breaker tracks the activity");
+    assert_eq!(snapshot.state, "closed", "{snapshot:?}");
+    assert_eq!(snapshot.rolling_failure_count, 0, "{snapshot:?}");
 }
 
 #[tokio::test]
@@ -3218,6 +3258,15 @@ async fn fail_a_run_with_corrupt_headers(
     workflow_name: &'static str,
     policy: Option<RetryPolicy>,
 ) -> (String, i64) {
+    let (state, retries, _) = fail_a_run_with_corrupt_headers_counted(workflow_name, policy).await;
+    (state, retries)
+}
+
+/// [`fail_a_run_with_corrupt_headers`], and the dead letters of the run.
+async fn fail_a_run_with_corrupt_headers_counted(
+    workflow_name: &'static str,
+    policy: Option<RetryPolicy>,
+) -> (String, i64, i64) {
     let (url, _c) = setup_test_database_url_or_env().await;
     let queue: &'static str = Box::leak(format!("cc-{}", Uuid::new_v4().simple()).into_boxed_str());
     let codecs = aead_codecs(true);
@@ -3275,13 +3324,31 @@ async fn fail_a_run_with_corrupt_headers(
         &exec_id.as_uuid().to_string(),
     )
     .await;
-    (state, retries)
+    let dead_letters = count_rows(
+        &mut conn,
+        "SELECT COUNT(*)::BIGINT AS n FROM harvest_dead_letters \
+         WHERE workflow_exec_id::TEXT = $1",
+        &exec_id.as_uuid().to_string(),
+    )
+    .await;
+    (state, retries, dead_letters)
 }
 
 #[tokio::test]
 async fn a_workflow_whose_headers_cannot_decode_fails_and_never_runs() {
     let (state, _) = fail_a_run_with_corrupt_headers("cc_headers_guarded", None).await;
     assert_eq!(state, "FAILED");
+}
+
+/// `fail_task_and_execution` fails a run whose cells do not decode. It
+/// writes no dead letter. The `SQLite` twin is
+/// `a_run_whose_headers_cannot_decode_writes_no_dead_letter`.
+#[tokio::test]
+async fn a_workflow_whose_headers_cannot_decode_writes_no_dead_letter() {
+    let (state, _, dead_letters) =
+        fail_a_run_with_corrupt_headers_counted("cc_headers_guarded_dlq", None).await;
+    assert_eq!(state, "FAILED");
+    assert_eq!(dead_letters, 0, "the failed run writes no dead letter");
 }
 
 #[tokio::test]

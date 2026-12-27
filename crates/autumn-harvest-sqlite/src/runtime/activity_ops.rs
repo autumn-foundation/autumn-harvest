@@ -14,7 +14,7 @@ use crate::store;
 use super::SqliteRuntime;
 
 /// The outcome of [`SqliteRuntime::retry_activity_now`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct RetryActivityNowOutcome {
     /// The task that the call named.
@@ -30,7 +30,7 @@ pub struct RetryActivityNowOutcome {
 }
 
 /// The outcome of [`SqliteRuntime::fail_activity_now`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct ForceFailActivityOutcome {
     /// The task that the call named.

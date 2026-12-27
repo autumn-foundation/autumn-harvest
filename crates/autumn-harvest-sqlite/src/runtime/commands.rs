@@ -223,40 +223,55 @@ pub(super) fn schedule_local_activity(
     activities: &HashMap<String, ActivitySpec>,
     exec: ExecutionId,
     cmd: &WorkflowCommand,
+    remote: bool,
 ) -> SqliteResult<Option<worker::LocalRun>> {
+    let Some(run) = local_run_of(cmd) else {
+        return Ok(None);
+    };
+    // The deciding process of a remote cycle runs the body, so the driver
+    // needs no registration of it.
+    if !remote && !activities.contains_key(&run.name) {
+        return Err(SqliteError::unregistered(&run.name));
+    }
+    if let WorkflowCommand::RunLocalActivity {
+        already_scheduled: false,
+        ..
+    } = cmd
+    {
+        store::append_event(
+            conn,
+            exec,
+            &WorkflowEvent::LocalActivityScheduled {
+                activity_id: run.activity_id,
+                name: run.name.clone(),
+                input: run.input.clone(),
+                resolved: true,
+                retry_policy: run.retry_policy.clone(),
+                start_to_close_nanos: run
+                    .start_to_close
+                    .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
+            },
+        )?;
+    }
+    Ok(Some(run))
+}
+
+/// The local activity that `cmd` runs, if it is a `RunLocalActivity`.
+pub(super) fn local_run_of(cmd: &WorkflowCommand) -> Option<worker::LocalRun> {
     let WorkflowCommand::RunLocalActivity {
         activity_id,
         name,
         input,
         start_to_close,
         retry_policy,
-        already_scheduled,
         failed_attempts,
         last_error,
         ..
     } = cmd
     else {
-        return Ok(None);
+        return None;
     };
-    if !activities.contains_key(name) {
-        return Err(SqliteError::unregistered(name));
-    }
-    if !*already_scheduled {
-        store::append_event(
-            conn,
-            exec,
-            &WorkflowEvent::LocalActivityScheduled {
-                activity_id: *activity_id,
-                name: name.clone(),
-                input: input.clone(),
-                resolved: true,
-                retry_policy: retry_policy.clone(),
-                start_to_close_nanos: start_to_close
-                    .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
-            },
-        )?;
-    }
-    Ok(Some(worker::LocalRun {
+    Some(worker::LocalRun {
         activity_id: *activity_id,
         name: name.clone(),
         input: input.clone(),
@@ -264,7 +279,7 @@ pub(super) fn schedule_local_activity(
         retry_policy: retry_policy.clone(),
         failed_attempts: *failed_attempts,
         last_error: last_error.clone(),
-    }))
+    })
 }
 
 /// Reject a batch that mixes a solo awaitable with others (issue #2029).

@@ -51,13 +51,13 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `UPDATE harvest_external_tasks SET state = 'TIMED_OUT', updated_at = deadline_at WHERE token = ?1 ...` | `harvest_external_tasks`: Search on `sqlite_autoindex_harvest_external_tasks_1` |
 
-## `list`
+## `select`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_external_tasks`.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT x.token, x.exec_id, e.workflow_id, e.workflow_name, x.activity_id, x.name, x.queue, x.inpu...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1`<br>`harvest_external_tasks`: no usable index |
+| 1 | `SELECT x.token, x.exec_id, e.workflow_id, e.workflow_name, x.activity_id, x.name, x.queue, harve...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1`<br>`harvest_external_tasks`: no usable index |
 
 ## `record`
 

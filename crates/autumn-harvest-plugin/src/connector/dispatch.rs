@@ -129,11 +129,12 @@ pub async fn dispatch(
 
 /// Dispatch one message through the SQLite handle (issue #2471).
 ///
-/// The build refuses a `queue` and a `Starts` binding in `BrokerCoordinates`
-/// mode on SQLite, so neither reaches here. A `Starts` binding dedupes on
-/// the mapped `workflow_id`. A `SignalsWithStart` binding dedupes on the
-/// derived key. SQLite stores no start provenance, so the coordinates stay
-/// in the dead-letter record only.
+/// The queue of the binding reaches the run, as on Postgres. A `Starts`
+/// binding in `BrokerCoordinates` mode dedupes on the derived key, as the
+/// start idempotency key of its run. In `WorkflowId` mode it dedupes on the
+/// mapped `workflow_id`. A `SignalsWithStart` binding dedupes on the
+/// derived key. A new run of each binding records the `broker` source, and
+/// the rendered coordinates as its reference, as on Postgres.
 #[cfg(feature = "sqlite")]
 async fn sqlite_dispatch(
     files: &crate::sqlite::StartFiles,
@@ -141,10 +142,26 @@ async fn sqlite_dispatch(
     workflow_id: String,
 ) -> axum::response::Response {
     let workflow = request.target.workflow();
+    let provenance = crate::sqlite::triggers::Provenance {
+        source: autumn_harvest::StartSource::Broker,
+        source_ref: Some(request.coordinates.to_owned()),
+    };
     match request.target {
         ConnectorTarget::Starts { .. } => {
-            crate::sqlite::triggers::start(files, workflow, Some(workflow_id), request.payload)
-                .await
+            let key = match request.idempotency_mode {
+                IdempotencyMode::BrokerCoordinates => Some(request.idempotency_key.to_string()),
+                IdempotencyMode::WorkflowId => None,
+            };
+            crate::sqlite::triggers::start(
+                files,
+                workflow,
+                Some(workflow_id),
+                request.payload,
+                key,
+                request.queue,
+                provenance,
+            )
+            .await
         }
         ConnectorTarget::SignalsWithStart { signal_name, .. } => {
             crate::sqlite::triggers::signal_with_start(
@@ -154,6 +171,8 @@ async fn sqlite_dispatch(
                 signal_name.to_string(),
                 request.payload,
                 Some(request.idempotency_key.to_string()),
+                request.queue,
+                provenance,
             )
             .await
         }

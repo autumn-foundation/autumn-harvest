@@ -31,6 +31,8 @@ pub struct Execution {
     /// The workflow type of the execution.
     pub workflow: String,
     pub events: Vec<WorkflowEvent>,
+    /// The stored durable stream chunks, as `(offset, chunk)` in offset order.
+    pub durable_chunks: Vec<(i64, Value)>,
 }
 
 /// What one backend did with a scenario.
@@ -366,6 +368,14 @@ pub fn differences(pg: &Run, sqlite: &Run) -> Vec<String> {
                 "{} history differs:\n{}",
                 p.role,
                 history_diff(&pe, &se)
+            ));
+        }
+    }
+    for (p, s) in pg.executions.iter().zip(&sqlite.executions) {
+        if p.durable_chunks != s.durable_chunks {
+            out.push(format!(
+                "{} durable chunks: postgres {:?}, sqlite {:?}",
+                p.role, p.durable_chunks, s.durable_chunks
             ));
         }
     }

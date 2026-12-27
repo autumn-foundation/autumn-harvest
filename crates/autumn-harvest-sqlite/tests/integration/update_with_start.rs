@@ -82,6 +82,7 @@ fn request(
         update_id,
         idempotency_key: None,
         tenant: None,
+        queue: None,
     }
 }
 

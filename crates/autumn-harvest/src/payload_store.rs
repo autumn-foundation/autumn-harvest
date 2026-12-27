@@ -312,6 +312,23 @@ impl PayloadOffloader {
         }
     }
 
+    /// This offloader, with `metrics` as the recorder of
+    /// `harvest.payload.offloaded`.
+    ///
+    /// The Postgres builder gives its offloader the recorder of the engine.
+    /// A runtime that sets its recorder after its offloader rebinds the
+    /// offloader with this call, so each offload records on the engine
+    /// recorder.
+    #[must_use]
+    pub fn with_metrics(&self, metrics: Arc<dyn MetricsRecorder>) -> Self {
+        Self {
+            store: Arc::clone(&self.store),
+            threshold: self.threshold,
+            store_id: self.store_id.clone(),
+            metrics,
+        }
+    }
+
     /// The byte threshold at or below which payloads stay inline.
     #[must_use]
     pub const fn threshold(&self) -> u64 {

@@ -448,10 +448,7 @@ pub(super) async fn batch_start_workflows(
                 continue;
             }
             if let Some((gate_id, gate_reason, scope_kind)) = gate_hit {
-                let reason_label = match gate_reason.char_indices().nth(64) {
-                    Some((idx2, _)) => &gate_reason[..idx2],
-                    None => &gate_reason,
-                };
+                let reason_label = autumn_harvest::admission_gate::reason_label(&gate_reason);
                 runtime
                     .registry
                     .telemetry()

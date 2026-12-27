@@ -31,6 +31,16 @@
 //! [`worker`](crate::worker)). [`reclaim_orphaned_running`] flips every such row
 //! back to `PENDING` on [`SqliteRuntime::open`](crate::SqliteRuntime::open). The
 //! body then re-runs, so activity execution is **at-least-once**.
+//!
+//! # Served queues and remote tasks
+//!
+//! A runtime with a served queue list claims inline only the tasks of those
+//! queues, as a Postgres worker polls only its own queues. A session task
+//! always runs inline, because its session lives on this worker. The other
+//! tasks go to the task market of a fleet. See
+//! [`remote_task`](crate::remote_task). A remote task is `RUNNING` with a
+//! set `remote_at`. Its process is not this one, so the open reclaim and the
+//! drop reclaim leave it alone. The market returns it.
 
 use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::{ActivityExecId, ExecutionId};
@@ -215,14 +225,18 @@ pub fn reclaim_running_for_execution(
     Ok(n)
 }
 
-const RECLAIM_ORPHANED_RUNNING_SQL: &str =
-    "UPDATE harvest_tasks SET state = 'PENDING', reclaims = reclaims + 1 WHERE state = 'RUNNING'";
+const RECLAIM_ORPHANED_RUNNING_SQL: &str = "UPDATE harvest_tasks \
+     SET state = 'PENDING', reclaims = reclaims + 1 WHERE state = 'RUNNING' AND remote_at IS NULL";
 
-const HAS_RUNNING_FOR_EXECUTION_SQL: &str =
-    "SELECT EXISTS (SELECT 1 FROM harvest_tasks WHERE exec_id = ?1 AND state = 'RUNNING')";
+/// The probe also sees a remote task, so that it reads the index alone. The
+/// `UPDATE` then skips that task. A run with a remote task waits for its
+/// delivery, so a drive of it is rare.
+const HAS_RUNNING_FOR_EXECUTION_SQL: &str = "SELECT EXISTS (SELECT 1 FROM harvest_tasks \
+     WHERE exec_id = ?1 AND state = 'RUNNING')";
 
 const RECLAIM_RUNNING_FOR_EXECUTION_SQL: &str = "UPDATE harvest_tasks \
-     SET state = 'PENDING', reclaims = reclaims + 1 WHERE state = 'RUNNING' AND exec_id = ?1";
+     SET state = 'PENDING', reclaims = reclaims + 1 \
+     WHERE state = 'RUNNING' AND exec_id = ?1 AND remote_at IS NULL";
 
 /// Reclaim tasks stranded `RUNNING` by a crash, flipping them back to `PENDING`.
 ///
@@ -234,6 +248,9 @@ const RECLAIM_RUNNING_FOR_EXECUTION_SQL: &str = "UPDATE harvest_tasks \
 /// [`reclaim_running_for_execution`] does. The crashed body may have run,
 /// and the flip consumes no attempt. So the next claim reports the reclaim
 /// through `ActivityContext::earlier_starts`.
+///
+/// A remote task stays `RUNNING`. Another process runs its body, and the
+/// task market returns the task when that process dies.
 pub fn reclaim_orphaned_running(conn: &Connection) -> SqliteResult<usize> {
     let n = conn
         .prepare_cached(RECLAIM_ORPHANED_RUNNING_SQL)?
@@ -269,6 +286,9 @@ pub fn reclaim_orphaned_running(conn: &Connection) -> SqliteResult<usize> {
 /// The initial `run_at` is also the stable `scheduled_at` anchor. So the frozen
 /// deadline always counts from the first schedule, and a retry requeue never moves
 /// it.
+///
+/// The row stores `input` in the column form of the codecs of `conn`, as the
+/// Postgres task row does. The worker decodes it before the body runs.
 #[allow(clippy::too_many_arguments)]
 pub fn enqueue_activity(
     conn: &Connection,
@@ -284,6 +304,85 @@ pub fn enqueue_activity(
     schedule_to_close_at: Option<i64>,
     defaults_frozen: bool,
 ) -> SqliteResult<String> {
+    insert_activity(
+        conn,
+        &ActivityRow {
+            exec_id,
+            activity_id,
+            name,
+            input,
+            input_is_stored: false,
+            queue,
+            run_at,
+            max_attempts,
+            retry_policy_json,
+            start_to_close_ms,
+            schedule_to_close_at,
+            defaults_frozen,
+        },
+    )
+}
+
+/// Enqueue an activity task whose input `cell` is already in the stored
+/// column form, as [`enqueue_activity`] does otherwise.
+///
+/// A dead letter replay calls it for an input that its codecs cannot
+/// decode. The row keeps the bytes as they are. The codecs never see the
+/// cell, so a codec that fails cannot refuse the replay. The Postgres
+/// `seal_requeued_input` also skips the encode of such an input.
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_activity_stored(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    activity_id: ActivityExecId,
+    name: &str,
+    cell: &Value,
+    queue: &str,
+    run_at: i64,
+    max_attempts: Option<u32>,
+) -> SqliteResult<String> {
+    insert_activity(
+        conn,
+        &ActivityRow {
+            exec_id,
+            activity_id,
+            name,
+            input: cell,
+            input_is_stored: true,
+            queue,
+            run_at,
+            max_attempts,
+            retry_policy_json: None,
+            start_to_close_ms: None,
+            schedule_to_close_at: None,
+            defaults_frozen: false,
+        },
+    )
+}
+
+/// The fields of a new activity task row.
+struct ActivityRow<'a> {
+    exec_id: ExecutionId,
+    activity_id: ActivityExecId,
+    name: &'a str,
+    input: &'a Value,
+    /// True when `input` is already in the stored column form. The insert
+    /// then stores it as it is and calls no codec.
+    input_is_stored: bool,
+    queue: &'a str,
+    run_at: i64,
+    max_attempts: Option<u32>,
+    retry_policy_json: Option<&'a str>,
+    start_to_close_ms: Option<i64>,
+    schedule_to_close_at: Option<i64>,
+    defaults_frozen: bool,
+}
+
+/// Insert the activity task `row`. Returns the id of the task.
+///
+/// `CASE` evaluates only the branch that it takes. So a stored input never
+/// reaches the encode function.
+fn insert_activity(conn: &Connection, row: &ActivityRow<'_>) -> SqliteResult<String> {
     let seq = next_task_seq(conn)?;
     let task_id = uuid::Uuid::new_v4().to_string();
     conn.prepare_cached(
@@ -291,22 +390,25 @@ pub fn enqueue_activity(
          (task_id, exec_id, activity_id, name, input_json, queue, state, attempt, run_at, seq, \
           max_attempts, retry_policy_json, start_to_close_ms, scheduled_at, \
           schedule_to_close_at, defaults_frozen) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'PENDING', 0, ?7, ?8, ?9, ?10, ?11, ?7, ?12, ?13)",
+         VALUES (?1, ?2, ?3, ?4, \
+                 CASE WHEN ?14 THEN ?5 ELSE harvest_encode_column(?5) END, \
+                 ?6, 'PENDING', 0, ?7, ?8, ?9, ?10, ?11, ?7, ?12, ?13)",
     )?
     .execute(params![
         task_id,
-        exec_id.to_string(),
-        activity_id.to_string(),
-        name,
-        serde_json::to_string(input)?,
-        queue,
-        run_at,
+        row.exec_id.to_string(),
+        row.activity_id.to_string(),
+        row.name,
+        serde_json::to_string(row.input)?,
+        row.queue,
+        row.run_at,
         seq,
-        max_attempts.map(i64::from),
-        retry_policy_json,
-        start_to_close_ms,
-        schedule_to_close_at,
-        i64::from(defaults_frozen),
+        row.max_attempts.map(i64::from),
+        row.retry_policy_json,
+        row.start_to_close_ms,
+        row.schedule_to_close_at,
+        i64::from(row.defaults_frozen),
+        row.input_is_stored,
     ])?;
     Ok(task_id)
 }
@@ -357,7 +459,8 @@ pub fn set_dispatch_fields(
     conn.prepare_cached(
         "UPDATE harvest_tasks SET heartbeat_timeout_ms = ?2, schedule_to_start_ms = ?3, \
          schedule_to_start_at = ?4, concurrency_key = ?5, concurrency_cap = ?6, \
-         rate_limit_key = ?7, required_capabilities = ?8 WHERE task_id = ?1",
+         rate_limit_key = ?7, required_capabilities = ?8, max_result_bytes = ?9 \
+         WHERE task_id = ?1",
     )?
     .execute(params![
         task_id,
@@ -368,6 +471,9 @@ pub fn set_dispatch_fields(
         dispatch.concurrency_cap.map(i64::from),
         dispatch.rate_limit_key,
         dispatch.required_capabilities,
+        dispatch
+            .max_result_bytes
+            .map(|cap| i64::try_from(cap).unwrap_or(i64::MAX)),
     ])?;
     Ok(())
 }
@@ -485,6 +591,56 @@ pub fn freeze_task_defaults(
     Ok(())
 }
 
+/// The columns of a claim row, in the order of [`read_claim_row`].
+macro_rules! claim_columns_sql {
+    () => {
+        concat!(
+            "task_id, activity_id, name, input_json, attempt, \
+             max_attempts, retry_policy_json, start_to_close_ms, scheduled_at, \
+             schedule_to_close_at, defaults_frozen, queue, heartbeat_details, last_error, \
+             session_id, session_worker_id, schedule_to_start_at, reclaims, seq, \
+             heartbeat_timeout_ms, schedule_to_start_ms, concurrency_key, concurrency_cap, \
+             rate_limit_key, required_capabilities, ",
+            crate::dispatch_pause::held_task_sql!("harvest_tasks"),
+            ", start_credit_ms, close_credit_ms, result_writer, max_result_bytes"
+        )
+    };
+}
+pub(crate) use claim_columns_sql;
+
+/// The count of the columns of [`claim_columns_sql`]. A query that selects
+/// a column after them reads it at this index.
+pub const CLAIM_COLUMNS: usize = 30;
+
+/// The filter that keeps a claim to the runs that the worker build `?5`
+/// may run. It reads the build of the run `?1` once.
+macro_rules! built_run_sql {
+    () => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM harvest_executions e WHERE e.exec_id = ?1 AND NOT ",
+            crate::build_routing::eligible_build_sql!("?5", "e.assigned_build_id"),
+            ")"
+        )
+    };
+}
+
+/// The filter that keeps a claim to the served queues.
+///
+/// `?4` is the served queue list as a JSON array, or `NULL` to serve each
+/// queue. A session task and a reserved session step always pass. Their
+/// session lives on this worker. `remote_task` tests that the three names
+/// match the core constants.
+macro_rules! served_task_sql {
+    () => {
+        "(?4 IS NULL OR session_id IS NOT NULL \
+         OR name IN ('__harvest_session_acquire', '__harvest_session_release', \
+                     '__harvest_session_drop_release') \
+         OR queue IN (SELECT value FROM json_each(?4)))"
+    };
+}
+#[cfg(test)]
+pub(crate) use served_task_sql;
+
 /// The first ready task of one run after `seq` `?3`.
 ///
 /// `idx_harvest_tasks_exec_state_seq` holds the `PENDING` tasks of a run in
@@ -500,18 +656,18 @@ pub fn freeze_task_defaults(
 /// last column reports the hold, so the drain times such a task out on its
 /// close deadline. See [`dispatch_pause`](crate::dispatch_pause).
 const CLAIM_NEXT_READY_TASK_SQL: &str = concat!(
-    "SELECT task_id, activity_id, name, input_json, attempt, \
-     max_attempts, retry_policy_json, start_to_close_ms, scheduled_at, schedule_to_close_at, \
-     defaults_frozen, queue, heartbeat_details, last_error, session_id, session_worker_id, \
-     schedule_to_start_at, reclaims, seq, heartbeat_timeout_ms, schedule_to_start_ms, \
-     concurrency_key, concurrency_cap, rate_limit_key, required_capabilities, ",
-    crate::dispatch_pause::held_task_sql!("harvest_tasks"),
-    ", start_credit_ms, close_credit_ms, result_writer FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND seq > ?3 \
+    "SELECT ",
+    claim_columns_sql!(),
+    " FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND seq > ?3 \
      AND run_at <= ?2 \
      AND (parked = 0 OR schedule_to_start_at <= ?2 OR schedule_to_close_at <= ?2) \
      AND (schedule_to_close_at <= ?2 OR NOT ",
     crate::dispatch_pause::held_task_sql!("harvest_tasks"),
-    ") ORDER BY seq LIMIT 1"
+    ") AND ",
+    served_task_sql!(),
+    " AND ",
+    built_run_sql!(),
+    " ORDER BY seq LIMIT 1"
 );
 
 /// Open the `BEGIN IMMEDIATE` transaction of one claim.
@@ -534,53 +690,110 @@ fn parse_json_column<T: serde::de::DeserializeOwned>(
 ///
 /// A ready task is `PENDING`, due at `now`, and not parked. A parked task
 /// at or past a deadline is ready too. The read writes nothing.
+///
+/// `served` is the served queue list as a JSON array. `None` serves each
+/// queue. See [`served_task_sql`]. `build` is the build id of the worker.
+/// A run that it may not run has no ready task.
 pub fn next_ready_task(
     tx: &Connection,
     exec_id: ExecutionId,
     now: i64,
     after_seq: i64,
+    served: Option<&str>,
+    build: &str,
 ) -> SqliteResult<Option<(i64, ClaimedTask)>> {
     let row = tx
         .prepare_cached(CLAIM_NEXT_READY_TASK_SQL)?
-        .query_row(params![exec_id.to_string(), now, after_seq], |row| {
-            Ok((
-                (
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, Option<i64>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<i64>>(7)?,
-                    row.get::<_, i64>(8)?,
-                    row.get::<_, Option<i64>>(9)?,
-                    row.get::<_, i64>(10)?,
-                ),
-                (
-                    row.get::<_, String>(11)?,
-                    row.get::<_, Option<String>>(12)?,
-                    row.get::<_, Option<String>>(13)?,
-                    row.get::<_, i64>(17)?,
-                    row.get::<_, i64>(18)?,
-                ),
-                (
-                    row.get::<_, Option<String>>(14)?,
-                    row.get::<_, Option<String>>(15)?,
-                    row.get::<_, Option<i64>>(16)?,
-                ),
-                dispatch_columns(row)?,
-                (
-                    row.get::<_, bool>(25)?,
-                    row.get::<_, i64>(26)?,
-                    row.get::<_, i64>(27)?,
-                    row.get::<_, bool>(28)?,
-                ),
-            ))
-        })
+        .query_row(
+            params![exec_id.to_string(), now, after_seq, served, build],
+            read_claim_row,
+        )
         .optional()?;
+    row.map(claimed_task).transpose()
+}
 
-    let Some((
+/// True when `exec_id` has a task that a claim at `now` reads, as
+/// [`next_ready_task`] reads it.
+///
+/// A task that waits for a backoff, a rate limit token or a resume becomes
+/// ready with no new event of its run. So a parked remote decision reads
+/// this to see that a drain can run its task now.
+///
+/// # Errors
+///
+/// Returns a persistence error if the read fails.
+pub fn has_ready_task(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    now: i64,
+    served: Option<&str>,
+    build: &str,
+) -> SqliteResult<bool> {
+    Ok(next_ready_task(conn, exec_id, now, -1, served, build)?.is_some())
+}
+
+/// The columns of a claim row, in `SELECT` order, before they parse.
+pub type ClaimRow = (
+    (
+        String,
+        String,
+        String,
+        String,
+        i64,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+        i64,
+        Option<i64>,
+        i64,
+    ),
+    (String, Option<String>, Option<String>, i64, i64),
+    (Option<String>, Option<String>, Option<i64>),
+    DispatchColumns,
+    (bool, i64, i64, bool),
+);
+
+/// Read the columns of a claim row. [`claim_columns_sql`] lists them.
+pub fn read_claim_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClaimRow> {
+    Ok((
+        (
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, Option<i64>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<i64>>(7)?,
+            row.get::<_, i64>(8)?,
+            row.get::<_, Option<i64>>(9)?,
+            row.get::<_, i64>(10)?,
+        ),
+        (
+            row.get::<_, String>(11)?,
+            row.get::<_, Option<String>>(12)?,
+            row.get::<_, Option<String>>(13)?,
+            row.get::<_, i64>(17)?,
+            row.get::<_, i64>(18)?,
+        ),
+        (
+            row.get::<_, Option<String>>(14)?,
+            row.get::<_, Option<String>>(15)?,
+            row.get::<_, Option<i64>>(16)?,
+        ),
+        dispatch_columns(row)?,
+        (
+            row.get::<_, bool>(25)?,
+            row.get::<_, i64>(26)?,
+            row.get::<_, i64>(27)?,
+            row.get::<_, bool>(28)?,
+        ),
+    ))
+}
+
+/// Parse a claim row into its `seq` and its task.
+pub fn claimed_task(row: ClaimRow) -> SqliteResult<(i64, ClaimedTask)> {
+    let (
         (
             task_id,
             act_s,
@@ -598,10 +811,7 @@ pub fn next_ready_task(
         (session_s, session_worker_id, schedule_to_start_at),
         dispatch,
         (held, start_credit_ms, close_credit_ms, result_writer),
-    )) = row
-    else {
-        return Ok(None);
-    };
+    ) = row;
 
     // A parse error returns before the caller writes. Its transaction then
     // rolls back, and the task stays `PENDING` and claimable.
@@ -642,7 +852,7 @@ pub fn next_ready_task(
         close_credit_ms,
         result_writer,
     };
-    Ok(Some((seq, task)))
+    Ok((seq, task))
 }
 
 /// The dispatch columns of a claim row, in `SELECT` order.
@@ -653,9 +863,10 @@ type DispatchColumns = (
     Option<i64>,
     Option<String>,
     Option<String>,
+    Option<i64>,
 );
 
-/// Read the dispatch columns of a claim row. They follow the other columns.
+/// Read the dispatch columns of a claim row. The result cap comes last.
 fn dispatch_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchColumns> {
     Ok((
         row.get(19)?,
@@ -664,6 +875,7 @@ fn dispatch_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchColumns
         row.get(22)?,
         row.get(23)?,
         row.get(24)?,
+        row.get(29)?,
     ))
 }
 
@@ -676,6 +888,7 @@ fn task_dispatch(columns: DispatchColumns) -> SqliteResult<TaskDispatch> {
         concurrency_cap,
         rate_limit_key,
         required_capabilities,
+        max_result_bytes,
     ) = columns;
     let concurrency_cap = concurrency_cap
         .map(|cap| u32::try_from(cap).map_err(|_| SqliteError::corrupt("concurrency_cap")))
@@ -687,15 +900,19 @@ fn task_dispatch(columns: DispatchColumns) -> SqliteResult<TaskDispatch> {
         concurrency_cap,
         rate_limit_key,
         required_capabilities,
-        max_result_bytes: None,
+        max_result_bytes: max_result_bytes
+            .map(|cap| u64::try_from(cap).map_err(|_| SqliteError::corrupt("max_result_bytes")))
+            .transpose()?,
     })
 }
 
 /// Flip a task that [`next_ready_task`] read to `RUNNING`, in the claim
-/// transaction. The caller commits.
+/// transaction. The caller commits. The task runs inline, so its remote mark
+/// clears.
 pub fn mark_running(tx: &Connection, task_id: &str) -> SqliteResult<()> {
     tx.prepare_cached(
-        "UPDATE harvest_tasks SET state = 'RUNNING', rate_deferred = 0 WHERE task_id = ?1",
+        "UPDATE harvest_tasks SET state = 'RUNNING', rate_deferred = 0, remote_at = NULL \
+         WHERE task_id = ?1",
     )?
     .execute(params![task_id])?;
     Ok(())
@@ -716,13 +933,24 @@ pub fn claim_next_ready_task_tx(
     now: i64,
 ) -> SqliteResult<Option<(Transaction<'_>, ClaimedTask)>> {
     let tx = begin_claim(conn)?;
-    let Some((_, task)) = next_ready_task(&tx, exec_id, now, -1)? else {
+    let Some((_, task)) = next_ready_task(&tx, exec_id, now, -1, None, "")? else {
         // No ready task — commit the empty read tx to release the lock cleanly.
         tx.commit()?;
         return Ok(None);
     };
     mark_running(&tx, &task.task_id)?;
     Ok(Some((tx, task)))
+}
+
+/// Mark the remote task `task_id` `FAILED` with the stored `envelope`, and
+/// clear its remote mark. A quarantine calls it.
+pub fn fail_remote(conn: &Connection, task_id: &str, envelope: &str) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET state = 'FAILED', last_error = ?2, remote_at = NULL \
+         WHERE task_id = ?1",
+    )?
+    .execute(params![task_id, envelope])?;
+    Ok(())
 }
 
 /// Mark a task terminally done (success or exhausted retries).
@@ -776,14 +1004,23 @@ pub fn has_pending_activity(conn: &Connection, exec_id: ExecutionId) -> SqliteRe
     Ok(exists)
 }
 
-/// List the PENDING tasks of `exec_id` in queue order, as
-/// `(activity_id, name, attempt)` (issue #2021).
-pub fn pending_tasks(
-    conn: &Connection,
-    exec_id: ExecutionId,
-) -> SqliteResult<Vec<(ActivityExecId, String, u32)>> {
+/// One `PENDING` task of a run, as [`pending_tasks`] lists it.
+pub struct PendingTask {
+    /// The activity id of the task.
+    pub activity_id: ActivityExecId,
+    /// The activity name.
+    pub name: String,
+    /// The count of the attempts that the task consumed.
+    pub attempt: u32,
+    /// `true` when the row froze its defaults. A remote verdict freezes
+    /// the defaults of the deciding process, so the activity is known.
+    pub defaults_frozen: bool,
+}
+
+/// List the PENDING tasks of `exec_id` in queue order (issue #2021).
+pub fn pending_tasks(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Vec<PendingTask>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT activity_id, name, attempt FROM harvest_tasks \
+        "SELECT activity_id, name, attempt, defaults_frozen FROM harvest_tasks \
          WHERE exec_id = ?1 AND state = 'PENDING' ORDER BY seq",
     )?;
     let rows = stmt.query_map(params![exec_id.to_string()], |row| {
@@ -791,16 +1028,22 @@ pub fn pending_tasks(
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, i64>(2)?,
+            row.get::<_, bool>(3)?,
         ))
     })?;
     let mut tasks = Vec::new();
     for row in rows {
-        let (activity_id, name, attempt) = row?;
+        let (activity_id, name, attempt, defaults_frozen) = row?;
         let activity_id = activity_id
             .parse()
             .map_err(|_| SqliteError::corrupt("activity_id"))?;
         let attempt = u32::try_from(attempt).map_err(|_| SqliteError::corrupt("attempt"))?;
-        tasks.push((activity_id, name, attempt));
+        tasks.push(PendingTask {
+            activity_id,
+            name,
+            attempt,
+            defaults_frozen,
+        });
     }
     Ok(tasks)
 }
@@ -888,21 +1131,27 @@ pub fn requeue_task_to_back(
 /// Persist `details` as the task's latest heartbeat checkpoint (issue #2024).
 ///
 /// Last write wins. The write is one autocommit `UPDATE`, because the body
-/// runs outside any transaction.
+/// runs outside any transaction. The row stores the column form of the
+/// codecs of `conn`, as the Postgres heartbeat flusher does. The next
+/// attempt decodes it.
 pub fn record_heartbeat(conn: &Connection, task_id: &str, details: &Value) -> SqliteResult<()> {
-    conn.prepare_cached("UPDATE harvest_tasks SET heartbeat_details = ?2 WHERE task_id = ?1")?
-        .execute(params![task_id, serde_json::to_string(details)?])?;
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET heartbeat_details = harvest_encode_column(?2) \
+         WHERE task_id = ?1",
+    )?
+    .execute(params![task_id, serde_json::to_string(details)?])?;
     Ok(())
 }
 
 /// Cancel a still-open (`PENDING`/`RUNNING`) activity task of run `exec_id` by
-/// its `activity_id`, flipping it to `CANCELLED`. Returns `true` iff a row was
-/// actually cancelled.
+/// its `activity_id`, flipping it to `CANCELLED`. Returns the activity name and
+/// the queue of the cancelled row, or `None` when no row was cancelled. The
+/// race-loser metrics read both, as the Postgres cancel returns them.
 ///
 /// The loser-cancellation primitive for a losing activity branch of a resolved
 /// `ctx.race()` (issue #600). It mirrors the Postgres `queue::cancel_activity_task`.
 /// An activity whose real completion beat the cancellation is already `DONE`. It
-/// matches nothing and returns `false`, so no synthetic event shadows its real
+/// matches nothing and returns `None`, so no synthetic event shadows its real
 /// terminal event. A `CANCELLED` row is terminal for this queue:
 /// [`next_ready_task`] only selects `state = 'PENDING'`, so a cancelled
 /// loser never runs again.
@@ -917,16 +1166,19 @@ pub fn cancel_activity_task(
     exec_id: ExecutionId,
     activity_id: ActivityExecId,
     reason: &str,
-) -> SqliteResult<bool> {
-    let n = conn
+) -> SqliteResult<Option<(String, String)>> {
+    Ok(conn
         .prepare_cached(CANCEL_ACTIVITY_TASK_SQL)?
-        .execute(params![
-            exec_id.to_string(),
-            activity_id.to_string(),
-            autumn_harvest::fork_plan::FORK_HOLD_ERROR,
-            reason
-        ])?;
-    Ok(n > 0)
+        .query_row(
+            params![
+                exec_id.to_string(),
+                activity_id.to_string(),
+                autumn_harvest::fork_plan::FORK_HOLD_ERROR,
+                reason
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
 }
 
 /// The run's own id lets `idx_harvest_tasks_exec_state_seq` find the task (issue
@@ -935,7 +1187,8 @@ pub fn cancel_activity_task(
 const CANCEL_ACTIVITY_TASK_SQL: &str = "UPDATE harvest_tasks SET state = 'CANCELLED', \
        last_error = ?4 \
      WHERE exec_id = ?1 AND activity_id = ?2 \
-       AND (state IN ('PENDING', 'RUNNING') OR (state = 'CANCELLED' AND last_error = ?3))";
+       AND (state IN ('PENDING', 'RUNNING') OR (state = 'CANCELLED' AND last_error = ?3)) \
+     RETURNING name, queue";
 
 /// Cancel the open task of an activity that the fork record settles, and
 /// store `mark` as its error. Returns `true` iff a row was cancelled.
@@ -1214,6 +1467,16 @@ mod tests {
     };
     use crate::schema;
 
+    // A query that selects a column after the claim columns reads it at
+    // `CLAIM_COLUMNS`. So the count must match the list.
+    #[test]
+    fn the_claim_column_count_matches_the_list() {
+        let conn = open();
+        let sql = concat!("SELECT ", claim_columns_sql!(), " FROM harvest_tasks");
+        let stmt = conn.prepare(sql).unwrap();
+        assert_eq!(stmt.column_count(), super::CLAIM_COLUMNS);
+    }
+
     // harvest_signals has no index beyond signal_seq, so this exec-scoped delete
     // would be a full table SCAN without idx_harvest_signals_exec_arrival.
     #[test]
@@ -1288,20 +1551,25 @@ mod tests {
         let conn = open();
         let exec = ExecutionId::new().to_string();
 
-        let plan = plan_of(
-            &conn,
-            super::CLAIM_NEXT_READY_TASK_SQL,
-            params![exec, 0, -1],
-        );
+        for served in [None, Some(r#"["default"]"#)] {
+            let plan = plan_of(
+                &conn,
+                super::CLAIM_NEXT_READY_TASK_SQL,
+                params![exec, 0, -1, served, "v1"],
+            );
 
-        assert!(
-            plan.contains(
-                "USING INDEX idx_harvest_tasks_exec_state_seq (exec_id=? AND state=? AND seq>?)"
-            ),
-            "expected a seek on the run and the state, got plan: {plan}"
-        );
-        assert!(!plan.contains("TEMP B-TREE"), "expected no sort: {plan}");
-        assert!(!plan.contains("SCAN"), "expected no scan: {plan}");
+            assert!(
+                plan.contains(
+                    "USING INDEX idx_harvest_tasks_exec_state_seq (exec_id=? AND state=? AND seq>?)"
+                ),
+                "expected a seek on the run and the state, got plan: {plan}"
+            );
+            assert!(!plan.contains("TEMP B-TREE"), "expected no sort: {plan}");
+            assert!(
+                !plan.contains("SCAN harvest_tasks"),
+                "expected no scan: {plan}"
+            );
+        }
     }
 
     /// The reclaim flips the `RUNNING` rows of its own run back to `PENDING`
@@ -1558,7 +1826,10 @@ mod tests {
             .unwrap();
         }
 
-        assert!(cancel_activity_task(&conn, exec, activity, "lost").unwrap());
+        assert_eq!(
+            cancel_activity_task(&conn, exec, activity, "lost").unwrap(),
+            Some(("a".to_owned(), "default".to_owned()))
+        );
         assert_eq!(
             super::task_state(&conn, "open").unwrap().as_deref(),
             Some("CANCELLED")
@@ -1571,7 +1842,10 @@ mod tests {
             super::task_state(&conn, "other").unwrap().as_deref(),
             Some("PENDING")
         );
-        assert!(!cancel_activity_task(&conn, exec, activity, "lost").unwrap());
+        assert_eq!(
+            cancel_activity_task(&conn, exec, activity, "lost").unwrap(),
+            None
+        );
     }
 
     // Issue #2028: a seal deletes the unkeyed undelivered rows. A keyed row
@@ -1631,6 +1905,7 @@ mod tests {
     fn open() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(schema::SCHEMA).unwrap();
+        crate::codec::install_identity(&conn).unwrap();
         conn
     }
 

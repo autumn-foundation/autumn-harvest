@@ -1812,3 +1812,82 @@ fn the_agent_reversibility_counters_have_stable_names_and_noop_defaults() {
     NoOpMetrics.record_agent_reversibility_event("shadow", "start", 1);
     NoOpMetrics.record_agent_reversibility_unknown_outcomes("shadow", "timeout", 1);
 }
+
+/// The calls of [`emit_activity_attempt`], in order.
+#[derive(Default)]
+struct AttemptCalls(std::sync::Mutex<Vec<String>>);
+
+impl MetricsRecorder for AttemptCalls {
+    fn record_activity_completed_for_build(
+        &self,
+        activity_name: &str,
+        queue: &str,
+        build_id: &str,
+        _duration_secs: f64,
+        status: ActivityStatus,
+        error_type: Option<&str>,
+    ) {
+        self.0.lock().unwrap().push(format!(
+            "duration {activity_name} {queue} {build_id} {} {error_type:?}",
+            status.as_str()
+        ));
+    }
+
+    fn record_activity_attempt_for_build(
+        &self,
+        activity_name: &str,
+        queue: &str,
+        build_id: &str,
+        outcome: ActivityStatus,
+    ) {
+        self.0.lock().unwrap().push(format!(
+            "attempt {activity_name} {queue} {build_id} {}",
+            outcome.as_str()
+        ));
+    }
+
+    fn record_activity_failed(
+        &self,
+        activity_name: &str,
+        workflow_type: &str,
+        error_type: &str,
+        non_retryable: bool,
+    ) {
+        self.0.lock().unwrap().push(format!(
+            "failed {activity_name} [{workflow_type}] {error_type} {non_retryable}"
+        ));
+    }
+}
+
+#[test]
+fn emit_activity_attempt_records_the_failed_counter_only_for_a_failure() {
+    let calls = AttemptCalls::default();
+    emit_activity_attempt(
+        &calls,
+        "charge",
+        "q",
+        "b1",
+        0.5,
+        ActivityStatus::Completed,
+        None,
+    );
+    emit_activity_attempt(
+        &calls,
+        "charge",
+        "q",
+        "b1",
+        0.0,
+        ActivityStatus::Failed,
+        Some(("PayloadDecodeFailed", true)),
+    );
+    assert_eq!(
+        *calls.0.lock().unwrap(),
+        [
+            "duration charge q b1 completed None",
+            "attempt charge q b1 completed",
+            "duration charge q b1 failed Some(\"PayloadDecodeFailed\")",
+            "attempt charge q b1 failed",
+            "failed charge [] PayloadDecodeFailed true",
+        ]
+    );
+}

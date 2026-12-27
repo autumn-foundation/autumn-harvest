@@ -137,6 +137,40 @@ fn xor_codecs() -> PayloadCodecs {
     codecs
 }
 
+/// The text of each value that [`RefusingCodec`] refuses.
+const UNSEALABLE: &str = "unsealable-output";
+
+/// A codec that refuses each value with [`UNSEALABLE`], as a key service
+/// that refuses one tenant would. It applies the XOR cipher to each other
+/// value.
+#[derive(Debug)]
+struct RefusingCodec;
+
+impl PayloadCodec for RefusingCodec {
+    fn codec_id(&self) -> &'static str {
+        "refusing"
+    }
+    fn encode(&self, raw: &[u8]) -> Result<Vec<u8>, CodecError> {
+        let needle = UNSEALABLE.as_bytes();
+        if raw.windows(needle.len()).any(|window| window == needle) {
+            return Err(CodecError("the key service refuses this value".to_string()));
+        }
+        XorCodec(0x5a).encode(raw)
+    }
+    fn decode(&self, encoded: &[u8]) -> Result<Vec<u8>, CodecError> {
+        XorCodec(0x5a).decode(encoded)
+    }
+}
+
+fn refusing_codecs() -> PayloadCodecs {
+    let mut codecs = PayloadCodecs::default();
+    codecs.set_default(Arc::new(RefusingCodec));
+    codecs
+}
+
+/// The count of the bodies of [`unsealable_local`] that ran.
+static UNSEALABLE_BODIES: AtomicUsize = AtomicUsize::new(0);
+
 // ---------------------------------------------------------------------------
 // Activities and the workflow.
 // ---------------------------------------------------------------------------
@@ -157,6 +191,14 @@ fn deep_result(_ctx: &ActivityContext, input: Value) -> BoxFut<'_> {
 /// A local activity that returns a deep value.
 fn deep_local(_ctx: &ActivityContext, input: Value) -> BoxFut<'_> {
     Box::pin(async move { Ok(deep_value(&input)) })
+}
+
+/// A local activity whose output never encodes under [`RefusingCodec`].
+fn unsealable_local(_ctx: &ActivityContext, _input: Value) -> BoxFut<'_> {
+    Box::pin(async move {
+        UNSEALABLE_BODIES.fetch_add(1, Ordering::SeqCst);
+        Ok(json!(UNSEALABLE))
+    })
 }
 
 /// A transactional activity. It writes a row, then returns a deep value.
@@ -306,6 +348,7 @@ fn registry(config: Config) -> Arc<HandlerRegistry> {
         vec![
             activity("deep_result", deep_result, false),
             activity("deep_local", deep_local, true),
+            activity("unsealable_local", unsealable_local, true),
             activity("deep_transactional", deep_transactional, false),
             activity("heartbeat_probe", heartbeat_probe, false),
         ],
@@ -619,6 +662,55 @@ async fn a_deep_local_result_fails_on_the_first_attempt() {
             .iter()
             .any(|e| matches!(e, WorkflowEvent::LocalActivityCompleted { .. })),
         "the deep result is never stored"
+    );
+}
+
+// A local result that does not encode fails the run, and its body runs
+// once. Twin of
+// `remote_local_seal::an_inline_attempt_that_does_not_encode_never_runs_its_body_again`
+// and `remote_local_seal::an_unsealed_verdict_never_runs_its_local_body_again`
+// on `SQLite`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_result_that_does_not_encode_fails_the_run() {
+    let _serial = SERIAL.lock().await;
+    let mut run = Run::new().await;
+    let registry = registry(Config {
+        codecs: Some(refusing_codecs()),
+        ..Config::default()
+    });
+    let worker = build_runtime_worker("worker-depth-probe", 2, 4, registry);
+    let handle = spawn_test_worker(Arc::clone(&worker), build_test_pool(&run.database_url));
+    let workflow_id: &'static str =
+        Box::leak(format!("depth-unsealable-{}", uuid::Uuid::new_v4()).into_boxed_str());
+    let input = json!({ "activity": "unsealable_local", "local": true });
+    let exec_id =
+        insert_named_execution(&mut run.conn, "depth_probe", workflow_id, input.clone()).await;
+    enqueue_started_workflow_task(&mut run.conn, exec_id, input).await;
+    let execution = wait_for_execution_state_with_timeout(
+        &run.database_url,
+        exec_id,
+        "FAILED",
+        Duration::from_secs(30),
+    )
+    .await;
+    // A later dispatch would run the body again, so give it the time.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    worker.shutdown();
+    let _ = handle.await;
+
+    assert_eq!(
+        AtomicUsize::load(&UNSEALABLE_BODIES, Ordering::SeqCst),
+        1,
+        "the body runs once"
+    );
+    let error = execution.error.unwrap_or_default();
+    assert!(error.contains("payload codec failure"), "error: {error}");
+    let history = run.history_with(exec_id, &refusing_codecs()).await;
+    assert!(
+        !history
+            .iter()
+            .any(|e| matches!(e, WorkflowEvent::LocalActivityCompleted { .. })),
+        "the output is never stored: {history:?}"
     );
 }
 

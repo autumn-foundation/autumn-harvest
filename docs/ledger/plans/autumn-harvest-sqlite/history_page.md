@@ -18,6 +18,22 @@ A full scan of a partial index reads only the rows that match its predicate.
 
 The full statement text is in `docs/perf-artifacts/ledger-census/statements.json`.
 
+## `events_after`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT seq, event_json FROM harvest_events WHERE exec_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3` | `harvest_events`: Search on `sqlite_autoindex_harvest_events_1` |
+
+## `has_event`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT EXISTS(SELECT 1 FROM harvest_events WHERE exec_id = ?1 AND seq = ?2)` | `harvest_events`: Search on `sqlite_autoindex_harvest_events_1` |
+
 ## `has_recorded_at`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.

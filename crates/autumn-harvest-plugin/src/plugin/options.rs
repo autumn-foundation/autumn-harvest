@@ -126,6 +126,50 @@ impl HarvestPlugin {
         self
     }
 
+    /// Register the payload codec `codec` under `key_id`.
+    ///
+    /// It calls `HarvestBuilder::payload_codec_key`, so it works on both
+    /// backends. The first key that is registered is the active key until
+    /// [`active_payload_codec_key`](Self::active_payload_codec_key) names
+    /// another one.
+    ///
+    /// # Panics
+    ///
+    /// Panics on an invalid key id, as the builder does.
+    #[must_use]
+    pub fn payload_codec_key(
+        mut self,
+        key_id: &str,
+        codec: impl autumn_harvest::payload_codec::PayloadCodec + 'static,
+    ) -> Self {
+        self.builder = self.builder.payload_codec_key(key_id, codec);
+        self
+    }
+
+    /// Make the registered key `key_id` the key of each new encode.
+    ///
+    /// It calls `HarvestBuilder::active_payload_codec_key`, so it works on
+    /// both backends.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a key id that is not registered, as the builder does.
+    #[must_use]
+    pub fn active_payload_codec_key(mut self, key_id: &str) -> Self {
+        self.builder = self.builder.active_payload_codec_key(key_id);
+        self
+    }
+
+    /// Encode the payload columns at rest, as well as the history.
+    ///
+    /// It calls `HarvestBuilder::encode_payload_columns`, so it works on
+    /// both backends.
+    #[must_use]
+    pub fn encode_payload_columns(mut self) -> Self {
+        self.builder = self.builder.encode_payload_columns();
+        self
+    }
+
     /// Add a workflow schedule in code (issue #2471).
     ///
     /// The scheduler upserts it at boot on both backends. An operator
@@ -135,6 +179,21 @@ impl HarvestPlugin {
     #[must_use]
     pub fn workflow_schedule(mut self, schedule: autumn_harvest::policy::WorkflowSchedule) -> Self {
         self.builder = self.builder.workflow_schedule(schedule);
+        self
+    }
+
+    /// Add completion triggers in code.
+    ///
+    /// It calls `HarvestBuilder::completion_triggers`, so it works on both
+    /// backends. Each start syncs them as static rows: Postgres into each
+    /// shard, SQLite into each Harvest file. A trigger with an unknown
+    /// workflow fails the build on both backends.
+    #[must_use]
+    pub fn completion_triggers(
+        mut self,
+        triggers: Vec<autumn_harvest::completion_trigger::CompletionTrigger>,
+    ) -> Self {
+        self.builder = self.builder.completion_triggers(triggers);
         self
     }
 
@@ -183,10 +242,26 @@ impl HarvestPlugin {
         self
     }
 
+    /// Set the completion-callback config: the host allowlist, the secret,
+    /// the default targets, the retry policy and the deliverer.
+    ///
+    /// It calls `HarvestBuilder::completion_callback_settings`, so it works
+    /// on both backends. The start route checks each per-run target against
+    /// its allowlist. See `docs/completion-callbacks.md`.
+    #[must_use]
+    pub fn completion_callbacks(
+        mut self,
+        config: autumn_harvest::completion_callback::CompletionCallbackBuilderConfig,
+    ) -> Self {
+        self.builder = self.builder.completion_callback_settings(config);
+        self
+    }
+
     /// Turn on automatic load shedding for the queues in `config` (issue #1794).
     ///
     /// A queue with an old backlog then refuses new starts with `429` and
-    /// `Retry-After`. See `docs/operations/load-shedding.md`.
+    /// `Retry-After`. See `docs/operations/load-shedding.md`. On SQLite the
+    /// option sheds no start yet. That is a gap, which the same page states.
     #[must_use]
     pub fn load_shed(mut self, config: autumn_harvest::load_shed::LoadShedConfig) -> Self {
         self.builder = self.builder.load_shed(config);
@@ -196,7 +271,7 @@ impl HarvestPlugin {
     /// Turn on the build ramp guard (issue #1814).
     ///
     /// The guard aborts a build ramp when the target build fails or ND-blocks
-    /// more runs than the base build. See
+    /// more runs than the base build. It runs on both backends. See
     /// `docs/operations/build-ramp-guard.md`.
     #[must_use]
     pub fn ramp_guard(mut self, config: autumn_harvest::ramp_guard::RampGuardConfig) -> Self {
@@ -382,14 +457,19 @@ impl HarvestPlugin {
 
     /// Ship each tenant Harvest file to `replica`, with its tenant database.
     ///
-    /// It needs [`Self::sqlite_per_tenant`]. The files ship only when the
-    /// fleet replicates. By default the plugin builds the destination from
-    /// `[replication]`, as the fleet does. Set it here when app code builds
-    /// the fleet replication. Give it the same destination and settings.
+    /// It needs [`Self::sqlite_per_tenant`] or [`Self::sqlite_slots`]. The
+    /// files ship only when the fleet replicates. By default the plugin
+    /// builds the destination from `[replication]`, as the fleet does. Set
+    /// it here when app code builds the fleet replication. Give it the same
+    /// destination and settings.
     ///
     /// Each file ships under
     /// [`tenant_harvest_replica_root`](crate::sqlite::tenant_harvest_replica_root).
     /// A takeover restores the file before the tenant driver starts.
+    ///
+    /// In slot mode the plugin installs the replication of the slot fleet
+    /// from `replica`, under the root suffix `fleets/harvest`. Each slot file
+    /// ships under the epoch of its slot.
     #[cfg(feature = "sqlite")]
     #[must_use]
     pub fn sqlite_tenant_replica(mut self, replica: crate::sqlite::TenantReplica) -> Self {

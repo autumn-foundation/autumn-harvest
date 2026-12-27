@@ -11,9 +11,10 @@
 //! The activity reads, retry-now and fail-now need harvest admin, as on
 //! Postgres. The token routes and the handoff reads do not.
 //!
-//! One file is one shard. So each read names shard `0` and is always
-//! complete. The Postgres helpers build each body, so the two backends
-//! cannot drift on a field that an operator reads.
+//! Each file is one shard, as `super::fanout` names it. The activity list
+//! and the handoff reads read every file and name the shard of each row.
+//! The Postgres helpers build each body, so the two backends cannot drift
+//! on a field that an operator reads.
 //!
 //! The driver runs one command or one activity body at a time. So a
 //! fail-now waits until a body in flight returns. It cannot stop a hung
@@ -23,8 +24,6 @@
 // axum path parameter, not a format argument.
 #![allow(clippy::literal_string_with_formatting_args)]
 
-use std::time::Duration;
-
 use autumn_harvest::ExecutionId;
 use autumn_harvest::audit::{
     OP_ACTIVITY_FAIL_NOW, OP_ACTIVITY_RETRY_NOW, OP_EXTERNAL_ACTIVITY_COMPLETE,
@@ -32,9 +31,8 @@ use autumn_harvest::audit::{
 };
 use autumn_harvest::external_task::{ExternalHandoffFilters, ExternalHandoffRow};
 use autumn_harvest::failure::ERROR_TYPE_OPERATOR_FORCE_FAILED;
-use autumn_harvest::types::ExternalActivityToken;
 use autumn_harvest_sqlite::{
-    ExternalHandoff, ExternalHandoffFilter, ExternalTaskState, SqliteError, SqliteRuntime,
+    ExternalHandoff, ExternalHandoffFilter, ExternalTaskState, SqliteError,
 };
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
@@ -47,14 +45,11 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::HarvestSqliteError;
 use super::api::{ApiState, map_error, parse_exec};
+use super::forwarded::{BeatExternal, FailActivityNow, RetryActivityNow, Settle, SettleExternal};
 use super::ops::{Audit, audit};
-use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::HarvestApiState;
-use crate::shard_fanout::FanoutStatus;
-
-/// The shard id of every row. One file is one shard.
-const SHARD: i32 = 0;
 
 const RETRY_NOW_ROUTE: &str = "POST /workflows/{id}/activities/{activity_exec_id}/retry-now";
 const FAIL_NOW_ROUTE: &str = "POST /workflows/{id}/activities/{activity_exec_id}/fail-now";
@@ -142,27 +137,33 @@ struct SqliteFailActivityNowRequest {
 
 // ── Activity reads ───────────────────────────────────────────────────────────
 
-/// The activity holds of the file, each on shard `0`.
+/// The activity holds of each file, by the shard of the file.
 async fn hold_rows(
     state: &ApiState,
-) -> Result<Vec<(i32, autumn_harvest::activity_pause::PausedActivity)>, AutumnError> {
-    let rows = on_driver(&state.handle()?, |runtime| runtime.list_paused_activities())
-        .await
-        .map_err(map_error)?;
-    Ok(rows.into_iter().map(|row| (SHARD, row)).collect())
+) -> crate::shard_fanout::FanoutRows<(i32, autumn_harvest::activity_pause::PausedActivity)> {
+    let observations = super::fanout::observe(state, |shard, handle| async move {
+        let rows = handle
+            .read(autumn_harvest_sqlite::SqliteReader::list_paused_activities)
+            .await?;
+        Ok::<_, HarvestSqliteError>(rows.into_iter().map(|row| (shard, row)).collect())
+    })
+    .await;
+    crate::shard_fanout::collect_fanout_rows(observations)
 }
 
 /// `GET /activities`: each registered or held activity type.
 ///
 /// The Postgres merge builds each entry, so a healthy activity reads
-/// `paused: false` and a held name that is not registered still shows.
+/// `paused: false` and a held name that is not registered still shows. A
+/// file that cannot be read makes the list `partial`.
 async fn list_activities(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
     let catalog = state.handle()?.catalog().activities.clone();
-    let rows = hold_rows(&state).await?;
+    let collected = hold_rows(&state).await;
+    let expected = super::fanout::expected(&state);
     Ok(Json(json!({
-        "activities": crate::api::merge_activity_catalog_rows(&catalog, rows, &[SHARD]),
-        "status": "complete",
-        "unavailable_shards": [],
+        "activities": crate::api::merge_activity_catalog_rows(&catalog, collected.rows, &expected),
+        "status": collected.status,
+        "unavailable_shards": collected.unavailable_shards,
     })))
 }
 
@@ -184,23 +185,25 @@ async fn get_activity(
         .map(|found| (activity_name.clone(), *found))
         .into_iter()
         .collect();
-    let rows: Vec<_> = hold_rows(&state)
-        .await?
+    let collected = hold_rows(&state).await;
+    let rows: Vec<_> = collected
+        .rows
         .into_iter()
         .filter(|(_, row)| row.activity_name == activity_name)
         .collect();
-    let mut merged = crate::api::merge_activity_catalog_rows(&catalog, rows, &[SHARD]);
+    let expected = super::fanout::expected(&state);
+    let mut merged = crate::api::merge_activity_catalog_rows(&catalog, rows, &expected);
     let Some(activity) = merged.pop() else {
         return Err(crate::api::activity_missing_error(
             &activity_name,
-            FanoutStatus::Complete,
-            &[],
+            collected.status,
+            &collected.unavailable_shards,
         ));
     };
     Ok(Json(json!({
         "activity": activity,
-        "status": "complete",
-        "unavailable_shards": [],
+        "status": collected.status,
+        "unavailable_shards": collected.unavailable_shards,
     })))
 }
 
@@ -242,14 +245,6 @@ async fn activity_target(
     Ok((exec, task_id))
 }
 
-/// Run `job` on the driver, and fold a driver error into the backend error.
-async fn on_driver<T: Send + 'static>(
-    handle: &HarvestSqlite,
-    job: impl FnOnce(&mut SqliteRuntime) -> Result<T, SqliteError> + Send + 'static,
-) -> Result<T, HarvestSqliteError> {
-    handle.run(job).await?.map_err(HarvestSqliteError::from)
-}
-
 /// `POST /workflows/{id}/activities/{activity_exec_id}/retry-now`.
 ///
 /// A backing-off task becomes claimable now, with its attempt kept. A task
@@ -267,11 +262,13 @@ async fn retry_now(
         &params,
     )
     .await?;
-    let handle = state.handle()?;
-    let result = on_driver(&handle, move |runtime| {
-        runtime.retry_activity_now(exec, task_id)
-    })
-    .await;
+    let result = state
+        .handle()?
+        .forward(RetryActivityNow {
+            exec,
+            task: task_id,
+        })
+        .await;
     let row = Audit {
         operation: OP_ACTIVITY_RETRY_NOW,
         target_type: TARGET_ACTIVITY,
@@ -328,11 +325,14 @@ async fn fail_now(
         &params,
     )
     .await?;
-    let handle = state.handle()?;
-    let result = on_driver(&handle, move |runtime| {
-        runtime.fail_activity_now(exec, task_id, reason.as_deref())
-    })
-    .await;
+    let result = state
+        .handle()?
+        .forward(FailActivityNow {
+            exec,
+            task: task_id,
+            reason,
+        })
+        .await;
     let row = Audit {
         operation: OP_ACTIVITY_FAIL_NOW,
         target_type: TARGET_ACTIVITY,
@@ -397,9 +397,7 @@ async fn settle_token(
     (operation, route): (&'static str, &'static str),
     raw: &str,
     done: &'static str,
-    settle: impl FnOnce(&mut SqliteRuntime, ExternalActivityToken) -> Result<bool, SqliteError>
-    + Send
-    + 'static,
+    settle: Settle,
 ) -> Result<Json<Value>, AutumnError> {
     let row = Audit {
         operation,
@@ -420,12 +418,10 @@ async fn settle_token(
             return Err(error);
         }
     };
-    let handle = state.handle()?;
-    let result = on_driver(&handle, move |runtime| {
-        let settled = settle(runtime, token)?;
-        Ok((settled, runtime.external_task_state(token)?))
-    })
-    .await;
+    let result = state
+        .handle()?
+        .forward(SettleExternal { token, settle })
+        .await;
     audit(
         state,
         headers,
@@ -433,9 +429,13 @@ async fn settle_token(
         result.as_ref().err().map(ToString::to_string),
     )
     .await;
-    let (settled, current) = result.map_err(token_error)?;
-    let status = if settled { done } else { "already_terminal" };
-    Ok(ack(settled, status, current))
+    let settled = result.map_err(token_error)?;
+    let status = if settled.done {
+        done
+    } else {
+        "already_terminal"
+    };
+    Ok(ack(settled.done, status, settled.state()))
 }
 
 /// `POST /activities/external/{token}/complete`.
@@ -455,7 +455,7 @@ async fn complete(
         (OP_EXTERNAL_ACTIVITY_COMPLETE, COMPLETE_ROUTE),
         &token,
         "completed",
-        move |runtime, token| runtime.complete_external(token, output),
+        Settle::Complete { output },
     )
     .await
 }
@@ -474,47 +474,12 @@ async fn fail(
         (OP_EXTERNAL_ACTIVITY_FAIL, FAIL_ROUTE),
         &token,
         "failed",
-        move |runtime, token| runtime.fail_external(token, request.error, request.retryable),
+        Settle::Fail {
+            error: request.error,
+            retryable: request.retryable,
+        },
     )
     .await
-}
-
-/// The outcome of a heartbeat.
-enum Beat {
-    /// The deadline moved.
-    Extended,
-    /// The token left `PENDING` first.
-    Terminal(ExternalTaskState),
-}
-
-/// Extend the deadline of a `PENDING` token by `extend_by`, or by the window
-/// that its handoff recorded.
-fn beat(
-    runtime: &mut SqliteRuntime,
-    token: ExternalActivityToken,
-    extend_by: Option<u64>,
-) -> Result<Beat, SqliteError> {
-    match runtime.external_task_state(token)? {
-        None => return Err(SqliteError::ExternalTaskNotFound(token)),
-        Some(ExternalTaskState::Pending) => {}
-        Some(state) => return Ok(Beat::Terminal(state)),
-    }
-    let window = match extend_by {
-        Some(secs) => Duration::from_secs(secs),
-        None => runtime.external_schedule_to_close(token)?,
-    };
-    match runtime.extend_external_deadline(token, window) {
-        Ok(()) => Ok(Beat::Extended),
-        Err(SqliteError::ExternalTaskNotPending { state, .. }) => Ok(Beat::Terminal(state)),
-        // An ended run cancels its token. The stored state then answers.
-        Err(error @ SqliteError::WorkflowNotRunning { .. }) => {
-            match runtime.external_task_state(token)? {
-                Some(state) if state != ExternalTaskState::Pending => Ok(Beat::Terminal(state)),
-                _ => Err(error),
-            }
-        }
-        Err(error) => Err(error),
-    }
 }
 
 /// `POST /activities/external/{token}/heartbeat`.
@@ -528,22 +493,25 @@ async fn heartbeat(
     Json(request): Json<SqliteHeartbeatExternalRequest>,
 ) -> Result<Json<Value>, AutumnError> {
     let token = crate::api::parse_external_token(&raw)?;
-    let extend_by = request.extend_by_secs;
-    let outcome = on_driver(&state.handle()?, move |runtime| {
-        beat(runtime, token, extend_by)
-    })
-    .await
-    .map_err(token_error)?;
-    Ok(match outcome {
-        Beat::Extended => ack(false, "extended", Some(ExternalTaskState::Pending)),
-        Beat::Terminal(current) => ack(false, "already_terminal", Some(current)),
-    })
+    let beat = state
+        .handle()?
+        .forward(BeatExternal {
+            token,
+            extend_by: request.extend_by_secs,
+        })
+        .await
+        .map_err(token_error)?;
+    Ok(beat.terminal().map_or_else(
+        || ack(false, "extended", Some(ExternalTaskState::Pending)),
+        |current| ack(false, "already_terminal", Some(current)),
+    ))
 }
 
 // ── Handoff reads ────────────────────────────────────────────────────────────
 
-/// The operator row of one handoff, on shard `0`. It carries no payload.
-fn operator_row(handoff: ExternalHandoff) -> ExternalHandoffRow {
+/// The operator row of one handoff, on the shard of its file. It carries
+/// no payload.
+fn operator_row(handoff: ExternalHandoff, shard_id: i32) -> ExternalHandoffRow {
     ExternalHandoffRow {
         token: handoff.token,
         workflow_exec_id: handoff.execution_id,
@@ -555,7 +523,7 @@ fn operator_row(handoff: ExternalHandoff) -> ExternalHandoffRow {
         created_at: handoff.created_at,
         updated_at: handoff.updated_at,
         deadline_at: handoff.deadline_at,
-        shard_id: SHARD,
+        shard_id,
     }
 }
 
@@ -590,35 +558,41 @@ fn sqlite_filter(filters: &ExternalHandoffFilters) -> Result<ExternalHandoffFilt
     Ok(filter)
 }
 
-/// The operator rows that `filter` selects.
+/// The operator rows that `filter` selects, read from each file.
 async fn handoff_rows(
     state: &ApiState,
     filter: ExternalHandoffFilter,
-) -> Result<Vec<ExternalHandoffRow>, AutumnError> {
-    let rows = on_driver(&state.handle()?, move |runtime| {
-        runtime.list_external_handoffs(&filter)
+) -> Vec<crate::shard_fanout::ShardObservation<ExternalHandoffRow>> {
+    super::fanout::observe(state, |shard, handle| {
+        let filter = filter.clone();
+        async move {
+            let rows = handle
+                .read(move |reader| reader.stored_external_handoffs(&filter))
+                .await?;
+            Ok::<_, HarvestSqliteError>(
+                rows.into_iter()
+                    .map(|row| operator_row(row, shard))
+                    .collect(),
+            )
+        }
     })
     .await
-    .map_err(map_error)?;
-    Ok(rows.into_iter().map(operator_row).collect())
 }
 
 /// `GET /admin/external-handoffs`.
 ///
-/// The query keys, the order and the body are the Postgres ones. A filter
-/// on another shard reads nothing, and names that shard as unavailable.
+/// The query keys, the order and the body are the Postgres ones. Each file
+/// is one shard. A filter on a shard that no file serves names that shard
+/// as unavailable.
 async fn list_handoffs(
     State(state): State<ApiState>,
     RawQuery(raw_query): RawQuery,
 ) -> Result<Json<Value>, AutumnError> {
     let filters = crate::api::parse_external_handoff_query(raw_query.as_deref())?;
-    let rows = if filters.shard_id.is_none_or(|shard| shard == SHARD) {
-        handoff_rows(&state, sqlite_filter(&filters)?).await?
-    } else {
-        Vec::new()
-    };
-    Ok(Json(crate::api::one_shard_handoff_list(
-        rows, &filters, SHARD,
+    let observations = handoff_rows(&state, sqlite_filter(&filters)?).await;
+    Ok(Json(crate::api::fanout_handoff_list(
+        observations,
+        &filters,
     )))
 }
 
@@ -629,6 +603,6 @@ async fn get_handoff(
 ) -> Result<Json<Value>, AutumnError> {
     let token = crate::api::parse_external_token(&raw)?;
     let filter = ExternalHandoffFilter::new().token(token).limit(1);
-    let row = handoff_rows(&state, filter).await?.into_iter().next();
-    crate::api::one_shard_handoff_detail(row, token, SHARD).map(Json)
+    let observations = handoff_rows(&state, filter).await;
+    crate::api::fanout_handoff_detail(observations, token).map(Json)
 }

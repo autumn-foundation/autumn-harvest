@@ -53,6 +53,18 @@ impl HarvestBuilder {
         self
     }
 
+    /// The completion triggers declared so far, in declaration order.
+    ///
+    /// A backend that starts from the builder, as the SQLite plugin does,
+    /// reads them to sync its static triggers. `completion_triggers` is the
+    /// setter, so this getter has another name.
+    #[must_use]
+    pub fn registered_completion_triggers(
+        &self,
+    ) -> &[crate::completion_trigger::CompletionTrigger] {
+        &self.completion_triggers
+    }
+
     /// Registered workflow metadata, in registration order.
     ///
     /// Used by the plugin's MCP tool generator (issue #597) to select

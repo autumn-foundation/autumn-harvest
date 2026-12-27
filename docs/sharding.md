@@ -439,6 +439,18 @@ When a worker crashes and its heartbeat times out, the `timeout/` scanner transi
 
 This is handled entirely within the shard where the task lives — no cross-shard coordination is needed for crash recovery.
 
+### A host takeover on the SQLite backend
+
+A Postgres shard keeps each acknowledged write when a worker host dies.
+Another worker claims the task from the same database.
+
+The SQLite backend keeps a shard as a file on the disk of one host. A host
+that takes a slot range over restores each file of the range from its
+replica. So a takeover can lose up to `rpo_secs` of acknowledged writes.
+Without a replica, the new host starts from its own copy of each file, or
+from none, and the boot logs a warning. See
+[The write fence of a fleet file](sqlite-backend.md#the-write-fence-of-a-fleet-file).
+
 ---
 
 ## Tenant cells (issue #1837)
@@ -658,6 +670,8 @@ There is **no dedicated metric** for the relay yet; the queries above and the `T
 `GET /workflows/{id}/children` and `GET /workflows/{id}/tree` already traverse every shard, so a cross-shard child is visible without any new endpoint. Both now degrade rather than `500` when a shard is unreachable: they return the children they could see and name the rest in `unavailable_shards`, with `status` dropping to `partial` — the #756 contract, which cross-shard placement makes routine rather than exotic.
 
 > **Behaviour change for existing `/children` callers.** Before this, an unreachable shard produced a `500`. Now it produces a `200` whose `items` array is *incomplete*. A client that treated `200` as "this is the whole child list" must read `status` (or check `unavailable_shards` is empty) before drawing that conclusion. The fields are additive; the status code is the part that changed.
+
+A child whose start the relay has not run yet is only a relay row on the shard of its parent. Both reads show it on its target shard: `/children` gives the status `PendingStart`, and `/tree` gives the state `PENDING_START`. The `/children` filter `?status=PendingStart` selects these rows only. Each other status value leaves them out. Each level of `/tree` reads at most one row past the remaining `max_nodes` budget of these rows from each shard, as it reads the child runs. A full window makes the tree `truncated` with the reason `max_nodes`. The relay creates a child before it marks its row, so a child can exist past the window of its level while its row still waits. Only a target shard whose window came back full can have cut such a child. So each level asks each such shard for the children of the rows that it does not list, with one query. A row whose child the shard holds drops, and the row takes no node from an older run. A row stays as `PENDING_START` when the window of its target shard was not full, or when that shard cannot answer. The relay can create a child between the two reads of a level, so such a row can name a child that exists already. A shard that cannot answer makes the tree `partial`. The leaf probe reads the parents of these rows only. So a large relay backlog costs a tree read one window, not the whole backlog. A `/children` page reads these rows in its own order, newest record first, past its cursor, with its status and name filters, at most one row past the page size from each shard. A row whose child the target shard holds already drops, and only then does the page read the next window. One query for each target shard reads the runs of those children. A run takes the place of its row when it passes the filters and the cursor of the page. The relay can create a child between the two reads of a page, so the run shows with its own status, and the child does not go missing. Such a run counts toward the window, as a waiting row does, and the page keeps at most one window of these runs. A run that the cursor or a status filter leaves out is not a row of the page, so it does not count. A `?depth` read keeps such a row as `PendingStart`, as a tree level does. So a large backlog of rows that wait for their start costs a children page one window, in page mode and with `?depth`. A large backlog of rows whose runs exist costs a `?depth` read and a first page with no status filter one window too. A page with a cursor, or with `?status=PendingStart`, can read many windows of that backlog, with one relay query and one target query for each window. The SQLite backend reads its slot files with the same rules, as [Children in another slot file](sqlite-backend.md#children-in-another-slot-file) says.
 
 The parent **detail** view (`GET /workflows/{id}`) resolves no children — it returns the execution row's own `parent_id` and nothing else — so there is nothing there to degrade.
 
@@ -918,6 +932,18 @@ anything that acts on an execution by id. The contract:
   contributes nothing and is not an error; a residence this node cannot reach
   fails the call, because an erasure that cannot be shown to be complete must
   not be reported as complete.
+- **The cascade into a child follows the seal too.** A child or a trigger
+  target that a rebalance moved leaves a sealed copy on its old shard. When
+  the cascade of an erasure meets that copy, the live copy answers the gate
+  first. The cascade erases the live copy, then scrubs each sealed copy, and
+  lists each one in `prior_residences` of that child. A held or running live
+  copy keeps every copy intact. Without a pool, the sealed copy is a
+  failure that names the child. The cascade compares a child with the shard
+  that the row of its parent lives on now, not with the shard that the id
+  of the parent encodes. A child that only the history of the parent names
+  must also name that parent in its own row. A reset or a fork copies the
+  start event of each child of its source, and that child is not erased
+  with the copy. SQLite has no rebalance. Its parent check is the same.
 - **Business-key targets resolve through the seal, not by hash alone.** The
   migration deliberately keeps `MIGRATED` inside the active-uniqueness index, so
   `(workflow_name, workflow_id)` never moves off the shard it hashes to — the

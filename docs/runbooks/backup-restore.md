@@ -397,6 +397,11 @@ ack, it refuses; with the ack, it still only reads.
   from a genuinely lost relay, since nothing durable records which case
   applies. This is a residual, unfixable-after-the-fact gap for fires
   rejected before this deploy only, not tied to the migration date above.
+
+  **Fires of an erased source.** An erasure deletes the outbox row of a
+  start that still waits. It resolves `fires.outcome` to `source_erased` in
+  the same transaction. So verify excludes the fire like any other resolved
+  fire, and reports no lost relay.
 - **(e) A machine-readable report** (`--format json`) with a nonzero exit on any
   failed check.
 

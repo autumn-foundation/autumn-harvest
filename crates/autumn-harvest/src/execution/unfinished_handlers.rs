@@ -15,19 +15,12 @@ pub async fn check_and_report_unfinished_handlers(
 ) -> HarvestResult<()> {
     // Undecoded: this reads `next_event_id` only (see the loader's docs).
     let history = store::load_history_undecoded(conn, exec_id).await?;
-    let matcher = crate::replay::HistoryMatcher::new(history.events);
-    let count = matcher.unfinished_update_handler_count_at_end();
-    if count > 0 {
-        tracing::warn!(
-            workflow_name = workflow_name,
-            execution_id = %exec_id,
-            unfinished_update_handler_count = count,
-            "Workflow completed with unfinished update handlers"
-        );
-        if let Some(recorder) = metrics {
-            recorder.record_workflow_unfinished_handlers(workflow_name, "update", count as u64);
-        }
-    }
+    crate::telemetry::report_unfinished_update_handlers(
+        metrics,
+        exec_id,
+        workflow_name,
+        history.events,
+    );
     Ok(())
 }
 
@@ -105,23 +98,12 @@ pub async fn check_and_report_unfinished_handlers_batch(
             let Some(history) = histories.remove(exec_id) else {
                 continue;
             };
-            let matcher = crate::replay::HistoryMatcher::new(history.events);
-            let count = matcher.unfinished_update_handler_count_at_end();
-            if count > 0 {
-                tracing::warn!(
-                    workflow_name = workflow_name.as_str(),
-                    execution_id = %exec_id,
-                    unfinished_update_handler_count = count,
-                    "Workflow completed with unfinished update handlers"
-                );
-                if let Some(recorder) = metrics {
-                    recorder.record_workflow_unfinished_handlers(
-                        workflow_name,
-                        "update",
-                        count as u64,
-                    );
-                }
-            }
+            crate::telemetry::report_unfinished_update_handlers(
+                metrics,
+                *exec_id,
+                workflow_name,
+                history.events,
+            );
         }
         // `histories`, and every decoded `EventHistory` inside it, drops
         // here -- before the next chunk's query loads the next batch.

@@ -29,6 +29,9 @@
 
 #![allow(clippy::too_many_lines)]
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 use jiff_diesel::ToDiesel;
 use std::future::Future;
 use std::pin::Pin;
@@ -414,6 +417,7 @@ async fn get_json(app: &axum::Router, uri: &str, admin: bool) -> (StatusCode, Va
 async fn diagnose(app: &axum::Router, exec_id: ExecutionId) -> Value {
     let (status, body) = get_json(app, &format!("/workflows/{exec_id}/diagnose"), true).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
+    wire_contract::diagnose_response_shape(&body);
     body
 }
 

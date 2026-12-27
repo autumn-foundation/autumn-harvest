@@ -1221,7 +1221,6 @@ It can use only the routes in `TENANT_SCOPED_ROUTES`:
 - `GET /workflows/{id}/stream/durable`, the durable progress stream (#1974).
 - `GET /workflows/{id}/archived-history`. Retention removed the run, so the
   handler checks the tenant that the archive records. An archive of another tenant, or with no tenant, answers `404`.
-  This refusal writes no `authz.deny` row.
 
 Public routes such as `/health` also answer. The token scope still applies,
 so a `read` tenant token cannot cancel.
@@ -1396,7 +1395,10 @@ route. The `harvest_entity_state` table holds the latest state of each key
   in clear.
 - **Erasure is per run.** Erasure acts on one terminal run. It does not walk
   the continue-as-new chain, and it cannot act on a live entity. A delete
-  operation erases nothing.
+  operation erases nothing. A completion-trigger target is the one case that
+  erases more than one run of a key. The erasure of a source erases each
+  terminal run of the target key in the tenant of the source. See
+  [completion triggers](completion-triggers.md).
 - **`harvest.entity.stats` shows `last_error`.** A decode error can quote
   part of the bad payload. The field keeps at most 1024 bytes, marker
   included. A longer error is cut and ends with `... [truncated]`.
@@ -1734,7 +1736,9 @@ task keeps its session id in clear, because the id is not payload.
 A stored value that does not decode never starts work on ciphertext:
 
 - An activity attempt fails with `PayloadDecodeFailed`. The retry policy
-  applies.
+  applies. The attempt counts on `harvest.activity.failed`, but not toward
+  a circuit breaker trip. On each backend, a session acquire input that
+  does not decode fails its run.
 - The debounce, throttle and outbox scanners move the row back and log a
   warning that holds no payload text. A throttle row past its deadline is
   still dropped. The throttle claim has no floor on the move, so a throttle
@@ -1757,6 +1761,9 @@ payload copies. The engine encodes them too.
   headers. The relay decodes it before it creates the child.
 - A schedule input is one envelope. Registration and the schedule API encode
   it. The reconciler compares the decoded value, so a new nonce is not drift.
+  `PayloadCodecs::stored_column_holds` holds that rule, and the SQLite upsert
+  calls it too. While writes encrypt, under a keyed codec or a default codec,
+  a cell in clear reads as drift.
   The tick, a manual trigger and a backfill decode it before the start. The
   schedule API and the UI show the stored envelope.
 - The context headers of an execution and of an activity row are one envelope
@@ -1767,8 +1774,9 @@ payload copies. The engine encodes them too.
 
 A value that does not decode never starts work without it:
 
-- A workflow run whose headers do not decode fails. An activity attempt fails
-  with `PayloadDecodeFailed`. A workflow retry is skipped.
+- A workflow run whose headers do not decode fails. It writes no dead
+  letter. An activity attempt fails with `PayloadDecodeFailed`. A workflow
+  retry is skipped.
 - A batch, debounce or throttle row moves back and stays. A cross-shard child
   stays pending. A due schedule stays due. A backfill slot counts as failed.
 - An export includes the headers only for a caller who may decode. The
@@ -1810,10 +1818,11 @@ again.
 **Erasure.** Erasure (issue #495) tombstones the input, the heartbeat
 checkpoint and the output of each task row of the run and of each erased
 child. A NULL checkpoint or output stays NULL. A stored-result reference in
-the output takes the tombstone too. Erasure does not reach the outbox. Its
-rows stay until the relay removes them. Their ciphertext is not readable
-without the key. Erasure replaces an encoded cross-shard child
-spec with a tombstone, and it needs no key.
+the output takes the tombstone too. Erasure replaces an encoded cross-shard
+child spec with a tombstone, and it needs no key. Erasure deletes each
+completion-trigger start of the run that waits in
+`harvest_completion_trigger_outbox`, so that outbox keeps no copy of the
+output.
 
 **Behavior change for API clients.** Before column encoding, the output
 column was always plaintext, so every caller of `GET /workflows/{id}/result`
@@ -1873,7 +1882,7 @@ a `JSONB` column has no row here. Each clear column has a reason.
 | `harvest_completion_triggers.terminal_states` | Clear | Trigger configuration, not payload. |
 | `harvest_completion_triggers.input_mapping` | Clear | Trigger configuration, not payload. |
 | `harvest_completion_triggers.condition` | Clear | Trigger configuration, not payload. |
-| `harvest_completion_trigger_outbox.target_input` | Covered | The input of a deferred trigger start. The relay decodes it before the target start. |
+| `harvest_completion_trigger_outbox.target_input` | Covered | The input of a deferred trigger start. The relay decodes it before the target start. PII erasure of the source deletes the row, so the target never starts. |
 | `harvest_completion_trigger_outbox.priority` | Clear | Scheduling, not payload. |
 | `harvest_cross_shard_children.child_spec` | Covered | The whole spec is one envelope. It holds the child input and its headers. The relay decodes it before it starts the child. Erasure replaces an encoded cell with a tombstone and needs no key. |
 | `harvest_debounce.last_input` | Covered | The buffered start input. The fire path decodes it before the start. |
@@ -1891,11 +1900,34 @@ a `JSONB` column has no row here. Each clear column has a reason.
 | `harvest_shard_migrations.staged_task` | Clear | A verbatim task-row snapshot during a shard move. It can hold an envelope that the sweep does not reach. Do not retire a key during a shard move. |
 
 The SQLite backend encodes the payload fields of each event with the codec
-that `SqliteRuntime::set_payload_codecs` installs (issue #2945). Its
-rotation sweep moves the events and the entity snapshot column onto the
-active key. Its run columns still hold plain values, so the input, the
-output and the memo of a run are in clear in the Harvest file. Key
-activation and retirement through the key state table are not ported. See
+that `SqliteRuntime::set_payload_codecs` installs (issue #2945). With
+column encoding on, it also encodes the input, the output and the memo of a
+run, each signal payload, the completion and outbox payloads, the activity
+task rows, the context headers of a run, the schedule and schedule override
+inputs, the debounce, throttle and batch buffers with their start options,
+and the batch signal job payload. Its rotation sweep moves the events and
+each of these columns onto the active key. The control database of a task
+market holds the same envelopes as the file of the run. The driver seals
+the input, the history and the context headers of a remote task or
+decision. The serving process seals the heartbeat, the result and each
+command payload of a remote attempt or cycle. Only a serving process opens
+them, in memory. The verdict also seals the input digest of each frozen
+run and trigger target, because a plain digest of a low-entropy input
+yields to a guess. A deferred trigger start keeps that digest in
+`frozen_target_json` under the column rule of its input, and the
+rotation sweep reaches it. A close of a run fails its remote work, and an erasure
+deletes the market rows of each erased run. The rotation sweep does not
+reach a market row, as it does not reach a Postgres `staged_task`. Do not
+retire a key while the market holds a row sealed under it. A row that does
+not open fails its attempt, and the next publish seals the work again under
+the active key. A verdict whose local body ran and that does not seal or
+open fails its run instead, as a Postgres local result that does not encode
+fails it. The inbox of the control database is not sealed yet. It
+holds the payload of a cross-file signal, the body of a front op and the
+outcome of an awaited run in clear while its row lives. An erasure
+tombstones them.
+Key activation and retirement keep the Postgres key state table and its
+fail-closed checks on each file. See
 [`sqlite-plugin.md`](sqlite-plugin.md). The Redis backend does not use the
 codec. The connector dead-letter table, `harvest_connector_dead_letters`,
 stores raw message bytes in clear.

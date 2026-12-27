@@ -790,44 +790,48 @@ pub async fn start_workflow(
     let completion_callbacks = match request.completion_callbacks.clone() {
         None => None,
         Some(raw) => {
-            let targets: Vec<autumn_harvest::completion_callback::CallbackTarget> =
-                match serde_json::from_value(raw.clone()) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        if let Ok(pool) = api_state.storage_pool()
-                            && let Ok(mut conn) = acquire_conn(pool.default_pool()).await
-                        {
-                            let ar = NewAuditRecord {
-                                actor: &actor,
-                                operation: OP_WORKFLOW_START,
-                                target_type: TARGET_WORKFLOW,
-                                target_id: Some(workflow_name.as_str()),
-                                route_or_command: route,
-                                request_id: request_id.as_deref(),
-                                idempotency_key: None,
-                                status: STATUS_FAILED,
-                                error_summary: Some("malformed completion_callbacks"),
-                                shard_id: None,
-                                source: &source,
-                            };
-                            let _ = audit::insert_audit(&mut conn, &ar).await;
-                        }
-                        return (
-                            axum::http::StatusCode::BAD_REQUEST,
-                            Json(serde_json::json!({
-                                "error": "malformed completion_callbacks",
-                                "message": e.to_string(),
-                            })),
-                        )
-                            .into_response();
-                    }
-                };
-
+            // Core decodes and checks the targets, so the SQLite start route
+            // tells a malformed list from a refused target the same way.
             let policy = api_state.completion_callback_ssrf_policy();
-            for target in &targets {
-                if let Err(rejection) =
-                    autumn_harvest::completion_callback::validate_target_url(&target.url, &policy)
-                {
+            match autumn_harvest::completion_callback::parse_and_validate_callback_targets(
+                raw.clone(),
+                &policy,
+            ) {
+                Ok(_) => {}
+                Err(autumn_harvest::completion_callback::CallbackTargetsError::Malformed(
+                    message,
+                )) => {
+                    if let Ok(pool) = api_state.storage_pool()
+                        && let Ok(mut conn) = acquire_conn(pool.default_pool()).await
+                    {
+                        let ar = NewAuditRecord {
+                            actor: &actor,
+                            operation: OP_WORKFLOW_START,
+                            target_type: TARGET_WORKFLOW,
+                            target_id: Some(workflow_name.as_str()),
+                            route_or_command: route,
+                            request_id: request_id.as_deref(),
+                            idempotency_key: None,
+                            status: STATUS_FAILED,
+                            error_summary: Some("malformed completion_callbacks"),
+                            shard_id: None,
+                            source: &source,
+                        };
+                        let _ = audit::insert_audit(&mut conn, &ar).await;
+                    }
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": "malformed completion_callbacks",
+                            "message": message,
+                        })),
+                    )
+                        .into_response();
+                }
+                Err(autumn_harvest::completion_callback::CallbackTargetsError::Rejected {
+                    url,
+                    rejection,
+                }) => {
                     if let Ok(pool) = api_state.storage_pool()
                         && let Ok(mut conn) = acquire_conn(pool.default_pool()).await
                     {
@@ -850,7 +854,7 @@ pub async fn start_workflow(
                         axum::http::StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({
                             "error": "completion callback target rejected",
-                            "url": target.url,
+                            "url": url,
                             "rejection": rejection,
                         })),
                     )
@@ -1210,10 +1214,7 @@ pub async fn start_workflow(
                     wf_owner,
                 )
             } {
-                let reason_label = match reason.char_indices().nth(64) {
-                    Some((idx, _)) => &reason[..idx],
-                    None => &reason,
-                };
+                let reason_label = autumn_harvest::admission_gate::reason_label(&reason);
                 runtime
                     .registry
                     .telemetry()
@@ -1304,11 +1305,13 @@ pub async fn start_workflow(
             // Gate already enforced before the connection was acquired (above), so
             // pass gate_active = false here: the upsert always proceeds. `Ok(None)`
             // (the gate-rollback signal) is therefore unreachable on this path.
-            match autumn_harvest::debounce::admit_debounced_start_with_codecs(
+            // The engine counts `harvest.workflow.debounced` after the commit.
+            match autumn_harvest::debounce::admit_debounced_start_recorded(
                 &mut debounce_conn,
                 admit_params,
                 false,
                 runtime.registry.payload_codecs(),
+                runtime.registry.telemetry().metrics.as_ref(),
             )
             .await
             {
@@ -1322,11 +1325,6 @@ pub async fn start_workflow(
                     .into_response();
                 }
                 Ok(Some(outcome)) => {
-                    runtime
-                        .registry
-                        .telemetry()
-                        .metrics
-                        .record_workflow_debounced(&workflow_name);
                     // Audit the accepted admission so debounced starts are not
                     // invisible in harvest_audit_log (parity with the normal path).
                     // Use the stored (first-request) workflow_id — the stable id the
@@ -1550,10 +1548,7 @@ pub async fn start_workflow(
                 wf_owner,
             )
         } {
-            let reason_label = match reason.char_indices().nth(64) {
-                Some((idx, _)) => &reason[..idx],
-                None => &reason,
-            };
+            let reason_label = autumn_harvest::admission_gate::reason_label(&reason);
             runtime
                 .registry
                 .telemetry()
@@ -1957,10 +1952,7 @@ pub async fn start_workflow(
                     .unwrap_or(false)
             };
             if !is_idempotent_retry && let Some((gate_id, gate_reason, scope_kind)) = gate_hit {
-                let reason_label = match gate_reason.char_indices().nth(64) {
-                    Some((idx, _)) => &gate_reason[..idx],
-                    None => &gate_reason,
-                };
+                let reason_label = autumn_harvest::admission_gate::reason_label(&gate_reason);
                 runtime
                     .registry
                     .telemetry()

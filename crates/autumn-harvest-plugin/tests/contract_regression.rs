@@ -600,6 +600,7 @@ fn erase_outcome_serialized_fields_are_all_declared() {
         entity_states_scrubbed: 1,
         completion_deliveries_scrubbed: 1,
         dead_letters_scrubbed: 1,
+        trigger_outbox_rows_deleted: 1,
         children: vec![],
         skipped_children: vec![autumn_harvest::erase::SkippedChild {
             execution_id: "c".to_string(),
@@ -612,6 +613,16 @@ fn erase_outcome_serialized_fields_are_all_declared() {
             execution_id: "c".to_string(),
             reason: "boom".to_string(),
         }],
+        // `trigger_targets` gets its entry below, as `children` does.
+        trigger_targets: vec![],
+        // Also `skip_serializing_if`. A trigger target that is still live or
+        // held is reported here, with its reason.
+        skipped_trigger_targets: vec![autumn_harvest::erase::SkippedTriggerTarget {
+            trigger_id: "t".to_string(),
+            execution_id: "c".to_string(),
+            state: "RUNNING".to_string(),
+            reason: Some("legal hold".to_string()),
+        }],
         // Also `skip_serializing_if` -- populated for the same reason. This
         // test asserts over the widest response. A cross-residence erase
         // (#964) emits one entry per sealed source it scrubbed.
@@ -623,6 +634,10 @@ fn erase_outcome_serialized_fields_are_all_declared() {
     // `children` is skipped when empty; give it one entry so it serializes.
     let outcome = autumn_harvest::erase::EraseOutcome {
         children: vec![outcome.clone()],
+        trigger_targets: vec![autumn_harvest::erase::ErasedTriggerTarget {
+            trigger_id: "t".to_string(),
+            outcome: outcome.clone(),
+        }],
         prior_residences: vec![autumn_harvest::erase::ErasedResidence {
             shard_id: 0,
             outcome: outcome.clone(),

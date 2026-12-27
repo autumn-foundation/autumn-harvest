@@ -38,6 +38,20 @@ impl DrainOutcome {
     }
 }
 
+/// The outcome of a drain of a stored worker row.
+///
+/// Both backends call it, so a drain answers the same on each. A row of an
+/// unknown status drains like an `Active` row.
+#[must_use]
+pub fn drain_outcome_for(status: Option<WorkerStatus>, health: WorkerHealth) -> DrainOutcome {
+    match status {
+        Some(WorkerStatus::Draining) => DrainOutcome::AlreadyDraining,
+        Some(WorkerStatus::Stopped) => DrainOutcome::AlreadyStopped,
+        _ if health == WorkerHealth::Stale => DrainOutcome::StaleWorker,
+        _ => DrainOutcome::Accepted,
+    }
+}
+
 /// Response returned by `POST /workers/{worker_id}/drain`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DrainResponse {
@@ -333,14 +347,7 @@ pub async fn request_drain(
     };
 
     let health = WorkerHealth::classify(worker.last_heartbeat_at, stale_threshold);
-    let current_status = WorkerStatus::from_str(&worker.status);
-
-    let outcome = match current_status {
-        Some(WorkerStatus::Draining) => DrainOutcome::AlreadyDraining,
-        Some(WorkerStatus::Stopped) => DrainOutcome::AlreadyStopped,
-        _ if health == WorkerHealth::Stale => DrainOutcome::StaleWorker,
-        _ => DrainOutcome::Accepted,
-    };
+    let outcome = drain_outcome_for(WorkerStatus::from_str(&worker.status), health);
 
     let shard_ids: Vec<i32> = worker
         .shard_assignments

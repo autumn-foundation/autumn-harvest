@@ -192,21 +192,15 @@ pub(super) const FINALIZE_ACQUIRE_ATTEMPTS: u32 = 10;
 /// Emits `harvest.activity.panic` once if `result` is a contained handler panic
 /// (issue #782).
 ///
-/// A contained panic carries the typed `HandlerPanic` error type in its
-/// envelope. Call it once per attempt, before any result write, because that
-/// write can repeat (issue #1788).
+/// [`crate::telemetry::emit_activity_panic`] holds the rule, which the
+/// `SQLite` runtime shares.
 pub(super) fn record_activity_panic_once(
     metrics: &dyn crate::telemetry::MetricsRecorder,
     activity_name: &str,
     queue_name: &str,
     result: &Result<serde_json::Value, String>,
 ) {
-    if let Err(error) = result
-        && crate::failure::parse_error_payload_full(error).error_type
-            == crate::failure::ERROR_TYPE_HANDLER_PANIC
-    {
-        metrics.record_activity_panic(activity_name, queue_name);
-    }
+    crate::telemetry::emit_activity_panic(metrics, activity_name, queue_name, result);
 }
 
 /// Refunds the rate-limit token that this dispatch debited, if any (issue #1788).

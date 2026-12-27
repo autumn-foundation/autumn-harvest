@@ -100,7 +100,7 @@ pub enum BlockedOn {
         /// discriminator. `CircuitBreakerPolicy::new` accepts any
         /// `std::time::Duration` for its cooldown. An organically-tripped
         /// breaker with a cooldown outside jiff's range also reports
-        /// `cooldown_until: None` (see `circuit_cooldown_until` in `api/diagnose.rs`).
+        /// `cooldown_until: None` (see `circuit_cooldown_until` in `diagnose_core.rs`).
         /// By that field alone, it looks like a forced-open breaker. This
         /// field is the fix. It comes from the registry's own flag, so it is
         /// correct even when the display deadline cannot be constructed.

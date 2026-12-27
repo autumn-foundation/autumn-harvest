@@ -284,10 +284,7 @@ pub async fn trigger_dag_run_inner(
             dag.owner.as_deref(),
         );
         if let Some((gate_id, gate_reason, scope_kind)) = gate_hit {
-            let reason_label = match gate_reason.char_indices().nth(64) {
-                Some((idx, _)) => &gate_reason[..idx],
-                None => &gate_reason,
-            };
+            let reason_label = autumn_harvest::admission_gate::reason_label(&gate_reason);
             runtime
                 .registry
                 .telemetry()

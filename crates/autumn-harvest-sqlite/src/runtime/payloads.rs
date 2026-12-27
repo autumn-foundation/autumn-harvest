@@ -26,20 +26,52 @@ use super::SqliteRuntime;
 impl SqliteRuntime {
     /// Set the payload store of this runtime, behind its offloader.
     ///
-    /// A fan-out with the result writer then stores each result in the
-    /// store, as the Postgres worker does. The offload threshold of the
-    /// offloader has no effect here. This backend does not move an
-    /// over-threshold payload out of line, so the input caps still apply.
-    pub fn set_payload_offloader(&mut self, offloader: Option<Arc<PayloadOffloader>>) {
+    /// Each append then moves each payload field over the offload threshold
+    /// to the store, as the Postgres worker does. History keeps a small
+    /// reference, and each replay load reads the field back. So the payload
+    /// caps count the reference. A fan-out with the result writer stores
+    /// each result in the store too.
+    ///
+    /// Each offload records `harvest.payload.offloaded` on the recorder of
+    /// [`set_metrics`](Self::set_metrics), as the Postgres builder gives its
+    /// offloader the recorder of the engine. The recorder of `offloader`
+    /// itself records nothing here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] when `SQLite` refuses the codec
+    /// functions.
+    pub fn set_payload_offloader(
+        &mut self,
+        offloader: Option<Arc<PayloadOffloader>>,
+    ) -> SqliteResult<()> {
+        let offloader =
+            offloader.map(|offloader| Arc::new(offloader.with_metrics(Arc::clone(&self.metrics))));
+        crate::codec::install_with_store(
+            &self.conn,
+            self.payload_codecs.clone(),
+            offloader.clone(),
+        )?;
         // A parked context holds the old offload threshold.
         self.history_cache.drop_residents();
         self.payload_offloader = offloader;
+        Ok(())
     }
 
     /// The payload store of this runtime, behind its offloader.
     #[must_use]
     pub const fn payload_offloader(&self) -> Option<&Arc<PayloadOffloader>> {
         self.payload_offloader.as_ref()
+    }
+
+    /// Does the store of this runtime take `value` out of line?
+    ///
+    /// A value over the offload threshold goes to the store when it is
+    /// appended. So a cap counts its reference and does not apply to it.
+    pub(super) fn offloads(&self, value: &serde_json::Value) -> bool {
+        self.payload_offloader.as_ref().is_some_and(|offloader| {
+            serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() as u64 > offloader.threshold())
+        })
     }
 
     /// Set the files that share the payload store of this runtime.

@@ -14,6 +14,7 @@
 //! before the pause stays in the past, so the next scan still flags it.
 
 use autumn_harvest::ExecutionId;
+use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{SqliteError, SqliteResult};
@@ -27,6 +28,17 @@ pub fn is_live(state: &str) -> bool {
     matches!(state, "RUNNING" | PAUSED_STATE)
 }
 
+/// The operator pause of one run, as the Vantage timeline reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PauseState {
+    /// When the run was paused, if it is paused.
+    pub paused_at: Option<Timestamp>,
+    /// The stored pause reason.
+    pub reason: Option<String>,
+    /// The stored pause actor.
+    pub actor: Option<String>,
+}
+
 /// The pause columns of one run, and the columns that a pause checks.
 #[derive(Debug)]
 pub struct PauseRow {
@@ -34,6 +46,8 @@ pub struct PauseRow {
     pub state: String,
     /// The workflow type.
     pub workflow_name: String,
+    /// The queue of the run. The pause metrics name it.
+    pub queue_name: String,
     /// The pause time in epoch microseconds.
     pub paused_at: Option<i64>,
     /// The stored pause reason.
@@ -48,8 +62,8 @@ pub struct PauseRow {
 /// [`SqliteError::ExecutionNotFound`].
 pub fn pause_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<PauseRow> {
     conn.prepare_cached(
-        "SELECT state, workflow_name, paused_at, pause_reason, pause_actor, cancel_reason \
-         FROM harvest_executions WHERE exec_id = ?1",
+        "SELECT state, workflow_name, paused_at, pause_reason, pause_actor, cancel_reason, \
+         queue_name FROM harvest_executions WHERE exec_id = ?1",
     )?
     .query_row(params![exec.to_string()], |r| {
         Ok(PauseRow {
@@ -59,6 +73,7 @@ pub fn pause_row(conn: &Connection, exec: ExecutionId) -> SqliteResult<PauseRow>
             reason: r.get(3)?,
             actor: r.get(4)?,
             cancel_reason: r.get(5)?,
+            queue_name: r.get(6)?,
         })
     })
     .optional()?
@@ -174,6 +189,56 @@ pub fn shift_open_work(
     )?
     .execute(params![id, span_ms])?;
     Ok(())
+}
+
+/// The total deadline of one task that is in force now, see
+/// [`close_deadline`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseDeadline {
+    /// No task row has the id.
+    NoTask,
+    /// The run of the task is paused, so no total deadline is in force.
+    Paused,
+    /// The stored deadline of a task of a live run. `None` when the task
+    /// has no total deadline.
+    Stored(Option<i64>),
+}
+
+impl CloseDeadline {
+    /// The deadline in force. A task with no row keeps `copy`, the copy
+    /// that its caller read.
+    #[must_use]
+    pub const fn or(self, copy: Option<i64>) -> Option<i64> {
+        match self {
+            Self::NoTask => copy,
+            Self::Paused => None,
+            Self::Stored(at) => at,
+        }
+    }
+}
+
+/// The total deadline of the task `task_id` that is in force now.
+///
+/// A workflow pause stops the total clock of each open activity, as on
+/// Postgres. So a task of a `PAUSED` run has no total deadline in force.
+/// The start-to-close and the heartbeat timeouts do not stop. Else the
+/// answer is the stored deadline. Each resume moved it by its pause span,
+/// see [`shift_open_work`]. So a copy that a claim or a publish read
+/// before a pause can be stale.
+pub fn close_deadline(conn: &Connection, task_id: &str) -> SqliteResult<CloseDeadline> {
+    let row: Option<(bool, Option<i64>)> = conn
+        .prepare_cached(
+            "SELECT e.state = 'PAUSED', t.schedule_to_close_at \
+             FROM harvest_tasks t JOIN harvest_executions e ON e.exec_id = t.exec_id \
+             WHERE t.task_id = ?1",
+        )?
+        .query_row(params![task_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    Ok(match row {
+        None => CloseDeadline::NoTask,
+        Some((true, _)) => CloseDeadline::Paused,
+        Some((false, at)) => CloseDeadline::Stored(at),
+    })
 }
 
 /// Clear the pause columns of `exec`, in the transaction of a terminal

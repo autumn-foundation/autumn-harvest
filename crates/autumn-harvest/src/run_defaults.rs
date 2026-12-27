@@ -683,14 +683,40 @@ pub fn recompute_sla(
     stored.map_or(code_sla, |stored| stored.fields.sla.or(code_sla))
 }
 
+/// The result of a concurrency raise on one shard or file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapRaise {
+    /// The number of task rows or runs whose limit went up.
+    pub raised: u64,
+    /// Whether a newer change replaced the limit, so the pass stopped.
+    pub superseded: bool,
+}
+
+/// The limit that a concurrency raise lifts the live work of a type to.
+///
+/// It is the effective limit of the code policy `code` under the stored
+/// override. Each raise batch reads the stored override and compares this
+/// value with its own target. A different value means that a newer change
+/// replaced the target, so the batch stops. Both backends use this rule.
+#[must_use]
+pub fn raised_concurrency_limit(
+    stored: Option<&RunDefaultOverride>,
+    code: ConcurrencyPolicy,
+) -> u32 {
+    stored
+        .and_then(|stored| stored.fields.apply_concurrency(Some(code)))
+        .map_or(code.limit, |policy| policy.limit)
+}
+
 #[cfg(feature = "db")]
 pub use db::*;
 
 #[cfg(feature = "db")]
 mod db {
     use super::{
-        ConcurrencyPolicy, QuotaPolicy, RECOMPUTE_BATCH, RUN_DEFAULTS_TTL, Recompute, RetryPolicy,
-        RetryPolicySource, RunDefaultChange, RunDefaultOverride, RunDefaultsCache, recompute_sla,
+        CapRaise, ConcurrencyPolicy, QuotaPolicy, RECOMPUTE_BATCH, RUN_DEFAULTS_TTL, Recompute,
+        RetryPolicy, RetryPolicySource, RunDefaultChange, RunDefaultOverride, RunDefaultsCache,
+        raised_concurrency_limit, recompute_sla,
     };
     use crate::run_default_rules::{RunDefaultColumns, RunDefaultRow, check_patch, plan_change};
     use std::time::Duration;
@@ -1105,15 +1131,6 @@ mod db {
             }
         }
     }
-    /// The result of [`raise_waiting_concurrency_caps`].
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct CapRaise {
-        /// The number of task rows whose cap went up.
-        pub raised: u64,
-        /// Whether a newer change replaced the limit, so the pass stopped.
-        pub superseded: bool,
-    }
-
     /// Raise the stored cap of the live workflow task rows of one type to
     /// `limit` (issue #2407). Call it on every shard.
     ///
@@ -1177,12 +1194,8 @@ mod db {
             WHERE t.id = batch.id";
 
         let cap = i32::try_from(limit).unwrap_or(i32::MAX);
-        let effective = |stored: Option<RunDefaultOverride>| {
-            stored
-                .map_or(Some(code), |stored| {
-                    stored.fields.apply_concurrency(Some(code))
-                })
-                .map(|policy| policy.limit)
+        let superseded = |stored: Option<RunDefaultOverride>| {
+            raised_concurrency_limit(stored.as_ref(), code) != limit
         };
         let update = async |conn: &mut AsyncPgConnection| {
             diesel::sql_query(RAISE_SQL)
@@ -1200,7 +1213,7 @@ mod db {
                     Box::pin(conn.transaction(async |conn| {
                         lock_type(conn, workflow_name).await?;
                         let stored = get_run_default_override(conn, workflow_name).await?;
-                        if effective(stored) != Some(limit) {
+                        if superseded(stored) {
                             return Ok(None);
                         }
                         update(conn).await.map(Some)
@@ -1212,7 +1225,7 @@ mod db {
                     Box::pin(store.transaction(async |store| {
                         lock_type(store, workflow_name).await?;
                         let stored = get_run_default_override(store, workflow_name).await?;
-                        if effective(stored) != Some(limit) {
+                        if superseded(stored) {
                             return Ok(None);
                         }
                         Box::pin(conn.transaction(async |conn| update(conn).await))
@@ -1483,6 +1496,31 @@ mod tests {
             Some(DEFER),
             "another type keeps its code limit"
         );
+    }
+
+    /// A raise targets the effective limit under the stored override. A clear
+    /// leaves no row, so a raise targets the code limit. A latest-wins policy
+    /// always targets its code limit.
+    #[test]
+    fn a_raise_targets_the_effective_limit() {
+        assert_eq!(raised_concurrency_limit(None, DEFER), 5, "no row");
+        let lower = stored("etl", limit_only(2));
+        assert_eq!(raised_concurrency_limit(Some(&lower), DEFER), 2);
+        let higher = stored("etl", limit_only(9));
+        assert_eq!(raised_concurrency_limit(Some(&higher), DEFER), 9);
+        let other_field = stored(
+            "etl",
+            RunDefaultFields {
+                sla: Some(Duration::from_secs(60)),
+                ..RunDefaultFields::default()
+            },
+        );
+        assert_eq!(
+            raised_concurrency_limit(Some(&other_field), DEFER),
+            5,
+            "a row with no limit keeps the code limit"
+        );
+        assert_eq!(raised_concurrency_limit(Some(&higher), LATEST_WINS), 5);
     }
 
     /// A latest-wins start cancels runs down to its limit. Any later drop of

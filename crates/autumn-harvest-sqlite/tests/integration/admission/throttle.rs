@@ -295,6 +295,7 @@ async fn a_fire_that_finds_its_run_refunds_the_token() {
         signal_payload: json!(null),
         idempotency_key: None,
         tenant: None,
+        queue: None,
     })
     .unwrap();
     clock.set(1_000);

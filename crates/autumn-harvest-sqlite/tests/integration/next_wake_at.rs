@@ -312,3 +312,43 @@ async fn an_unconsumed_run_backoff_counts_since_the_last_pass() {
     rt.poll_once().await.unwrap();
     assert_eq!(rt.next_wake_since(retry_at + MINUTE).unwrap(), None);
 }
+
+/// Write one completion trigger outbox row with the backoff `next`.
+fn outbox_row(path: &std::path::Path, next: Option<i64>, created_ms: i64) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO harvest_completion_trigger_outbox (id, source_exec_id, trigger_id, \
+           target_shard, target_workflow_name, target_workflow_id, target_input, priority, \
+           max_workflow_input_bytes, created_at_us, next_attempt_at) \
+         VALUES (?1, ?2, ?3, 0, 'waiter', ?4, '0', '\"normal\"', 0, ?5, ?6)",
+        rusqlite::params![
+            uuid::Uuid::new_v4().to_string(),
+            ExecutionId::new().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            format!("outbox-{}", uuid::Uuid::new_v4().simple()),
+            created_ms * 1000,
+            next
+        ],
+    )
+    .unwrap();
+}
+
+/// A closed fleet tenant wakes for a deferred trigger start. A row in its
+/// backoff gives the end of the backoff.
+#[tokio::test]
+async fn an_outbox_row_in_its_backoff_gives_its_retry_time() {
+    let (dir, _clock, rt) = fixture();
+    outbox_row(&dir.path().join("h.db"), Some(T0 + 7 * SECOND), T0 - MINUTE);
+    assert_eq!(rt.next_wake_at().unwrap(), Some(T0 + 7 * SECOND));
+    assert_eq!(rt.next_wake_after(T0).unwrap(), Some(T0 + 7 * SECOND));
+}
+
+/// A row that no relay tried yet is due at once. A read after the last
+/// drive still finds it, so the host comes back for it.
+#[tokio::test]
+async fn a_fresh_outbox_row_is_due_at_once() {
+    let (dir, _clock, rt) = fixture();
+    outbox_row(&dir.path().join("h.db"), None, T0 - MINUTE);
+    assert_eq!(rt.next_wake_at().unwrap(), Some(T0 - MINUTE));
+    assert_eq!(rt.next_wake_after(T0).unwrap(), Some(T0 + 1));
+}

@@ -53,7 +53,7 @@ use super::strikes::{
 };
 use super::suspended::{
     decision_boundary_reserve, fail_execution_on_error, fail_workflow_execution_clearing_strikes,
-    record_decision_boundary, recover_from_child_quota_exceeded,
+    fails_the_run_after_rollback, record_decision_boundary, recover_from_child_quota_exceeded,
 };
 use super::task_dispatch::CycleFailure;
 use super::terminal_persist::{
@@ -587,6 +587,7 @@ pub(super) async fn process_workflow_task(
                 // consumed by the LOCAL activity path in `execute_local_activity_with_opts`.
                 registry.default_activity_retry_policy(),
                 registry.default_activity_start_to_close(),
+                crate::executor::CycleRouter::Global,
             )
             // A typed activity call resolves the operator override here.
             .with_activity_overrides(Arc::clone(registry.run_defaults()))
@@ -1059,6 +1060,26 @@ pub(super) async fn process_workflow_task(
                 };
                 let new_events = match inline_outcome {
                     LocalActivityInlineOutcome::Complete(events) => events,
+                    LocalActivityInlineOutcome::Paused(events) => {
+                        // An operator paused the run while a body ran. The
+                        // attempt is durable, and no other body may run in
+                        // the pause. A resume that commits first leaves the
+                        // run `RUNNING`, so the cycle goes on.
+                        history_events.extend(events);
+                        if park_paused_decision(
+                            conn,
+                            registry,
+                            prepared.exec_id,
+                            (task, worker_id, build_id),
+                            sticky_timeout,
+                            (decision_start_event_id, next_event_id),
+                        )
+                        .await?
+                        {
+                            return Ok(());
+                        }
+                        Vec::new()
+                    }
                     LocalActivityInlineOutcome::HistoryCapReached { events, breach } => {
                         history_events.extend(events);
                         // Issue #1247: no emit_update_result_metrics call
@@ -1703,37 +1724,14 @@ pub(super) async fn process_workflow_task(
             // (PR #901). The execution row lock here serializes with
             // `resume_workflow_execution`'s own lock. A concurrent resume
             // therefore always commits its own wake after this park commits.
-            let still_paused = Box::pin(conn.transaction::<bool, HarvestError, _>(async |conn| {
-                // Issue #2251: the owner fence comes before the row lock.
-                crate::replication::assert_decision_fence(conn).await?;
-                let parked = check_paused_and_park(
-                    conn,
-                    prepared.exec_id.as_uuid(),
-                    task.id,
-                    worker_id,
-                    task.crash_strikes,
-                    task.attempt,
-                    sticky_timeout,
-                )
-                .await?;
-                // Issue #1833: inline steps can have appended events
-                // already. They keep their boundary, as on the park at
-                // persist time.
-                if parked {
-                    record_decision_boundary(
-                        conn,
-                        registry,
-                        prepared.exec_id,
-                        decision_start_event_id,
-                        next_event_id > decision_start_event_id,
-                        true,
-                        worker_id,
-                        build_id,
-                    )
-                    .await?;
-                }
-                Ok(parked)
-            }))
+            let still_paused = park_paused_decision(
+                conn,
+                registry,
+                prepared.exec_id,
+                (task, worker_id, build_id),
+                sticky_timeout,
+                (decision_start_event_id, next_event_id),
+            )
             .await?;
             if still_paused {
                 drop(execute_span);
@@ -3016,6 +3014,22 @@ pub(super) async fn process_workflow_task(
                 )
                 .await;
             }
+            // A permanent refusal fails the run here, after the rollback. An
+            // example is a child start with a quota key over the key cap. The
+            // suspended path wrote that failure inside the transaction, and
+            // the rollback discarded it. A propagated error resets the task,
+            // and replay then repeats the same refusal with no end. The write
+            // has its own transaction, so the run fails once, with no retry.
+            if fails_the_run_after_rollback(&error) {
+                return fail_execution_on_error(
+                    conn,
+                    task,
+                    worker_id,
+                    Err::<(), _>(error),
+                    registry.payload_codecs(),
+                )
+                .await;
+            }
             return Err(error);
         }
     }
@@ -3035,6 +3049,55 @@ const fn cache_update_after_persist(
         Some(_) if deferred_cancel_ended_run => Some(false),
         other => other,
     }
+}
+
+/// Park the task of a paused run, and keep the boundary of the decision.
+///
+/// The transaction re-checks `PAUSED` under the run row lock, and the claim
+/// under its own lock, through [`check_paused_and_park`]. A resume takes the
+/// same row lock, so its wake commits after this park. Returns `false` when
+/// the run is no longer paused, with no write.
+///
+/// The last argument holds the first event id of the decision and the next
+/// free one. Inline steps can have appended events already, and those keep
+/// their boundary, as on the park at persist time (issue #1833).
+async fn park_paused_decision(
+    conn: &mut AsyncPgConnection,
+    registry: &HandlerRegistry,
+    exec_id: ExecutionId,
+    (task, worker_id, build_id): (&TaskQueueItem, &str, &str),
+    sticky_timeout: Duration,
+    (decision_start, next_event_id): (i32, i32),
+) -> HarvestResult<bool> {
+    Box::pin(conn.transaction::<bool, HarvestError, _>(async |conn| {
+        // Issue #2251: the owner fence comes before the row lock.
+        crate::replication::assert_decision_fence(conn).await?;
+        let parked = check_paused_and_park(
+            conn,
+            exec_id.as_uuid(),
+            task.id,
+            worker_id,
+            task.crash_strikes,
+            task.attempt,
+            sticky_timeout,
+        )
+        .await?;
+        if parked {
+            record_decision_boundary(
+                conn,
+                registry,
+                exec_id,
+                decision_start,
+                next_event_id > decision_start,
+                true,
+                worker_id,
+                build_id,
+            )
+            .await?;
+        }
+        Ok(parked)
+    }))
+    .await
 }
 
 /// The error of a drive that did not give back the history that the worker

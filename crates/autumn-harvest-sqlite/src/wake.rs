@@ -23,6 +23,10 @@
 //! - an open batch job. Each drive dispatches a chunk of it, so the job is
 //!   due again at once. Its wake is its last write, and never before the
 //!   bound of the read;
+//! - a deferred completion trigger start. An untried row is due at its
+//!   write, and a refused row at the end of its backoff. Neither is due
+//!   before the bound of the read, because the relay of a drive moves the
+//!   backoff of each row that it refuses;
 //! - the recheck of a cost hold, while its signal is high and a task of a
 //!   held type is ready. The runtime adds it with [`has_ready_task_of`],
 //!   because the hold lives in memory.
@@ -63,31 +67,46 @@ use crate::error::SqliteResult;
 /// to fall. `?6` names those types. Only its deadlines count here, as for a
 /// parked task. The runtime adds the recheck of the hold.
 ///
+/// A drive of a run in its `local_retry_at` backoff runs no cycle. So a
+/// timer or a task of that run is due no earlier than the end of the
+/// backoff, as `gate`. A replay-divergence block and a quota refusal wait
+/// there too. Without the gate, a past timer of a blocked run would wake the
+/// host again at once, with no work to do. `MAX` with a `NULL` argument is
+/// `NULL`, so a task with no deadline stays no deadline.
+///
 /// A held task waits for a resume, not for a time. Its start budget does not
 /// apply while it is held. So only its close deadline counts, and a held
 /// task with none is no deadline. Its due time is in the past, so a read
 /// that counted it would wake a host again at once, with no work to do.
+///
+/// A run on a held queue runs no cycle, so its timers and its backoffs are
+/// no deadline either. Its activity tasks still count, because a drive of
+/// the held run runs each task of a queue with no hold. Its run deadline,
+/// its chain deadline and its SLA deadline still count, because a drive
+/// enforces each of them in the hold.
 const NEXT_WAKE_AT_SQL: &str = concat!(
     "\
 WITH running AS MATERIALIZED (
     SELECT exec_id, deadline_at, chain_deadline_at, start_at, local_retry_at, sla_deadline_at,
-           sla_breached
+           sla_breached, COALESCE(local_retry_at, 0) AS gate, ",
+    crate::dispatch_pause::held_run_sql!("harvest_executions"),
+    " AS held
       FROM harvest_executions
      WHERE cast(state as blob) = cast('RUNNING' as blob)
 )
 SELECT MIN(at) FROM (
-    SELECT t.fire_at AS at
+    SELECT MAX(t.fire_at, r.gate) AS at
       FROM running r CROSS JOIN harvest_timers t ON t.exec_id = r.exec_id
-     WHERE t.fired = 0
+     WHERE t.fired = 0 AND r.held = 0
     UNION ALL
-    SELECT CASE WHEN ",
+    SELECT MAX(r.gate, CASE WHEN ",
     crate::dispatch_pause::held_task_sql!("k"),
     " THEN k.schedule_to_close_at
                 WHEN k.parked = 0
                  AND NOT (k.run_at <= ?4 AND k.name IN (SELECT value FROM json_each(?6)))
                 THEN k.run_at
                 ELSE MIN(COALESCE(k.schedule_to_start_at, k.schedule_to_close_at),
-                         COALESCE(k.schedule_to_close_at, k.schedule_to_start_at)) END
+                         COALESCE(k.schedule_to_close_at, k.schedule_to_start_at)) END)
       FROM running r CROSS JOIN harvest_tasks k ON k.exec_id = r.exec_id
      WHERE k.state = 'PENDING'
     UNION ALL
@@ -97,9 +116,9 @@ SELECT MIN(at) FROM (
     UNION ALL
     SELECT MIN(sla_deadline_at, 9223372036854775806) + 1 FROM running WHERE sla_breached = 0
     UNION ALL
-    SELECT start_at FROM running WHERE start_at > ?1
+    SELECT start_at FROM running WHERE start_at > ?1 AND held = 0
     UNION ALL
-    SELECT local_retry_at FROM running WHERE local_retry_at > ?1
+    SELECT local_retry_at FROM running WHERE local_retry_at > ?1 AND held = 0
     UNION ALL
     SELECT (paused_at + 999) / 1000 + ?5 FROM harvest_executions
      WHERE cast(state as blob) = cast('PAUSED' as blob) AND ?5 IS NOT NULL
@@ -129,6 +148,12 @@ SELECT MIN(at) FROM (
     UNION ALL
     SELECT MAX(MAX(updated_at) / 1000, ?3 + 1) FROM harvest_batch_jobs
      WHERE status IN ('Pending', 'Running')
+    UNION ALL
+    SELECT MAX(MIN(created_at_us) / 1000, ?3 + 1) FROM harvest_completion_trigger_outbox
+     WHERE next_attempt_at IS NULL
+    UNION ALL
+    SELECT MAX(MIN(next_attempt_at), ?3 + 1) FROM harvest_completion_trigger_outbox
+     WHERE next_attempt_at IS NOT NULL
 ) WHERE at > ?3"
 );
 
@@ -188,6 +213,8 @@ fn names_json(names: &[String]) -> String {
 /// Whether a running run has a ready task of one of `names` at `now`.
 ///
 /// A ready task is `PENDING`, due, not parked and not held by an operator.
+/// A hold on the queue of its run does not hold it, because a drive of the
+/// held run runs it.
 /// A cost hold skips such a task, so the host must come back for it. A task
 /// that is due later has its own wake in [`next_wake_after`].
 ///

@@ -1,0 +1,15 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/runtime/superseded_runs.rs`. See `docs/ledger/README.md`.
+
+["drain"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_superseded_runs"]
+measured = "unmeasured"
+
+["insert"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_executions", "harvest_superseded_runs"]
+measured = "unmeasured"

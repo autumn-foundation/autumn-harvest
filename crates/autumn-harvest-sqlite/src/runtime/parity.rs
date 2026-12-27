@@ -22,12 +22,7 @@ use crate::schedule::{OVERRIDE_REFUSALS, SCHEDULE_REFUSALS};
 
 /// Each refused or ignored option of the runtime, with the issue that ports
 /// it. Remove an entry when its gap closes. Never add one.
-const RUNTIME_GAPS: &[(&str, u32)] = &[
-    ("ActivityInfo.default_queue", 2948),
-    ("WorkflowSchedule.all_writable_shards", 2949),
-    ("WorkflowSchedule.queue_name", 2948),
-    ("WorkflowSchedulePatch.queue_name", 2948),
-];
+const RUNTIME_GAPS: &[(&str, u32)] = &[];
 
 /// Each refusal that Postgres makes too, with its reason. It is not a gap.
 const SHARED: &[(&str, &str)] = &[(
@@ -43,6 +38,10 @@ enum Field {
     /// Neither backend changes a run for it, or a refused field gates it.
     Inert,
     /// The runtime refuses the field under this table feature.
+    #[expect(
+        dead_code,
+        reason = "no census field is refused now, and the class stays for a new field"
+    )]
     Refused(&'static str),
     /// The runtime drops the field, but Postgres honors it. It is a gap.
     Ignored,
@@ -101,7 +100,7 @@ fn activity_census() -> Vec<(&'static str, Field)> {
         default_start_to_close => Honored,
         default_heartbeat_timeout => Honored,
         default_schedule_to_start => Honored,
-        default_queue => Ignored,
+        default_queue => Honored,
         max_concurrent => Honored,
         // Honored with `max_concurrent`. A lone key is refused.
         concurrency_key => Honored,
@@ -130,7 +129,7 @@ fn schedule_census() -> Vec<(&'static str, Field)> {
         catchup => Honored,
         max_active_runs => Honored,
         paused => Honored,
-        queue_name => Refused("queue_name"),
+        queue_name => Honored,
         jitter => Honored,
         overlap_policy => Honored,
         buffer_all_max => Honored,
@@ -145,7 +144,7 @@ fn schedule_census() -> Vec<(&'static str, Field)> {
         max_runs => Honored,
         catchup_policy => Honored,
         retry_policy => Honored,
-        all_writable_shards => Refused("all_writable_shards"),
+        all_writable_shards => Honored,
     })
 }
 
@@ -153,7 +152,7 @@ fn override_census() -> Vec<(&'static str, Field)> {
     census!(WorkflowSchedulePatch {
         schedule => Honored,
         input => Honored,
-        queue_name => Refused("queue_name"),
+        queue_name => Honored,
         catchup => Honored,
         max_active_runs => Honored,
         jitter => Honored,

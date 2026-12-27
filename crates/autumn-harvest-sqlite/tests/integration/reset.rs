@@ -340,6 +340,39 @@ async fn a_reset_keeps_the_memo_and_the_search_attributes() {
     assert_eq!(column(&path, fork, "parent_exec_id"), None);
 }
 
+// Twin of `reset_strips_stale_nd_diagnostic_search_attrs_from_fork`. A
+// reset is the escalation path of a run that a replay divergence blocks.
+// The fork has never diverged, so it drops the six diagnostic keys. It keeps
+// each other search attribute.
+#[tokio::test]
+async fn a_reset_strips_the_divergence_diagnostic_from_the_fork() {
+    let (_dir, path) = temp_db();
+    let (mut rt, _steps) = runtime(&path);
+    let exec = rt
+        .start_workflow_with_options(
+            "waits",
+            json!(1),
+            StartOptions::new()
+                .search_attribute("failure_cause", json!("non_determinism"))
+                .search_attribute("event_index", json!(3))
+                .search_attribute("expected", json!("ActivityScheduled"))
+                .search_attribute("actual", json!("TimerStarted"))
+                .search_attribute("workflow_type", json!("waits"))
+                .search_attribute("build_id", json!("v2.0.0"))
+                .search_attribute("tenant", json!("acme")),
+        )
+        .unwrap()
+        .exec_id;
+    rt.run_until_blocked(exec).await.unwrap();
+
+    let fork = rt.reset(exec, request(0)).unwrap().new_exec_id;
+
+    assert_eq!(
+        column(&path, fork, "search_attrs").as_deref(),
+        Some(r#"{"tenant":"acme"}"#)
+    );
+}
+
 // A reset removes the unfired timers of the source and counts them.
 #[tokio::test]
 async fn a_reset_removes_the_source_timer() {

@@ -420,16 +420,15 @@ pub async fn resume_workflow_execution(
     )
     .await?;
 
-    // A no-op resume never actually resumed anything: skip the duration
-    // histogram so zero-length phantom samples do not skew percentiles
-    // (mirrors pause gating `record_workflow_paused` on `newly_paused`).
-    if result.newly_resumed {
-        metrics.record_workflow_pause_duration(
-            &result.workflow_name,
-            &result.queue_name,
-            result.pause_duration_secs,
-        );
-    }
+    // A no-op resume records no sample. The shared rule gates on
+    // `newly_resumed`, as the pause gates on `newly_paused`.
+    crate::telemetry::emit_workflow_resumed(
+        metrics,
+        result.newly_resumed,
+        &result.workflow_name,
+        &result.queue_name,
+        result.pause_duration_secs,
+    );
 
     Ok(result)
 }

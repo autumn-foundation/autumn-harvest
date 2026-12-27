@@ -5,57 +5,24 @@ use crate::error::{HarvestError, HarvestResult};
 use crate::models::TaskQueueItem;
 use std::time::Duration;
 
-/// Base delay before the first blocked re-dispatch (issue #603).
-const ND_BLOCK_BACKOFF_BASE_SECS: u64 = 5;
-
-/// Ceiling on the blocked re-dispatch delay (issue #603). Equal jitter puts the
-/// delay at the cap in `[150s, 300s]` (issue #1792). A permanently diverging
-/// history thus re-dispatches at most once per 150s, so a blocked cohort can
-/// never hot-loop worker slots. Retries are otherwise unbounded. The block is
-/// rate-limited, not attempt-capped, so a rollback at any later time still
-/// resumes the execution. These are the Temporal workflow-task-retry semantics
-/// (see `docs/runbooks/nondeterminism-block.md`).
-const ND_BLOCK_BACKOFF_CAP_SECS: u64 = 300;
-
-/// Capped exponential backoff for blocked re-dispatches: `5s * 2^count`,
-/// capped at 300s (issue #603).
+/// Capped exponential backoff for blocked re-dispatches (issue #603).
 ///
-/// `block_count` is the `nd_block_count` of the execution *before* this block
-/// is recorded. The first block thus has a 5s ceiling. The seventh and later
-/// blocks have the full 300s cap. [`nd_block_backoff_jittered`] picks the real
-/// delay in `[ceiling/2, ceiling]`. This wraps the shared
-/// [`crate::policy::compute_retry_delay`]. Its `attempt` is 1-based, so
-/// `block_count` (0-based) maps to `block_count + 1`. Negative counts clamp to
-/// attempt 1. The DB column cannot hold one, so that clamp is defensive.
+/// The shared [`crate::nd_block::backoff`] holds the rule, so the `SQLite`
+/// runtime waits the same backoff. Only the unit tests call this wrapper.
+#[cfg(test)]
 pub(super) fn nd_block_backoff(block_count: i32) -> Duration {
-    crate::policy::compute_retry_delay(
-        Duration::from_secs(ND_BLOCK_BACKOFF_BASE_SECS),
-        2.0,
-        Duration::from_secs(ND_BLOCK_BACKOFF_CAP_SECS),
-        count_to_attempt(block_count),
-    )
+    crate::nd_block::backoff(block_count)
 }
 
 /// Map a 0-based count to the 1-based `attempt` of `compute_retry_delay`.
-///
-/// A negative count maps to attempt 1.
-pub(super) fn count_to_attempt(count: i32) -> u32 {
-    u32::try_from(count.max(0))
-        .unwrap_or(u32::MAX)
-        .saturating_add(1)
-}
+pub(super) use crate::nd_block::count_to_attempt;
 
-/// [`nd_block_backoff`] with Equal jitter, in `[base/2, base]` (issue #1792).
+/// The blocked re-dispatch backoff with Equal jitter, in `[base/2, base]`
+/// (issue #1792).
 ///
-/// When one bad deploy blocks many executions, they must not re-dispatch
-/// together. The block loop has no attempt cap. Equal jitter keeps half the
-/// backoff as a floor, so the loop cannot become a hot loop.
+/// The seed comes from the ids of the workflow task.
 pub(super) fn nd_block_backoff_jittered(block_count: i32, task: &TaskQueueItem) -> Duration {
-    crate::policy::equal_jitter(
-        nd_block_backoff(block_count),
-        retry_stream_seed(task),
-        count_to_attempt(block_count),
-    )
+    crate::nd_block::backoff_jittered(block_count, retry_stream_seed(task))
 }
 
 /// Consecutive deadlocked workflow tasks per execution (issue #1797).

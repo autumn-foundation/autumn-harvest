@@ -150,6 +150,7 @@ async fn signal_with_start_rejects_both_payloads_and_stores_nothing() {
         signal_payload: payload,
         idempotency_key: None,
         tenant: None,
+        queue: None,
     };
     let deep = nested(MAX_PAYLOAD_DEPTH + 1);
 

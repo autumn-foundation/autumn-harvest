@@ -4,18 +4,22 @@ use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent};
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::history_cap::CapCheck;
-use crate::{composition, external_task, mutex, session, store, update, worker, workflow_log};
+use crate::{
+    composition, external_task, mutex, session, store, stream_chunks, update, worker, workflow_log,
+};
 
 use super::SqliteRuntime;
 use super::commands::{
     Applied, apply_mutex_command, apply_timer_command, check_batch_shape, fire_at,
     persist_started_timer, schedule_local_activity, waits_with_deferred_local,
 };
+use super::completion::Fire;
 use super::features::command_name;
 use super::fork::serve_recorded_activities;
+use super::remote_decisions::Recorded;
 use super::schedule_activity::apply_schedule_activity;
 use super::start_tx::acquired_keys;
-use super::terminal::{CycleClock, apply_cancel_race_losers};
+use super::terminal::{CycleClock, RaceLosers, apply_cancel_race_losers};
 
 impl SqliteRuntime {
     /// Persist newly-requested side effects for one decision cycle.
@@ -35,7 +39,13 @@ impl SqliteRuntime {
     ///
     /// The cap check (issue #2023) runs after the appends and before the
     /// commit. A breach drops the transaction, so the decision rolls back.
+    ///
+    /// `recorded` is what the verdict of a remote cycle carries. A remote
+    /// batch reads no registration of this runtime. It freezes the defaults
+    /// of the verdict, and it schedules a local activity whose body the
+    /// deciding process ran.
     #[allow(clippy::too_many_lines)] // one arm per `WorkflowCommand` variant
+    #[allow(clippy::too_many_arguments)] // the inputs of one decision cycle
     pub(super) fn apply_commands(
         &mut self,
         exec: ExecutionId,
@@ -44,6 +54,7 @@ impl SqliteRuntime {
         commands: &[WorkflowCommand],
         caps: &CapCheck<'_>,
         clock: CycleClock,
+        recorded: Option<&Recorded>,
     ) -> SqliteResult<Applied> {
         let now = clock.now;
         let dedicated = session::is_dedicated_batch(commands);
@@ -55,6 +66,9 @@ impl SqliteRuntime {
         // The planned signals come first. Replay read them ahead of this
         // cycle's commands (issue #2020).
         let mut produced = ingest.apply(&tx, exec)?;
+        // A cycle that replays cleanly ends a block in its own write, as the
+        // Postgres persistence transaction does.
+        store::clear_nd_block(&tx, exec)?;
         let mut local = None;
         // Timer ids armed within THIS batch, so a (pathological) duplicate
         // `StartTimer` for the same id in one cycle cannot double-append.
@@ -69,6 +83,9 @@ impl SqliteRuntime {
         // The durations of the timers that this batch arms. The recorder
         // reads them after the commit, so a rolled-back cycle counts none.
         let mut armed_secs = Vec::new();
+        // The race losers that this batch cancels. The recorder reads them
+        // after the commit too.
+        let mut losers = RaceLosers::default();
         for cmd in commands {
             if dedicated && session::is_drop_release_command(cmd) {
                 continue;
@@ -98,6 +115,7 @@ impl SqliteRuntime {
                         history,
                         cmd,
                         now,
+                        recorded.and_then(|recorded| recorded.frozen_of(cmd)),
                     )? {
                         produced = true;
                         if let WorkflowCommand::ScheduleActivity { activity_id, .. } = cmd {
@@ -172,9 +190,8 @@ impl SqliteRuntime {
                 // `SetCurrentDetails` is an operator status breadcrumb (issue #593)
                 // the core actively encourages. Hard-erroring it would wedge an
                 // otherwise fully in-subset workflow. `PublishProgress` (issue #791)
-                // is an ephemeral live-output side channel over Postgres
-                // LISTEN/NOTIFY. This backend has no equivalent, so it is a benign
-                // NO-OP here (streaming is Postgres-only).
+                // is an ephemeral live-output side channel. It writes nothing.
+                // The progress sink gets each chunk after the commit.
                 // `WaitForSignal` writes nothing here. The cycle-start ingest
                 // already consumed every staged signal (issue #2020).
                 // `classify_block` still reads it to name the wait.
@@ -182,9 +199,9 @@ impl SqliteRuntime {
                 | WorkflowCommand::WaitForSignal { .. }
                 | WorkflowCommand::SetCurrentDetails { .. }
                 | WorkflowCommand::PublishProgress { .. }
-                // Durable streams (issue #1974) need the Postgres-only
-                // `harvest_stream_chunks` table. A benign NO-OP here, as for
-                // `PublishProgress`.
+                // A durable stream chunk (issue #1974) goes to
+                // `harvest_stream_chunks` after this loop, in the same
+                // transaction. It appends no event, so it cannot affect replay.
                 | WorkflowCommand::PublishDurableProgress { .. }
                 // `RecordLog` (issue #790) goes to `harvest_workflow_logs`
                 // after this loop, in the same transaction (issue #2468). It
@@ -251,7 +268,10 @@ impl SqliteRuntime {
                     timers,
                 } => {
                     let at = clock.decided_at;
-                    if apply_cancel_race_losers(&tx, exec, *reason, activities, children, timers, at)? {
+                    let effects = super::completion::terminal_effects!(self);
+                    let cancelled = (activities.as_slice(), children.as_slice(), timers.as_slice());
+                    let at = (at, Fire::All(&effects));
+                    if apply_cancel_race_losers(&tx, exec, *reason, cancelled, at, &mut losers)? {
                         produced = true;
                     }
                 }
@@ -263,10 +283,15 @@ impl SqliteRuntime {
                 | WorkflowCommand::RequestCancelExternalWorkflow { .. }
                 | WorkflowCommand::AwaitExternalWorkflow { .. }) => {
                     let at = clock.decided_at;
+                    let effects = super::completion::terminal_effects!(self);
                     let registry = composition::Registry {
                         workflows: &self.workflows,
                         policies: &self.workflow_policies,
                         ceilings: self.run_ceilings,
+                        fire: Fire::All(&effects),
+                        metrics: effects.metrics,
+                        delivery: super::delivery_of(self.shard_identity.as_ref(), self.fleet_occupancy.is_some()),
+                        frozen: self.remote_decisions.frozen.as_ref(),
                     };
                     if composition::apply_command(&tx, &registry, exec, history, cmd, at)? {
                         produced = true;
@@ -295,7 +320,13 @@ impl SqliteRuntime {
                 // next cycle, as on Postgres.
                 cmd @ WorkflowCommand::RunLocalActivity { .. } => {
                     if local.is_none() {
-                        local = schedule_local_activity(&tx, &self.activities, exec, cmd)?;
+                        local = schedule_local_activity(
+                            &tx,
+                            &self.activities,
+                            exec,
+                            cmd,
+                            recorded.is_some(),
+                        )?;
                         produced = true;
                     } else {
                         deferred = true;
@@ -318,6 +349,19 @@ impl SqliteRuntime {
         {
             produced = true;
         }
+        // A batch that schedules an activity keeps the quota of its decider
+        // on the run. Each remote start of the run reads its LLM caps. An
+        // inline batch clears it, so a remote start then reads the registry
+        // of this driver, as an inline claim does. A verdict of an older
+        // decider carries no quota and clears it too.
+        if !scheduled.is_empty() {
+            let run_quota = recorded.and_then(|recorded| recorded.run_quota);
+            crate::remote_task::freeze_run_quota(&tx, exec, run_quota.as_ref())?;
+        }
+        // The durable chunks of this cycle share its transaction. A failed
+        // write fails the cycle, as on Postgres. A rolled-back cycle stores
+        // none, and its re-drive offers the same offsets again.
+        stream_chunks::append_commands(&tx, exec, commands)?;
         // The lines of this cycle share its transaction. A rolled-back cycle
         // stores none, and its re-drive offers the same seqs again.
         workflow_log::append_commands(&tx, exec, commands, log_policy);
@@ -325,6 +369,8 @@ impl SqliteRuntime {
             return Ok(Applied::CapReached(reason));
         }
         tx.commit()?;
+        self.deliver_progress(exec, commands);
+        losers.record(self.metrics.as_ref());
         for secs in armed_secs {
             #[allow(clippy::cast_precision_loss)] // a timer of 2^53 seconds is not a real case
             self.metrics.record_timer_started(secs as f64);

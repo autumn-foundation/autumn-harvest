@@ -1348,12 +1348,10 @@ impl HandlerRegistry {
     /// of the activity, not only against the global default.
     #[must_use]
     pub fn activity_result_cap(&self, name: &str) -> u64 {
-        self.activities
-            .get(name)
-            .and_then(|a| a.max_result_bytes)
-            .map_or(self.max_activity_result_bytes, |per| {
-                per.max(self.max_activity_result_bytes)
-            })
+        crate::builder::raised_payload_cap(
+            self.activities.get(name).and_then(|a| a.max_result_bytes),
+            self.max_activity_result_bytes,
+        )
     }
 
     /// Effective input-payload byte cap for the named activity (issue #252).
@@ -1368,12 +1366,10 @@ impl HandlerRegistry {
     /// that admitted it, not only against the global default.
     #[must_use]
     pub fn activity_input_cap(&self, name: &str) -> u64 {
-        self.activities
-            .get(name)
-            .and_then(|a| a.max_input_bytes)
-            .map_or(self.max_activity_input_bytes, |per| {
-                per.max(self.max_activity_input_bytes)
-            })
+        crate::builder::raised_payload_cap(
+            self.activities.get(name).and_then(|a| a.max_input_bytes),
+            self.max_activity_input_bytes,
+        )
     }
 
     /// The declared `max_input_bytes` of each activity that sets one.

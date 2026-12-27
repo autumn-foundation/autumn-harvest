@@ -6,7 +6,6 @@ use crate::context::WorkflowCommand;
 use crate::error::{HarvestError, HarvestResult};
 use crate::event::WorkflowEvent;
 use crate::models::{HarvestTimer, NewHarvestTimer};
-use crate::telemetry::{ActivityStatus, WorkflowStatus};
 use crate::types::ExecutionId;
 use crate::{queue, store};
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
@@ -279,26 +278,11 @@ fn emit_race_loser_metrics(
     child_terminal_metrics: &[(String, String)],
     activity_loser_metrics: &[(String, String)],
 ) {
-    let metrics = &registry.telemetry().metrics;
-    for (child_workflow_name, queue_name) in child_terminal_metrics {
-        crate::telemetry::emit_workflow_terminal(
-            metrics.as_ref(),
-            child_workflow_name,
-            queue_name,
-            WorkflowStatus::Cancelled,
-        );
-    }
-    for (activity_name, queue_name) in activity_loser_metrics {
-        metrics.record_activity_completed_with_error_type(
-            activity_name,
-            queue_name,
-            0.0,
-            ActivityStatus::Failed,
-            Some("Error"),
-        );
-        metrics.record_activity_failed(activity_name, "", "Error", true);
-        metrics.record_activity_attempt(activity_name, queue_name, ActivityStatus::Failed);
-    }
+    crate::telemetry::emit_race_loser_metrics(
+        registry.telemetry().metrics.as_ref(),
+        child_terminal_metrics,
+        activity_loser_metrics,
+    );
 }
 
 /// Detect a same-batch collision between a LIVE cancellable arm and a classic

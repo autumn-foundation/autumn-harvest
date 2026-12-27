@@ -343,6 +343,21 @@ impl WorkflowHistoryPolicy {
         self
     }
 
+    /// The events that a decision reserves for its boundary: 1 when the
+    /// decision `appends` events and boundaries are on, else 0 (issue #1833).
+    ///
+    /// The history-size gauge of a terminal decision adds this value. A
+    /// terminal decision always writes its boundary when boundaries are on.
+    /// The Postgres worker and the `SQLite` runtime share this rule.
+    #[must_use]
+    pub const fn decision_boundary_reserve(self, appends: bool) -> u64 {
+        if appends && self.decision_boundaries {
+            1
+        } else {
+            0
+        }
+    }
+
     /// The event count at which the history-bloat warning fires (issue
     /// #1804). `None` when the event cap is unlimited or the fraction is
     /// `0.0`. See [`history_bloat_warn_threshold`].

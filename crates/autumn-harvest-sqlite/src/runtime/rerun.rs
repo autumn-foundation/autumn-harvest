@@ -25,16 +25,16 @@ use autumn_harvest::types::StartSource;
 use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
 use serde_json::Value;
 
+use super::completion::Fire;
 use crate::error::{SqliteError, SqliteResult};
 use crate::rerun::{self as stored, RerunSource};
-use crate::shard_identity::IdMint;
 use crate::store;
 
 use super::SqliteRuntime;
 use super::admission::AdmissionPolicy;
 use super::checks::{capped, check_input_cap};
 use super::run_rows::{ChainMode, RunFields, successor_config};
-use super::spec::{RunCeilings, stored_retry_json};
+use super::spec::{RunCeilings, WorkflowPolicy, stored_retry_json};
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
 
 /// The caller options of [`SqliteRuntime::rerun`].
@@ -91,8 +91,11 @@ fn rerun_config(
     let config = store::run_config(conn, exec)?;
     let retry_policy_json = rerun_retry_json(&config, exec, ceilings)?;
     let rerun = ChainMode::Rerun(ceilings);
+    // A Postgres rerun is a fresh start, so the build policy of its queue
+    // picks its build.
     Ok(store::RunConfig {
         retry_policy_json,
+        build: store::RunBuild::Policy,
         ..successor_config(config, now, None, 1, None, rerun)
     })
 }
@@ -182,10 +185,11 @@ impl SqliteRuntime {
     /// 3. It resolves the key. A rerun under the source key seals the
     ///    source, unless another run holds the key or a schedule started the
     ///    source.
-    /// 4. It starts the new run with the input, the memo, the search
-    ///    attributes, the timeout and the retry policy of the source. The run
-    ///    starts at attempt 1 with no schedule. Its admission keys resolve
-    ///    from its input under the current policy of its type.
+    /// 4. It starts the new run with the input, the memo and the search
+    ///    attributes of the source. The run also keeps the callback
+    ///    targets, the context headers, the timeout and the retry policy of
+    ///    the source. It starts at attempt 1 with no schedule. Its admission
+    ///    keys resolve from its input under the current policy of its type.
     /// 5. It records the provenance `rerun` with the source id.
     ///
     /// # Errors
@@ -194,6 +198,8 @@ impl SqliteRuntime {
     /// - [`SqliteError::UnknownWorkflow`] for a type with no handler.
     /// - [`SqliteError::DeferrableStart`] for a start that a policy holds.
     /// - [`SqliteError::BlankWorkflowId`] for a blank override key.
+    /// - [`SqliteError::StoredCallbackTargets`] for a stored callback target
+    ///   that does not decode or that the live SSRF policy refuses.
     /// - [`SqliteError::Rerun`] for a refused source, with the Postgres text.
     /// - [`SqliteError::AlreadyExists`] when a run holds the override key.
     /// - [`SqliteError::PayloadTooDeep`] for an input past the depth cap.
@@ -211,17 +217,7 @@ impl SqliteRuntime {
             workflow_id_override,
             other_files_refusal,
         } = request;
-        // The clone and the checks below recurse over the input. So a deep
-        // override is refused first, and it drops without recursion.
-        let input_override = input_override
-            .map(|input| capped("workflow_input", input))
-            .transpose()?;
-        if workflow_id_override
-            .as_deref()
-            .is_some_and(|id| id.trim().is_empty())
-        {
-            return Err(SqliteError::BlankWorkflowId);
-        }
+        let input_override = checked_overrides(input_override, workflow_id_override.as_deref())?;
         let now = (self.now_fn)().as_millisecond();
         let tx = self.conn.transaction()?;
         let source = stored::source_row(&tx, exec)?.ok_or(SqliteError::ExecutionNotFound(exec))?;
@@ -229,9 +225,7 @@ impl SqliteRuntime {
             return Err(SqliteError::UnknownWorkflow(source.workflow_name));
         }
         let policy = self.workflow_policies.get(&source.workflow_name);
-        let admission = policy
-            .as_ref()
-            .map(crate::runtime::WorkflowPolicy::admission);
+        let admission = policy.as_ref().map(WorkflowPolicy::admission);
         let input = input_override
             .clone()
             .unwrap_or_else(|| source.input.clone());
@@ -241,6 +235,13 @@ impl SqliteRuntime {
                 feature,
             });
         }
+        // The rerun sends the targets that it copies, so it checks them
+        // first. Postgres checks them before the source state too.
+        let completion_callbacks = super::callbacks::checked_stored_targets(
+            self.callback_config.as_deref(),
+            exec,
+            source.completion_callbacks.as_deref(),
+        )?;
         if let Some(refusal) = source_refusal(&tx, exec, &source, input_override.as_ref())? {
             return Err(SqliteError::Rerun(refusal));
         }
@@ -268,6 +269,7 @@ impl SqliteRuntime {
             .clone()
             .filter(|memo| !autumn_harvest::erase::is_erasure_tombstone(memo));
         let search_attrs = cloned_search_attrs(&source);
+        let effects = super::completion::terminal_effects!(self);
         let started = start_in_tx(
             &tx,
             &source.workflow_name,
@@ -281,20 +283,24 @@ impl SqliteRuntime {
                 fields: RunFields {
                     memo: memo.as_ref(),
                     search_attrs: search_attrs.as_ref(),
-                    tenant: None,
+                    completion_callbacks: completion_callbacks.as_ref(),
+                    context_headers: source.context_headers.as_ref(),
+                    ..RunFields::default()
                 },
                 input_check: None,
                 admission,
-                gated: true,
-                mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+                frozen_keys: None,
+                gated: Some(effects.gates),
+                mint: effects.mint,
+                superseded: Fire::All(&effects),
+                metrics: effects.metrics,
             },
         )?;
-        let source_ref = exec.to_string();
         store::stamp_start_source(
             &tx,
             started.exec_id,
             StartSource::Rerun.as_str(),
-            Some(&source_ref),
+            Some(&exec.to_string()),
         )?;
         tx.commit()?;
         // The seal of the source ends its cache entry.
@@ -309,4 +315,22 @@ impl SqliteRuntime {
             source_sealed: will_seal,
         })
     }
+}
+
+/// The input override of a rerun after the depth cap, once the override key
+/// passes its blank check.
+///
+/// The clone and the later checks recurse over the input. So a deep
+/// override is refused first, and it drops without recursion.
+fn checked_overrides(
+    input_override: Option<Value>,
+    workflow_id_override: Option<&str>,
+) -> SqliteResult<Option<Value>> {
+    let input_override = input_override
+        .map(|input| capped("workflow_input", input))
+        .transpose()?;
+    if workflow_id_override.is_some_and(|id| id.trim().is_empty()) {
+        return Err(SqliteError::BlankWorkflowId);
+    }
+    Ok(input_override)
 }

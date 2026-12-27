@@ -391,7 +391,7 @@ pub fn derived_ramp_id(parts: &[Option<&str>]) -> uuid::Uuid {
 /// changed payload gets a new id, so every shard rewrites the ramp under
 /// that new id. A request with no key gets a new id.
 #[allow(clippy::result_large_err)]
-pub(super) fn fan_out_ramp_id(
+pub fn fan_out_ramp_id(
     headers: &axum::http::HeaderMap,
     route: &str,
     queue_name: &str,

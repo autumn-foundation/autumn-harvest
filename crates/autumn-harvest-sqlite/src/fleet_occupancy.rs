@@ -23,6 +23,17 @@
 //! So it must be synchronous. It must not wait on an async handle of the
 //! app, because that handle can wait on this driver.
 //!
+//! Slot mode keeps each workflow schedule in the file of the default slot.
+//! So the probe also reads the schedule queue of a completion trigger
+//! target in that file. A Postgres trigger reads it on the default shard.
+//! With `[database.fleet.ownership]`, another host can own the default
+//! slot. The probe then asks that host through a [`RemoteScheduleQueue`].
+//! That read blocks the driver inside its terminal transaction. So after a
+//! read that gets no answer, the probe asks no other host for
+//! [`REMOTE_BACKOFF`]. Each trigger in that window takes `default` at once,
+//! the answer of the failed read. A dead owner then costs one bounded wait
+//! for each window, not one wait for each trigger.
+//!
 //! The check is a read, not a lock, as on Postgres. A run that starts in
 //! another file between the read and the commit is not seen.
 //!
@@ -33,6 +44,8 @@
 //! clean close removes them.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use autumn_harvest::shard::ShardRouter;
 use autumn_harvest::shard_rules::{CrossShardOccupancy, UninspectedReasonKind, UninspectedShard};
@@ -85,10 +98,42 @@ pub trait FleetOccupancy: Send + Sync {
         workflow_name: &str,
         workflow_id: &str,
     ) -> CrossShardOccupancy;
+
+    /// The task queue of the schedule of `workflow_name` in the file of the
+    /// default slot.
+    ///
+    /// Slot mode keeps each workflow schedule in that file only. A Postgres
+    /// completion trigger reads the schedule queue of its target on the
+    /// default shard. So a trigger of another file reads it here.
+    ///
+    /// `None` means no such row, or a file that cannot be read. The trigger
+    /// then takes `default`, as the Postgres lookup does on an error. The
+    /// default implementation reads no file.
+    fn default_slot_schedule_queue(&self, _workflow_name: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Whether this host may read the file of a shard now.
 type Readable = Box<dyn Fn(ShardId) -> bool + Send + Sync>;
+
+/// Reads the schedule queue of a workflow type in the file of the default
+/// slot, on the host that owns that slot.
+///
+/// `Ok(None)` means no schedule row. `Err` means no answer, such as an owner
+/// that does not answer in time. The trigger then takes `default`, as the
+/// Postgres lookup does on an error. The read runs on the driver thread, so
+/// it must end within a bounded time.
+pub type RemoteScheduleQueue = Box<dyn Fn(&str) -> Result<Option<String>, String> + Send + Sync>;
+
+/// How long a probe asks no other host after a [`RemoteScheduleQueue`]
+/// read that got no answer.
+///
+/// An owner that does not answer is down or cut off until its lease lapses
+/// and another host takes the slot. Each read in that time waits its full
+/// bound on the driver thread. The window keeps one wait for each window.
+/// A recovered owner answers again after the window.
+pub const REMOTE_BACKOFF: Duration = Duration::from_secs(10);
 
 /// A [`FleetOccupancy`] that opens each other file read only.
 ///
@@ -101,6 +146,11 @@ pub struct SlotFileOccupancy {
     router: ShardRouter,
     files: Vec<(ShardId, PathBuf)>,
     readable: Readable,
+    remote: std::sync::OnceLock<RemoteScheduleQueue>,
+    /// How long the probe asks no other host after a failed read.
+    backoff: Duration,
+    /// When the last remote read got no answer.
+    failed_at: Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for SlotFileOccupancy {
@@ -124,7 +174,24 @@ impl SlotFileOccupancy {
             router,
             files,
             readable: Box::new(readable),
+            remote: std::sync::OnceLock::new(),
+            backoff: REMOTE_BACKOFF,
+            failed_at: Mutex::new(None),
         }
+    }
+
+    /// Set how long the probe asks no other host after a remote read that
+    /// got no answer. The default is [`REMOTE_BACKOFF`].
+    #[must_use]
+    pub const fn with_remote_backoff(mut self, backoff: Duration) -> Self {
+        self.backoff = backoff;
+        self
+    }
+
+    /// Set how this probe reads the schedule queue of the default slot
+    /// when another host owns it. A second call changes nothing.
+    pub fn set_remote_schedule_queue(&self, read: RemoteScheduleQueue) {
+        let _ = self.remote.set(read);
     }
 }
 
@@ -176,6 +243,84 @@ impl FleetOccupancy for SlotFileOccupancy {
         } else {
             CrossShardOccupancy::Indeterminate { uninspected }
         }
+    }
+
+    fn default_slot_schedule_queue(&self, workflow_name: &str) -> Option<String> {
+        let default = self.router.default_shard();
+        let (shard, path) = self.files.iter().find(|(shard, _)| *shard == default)?;
+        let read = if (self.readable)(*shard) {
+            if !path.exists() {
+                return None;
+            }
+            file_schedule_queue(path, workflow_name).map_err(|error| error.to_string())
+        } else {
+            // Another host owns the default slot. Ask it, else the read
+            // has no answer.
+            let remote = self.remote.get()?;
+            self.ask_remote(remote, workflow_name)
+        };
+        read.unwrap_or_else(|error| {
+            tracing::warn!(
+                %error,
+                workflow_name,
+                "harvest: could not read the schedule queue of the default slot; the trigger takes default"
+            );
+            None
+        })
+    }
+}
+
+impl SlotFileOccupancy {
+    /// The answer of `remote` for `workflow_name`, or an error at once in
+    /// the backoff window of a failed read.
+    ///
+    /// The probe keeps no answer. So each trigger reads the schedule as it
+    /// is now, as a Postgres trigger reads the default shard.
+    fn ask_remote(
+        &self,
+        remote: &RemoteScheduleQueue,
+        workflow_name: &str,
+    ) -> Result<Option<String>, String> {
+        let failed_at = *self
+            .failed_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = failed_at
+            && at.elapsed() < self.backoff
+        {
+            return Err("the owner of the default slot did not answer a recent read".to_owned());
+        }
+        let answer = remote(workflow_name);
+        let mut failed_at = self
+            .failed_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *failed_at = answer.is_err().then(Instant::now);
+        drop(failed_at);
+        answer
+    }
+}
+
+/// The task queue of the schedule `workflow_name` in the file at `path`.
+fn file_schedule_queue(
+    path: &Path,
+    workflow_name: &str,
+) -> crate::error::SqliteResult<Option<String>> {
+    crate::visibility::SqliteReader::open(path)?.schedule_queue(workflow_name)
+}
+
+impl crate::visibility::SqliteReader {
+    /// The task queue of the schedule of `workflow_name`, or `None` with no
+    /// schedule row. The read touches no payload column.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error when the file cannot be read.
+    pub fn schedule_queue(
+        &self,
+        workflow_name: &str,
+    ) -> crate::error::SqliteResult<Option<String>> {
+        crate::schedule::stored_queue(&self.conn, workflow_name)
     }
 }
 

@@ -1011,6 +1011,7 @@ fn signal(
         signal_payload: payload,
         idempotency_key,
         tenant: None,
+        queue: None,
     })
 }
 
@@ -1043,6 +1044,7 @@ pub fn undo_tree(
         signal_payload: serde_json::to_value(request)?,
         idempotency_key: None,
         tenant: None,
+        queue: None,
     })
 }
 

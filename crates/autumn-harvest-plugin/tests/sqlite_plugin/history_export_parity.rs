@@ -315,7 +315,7 @@ async fn batch_export_carries_deadline_metadata_for_replay() {
         document["deadline_at"].is_string(),
         "the batch export carries the deadline: {document}"
     );
-    assert!(document["queue_name"].is_null(), "{document}");
+    assert_eq!(document["queue_name"], "default", "{document}");
     assert!(document["context_headers"].is_null(), "{document}");
     assert!(stored.summary.started_at.value().is_some());
 

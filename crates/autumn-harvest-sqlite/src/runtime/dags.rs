@@ -13,12 +13,13 @@ use autumn_harvest::policy::{OverlapPolicy, Schedule, WorkflowSchedule};
 use autumn_harvest::schedule_patch::{
     ScheduleOverrideFields, ScheduleOverridePatch, WorkflowSchedulePatch,
 };
+use autumn_harvest::types::StartSource;
 use autumn_harvest::{DagInfo, WorkflowIdReusePolicy};
 use serde_json::Value;
 
+use super::completion::Fire;
 use crate::error::{SqliteError, SqliteResult};
 use crate::schedule::StoredCode;
-use crate::shard_identity::IdMint;
 use crate::{ExecutionId, schedule, store};
 
 use super::SqliteRuntime;
@@ -111,6 +112,7 @@ impl SqliteRuntime {
     ///   never fires, but it holds the `max_active_runs` of the DAG. A
     ///   trigger never installs the cadence of a scheduled DAG.
     /// - The DAG's `execution_timeout` applies, from its shadow workflow.
+    /// - The run records the `manual_trigger` origin and no slot.
     ///
     /// # Errors
     ///
@@ -138,12 +140,16 @@ impl SqliteRuntime {
         check_input_cap(&input, self.input_cap(dag_name))?;
         let now = (self.now_fn)().as_millisecond();
         self.ensure_dag_schedule(dag_name, now)?;
-        let config = self.start_config(dag_name, now)?;
+        // The run takes the declared queue of the DAG, else `default`, as the
+        // Postgres trigger does.
+        let queue = self.dags.get(dag_name).and_then(|info| info.default_queue);
+        let mut config = self.start_config(dag_name, now)?;
+        config.queue_name = queue.map(str::to_owned);
         let owner = self.gate_owner(dag_name);
         let tx = self.conn.transaction()?;
         // The gate binds before the pause and the run limit, as on Postgres.
         // The owner is the owner of the DAG.
-        super::admission::gate::check(&tx, dag_name, owner)?;
+        super::admission::gate::check_in!(self, &tx, dag_name, config.queue(), owner)?;
         let scheduled = schedule::load_manual(&tx, dag_name)?;
         if let Some(manual) = &scheduled {
             if manual.paused {
@@ -167,16 +173,30 @@ impl SqliteRuntime {
         }
         let policy = self.workflow_policies.get(dag_name);
         let workflow_id = format!("{dag_name}-{}", uuid::Uuid::new_v4());
+        let effects = super::completion::terminal_effects!(self);
+        // A trigger records the `schedule` source, as the Postgres trigger
+        // does. The reference is the id of the DAG schedule row.
+        let schedule_ref = scheduled
+            .as_ref()
+            .map(|_| schedule::schedule_id_on(dag_name, effects.mint.schedule_slot()).to_string());
         let fresh = FreshRun {
             config: &config,
             started_at: now,
-            fields: RunFields::default(),
+            fields: RunFields {
+                queue,
+                start_source: Some(StartSource::Schedule.as_str()),
+                start_source_ref: schedule_ref.as_deref(),
+                ..RunFields::default()
+            },
             input_check: None,
             admission: policy
                 .as_ref()
                 .map(crate::runtime::WorkflowPolicy::admission),
-            gated: false,
-            mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
+            frozen_keys: None,
+            gated: None,
+            mint: effects.mint,
+            superseded: Fire::All(&effects),
+            metrics: effects.metrics,
         };
         let outcome = start_in_tx(
             &tx,
@@ -187,8 +207,16 @@ impl SqliteRuntime {
             StartMatrix::Plain,
             fresh,
         )?;
+        // The run records the `manual_trigger` origin and no slot, as the
+        // Postgres trigger does. The origin filter of the run history reads it.
         if scheduled.is_some() {
-            store::set_schedule_name(&tx, outcome.exec_id, dag_name)?;
+            store::set_schedule_run(
+                &tx,
+                outcome.exec_id,
+                dag_name,
+                schedule::ORIGIN_MANUAL_TRIGGER,
+                None,
+            )?;
         }
         tx.commit()?;
         Ok(outcome.exec_id)
@@ -369,8 +397,14 @@ fn with_dag_fields(
 /// A trigger honors only two overlap policies. `AllowAll` skips the run
 /// limit, and each other policy applies it, as on Postgres. So the row
 /// stores `Skip` for each policy except `AllowAll`.
+///
+/// The row takes the declared queue of the DAG, else `default`, as the
+/// Postgres `lowered_schedule` does. An operator cadence keeps that queue.
+/// So a slot, a backfill slot and a trigger of the DAG face the gates of
+/// one queue.
 fn manual_row(dag: &DagInfo) -> WorkflowSchedule {
-    let mut row = WorkflowSchedule::new(dag.name, Schedule::Manual);
+    let mut row = WorkflowSchedule::new(dag.name, Schedule::Manual)
+        .with_queue_name(dag.default_queue.unwrap_or(store::DEFAULT_QUEUE));
     row.dag_name = Some(dag.name.to_string());
     row.max_active_runs = dag.max_active_runs;
     row.overlap_policy = match dag.overlap_policy {

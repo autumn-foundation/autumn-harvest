@@ -11,15 +11,20 @@
 //!   the row stays.
 //! - A bulk call acts on each row in its own transaction, so a refused row
 //!   rolls back no other row.
+//! - A replay or a redrive of a `CALLBACK` dead letter redrives its
+//!   completion delivery instead. It never touches the run.
 //!
 //! The drive pass drives each `RUNNING` run. So a replay or a redrive
 //! needs no task row here: the next drive resumes the run. A spread redrive
 //! holds each run until its slot with the `start_at` column, as a retry
-//! backoff does.
+//! backoff does. A spread replay or redrive of a `CALLBACK` dead letter
+//! makes its delivery due at its slot. A spread replay of an `activity`
+//! dead letter makes its requeued task due at its slot.
 
 use std::collections::HashSet;
 
 use autumn_harvest::WorkflowEvent;
+use autumn_harvest::completion_callback::DeliveryRedriveOutcome;
 use autumn_harvest::dlq_model::{
     BulkDlqFailure, BulkDlqResult, DlqAggregateParams, DlqAggregatePartial, DlqGroupDimension,
     RedriveFilter, RedriveOutcome, RedriveResult, group_dead_letter_rows, redrive_schedule,
@@ -29,6 +34,7 @@ use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::ExecutionId;
+use crate::completion_callback as callbacks;
 use crate::dead_letter::{self as stored, DeadLetter, DeadLetterSelection, ReopenWindows};
 use crate::error::{SqliteError, SqliteResult};
 use crate::store;
@@ -79,21 +85,78 @@ impl SqliteRuntime {
         aggregate(&self.conn, params)
     }
 
+    /// Write the dead letter `entry`, as the Postgres
+    /// `dlq::dead_letter_with_codecs` does. Returns the id of the row.
+    ///
+    /// `entry.input` is the input as its source row stores it. The row keeps
+    /// one envelope layer under the shared `dead_letter_input` rule. An input
+    /// that does not decode is kept as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::DeadLetterRefused`] for an entry with no run.
+    /// Each task of this backend belongs to a run. Returns the codec error
+    /// when the input cannot be encoded, or a persistence error.
+    pub fn dead_letter(
+        &mut self,
+        entry: &autumn_harvest::dlq_model::NewDeadLetterEntry,
+    ) -> SqliteResult<Uuid> {
+        let exec = entry
+            .workflow_exec_id
+            .map(ExecutionId::from_uuid)
+            .ok_or_else(|| {
+                SqliteError::DeadLetterRefused(
+                    "a dead letter on SQLite names its run: each task belongs to a run".to_owned(),
+                )
+            })?;
+        let input =
+            autumn_harvest::dlq_model::dead_letter_input(&self.payload_codecs, &entry.input)
+                .map_err(crate::codec::user_error)?;
+        let failed_at = (self.now_fn)().as_microsecond();
+        stored::write_entry(&self.conn, exec, entry, &input, failed_at)
+    }
+
     /// Replay the dead letter `id`, as the Postgres `replay_dead_letter`
     /// does. Returns the id of the run.
     ///
     /// The run must be `RUNNING`. The drive pass already drives it, so the
-    /// replay deletes the row and schedules nothing.
+    /// replay of a `workflow` row deletes the row and schedules nothing.
+    /// The replay of an `activity` row also puts its activity back on the
+    /// queue, as on Postgres, and returns the id of the new task.
+    ///
+    /// A `CALLBACK` dead letter redrives its completion delivery instead,
+    /// and returns the delivery id.
     ///
     /// # Errors
     ///
     /// Returns [`SqliteError::DeadLetterNotFound`] for an unknown row,
     /// [`SqliteError::ExecutionNotFound`] when its run is gone, and
     /// [`SqliteError::WorkflowNotRunning`] for a run in another state. A
-    /// refusal writes nothing.
+    /// `CALLBACK` row whose delivery is not `FAILED` is
+    /// [`SqliteError::DeadLetterRefused`]. A refusal writes nothing.
     pub fn replay_dead_letter(&mut self, id: Uuid) -> SqliteResult<Uuid> {
+        self.replay_dead_letter_at(id, None)
+    }
+
+    /// [`replay_dead_letter`](Self::replay_dead_letter) with a slot.
+    ///
+    /// The delivery of a `CALLBACK` row becomes due at `not_before`. So
+    /// does the requeued task of an `activity` row, as on Postgres. A
+    /// `workflow` row schedules nothing, because the drive pass resumes its
+    /// run.
+    fn replay_dead_letter_at(
+        &mut self,
+        id: Uuid,
+        not_before: Option<Timestamp>,
+    ) -> SqliteResult<Uuid> {
+        let now = (self.now_fn)();
         let tx = self.conn.transaction()?;
         let row = stored::get(&tx, id)?.ok_or(SqliteError::DeadLetterNotFound(id))?;
+        if is_callback(&row) {
+            let delivery = redrive_callback(&tx, &row, not_before, now)?;
+            tx.commit()?;
+            return Ok(delivery);
+        }
         let exec = run_of(&row)?;
         let run = stored::redrive_run(&tx, exec)?.ok_or(SqliteError::ExecutionNotFound(exec))?;
         if run.state != "RUNNING" {
@@ -102,9 +165,14 @@ impl SqliteRuntime {
                 state: run.state,
             });
         }
+        let requeued = if row.task_type.eq_ignore_ascii_case("activity") {
+            requeue_activity(&tx, &row, exec, &self.payload_codecs, not_before, now)?
+        } else {
+            None
+        };
         stored::delete(&tx, id)?;
         tx.commit()?;
-        Ok(exec.as_uuid())
+        Ok(requeued.unwrap_or_else(|| exec.as_uuid()))
     }
 
     /// Replay the dead letters `ids`, each in its own transaction, as the
@@ -113,12 +181,18 @@ impl SqliteRuntime {
     /// A missing row counts as skipped. Each other refusal goes into the
     /// failures. The result has `matched` at zero, and the caller sets it.
     ///
-    /// A replay schedules no task here, so this call has no spread window.
+    /// `spread_secs` spreads the rows over a window, as on Postgres. The
+    /// delivery of a `CALLBACK` row and the requeued task of an `activity`
+    /// row wait for their slots. A `workflow` row schedules nothing here.
     ///
     /// # Errors
     ///
     /// Returns no error of its own. Each row error goes into the result.
-    pub fn replay_dead_letter_batch(&mut self, ids: &[Uuid]) -> SqliteResult<BulkDlqResult> {
+    pub fn replay_dead_letter_batch(
+        &mut self,
+        ids: &[Uuid],
+        spread_secs: Option<u64>,
+    ) -> SqliteResult<BulkDlqResult> {
         let mut result = BulkDlqResult {
             matched: 0,
             acted_on: 0,
@@ -127,8 +201,10 @@ impl SqliteRuntime {
             dry_run: false,
             failures: Vec::new(),
         };
-        for &id in ids {
-            match self.replay_dead_letter(id) {
+        let window = redrive_spread_window(spread_secs, ids.len());
+        let schedule = redrive_schedule((self.now_fn)(), window, ids);
+        for (&id, not_before) in ids.iter().zip(schedule) {
+            match self.replay_dead_letter_at(id, not_before) {
                 Ok(_) => {
                     result.acted_on += 1;
                     result.ids.push(id.to_string());
@@ -149,22 +225,13 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error.
     pub fn count_bulk_filter_matches(&self, selection: &DeadLetterSelection) -> SqliteResult<i64> {
-        Ok(i64::try_from(self.bulk_matches(selection)?.0).unwrap_or(i64::MAX))
+        count_bulk_matches(&self.conn, selection)
     }
 
-    /// The match count of `selection` and the ids of its rows, oldest
-    /// first, up to its limit. A cause dimension filters before the limit,
-    /// as on Postgres.
+    /// The match count of `selection` and the ids of its rows. See
+    /// [`bulk_matches`].
     fn bulk_matches(&self, selection: &DeadLetterSelection) -> SqliteResult<(usize, Vec<Uuid>)> {
-        let filter = &selection.filter;
-        let rows: Vec<Uuid> = stored::bulk_candidates(&self.conn, selection)?
-            .into_iter()
-            .filter(|(_, error)| filter.cause_matches(error))
-            .map(|(id, _)| id)
-            .collect();
-        let limit = usize::try_from(filter.effective_limit()).unwrap_or(usize::MAX);
-        let matched = rows.len();
-        Ok((matched, rows.into_iter().take(limit).collect()))
+        bulk_matches(&self.conn, selection)
     }
 
     /// Replay the dead letters that `selection` matches, as the Postgres
@@ -182,7 +249,7 @@ impl SqliteRuntime {
         if selection.filter.dry_run {
             return Ok(dry_run_result(matched, &ids));
         }
-        let mut result = self.replay_dead_letter_batch(&ids)?;
+        let mut result = self.replay_dead_letter_batch(&ids, selection.filter.spread_secs)?;
         result.matched = matched;
         Ok(result)
     }
@@ -257,8 +324,7 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error.
     pub fn count_redrive_filter_matches(&self, filter: &RedriveFilter) -> SqliteResult<i64> {
-        let rows = stored::redrive_candidates(&self.conn, filter)?;
-        Ok(i64::try_from(rows.len()).unwrap_or(i64::MAX))
+        count_redrive_matches(&self.conn, filter)
     }
 
     /// Redrive the dead letter `id`, as the Postgres `redrive_dead_letter`
@@ -268,6 +334,9 @@ impl SqliteRuntime {
     /// a no-op. A live run also skips, and its stale row goes. A `FAILED`
     /// run reopens. The outcome then carries the id of the run, because a
     /// run here has no task row.
+    ///
+    /// A `CALLBACK` row redrives its completion delivery and carries the
+    /// delivery id. A run with no such delivery skips, and the row stays.
     ///
     /// # Errors
     ///
@@ -296,6 +365,18 @@ impl SqliteRuntime {
         let Some(row) = stored::get(&tx, id)? else {
             return Ok(RedriveOutcome::Skipped);
         };
+        if is_callback(&row) {
+            // An unknown delivery is a no-op, as a second redrive is. The
+            // dead letter then stays, as on Postgres.
+            return match redrive_callback(&tx, &row, not_before, now) {
+                Ok(delivery) => {
+                    tx.commit()?;
+                    Ok(RedriveOutcome::Redriven(delivery))
+                }
+                Err(SqliteError::DeadLetterNotFound(_)) => Ok(RedriveOutcome::Skipped),
+                Err(error) => Err(error),
+            };
+        }
         let exec = run_of(&row)?;
         let run = stored::redrive_run(&tx, exec)?.ok_or(SqliteError::ExecutionNotFound(exec))?;
         if LIVE_STATES.contains(&run.state.as_str()) {
@@ -430,6 +511,20 @@ impl SqliteReader {
         stored::list(&self.conn, limit, owner)
     }
 
+    /// The dead letters that `selection` matches, newest first, at most
+    /// `limit`. The Vantage dead-letter page reads them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or a corrupt stored value.
+    pub fn list_selected_dead_letters(
+        &self,
+        selection: &DeadLetterSelection,
+        limit: i64,
+    ) -> SqliteResult<Vec<DeadLetter>> {
+        stored::list_selected(&self.conn, selection, limit)
+    }
+
     /// The number of dead letters in this file.
     ///
     /// # Errors
@@ -437,6 +532,16 @@ impl SqliteReader {
     /// Returns a persistence error.
     pub fn dead_letter_count(&self) -> SqliteResult<i64> {
         stored::count(&self.conn)
+    }
+
+    /// The age in whole seconds at `now` of the newest dead letter of this
+    /// file, rounded up. `None` when the file holds no dead letter.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn dead_letter_newest_age_secs(&self, now: Timestamp) -> SqliteResult<Option<i64>> {
+        stored::newest_age_secs(&self.conn, now)
     }
 
     /// The aggregate of the dead letters of this file, as
@@ -451,6 +556,67 @@ impl SqliteReader {
     ) -> SqliteResult<DlqAggregatePartial> {
         aggregate(&self.conn, params)
     }
+
+    /// The dead letter `id`, or `None` when this file does not hold it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or a corrupt stored value.
+    pub fn dead_letter(&self, id: Uuid) -> SqliteResult<Option<DeadLetter>> {
+        stored::get(&self.conn, id)
+    }
+
+    /// The number of rows that `selection` matches, as
+    /// [`SqliteRuntime::count_bulk_filter_matches`] counts them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn count_bulk_filter_matches(&self, selection: &DeadLetterSelection) -> SqliteResult<i64> {
+        count_bulk_matches(&self.conn, selection)
+    }
+
+    /// The number of rows that `filter` matches, as
+    /// [`SqliteRuntime::count_redrive_filter_matches`] counts them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn count_redrive_filter_matches(&self, filter: &RedriveFilter) -> SqliteResult<i64> {
+        count_redrive_matches(&self.conn, filter)
+    }
+}
+
+/// The match count of `selection` on `conn` and the ids of its rows, oldest
+/// first, up to its limit. A cause dimension filters before the limit, as
+/// on Postgres.
+fn bulk_matches(
+    conn: &rusqlite::Connection,
+    selection: &DeadLetterSelection,
+) -> SqliteResult<(usize, Vec<Uuid>)> {
+    let filter = &selection.filter;
+    let rows: Vec<Uuid> = stored::bulk_candidates(conn, selection)?
+        .into_iter()
+        .filter(|(_, error)| filter.cause_matches(error))
+        .map(|(id, _)| id)
+        .collect();
+    let limit = usize::try_from(filter.effective_limit()).unwrap_or(usize::MAX);
+    let matched = rows.len();
+    Ok((matched, rows.into_iter().take(limit).collect()))
+}
+
+/// The number of rows on `conn` that `selection` matches, before its limit.
+fn count_bulk_matches(
+    conn: &rusqlite::Connection,
+    selection: &DeadLetterSelection,
+) -> SqliteResult<i64> {
+    Ok(i64::try_from(bulk_matches(conn, selection)?.0).unwrap_or(i64::MAX))
+}
+
+/// The number of rows on `conn` that `filter` matches, before its cap.
+fn count_redrive_matches(conn: &rusqlite::Connection, filter: &RedriveFilter) -> SqliteResult<i64> {
+    let rows = stored::redrive_candidates(conn, filter)?;
+    Ok(i64::try_from(rows.len()).unwrap_or(i64::MAX))
 }
 
 /// The aggregate of the dead letters on `conn`, as the Postgres
@@ -475,6 +641,55 @@ fn aggregate(
     })
 }
 
+/// Whether `row` is the dead letter of a completion delivery. The match
+/// ignores case, as on Postgres.
+fn is_callback(row: &DeadLetter) -> bool {
+    row.task_type
+        .eq_ignore_ascii_case(autumn_harvest::completion_callback::CALLBACK_DEAD_LETTER_TASK_TYPE)
+}
+
+/// Redrive the delivery of the `CALLBACK` dead letter `row` in `tx`, as the
+/// Postgres `redrive_callback_dead_letter` does. Returns the delivery id.
+///
+/// The delivery becomes due at `not_before`, or at `now` without a slot.
+/// A delivery id is stable across redrives, so it stands in for the id of
+/// a new task.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::DeadLetterNotFound`] when the run has no such
+/// delivery. Returns [`SqliteError::DeadLetterRefused`] with the Postgres
+/// text for a row with no run, or for a delivery that is not `FAILED`.
+fn redrive_callback(
+    tx: &rusqlite::Connection,
+    row: &DeadLetter,
+    not_before: Option<Timestamp>,
+    now: Timestamp,
+) -> SqliteResult<Uuid> {
+    let exec = row
+        .workflow_exec_id
+        .map(ExecutionId::from_uuid)
+        .ok_or_else(|| {
+            SqliteError::DeadLetterRefused(format!(
+                "dead-letter {} is a CALLBACK entry with no workflow_exec_id",
+                row.id
+            ))
+        })?;
+    let due = not_before.unwrap_or(now).as_millisecond();
+    let delivery = row.original_task_id;
+    match callbacks::redrive(tx, exec, delivery, due, now.as_microsecond())? {
+        DeliveryRedriveOutcome::Redriven => Ok(delivery),
+        DeliveryRedriveOutcome::NotFound => Err(SqliteError::DeadLetterNotFound(row.id)),
+        DeliveryRedriveOutcome::NotFailed { current_state } => {
+            Err(SqliteError::DeadLetterRefused(format!(
+                "cannot replay dead-letter {}: completion delivery {delivery} is \
+                 {current_state}, not FAILED",
+                row.id
+            )))
+        }
+    }
+}
+
 /// The run of the dead letter `row`.
 fn run_of(row: &DeadLetter) -> SqliteResult<ExecutionId> {
     row.workflow_exec_id
@@ -493,4 +708,85 @@ fn dry_run_result(matched: usize, ids: &[Uuid]) -> BulkDlqResult {
         dry_run: true,
         failures: Vec::new(),
     }
+}
+
+/// Put the activity of the dead letter `row` back on the queue, as the
+/// Postgres replay does. Returns the id of the new task row.
+///
+/// The new task runs the one scheduled activity of the name that has no
+/// terminal event, under the shared `replayed_activity` rule. With no such
+/// activity, the task would have no work. The Postgres worker drops such a
+/// task at its claim, so this replay adds none and returns `None`.
+///
+/// The task becomes due at `not_before`, or at `now` without a slot. Its
+/// `scheduled_at` anchor is the same time, as the Postgres `requeue_params`
+/// sets it. So a spread replay holds each task until its slot.
+///
+/// The input is decoded once under the shared `open_dead_letter_input`
+/// rule. A decoded input takes the column form of the enqueue. An input
+/// that does not decode keeps its stored bytes, and no codec sees it. The
+/// task keeps the attempt cap of the dead letter, and the worker resolves
+/// the other defaults of the activity at its first claim.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::DeadLetterRefused`] when more than one activity
+/// of the name waits, the codec error of the enqueue, or a persistence
+/// error.
+fn requeue_activity(
+    tx: &rusqlite::Connection,
+    row: &DeadLetter,
+    exec: ExecutionId,
+    codecs: &autumn_harvest::payload_codec::PayloadCodecs,
+    not_before: Option<Timestamp>,
+    now: Timestamp,
+) -> SqliteResult<Option<Uuid>> {
+    use autumn_harvest::dlq_model::{ReplayedActivity, open_dead_letter_input, replayed_activity};
+    let name = row.activity_name.as_deref().unwrap_or_default();
+    let history = store::load_history(tx, exec)?;
+    let activity_id = match replayed_activity(&history, name) {
+        ReplayedActivity::Pending(activity_id) => activity_id,
+        ReplayedActivity::Settled => return Ok(None),
+        ReplayedActivity::Ambiguous => {
+            return Err(SqliteError::DeadLetterRefused(format!(
+                "dead letter {} names activity '{name}', and more than one scheduled \
+                 activity of that name waits in its run",
+                row.id
+            )));
+        }
+    };
+    let (input, decoded) = open_dead_letter_input(codecs, row.input.clone());
+    let max_attempts = u32::try_from(row.attempts.max(1)).unwrap_or(1);
+    let due = not_before.unwrap_or(now).as_millisecond();
+    let task_id = if decoded {
+        crate::queue::enqueue_activity(
+            tx,
+            exec,
+            activity_id,
+            name,
+            &input,
+            &row.queue_name,
+            due,
+            Some(max_attempts),
+            None,
+            None,
+            None,
+            false,
+        )?
+    } else {
+        crate::queue::enqueue_activity_stored(
+            tx,
+            exec,
+            activity_id,
+            name,
+            &input,
+            &row.queue_name,
+            due,
+            Some(max_attempts),
+        )?
+    };
+    task_id
+        .parse()
+        .map_err(|error| SqliteError::Corrupt(format!("task id {task_id:?}: {error}")))
+        .map(Some)
 }

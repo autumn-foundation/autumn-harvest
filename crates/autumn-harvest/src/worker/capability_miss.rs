@@ -298,7 +298,7 @@ pub const fn capability_miss_decision(
 /// Thin wrapper over [`crate::policy::compute_retry_delay`] (1-based
 /// `attempt`), mirroring [`nd_block_backoff`].
 ///
-/// [`nd_block_backoff`]: super::strikes::nd_block_backoff
+/// [`nd_block_backoff`]: crate::nd_block::backoff
 #[must_use]
 pub fn capability_miss_backoff(misses_before_this_release: i32) -> Duration {
     crate::policy::compute_retry_delay(

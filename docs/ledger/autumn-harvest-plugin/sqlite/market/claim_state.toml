@@ -1,0 +1,10 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/sqlite/market/claim_state.rs`. See `docs/ledger/README.md`.
+# Each query is diesel on the SQLite control database. The scan reads diesel
+# as Postgres, so `backend` lists both.
+
+["ClaimStates::read"]
+driver = "per_request"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"

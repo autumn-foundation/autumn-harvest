@@ -21,58 +21,13 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use jiff_diesel::ToDiesel;
 use std::time::Duration;
 
-/// Builds the search-attrs diagnostic patch stamped on an execution when the
-/// engine records a replay divergence (issues #480/#603).
-///
-/// The patch holds `failure_cause`, plus whichever of
-/// `event_index`/`expected`/`actual`/`workflow_type`/`build_id` the
-/// [`crate::error::NonDeterministicDetails`] carries. Shared by
-/// the terminal failure path (`update_workflow_execution_failed`) and the
-/// non-terminal block path (`block_workflow_for_non_determinism`).
-pub(super) fn nd_search_attrs_patch(
-    details: &crate::error::NonDeterministicDetails,
-) -> std::collections::HashMap<String, Option<serde_json::Value>> {
-    let mut patch = std::collections::HashMap::new();
-    patch.insert(
-        "failure_cause".to_string(),
-        Some(serde_json::json!("non_determinism")),
-    );
-    if let Some(idx) = details.event_index {
-        patch.insert("event_index".to_string(), Some(serde_json::json!(idx)));
-    }
-    if let Some(ref exp) = details.expected {
-        patch.insert("expected".to_string(), Some(serde_json::json!(exp)));
-    }
-    if let Some(ref act) = details.actual {
-        patch.insert("actual".to_string(), Some(serde_json::json!(act)));
-    }
-    if let Some(ref wf_type) = details.workflow_type {
-        patch.insert(
-            "workflow_type".to_string(),
-            Some(serde_json::json!(wf_type)),
-        );
-    }
-    if let Some(ref bid) = details.build_id {
-        patch.insert("build_id".to_string(), Some(serde_json::json!(bid)));
-    }
-    patch
-}
+/// The search-attrs diagnostic patch of a replay divergence (issues #480 and
+/// #603). The shared [`crate::nd_block::search_attrs_patch`] builds it.
+pub(super) use crate::nd_block::search_attrs_patch as nd_search_attrs_patch;
 
-/// The inverse of [`nd_search_attrs_patch`]: every key that patch can stamp,
-/// mapped to `None` so `store::update_search_attrs` deletes it.
-///
-/// Three cases apply it. A previously ND-blocked execution replays cleanly
-/// (rollback recovery). A terminal transition closes out a previously-blocked
-/// execution (a second reset). A reset-from-history fork is created from a
-/// currently-blocked source (`reset.rs`, hence the `pub(crate)` re-export). So no
-/// stale divergence diagnostic survives on a healthy, terminal, or forked run.
-pub fn nd_search_attrs_clear_patch() -> std::collections::HashMap<String, Option<serde_json::Value>>
-{
-    crate::rerun_plan::DIVERGENCE_SEARCH_ATTRS
-        .into_iter()
-        .map(|k| (k.to_string(), None))
-        .collect()
-}
+/// The inverse of [`nd_search_attrs_patch`]. A reset fork of a blocked source
+/// applies it too (`reset.rs`, hence the public re-export).
+pub use crate::nd_block::search_attrs_clear_patch as nd_search_attrs_clear_patch;
 
 /// Moves the execution row `exec_id` from `RUNNING` to `FAILED` with `error`.
 ///

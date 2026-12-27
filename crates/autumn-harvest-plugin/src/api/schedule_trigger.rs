@@ -81,7 +81,10 @@ pub(super) async fn trigger_schedule_now(
             .registry
             .telemetry()
             .metrics
-            .record_schedule_manual_trigger(&schedule_display_name, "rejected_paused");
+            .record_schedule_manual_trigger(
+                &schedule_display_name,
+                ::autumn_harvest::telemetry::MANUAL_TRIGGER_REJECTED_PAUSED,
+            );
         return Err(AutumnError::bad_request_msg(format!(
             "schedule {schedule_id} is paused; pass ?force=true to trigger a paused schedule"
         ))
@@ -119,7 +122,10 @@ pub(super) async fn trigger_schedule_now(
                 .registry
                 .telemetry()
                 .metrics
-                .record_schedule_manual_trigger(&schedule_display_name, "rejected_exhausted");
+                .record_schedule_manual_trigger(
+                    &schedule_display_name,
+                    ::autumn_harvest::telemetry::MANUAL_TRIGGER_REJECTED_EXHAUSTED,
+                );
             return Err(AutumnError::bad_request_msg(format!(
                 "schedule {schedule_id} is exhausted (end_at or max_runs reached)"
             ))
@@ -229,10 +235,7 @@ pub(super) async fn trigger_schedule_now(
             wf_owner,
         );
         if let Some((gate_id, gate_reason, scope_kind)) = gate_hit {
-            let reason_label = match gate_reason.char_indices().nth(64) {
-                Some((idx, _)) => &gate_reason[..idx],
-                None => &gate_reason,
-            };
+            let reason_label = autumn_harvest::admission_gate::reason_label(&gate_reason);
             runtime
                 .registry
                 .telemetry()
@@ -304,7 +307,10 @@ pub(super) async fn trigger_schedule_now(
                 .registry
                 .telemetry()
                 .metrics
-                .record_schedule_manual_trigger(&schedule_display_name, "skipped_overlap");
+                .record_schedule_manual_trigger(
+                    &schedule_display_name,
+                    ::autumn_harvest::telemetry::MANUAL_TRIGGER_SKIPPED_OVERLAP,
+                );
             return Ok(Json(ScheduleTriggerResponse {
                 execution_id: None,
                 workflow_id,
@@ -349,7 +355,10 @@ pub(super) async fn trigger_schedule_now(
                 .registry
                 .telemetry()
                 .metrics
-                .record_schedule_manual_trigger(&schedule_display_name, "rejected_exhausted");
+                .record_schedule_manual_trigger(
+                    &schedule_display_name,
+                    ::autumn_harvest::telemetry::MANUAL_TRIGGER_REJECTED_EXHAUSTED,
+                );
             return Err(AutumnError::bad_request_msg(format!(
                 "schedule {schedule_id} run budget exhausted (concurrent trigger or tick)"
             ))
@@ -469,7 +478,10 @@ pub(super) async fn trigger_schedule_now(
                     .registry
                     .telemetry()
                     .metrics
-                    .record_schedule_manual_trigger(&schedule_display_name, "start_failed");
+                    .record_schedule_manual_trigger(
+                        &schedule_display_name,
+                        ::autumn_harvest::telemetry::MANUAL_TRIGGER_START_FAILED,
+                    );
                 return Err(map_error(e));
             }
         };
@@ -497,7 +509,7 @@ pub(super) async fn trigger_schedule_now(
                     .metrics
                     .record_schedule_manual_trigger(
                         &schedule_display_name,
-                        "rejected_oversized_input",
+                        ::autumn_harvest::telemetry::MANUAL_TRIGGER_REJECTED_OVERSIZED_INPUT,
                     );
                 return Err(AutumnError::bad_request_msg(format!(
                     "workflow input ({observed} bytes) exceeds cap ({effective_cap} bytes)"
@@ -611,7 +623,10 @@ pub(super) async fn trigger_schedule_now(
                     .registry
                     .telemetry()
                     .metrics
-                    .record_schedule_manual_trigger(&schedule_display_name, "deferred");
+                    .record_schedule_manual_trigger(
+                        &schedule_display_name,
+                        ::autumn_harvest::telemetry::MANUAL_TRIGGER_DEFERRED,
+                    );
                 return Ok(Json(ScheduleTriggerResponse {
                     execution_id: None,
                     workflow_id,
@@ -646,7 +661,10 @@ pub(super) async fn trigger_schedule_now(
                     .registry
                     .telemetry()
                     .metrics
-                    .record_schedule_manual_trigger(&schedule_display_name, "start_failed");
+                    .record_schedule_manual_trigger(
+                        &schedule_display_name,
+                        ::autumn_harvest::telemetry::MANUAL_TRIGGER_START_FAILED,
+                    );
                 return Err(map_error(e));
             }
         }
@@ -725,7 +743,10 @@ pub(super) async fn trigger_schedule_now(
                 let _ =
                     autumn_harvest::queue::refund_rate_limit_token(&mut exec_conn, bucket).await;
             }
-            (Some(exec_result.exec_id.as_uuid()), "fired")
+            (
+                Some(exec_result.exec_id.as_uuid()),
+                ::autumn_harvest::telemetry::MANUAL_TRIGGER_FIRED,
+            )
         }
         Err(e) => {
             // Undo the pre-increment so the budget reflects actual started workflows.
@@ -755,7 +776,10 @@ pub(super) async fn trigger_schedule_now(
                 .registry
                 .telemetry()
                 .metrics
-                .record_schedule_manual_trigger(&schedule_display_name, "start_failed");
+                .record_schedule_manual_trigger(
+                    &schedule_display_name,
+                    ::autumn_harvest::telemetry::MANUAL_TRIGGER_START_FAILED,
+                );
             return Err(map_error(e));
         }
     };

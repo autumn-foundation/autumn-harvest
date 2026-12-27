@@ -1,0 +1,6 @@
+["FleetGateStore::open"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_fleet_admission_gates"]
+measured = "unmeasured"

@@ -19,9 +19,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use jiff::Timestamp;
 
-use super::HarvestSqlite;
 use super::api::{ApiState, map_error};
-use super::ops::{expr_of, schedule_id};
+use super::ops::expr_of;
+use super::{HarvestSqlite, HarvestSqliteError};
+use crate::shard_fanout::FanoutRows;
 
 /// The preview and herd routes.
 pub fn routes() -> Router<ApiState> {
@@ -49,15 +50,15 @@ fn saturating_i32(count: u32) -> i32 {
 /// This backend keeps no row times and no fire claim, so `created_at` and
 /// `updated_at` hold the epoch and the claim is empty. No projection reads
 /// them. The answer of `PATCH /dags/{dag_name}` is this row, so it shows the
-/// epoch in both times.
-pub(super) fn harvest_row(row: &ScheduleSummary) -> HarvestSchedule {
+/// epoch in both times. `id` is the schedule id of the row in its file.
+pub(super) fn harvest_row(row: &ScheduleSummary, id: uuid::Uuid) -> HarvestSchedule {
     let (schedule_expr, timezone) = expr_of(&row.schedule);
     let (catchup_policy, catchup_window_secs) = row
         .config
         .catchup_policy
         .map_or((None, None), autumn_harvest::CatchupPolicy::to_db_columns);
     HarvestSchedule {
-        id: schedule_id(&row.workflow_name),
+        id,
         dag_name: row.dag_name.clone(),
         schedule_expr: Some(schedule_expr),
         timezone,
@@ -103,7 +104,7 @@ pub(super) fn harvest_row(row: &ScheduleSummary) -> HarvestSchedule {
 
 /// The exclusion dates of `calendar`. An unknown calendar excludes nothing,
 /// as on Postgres.
-async fn exclusions(
+pub(super) async fn exclusions(
     handle: &HarvestSqlite,
     calendar: Option<&str>,
 ) -> Result<Vec<jiff::civil::Date>, AutumnError> {
@@ -135,9 +136,9 @@ async fn preview(
         .await
         .map_err(map_error)?
         .into_iter()
-        .find(|row| schedule_id(&row.workflow_name) == id)
+        .find(|row| handle.schedule_id(&row.workflow_name) == id)
         .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {id}")))?;
-    let row = harvest_row(&row);
+    let row = harvest_row(&row, id);
     let excluded = exclusions(&handle, crate::api::preview_calendar(&row)).await?;
     let preview = crate::api::schedule_preview_from_row(row, count, from, &excluded);
     Ok((StatusCode::OK, Json(preview)).into_response())
@@ -169,24 +170,33 @@ async fn candidate(State(state): State<ApiState>, body: Bytes) -> Result<Respons
     Ok(candidate.respond(&excluded).into_response())
 }
 
-/// `GET /admin/schedules/herd`. One file is one shard, so the report is
-/// complete.
+/// `GET /admin/schedules/herd`. It reads each file, as Postgres reads each
+/// shard. In slot mode a code schedule lives on a slot file. A file that
+/// cannot be read makes the report `partial` and names its shard.
 async fn herd(
     State(state): State<ApiState>,
     Query(params): Query<crate::api::ScheduleHerdQuery>,
 ) -> Result<Response, AutumnError> {
     let from = crate::api::parse_from_param(params.from.as_deref())
         .map_err(AutumnError::bad_request_msg)?;
-    let rows: Vec<HarvestSchedule> = state
-        .handle()?
-        .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
-        .await
-        .map_err(map_error)?
-        .iter()
-        .map(harvest_row)
-        .collect();
+    let observations = super::fanout::observe(&state, |_, handle| async move {
+        let rows = handle
+            .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
+            .await?;
+        Ok::<_, HarvestSqliteError>(
+            rows.iter()
+                .map(|row| harvest_row(row, handle.schedule_id(&row.workflow_name)))
+                .collect::<Vec<_>>(),
+        )
+    })
+    .await;
+    let FanoutRows {
+        rows,
+        status,
+        unavailable_shards,
+    } = crate::api::build_schedule_fanout(observations);
     // The forecast is CPU work with no await point, as on Postgres.
-    let report = tokio::task::spawn_blocking(move || {
+    let mut report = tokio::task::spawn_blocking(move || {
         crate::api::build_herd_report(
             &rows,
             Timestamp::now(),
@@ -199,5 +209,7 @@ async fn herd(
     })
     .await
     .map_err(AutumnError::internal_server_error)?;
+    report.status = status;
+    report.unavailable_shards = unavailable_shards;
     Ok(Json(report).into_response())
 }

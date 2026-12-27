@@ -44,11 +44,29 @@ use super::{ActivitySpec, SqliteRuntime};
 
 /// The run configuration of a fork. A fork is a new chain origin with no
 /// retry policy, as on Postgres.
-fn fork_config(source: store::RunConfig, now_ms: i64) -> store::RunConfig {
-    store::RunConfig {
+///
+/// A fork at event 0 carries no decision to replay. So the build policy of
+/// its queue picks its build, as for a fresh start. A carried prefix needs
+/// a build that can replay it, so a later fork keeps the source build. The
+/// Postgres `fork_build` has the same rule.
+fn fork_config(
+    conn: &rusqlite::Connection,
+    exec: ExecutionId,
+    now_ms: i64,
+    fork_event_id: i64,
+) -> SqliteResult<store::RunConfig> {
+    let source = store::run_config(conn, exec)?;
+    let config = successor_config(source, now_ms, None, 1, None, ChainMode::NewOrigin);
+    let build = if fork_event_id > 0 {
+        config.build
+    } else {
+        store::RunBuild::Policy
+    };
+    Ok(store::RunConfig {
         retry_policy_json: None,
-        ..successor_config(source, now_ms, None, 1, None, ChainMode::NewOrigin)
-    }
+        build,
+        ..config
+    })
 }
 
 /// The most fork ancestors that a lineage walk reads, as on Postgres.
@@ -118,13 +136,15 @@ impl SqliteRuntime {
     ///
     /// One transaction does each step, so a refused fork writes nothing:
     ///
-    /// 1. It checks the source: an erased source or fork lineage, an
-    ///    unregistered type, and the input and activity overrides.
+    /// 1. It checks the source. A live fork checks its callback targets.
+    ///    Each fork checks an erased source or fork lineage, an unregistered
+    ///    type, and the input and activity overrides.
     /// 2. It resolves the fork point and checks it against the source
     ///    history, as [`validate_fork`] does.
     /// 3. It inserts the new run `RUNNING` with the caller's workflow id or a
-    ///    derived one. The run keeps the timeout, the memo and the search
-    ///    attributes of its source. It starts at attempt 1, with no retry
+    ///    derived one. The run keeps the timeout, the memo, the search
+    ///    attributes, the callback targets and the context headers of its
+    ///    source. It starts at attempt 1, with no retry
     ///    policy and no schedule. Its admission keys resolve from its input
     ///    under the current policy of its type.
     /// 4. It copies the source events up to the point and appends
@@ -135,6 +155,8 @@ impl SqliteRuntime {
     /// # Errors
     ///
     /// - [`SqliteError::ExecutionNotFound`] for an unknown id.
+    /// - [`SqliteError::StoredCallbackTargets`] for a live fork whose stored
+    ///   callback target does not decode, or fails the live SSRF policy.
     /// - [`SqliteError::Fork`] for a refusal, with the Postgres error.
     /// - [`SqliteError::QuotaExceeded`] when the tenant quota refuses the
     ///   new run.
@@ -174,6 +196,15 @@ impl SqliteRuntime {
         let new_exec = self.id_mint().exec_id();
         let tx = self.conn.transaction()?;
         let source = stored::source_row(&tx, exec)?.ok_or(SqliteError::ExecutionNotFound(exec))?;
+        // A live fork sends the targets that it copies, so it checks them
+        // first, as the Postgres route does. A recorded fork sends none.
+        if request.effects == ForkEffects::Live {
+            super::callbacks::checked_stored_targets(
+                self.callback_config.as_deref(),
+                exec,
+                source.completion_callbacks.as_deref(),
+            )?;
+        }
         if autumn_harvest::erase::execution_input_is_erased(&source.input) {
             return Err(WorkflowForkError::ErasedSource { exec_id: exec }.into());
         }
@@ -191,15 +222,14 @@ impl SqliteRuntime {
             .get(&source.workflow_name)
             .map(|policy| policy.admission().clone())
             .unwrap_or_default();
-        if let Some(input) = &request.input {
-            Self::check_input_override(
-                &self.workflow_infos,
-                &source.workflow_name,
-                &admission,
-                input,
-            )?;
-        }
-        Self::check_override_outputs(&self.activities, &request.activity_overrides)?;
+        Self::check_overrides(
+            &self.workflow_infos,
+            &self.activities,
+            self.payload_offloader.as_deref(),
+            &source.workflow_name,
+            &admission,
+            &request,
+        )?;
 
         // The decoded history, as the Postgres fork reads it.
         let events = store::load_history(&tx, exec)?;
@@ -215,9 +245,11 @@ impl SqliteRuntime {
             .input
             .clone()
             .unwrap_or_else(|| source.input.clone());
-        let config = fork_config(store::run_config(&tx, exec)?, now.as_millisecond());
-        // A fork admits a new run, so the gate binds, as on Postgres.
-        super::admission::gate::check(&tx, &source.workflow_name, admission.owner)?;
+        let config = fork_config(&tx, exec, now.as_millisecond(), fork_event_id)?;
+        // A fork admits a new run on the queue of its source, so the gate
+        // binds, as on Postgres.
+        let (name, queue) = (source.workflow_name.as_str(), config.queue());
+        super::admission::gate::check_in!(self, &tx, name, queue, admission.owner)?;
         store::insert_execution_with_config(
             &tx,
             new_exec,
@@ -237,11 +269,12 @@ impl SqliteRuntime {
         record_keys(&tx, new_exec, &keys)?;
         admit_run(
             &tx,
+            &*self.metrics,
             new_exec,
             &source.workflow_name,
             &admission,
             &keys,
-            false,
+            None,
         )?;
 
         let mark = write_history(&tx, exec, new_exec, &events, fork_event_id, &request)?;
@@ -267,6 +300,22 @@ impl SqliteRuntime {
             events_carried_over: plan.events_carried_over,
             effects: request.effects,
         })
+    }
+
+    /// Check the input override and the override outputs of `request`, in
+    /// the Postgres order.
+    fn check_overrides(
+        workflow_infos: &HashMap<String, WorkflowInfo>,
+        activities: &HashMap<String, ActivitySpec>,
+        offloader: Option<&autumn_harvest::payload_store::PayloadOffloader>,
+        workflow_name: &str,
+        admission: &AdmissionPolicy,
+        request: &WorkflowForkRequest,
+    ) -> Result<(), WorkflowForkError> {
+        if let Some(input) = &request.input {
+            Self::check_input_override(workflow_infos, workflow_name, admission, input)?;
+        }
+        Self::check_override_outputs(activities, offloader, &request.activity_overrides)
     }
 
     /// Apply the start checks of `workflow_name` to an input override: the
@@ -306,21 +355,29 @@ impl SqliteRuntime {
     }
 
     /// Apply the result byte cap of each named activity to its override
-    /// output, with the Postgres text. This backend has no offloader, so no
-    /// output is exempt.
+    /// output, with the Postgres text. An output that the store of
+    /// `offloader` takes out of line is exempt, as for a real result.
+    ///
+    /// The cap is the shared Postgres rule `raised_payload_cap` over the
+    /// registry of this process, as on Postgres. An activity that this
+    /// process does not register has the default cap.
     fn check_override_outputs(
         activities: &HashMap<String, ActivitySpec>,
+        offloader: Option<&autumn_harvest::payload_store::PayloadOffloader>,
         overrides: &[ForkActivityOverride],
     ) -> Result<(), WorkflowForkError> {
         for item in overrides {
-            let cap = activities
+            let declared = activities
                 .get(&item.activity_name)
-                .and_then(|spec| spec.dispatch.max_result_bytes)
-                .map_or(DEFAULT_MAX_ACTIVITY_RESULT_BYTES, |declared| {
-                    declared.max(DEFAULT_MAX_ACTIVITY_RESULT_BYTES)
-                });
+                .and_then(|spec| spec.dispatch.max_result_bytes);
+            let cap = autumn_harvest::builder::raised_payload_cap(
+                declared,
+                DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
+            );
             let observed = serde_json::to_vec(&item.output).map_or(0, |bytes| bytes.len() as u64);
-            if cap > 0 && observed > cap {
+            let offload_applies =
+                offloader.is_some_and(|offloader| observed > offloader.threshold());
+            if cap > 0 && observed > cap && !offload_applies {
                 return Err(WorkflowForkError::InvalidOverride {
                     message: format!(
                         "the output of '{}' occurrence {} has {observed} bytes, over the cap of \
@@ -502,7 +559,22 @@ pub(super) fn recorded_fork_refusal(
     outcome: &WorkflowOutcome,
     pending: &[WorkflowCommand],
 ) -> Option<String> {
-    if !matches!(fork_marker(history), Some((_, ForkEffects::Recorded))) {
+    let effects = fork_marker(history).map(|(_, effects)| effects);
+    fork_effects_refusal(effects, outcome, pending)
+}
+
+/// The refusal of [`recorded_fork_refusal`] for a run whose last fork
+/// marker has `effects`. `None` stands for a run with no marker.
+///
+/// The deciding process of a remote cycle reads the marker before the
+/// executor takes the history. It then refuses the same cycles before a
+/// local body runs.
+pub(super) fn fork_effects_refusal(
+    effects: Option<ForkEffects>,
+    outcome: &WorkflowOutcome,
+    pending: &[WorkflowCommand],
+) -> Option<String> {
+    if effects != Some(ForkEffects::Recorded) {
         return None;
     }
     recorded_outcome_refusal(outcome, pending).map(|command| {

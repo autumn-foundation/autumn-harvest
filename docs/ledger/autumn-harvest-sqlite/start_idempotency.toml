@@ -1,0 +1,33 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/start_idempotency.rs`. See `docs/ledger/README.md`.
+
+["claim"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_start_idempotency"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/start_idempotency.md"
+
+["claimed"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions", "harvest_start_idempotency"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/start_idempotency.md"
+
+["delete_dangling"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_executions", "harvest_start_idempotency"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/start_idempotency.md"
+
+["purge_expired"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_start_idempotency"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/start_idempotency.md"

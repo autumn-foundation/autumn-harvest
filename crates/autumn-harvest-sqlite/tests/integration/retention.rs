@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use autumn_harvest::WorkflowIdReusePolicy;
 use autumn_harvest::prelude::*;
+use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_sqlite::{ActivitySpec, RunState, SqliteError, SqliteRuntime};
 use jiff::Timestamp;
 use rusqlite::Connection;
@@ -319,4 +320,273 @@ async fn a_purge_removes_the_dead_letters_of_the_run() {
         )
         .unwrap();
     assert_eq!(left, 0);
+}
+
+// ── Completion callback rows ─────────────────────────────────────────────────
+
+/// Insert one delivery row of `exec` in `state`, with `payload`. Returns its
+/// id. The row is due far in the future, so no pump claims it.
+fn insert_delivery(
+    path: &std::path::Path,
+    exec: &str,
+    index: i64,
+    state: &str,
+    payload: &serde_json::Value,
+) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    Connection::open(path)
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_completion_deliveries \
+               (id, exec_id, callback_index, workflow_name, workflow_id, target_url, \
+                event_filter, terminal_state, payload, state, attempt, max_attempts, \
+                retry_policy, next_attempt_at, created_at_us, updated_at_us) \
+             VALUES (?1, ?2, ?3, 'echo', 'echo', 'https://receiver.example.com/hook', \
+                     '{\"type\":\"AnyTerminal\"}', 'COMPLETED', ?4, ?5, 0, 5, '{}', \
+                     ?6, ?7, ?7)",
+            rusqlite::params![
+                id,
+                exec,
+                index,
+                payload.to_string(),
+                state,
+                i64::MAX / 2,
+                Timestamp::now().as_microsecond(),
+            ],
+        )
+        .unwrap();
+    id
+}
+
+/// Insert the `CALLBACK` dead letter of the delivery `delivery` of `exec`.
+/// Returns its id.
+fn insert_callback_dead_letter(path: &std::path::Path, exec: &str, delivery: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    Connection::open(path)
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_dead_letters \
+               (id, original_task_id, queue_name, task_type, exec_id, input_json, error, \
+                attempts, failed_at) \
+             VALUES (?1, ?2, 'completion-callback', 'CALLBACK', ?3, ?4, \
+                     'delivery exhausted 5 attempts', 5, ?5)",
+            rusqlite::params![
+                id,
+                delivery,
+                exec,
+                json!({ "delivery_id": delivery, "state": "COMPLETED" }).to_string(),
+                Timestamp::now().as_microsecond(),
+            ],
+        )
+        .unwrap();
+    id
+}
+
+/// The count of rows of `table` whose `id` is `id`.
+fn rows_with_id(path: &std::path::Path, table: &str, id: &str) -> i64 {
+    Connection::open(path)
+        .unwrap()
+        .query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE id = ?1"),
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// The states of the delivery rows of `exec`, in index order.
+fn delivery_states(path: &std::path::Path, exec: &str) -> Vec<String> {
+    let conn = Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT state FROM harvest_completion_deliveries WHERE exec_id = ?1 \
+             ORDER BY callback_index",
+        )
+        .unwrap();
+    stmt.query_map([exec], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Start `echo` and drive it to its end. The history replays.
+async fn completed_echo(rt: &mut SqliteRuntime) -> String {
+    let exec = rt.start_workflow("echo", json!(1)).unwrap();
+    assert!(matches!(
+        rt.run_until_blocked(exec).await.unwrap(),
+        RunState::Completed(_)
+    ));
+    let report = WorkflowReplayer::new()
+        .register_fn("echo", echo_info().handler)
+        .replay_from_events(rt.load_history(exec).unwrap())
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{report}"
+    );
+    exec.to_string()
+}
+
+/// A one-hour policy, applied two hours on.
+fn purge_with_two_hours_on(
+    rt: &mut SqliteRuntime,
+    dry_run: bool,
+) -> autumn_harvest_sqlite::PurgeReport {
+    let policy = autumn_harvest_sqlite::PurgePolicy::new()
+        .max_age(HOUR)
+        .dry_run(dry_run);
+    rt.purge_with_as_of(
+        Timestamp::now() + jiff::SignedDuration::from_hours(2),
+        &policy,
+    )
+    .unwrap()
+}
+
+/// Mirrors `retention_preserves_a_failed_callback_delivery_and_its_dead_letter`.
+///
+/// An operator must still redrive a `FAILED` delivery after its run goes.
+/// So the delivery row and its `CALLBACK` dead letter stay, and the dead
+/// letter stays in the list.
+#[tokio::test]
+async fn retention_preserves_a_failed_callback_delivery_and_its_dead_letter() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("purge.sqlite3");
+    let mut rt = runtime(&path);
+    let exec = completed_echo(&mut rt).await;
+    let delivery = insert_delivery(&path, &exec, 0, "FAILED", &json!({ "state": "COMPLETED" }));
+    let letter = insert_callback_dead_letter(&path, &exec, &delivery);
+
+    assert_eq!(purge_two_hours_on(&mut rt), 1);
+
+    assert!(matches!(
+        rt.describe(exec.parse().unwrap()),
+        Err(SqliteError::ExecutionNotFound(_))
+    ));
+    assert_eq!(
+        rows_with_id(&path, "harvest_completion_deliveries", &delivery),
+        1,
+        "a FAILED delivery survives the retention of its run"
+    );
+    assert_eq!(
+        rows_with_id(&path, "harvest_dead_letters", &letter),
+        1,
+        "its CALLBACK dead letter survives too"
+    );
+    assert_eq!(rt.dead_letter_count().unwrap(), 1, "the list still has it");
+}
+
+/// The per-run delete of the Postgres purge removes a `DELIVERED` delivery
+/// with its run. A `PENDING`, `INFLIGHT` or `FAILED` delivery stays.
+#[tokio::test]
+async fn retention_deletes_only_the_delivered_deliveries_of_a_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("purge.sqlite3");
+    let mut rt = runtime(&path);
+    let exec = completed_echo(&mut rt).await;
+    for (index, state) in ["DELIVERED", "PENDING", "INFLIGHT", "FAILED"]
+        .into_iter()
+        .enumerate()
+    {
+        let index = i64::try_from(index).unwrap();
+        insert_delivery(&path, &exec, index, state, &json!({}));
+    }
+
+    let report = purge_with_two_hours_on(&mut rt, false);
+
+    assert_eq!(report.removed, 1);
+    assert_eq!(
+        delivery_states(&path, &exec),
+        ["PENDING", "INFLIGHT", "FAILED"],
+        "only the DELIVERED row goes with its run"
+    );
+}
+
+/// Mirrors `retention_reclaims_an_orphaned_delivered_completion_delivery`.
+///
+/// A delivery can resolve to `DELIVERED` after its run is gone. Each pass
+/// deletes such an orphan. An orphan that is not `DELIVERED` stays, and so
+/// does a `DELIVERED` row of a live run.
+#[tokio::test]
+async fn retention_reclaims_an_orphaned_delivered_completion_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("purge.sqlite3");
+    let mut rt = runtime(&path);
+    let orphan_delivered = insert_delivery(
+        &path,
+        &uuid::Uuid::new_v4().to_string(),
+        0,
+        "DELIVERED",
+        &json!({}),
+    );
+    let orphan_failed = insert_delivery(
+        &path,
+        &uuid::Uuid::new_v4().to_string(),
+        0,
+        "FAILED",
+        &json!({}),
+    );
+    let live = rt.start_workflow("busy", json!(1)).unwrap();
+    rt.run_until_blocked(live).await.unwrap();
+    let live_delivered = insert_delivery(&path, &live.to_string(), 0, "DELIVERED", &json!({}));
+
+    let report = purge_with_two_hours_on(&mut rt, false);
+
+    assert_eq!(report.removed, 0, "no run is a candidate");
+    assert_eq!(report.reclaimed_deliveries, 1, "{report:?}");
+    let table = "harvest_completion_deliveries";
+    assert_eq!(rows_with_id(&path, table, &orphan_delivered), 0);
+    assert_eq!(
+        rows_with_id(&path, table, &orphan_failed),
+        1,
+        "a FAILED orphan waits for a redrive"
+    );
+    assert_eq!(
+        rows_with_id(&path, table, &live_delivered),
+        1,
+        "the row of a live run is no orphan"
+    );
+}
+
+/// A dry run removes nothing, so it reclaims no orphaned delivery.
+#[tokio::test]
+async fn a_dry_run_reclaims_no_orphaned_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("purge.sqlite3");
+    let mut rt = runtime(&path);
+    let orphan = insert_delivery(
+        &path,
+        &uuid::Uuid::new_v4().to_string(),
+        0,
+        "DELIVERED",
+        &json!({}),
+    );
+
+    let report = purge_with_two_hours_on(&mut rt, true);
+
+    assert_eq!(report.reclaimed_deliveries, 0);
+    assert_eq!(
+        rows_with_id(&path, "harvest_completion_deliveries", &orphan),
+        1
+    );
+}
+
+/// The plain purge reclaims an orphan too.
+#[tokio::test]
+async fn the_plain_purge_reclaims_an_orphaned_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("purge.sqlite3");
+    let mut rt = runtime(&path);
+    let orphan = insert_delivery(
+        &path,
+        &uuid::Uuid::new_v4().to_string(),
+        0,
+        "DELIVERED",
+        &json!({}),
+    );
+
+    assert_eq!(purge_two_hours_on(&mut rt), 0);
+    assert_eq!(
+        rows_with_id(&path, "harvest_completion_deliveries", &orphan),
+        0
+    );
 }

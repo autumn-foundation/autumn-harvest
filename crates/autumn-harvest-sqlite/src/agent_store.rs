@@ -80,10 +80,10 @@ impl SqliteAgentStoreDb {
         // As in `SqliteRuntime::open`: wait for another writer, and keep a
         // commit across a crash. The rows hold text in clear, so a delete
         // or a rewrite also zeroes the freed pages.
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        crate::wal_mode::enter(&conn)?;
         conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;\n\
-             PRAGMA journal_mode = WAL;\n\
-             PRAGMA synchronous = FULL;\n\
+            "PRAGMA synchronous = FULL;\n\
              PRAGMA secure_delete = ON;",
         )?;
         conn.execute_batch(AGENT_STORE_SCHEMA)?;

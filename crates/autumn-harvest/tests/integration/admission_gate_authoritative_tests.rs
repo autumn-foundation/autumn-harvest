@@ -1781,6 +1781,108 @@ async fn completion_trigger_scoped_gate_matches_and_misses() {
     assert_eq!(metrics.blocked()[0].0, "workflow_name");
 }
 
+/// Declares an owner for one workflow type in the process-global metadata
+/// mirror, and takes the entry away on drop. Other entries stay as they are.
+struct OwnerEntry(&'static str);
+
+impl OwnerEntry {
+    fn install(workflow_name: &'static str, owner: &str) -> Self {
+        autumn_harvest::completion_trigger::GLOBAL_WORKFLOW_METADATA
+            .write()
+            .expect("metadata lock")
+            .get_or_insert_with(std::collections::HashMap::new)
+            .insert(
+                workflow_name.to_string(),
+                autumn_harvest::completion_trigger::WorkflowMetadata {
+                    concurrency: None,
+                    max_input_bytes: None,
+                    owner: Some(owner.to_string()),
+                    runbook_url: None,
+                    severity: None,
+                    input_schema: None,
+                    execution_timeout: None,
+                    chain_execution_timeout: None,
+                    sla: None,
+                    retry_policy: None,
+                    quota: None,
+                },
+            );
+        Self(workflow_name)
+    }
+}
+
+impl Drop for OwnerEntry {
+    fn drop(&mut self) {
+        if let Ok(mut lock) = autumn_harvest::completion_trigger::GLOBAL_WORKFLOW_METADATA.write()
+            && let Some(map) = lock.as_mut()
+        {
+            map.remove(self.0);
+        }
+    }
+}
+
+/// An owner gate matches a completion-trigger target by the owner that the
+/// registry declares for the target type. A gate of another owner lets the
+/// start proceed. A gate of the owner blocks it, and the fires row records
+/// `admission_blocked`. SQLite twin:
+/// `remote_frozen_triggers::an_owner_gate_blocks_a_target_that_the_decider_owns`.
+#[tokio::test]
+async fn completion_trigger_owner_gate_matches_the_owner_of_the_target() {
+    let _guard = TEST_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (url, _c) = setup_db().await;
+    let pool = build_pool(&url);
+    let mut conn = pool.get().await.unwrap();
+    scrub(&mut conn).await;
+    install_global_router(ShardRouter::default());
+    let _owner = OwnerEntry::install("ag_target_wf", "payments");
+
+    let trigger_id = Uuid::new_v4();
+    insert_trigger(&mut conn, trigger_id).await;
+
+    let miss_source = start_completed_source(&mut conn, "ag-src-owner-miss").await;
+    set_global_admission_gate_cache(Some(scoped_cache(GateScope::Owner("billing".to_string()))));
+    evaluate_triggers_for_execution(&mut conn, miss_source, TerminalState::Completed, None)
+        .await
+        .expect("evaluate miss");
+    set_global_admission_gate_cache(None);
+    assert_eq!(
+        target_exec_count(&mut conn).await,
+        1,
+        "a gate of another owner must not block the target start"
+    );
+
+    let hit_source = start_completed_source(&mut conn, "ag-src-owner-hit").await;
+    set_global_admission_gate_cache(Some(scoped_cache(GateScope::Owner("payments".to_string()))));
+    let metrics = CapturingMetrics::default();
+    evaluate_triggers_for_execution(
+        &mut conn,
+        hit_source,
+        TerminalState::Completed,
+        Some(&metrics),
+    )
+    .await
+    .expect("evaluate hit");
+    set_global_admission_gate_cache(None);
+    assert_eq!(
+        target_exec_count(&mut conn).await,
+        1,
+        "a gate of the owner of the target must block the start"
+    );
+    assert_eq!(metrics.blocked().len(), 1);
+    assert_eq!(metrics.blocked()[0].0, "owner");
+    let fires: Vec<OutcomeRow> = diesel::sql_query(
+        "SELECT outcome FROM harvest_completion_trigger_fires WHERE source_exec_id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(hit_source.as_uuid())
+    .load(&mut conn)
+    .await
+    .expect("load fires");
+    assert_eq!(fires.len(), 1, "one fires row recorded");
+    assert_eq!(fires[0].outcome.as_deref(), Some("admission_blocked"));
+}
+
 /// Issue #618: a persisted admission gate loaded at startup must block a
 /// completion trigger that fires in the boot window. The gate loads via the
 /// REAL `load_active_gates` boot-load path, which the plugin runs BEFORE it

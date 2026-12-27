@@ -15,13 +15,17 @@
 //! Docker-backed (the #543/#544/#601 precedent).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use autumn_harvest::models::NewWorkflowExecution;
-use autumn_harvest::shard::ShardedDbPool;
+use autumn_harvest::scheduler::{DagCatalog, SchedulerMonitor};
+use autumn_harvest::shard::{ShardRouter, ShardedDbPool};
 use autumn_harvest::types::{ExecutionId, ShardId};
-use autumn_harvest::worker::DbPool;
+use autumn_harvest::worker::{DbPool, HandlerRegistry};
 use autumn_harvest_plugin::HarvestDbPool;
-use autumn_harvest_plugin::api::{HarvestApiState, harvest_api_router};
+use autumn_harvest_plugin::api::{
+    HarvestApiRuntime, HarvestApiState, HarvestRetentionRuntime, harvest_api_router,
+};
 use autumn_web::reexports::axum;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -144,6 +148,31 @@ fn build_pool(url: &str) -> DbPool {
 /// Sharded, admin-gated app. `shard1_down = true` points shard 1 at a
 /// non-existent database so its pool fails to acquire a connection.
 fn build_app(url0: &str, url1: &str, shard1_down: bool) -> HarvestApiApp {
+    harvest_api_router(sharded_state(url0, url1, shard1_down))
+}
+
+/// Like [`build_app`], but with a started runtime. A route that reads the
+/// queues or the registry of the runtime answers `400` without one. The
+/// runtime serves the `default` queue, and its router knows both shards.
+fn build_app_with_runtime(url0: &str, url1: &str) -> HarvestApiApp {
+    let api_state = sharded_state(url0, url1, false);
+    let shards = vec![ShardId::new(0), ShardId::new(1)];
+    api_state.install(HarvestApiRuntime::new(
+        Arc::new(HandlerRegistry::new(vec![], vec![])),
+        Arc::new(DagCatalog::default()),
+        Arc::new(Vec::new()),
+        Some("fanout-degradation-test".to_string()),
+        vec!["default".to_string()],
+        SchedulerMonitor::offline(),
+        HarvestRetentionRuntime::disabled(autumn_harvest::RetentionConfig::default()),
+        ShardRouter::new(shards.clone(), shards, ShardId::new(0)),
+    ));
+    harvest_api_router(api_state)
+}
+
+/// The admin-gated state of [`build_app`], with its two shard pools and no
+/// runtime.
+fn sharded_state(url0: &str, url1: &str, shard1_down: bool) -> HarvestApiState {
     let mut pools = BTreeMap::new();
     pools.insert(ShardId::new(0), build_pool(url0));
     let shard1_url = if shard1_down {
@@ -159,7 +188,7 @@ fn build_app(url0: &str, url1: &str, shard1_down: bool) -> HarvestApiApp {
     let api_state = HarvestApiState::new();
     api_state.set_admin_auth_boundary(true);
     api_state.install_storage_pool(storage);
-    harvest_api_router(api_state)
+    api_state
 }
 
 async fn get_json(app: &HarvestApiApp, uri: &str) -> (StatusCode, Value) {
@@ -676,4 +705,237 @@ async fn by_id_read_still_503s_when_a_shard_is_down() {
         StatusCode::SERVICE_UNAVAILABLE,
         "the #805 by-id resolver must keep 503-to-avoid-false-404 semantics"
     );
+}
+
+// ── The schedule herd and the schedule decisions read each shard ────────────
+
+/// Register an hourly interval schedule of `workflow_name` on the shard at
+/// `url`, and return its row id.
+async fn seed_interval_schedule(url: &str, workflow_name: &str) -> Uuid {
+    use autumn_harvest::policy::{Schedule, WorkflowSchedule};
+    use autumn_harvest::scheduler::register_workflow_schedules;
+    use autumn_harvest::schema::harvest_schedules;
+
+    let mut conn = <AsyncPgConnection as AsyncConnection>::establish(url)
+        .await
+        .expect("connect");
+    let schedule = WorkflowSchedule::new(
+        workflow_name,
+        Schedule::Interval(std::time::Duration::from_secs(3600)),
+    );
+    register_workflow_schedules(&mut conn, std::slice::from_ref(&schedule))
+        .await
+        .expect("register the schedule");
+    harvest_schedules::table
+        .filter(harvest_schedules::workflow_name.eq(workflow_name))
+        .select(harvest_schedules::id)
+        .first::<Uuid>(&mut conn)
+        .await
+        .expect("the schedule row")
+}
+
+/// The herd report reads the schedule rows of every shard. Twin of the
+/// SQLite `the_herd_report_reads_the_schedule_of_a_slot_file`.
+#[tokio::test]
+async fn get_schedule_herd_reads_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let id = seed_interval_schedule(&url1, "herd_on_one").await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/admin/schedules/herd?hours=2").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body["status"], "complete", "got {body}");
+    let unanchored: Vec<&str> = body["unanchored"]
+        .as_array()
+        .expect("unanchored array")
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert_eq!(unanchored, vec![id.to_string().as_str()], "got {body}");
+}
+
+/// A down shard makes the herd report `partial` and names the shard. Twin
+/// of the SQLite `a_slot_of_another_host_makes_the_schedule_reads_partial`.
+#[tokio::test]
+async fn get_schedule_herd_partial_names_down_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, true);
+
+    let (status, body) = get_json(&app, "/admin/schedules/herd").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_names_down_shard(&body);
+}
+
+/// The fleet decision list reads every shard, and each row names its shard.
+/// Twin of the SQLite
+/// `the_decision_list_reads_each_slot_file_and_names_its_shard` and
+/// `the_decision_list_reads_a_slot_of_another_host_through_its_owner`.
+#[tokio::test]
+async fn fleet_decisions_name_the_shard_of_each_row() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let id = seed_interval_schedule(&url1, "decided_on_one").await;
+    let mut conn = <AsyncPgConnection as AsyncConnection>::establish(&url1)
+        .await
+        .expect("connect");
+    let occurred_at = jiff::Timestamp::now();
+    autumn_harvest::schedule_decision::record_decision_graceful(
+        &mut conn,
+        None,
+        Some(id),
+        "decided_on_one",
+        "workflow",
+        "fired",
+        "fired_ok",
+        None,
+        occurred_at,
+        occurred_at + jiff::SignedDuration::from_hours(1),
+        1,
+    )
+    .await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/admin/schedules/decisions").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    let rows = body.as_array().expect("a bare array");
+    assert_eq!(rows.len(), 1, "got {body}");
+    assert_eq!(rows[0]["shard_id"], 1, "got {body}");
+    assert_eq!(rows[0]["schedule_id"], id.to_string(), "got {body}");
+}
+
+/// The fleet decision list fails on a down shard. It has no partial
+/// envelope. Twin of the SQLite
+/// `a_slot_file_that_cannot_open_fails_the_decision_list`.
+#[tokio::test]
+async fn fleet_decisions_fail_when_a_shard_is_down() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, true);
+
+    let (status, body) = get_json(&app, "/admin/schedules/decisions").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "got {body}");
+}
+
+/// The routing read and the compat read reach every shard, so no shard is
+/// a shard error. Twin of the SQLite
+/// `the_build_routing_reads_reach_a_slot_of_another_host`.
+#[tokio::test]
+async fn build_routing_reads_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/admin/build-routing").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body["shard_errors"], serde_json::json!([]), "got {body}");
+    let (status, body) = get_json(&app, "/admin/build-routing/compat").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body["shard_errors"], serde_json::json!([]), "got {body}");
+}
+
+/// The summary list reads every shard and answers. Twin of the SQLite
+/// `the_summary_list_reads_a_slot_of_another_host`.
+#[tokio::test]
+async fn summaries_read_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/workflows/summaries").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body["summaries"], serde_json::json!([]), "got {body}");
+}
+
+/// The scaling signal sums the task counts of every shard and answers.
+/// Twin of the SQLite `the_scaling_signal_reads_a_slot_of_another_host`.
+#[tokio::test]
+async fn scaling_signal_reads_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/admin/queues/scaling").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert!(body.is_array(), "got {body}");
+}
+
+/// The admission reads read every shard and answer. The quota view is
+/// complete. Twin of the SQLite
+/// `the_admission_reads_reach_a_slot_of_another_host`. The concurrency and
+/// quota reads need the runtime, as a started plugin has.
+#[tokio::test]
+async fn admission_reads_read_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app_with_runtime(&url0, &url1);
+
+    for uri in [
+        "/admin/debounce",
+        "/admin/concurrency",
+        "/admin/start-throttle",
+        "/batches/pending",
+    ] {
+        let (status, body) = get_json(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: got {body}");
+    }
+    let (status, body) = get_json(&app, "/admin/quotas").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body["status"], "complete", "got {body}");
+    assert_eq!(
+        body["unavailable_shards"],
+        serde_json::json!([]),
+        "got {body}"
+    );
+}
+
+/// The run history of a schedule names the shard that holds it. Twin of
+/// the SQLite `the_run_history_of_a_slot_schedule_names_its_shard`.
+#[tokio::test]
+async fn schedule_runs_name_the_shard_of_the_schedule() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let id = seed_interval_schedule(&url1, "runs_on_one").await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, &format!("/admin/schedules/{id}/runs")).await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    let inspected_one = body["shards"]
+        .as_array()
+        .expect("shards")
+        .iter()
+        .filter(|shard| shard["status"] == "inspected")
+        .any(|shard| shard["shard_id"].as_i64() == Some(1));
+    assert!(inspected_one, "got {body}");
+}
+
+/// The run count reads every shard, so it is complete. Twin of the SQLite
+/// `the_run_count_reads_a_slot_of_another_host`.
+#[tokio::test]
+async fn workflow_count_reads_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    seed_execution(&url1, 1, "counted_on_one", "RUNNING").await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/workflows/count?workflow_name=counted_on_one").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body["status"], "complete", "got {body}");
+    assert_eq!(body["total"], 1, "got {body}");
+}
+
+/// The paused-queue list reads every shard, so it is complete. Twin of the
+/// SQLite `the_paused_queue_list_reads_a_slot_of_another_host`.
+#[tokio::test]
+async fn paused_queues_read_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/admin/queues/paused").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert_eq!(body["status"], "complete", "got {body}");
+}
+
+/// The dead-letter list reads every shard. A complete list is a bare
+/// array. Twin of the SQLite
+/// `the_dead_letter_list_reads_a_slot_of_another_host`.
+#[tokio::test]
+async fn dead_letters_read_each_shard() {
+    let ((url0, url1), _guard) = setup_two_shards().await;
+    let app = build_app(&url0, &url1, false);
+
+    let (status, body) = get_json(&app, "/dead-letters").await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    assert!(body.is_array(), "got {body}");
 }

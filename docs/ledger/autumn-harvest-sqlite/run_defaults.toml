@@ -32,6 +32,14 @@ tables = ["harvest_executions", "harvest_run_default_overrides"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/run_defaults.md"
 
+["raise_batch_in"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write", "read"]
+tables = ["harvest_executions", "harvest_run_default_overrides"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/run_defaults.md"
+
 ["get_activity_row"]
 driver = "per_request"
 backend = ["sqlite"]

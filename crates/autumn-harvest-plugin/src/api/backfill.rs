@@ -345,7 +345,7 @@ async fn transition_backfill_exhausted_if_reached(
 // ── Schedule backfill ────────────────────────────────────────────
 
 /// Request body for `POST /admin/schedules/{id}/backfill`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduleBackfillRequest {
     #[serde(deserialize_with = "autumn_harvest::time::parse::de::required")]
     pub from: jiff::Timestamp,
@@ -359,7 +359,7 @@ pub struct ScheduleBackfillRequest {
 }
 
 /// A shard that could not be reached or dispatched during a backfill.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BackfillShardFailure {
     pub shard_id: i32,
     pub reason: String,
@@ -398,7 +398,7 @@ pub(super) fn classify_backfill_running_count(
 }
 
 /// Response for `POST /admin/schedules/{id}/backfill`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ScheduleBackfillResponse {
     /// `"dry_run"`, `"complete"`, or `"partial"`.
     pub status: String,
@@ -1054,10 +1054,7 @@ pub async fn schedule_backfill_inner(
                     runtime.router.default_shard().as_i32(),
                     owner,
                 ) {
-                    let reason_label = match gate_reason.char_indices().nth(64) {
-                        Some((idx2, _)) => &gate_reason[..idx2],
-                        None => &gate_reason,
-                    };
+                    let reason_label = autumn_harvest::admission_gate::reason_label(&gate_reason);
                     runtime
                         .registry
                         .telemetry()
@@ -1568,10 +1565,7 @@ pub async fn schedule_backfill_inner(
                         .gate_cache()
                         .check(&dag_name, dag_queue, shard_id.as_i32(), owner)
                 {
-                    let reason_label = match gate_reason.char_indices().nth(64) {
-                        Some((idx2, _)) => &gate_reason[..idx2],
-                        None => &gate_reason,
-                    };
+                    let reason_label = autumn_harvest::admission_gate::reason_label(&gate_reason);
                     runtime
                         .registry
                         .telemetry()

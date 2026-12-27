@@ -60,6 +60,14 @@ Statements: 2. Backend: SQLite. Tables with no usable index: none.
 | 1 | `UPDATE harvest_tasks SET input_json = ?2, heartbeat_details = CASE WHEN heartbeat_details IS NULL TH...` | `harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |
 | 2 | `UPDATE harvest_activity_attempts SET detail = ?2 WHERE exec_id = ?1 AND ok = 1` | `harvest_activity_attempts`: Search on `idx_harvest_activity_attempts_exec` |
 
+## `scrub_completion_deliveries`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_completion_deliveries SET payload = ?2 WHERE exec_id = ?1` | `harvest_completion_deliveries`: Search on `sqlite_autoindex_harvest_completion_deliveries_1` |
+
 ## `scrub_entity_state`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
@@ -83,7 +91,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `UPDATE harvest_executions SET input_json = ?2, output_json = ?2, memo = ?2, search_attrs = ?2 WHERE ...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
+| 1 | `UPDATE harvest_executions SET input_json = ?2, output_json = ?2, memo = ?2, search_attrs = ?2, conte...` | `harvest_executions`: Search on `sqlite_autoindex_harvest_executions_1` |
 
 ## `scrub_external_inputs`
 

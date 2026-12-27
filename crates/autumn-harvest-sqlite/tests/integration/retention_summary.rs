@@ -407,6 +407,52 @@ async fn summary_gc_deletes_expired_and_emits_metric() {
     );
 }
 
+/// The number of times the runtime ran a statement that holds `needle`.
+fn runs_of(rt: &mut SqliteRuntime, needle: &'static str) -> Arc<Mutex<u32>> {
+    let seen = Arc::new(Mutex::new(0_u32));
+    let sink = Arc::clone(&seen);
+    rt.observe_statements(move |trace| {
+        if trace.sql.contains(needle) {
+            *sink.lock().unwrap() += 1;
+        }
+    })
+    .unwrap();
+    seen
+}
+
+/// The summary GC deletes at most the configured batch size in one write
+/// transaction, as the Postgres GC does with `RetentionConfig::batch_size`.
+#[tokio::test]
+async fn summary_gc_honours_the_configured_batch_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batch.db");
+    let mut rt = runtime(&path);
+    let now = Timestamp::now();
+    for n in 0..5 {
+        insert_summary(
+            &path,
+            "gc_wf",
+            &format!("b{n}"),
+            now - SignedDuration::from_hours(48 + n),
+        );
+    }
+    let batches = runs_of(&mut rt, "DELETE FROM harvest_execution_summaries");
+
+    let policy = SummaryPolicy::for_duration(Duration::from_secs(3_600));
+    let deleted = rt
+        .purge_expired_summaries_in_batches_as_of(now, &policy, false, 2)
+        .unwrap();
+    rt.stop_observing_statements().unwrap();
+
+    assert_eq!(deleted.get("gc_wf"), Some(&5));
+    assert_eq!(count(&path, "harvest_execution_summaries"), 0);
+    assert_eq!(
+        *batches.lock().unwrap(),
+        3,
+        "five rows in batches of two take three deletes"
+    );
+}
+
 /// An unbounded summary age never removes a summary.
 #[tokio::test]
 async fn unbounded_summary_retention_never_gcs() {

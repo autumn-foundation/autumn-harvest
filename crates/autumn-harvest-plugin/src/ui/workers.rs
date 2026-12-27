@@ -34,6 +34,29 @@ pub(super) async fn list_workers_ui(
     Extension(api_state): Extension<HarvestApiState>,
     Query(params): Query<WorkerListParams>,
 ) -> Result<Markup, AutumnError> {
+    let stale_threshold = api_state.worker_stale_threshold();
+    let pool = api_state.storage_pool().map_err(map_error)?;
+
+    // Load all workers without status filter so fleet stats reflect true fleet
+    // state regardless of the active UI filter.
+    let shard_results = load_workers_from_shards(&pool, None, stale_threshold).await;
+
+    // Issue #619: paused queues are the most likely explanation for idle
+    // workers alongside a full queue, so surface them on the fleet page.
+    let paused_queues = load_paused_queues_from_shards(&api_state).await;
+
+    Ok(workers_page(&params, &shard_results, &paused_queues))
+}
+
+/// The workers page of the unfiltered worker rows of each shard.
+///
+/// Both backends build the page here. Each backend reads its own rows, and
+/// this function applies the filters, the paging and the banner.
+pub fn workers_page(
+    params: &WorkerListParams,
+    shard_results: &[ShardWorkerResult],
+    paused_queues: &PausedQueueScan,
+) -> Markup {
     // Issue: an unrecognized status/stale value used to `?`-abort the whole
     // page (bare 400, no HTML) before the filter form was ever rendered.
     // That discarded the build_id/shard filters the operator had already
@@ -74,18 +97,7 @@ pub(super) async fn list_workers_ui(
     let (refresh, refresh_error) = parse_refresh_query_field(params.refresh.as_deref());
     let offset = page.saturating_mul(limit);
 
-    let stale_threshold = api_state.worker_stale_threshold();
-    let pool = api_state.storage_pool().map_err(map_error)?;
-
-    // Load all workers without status filter so fleet stats reflect true fleet
-    // state regardless of the active UI filter.
-    let shard_results = load_workers_from_shards(&pool, None, stale_threshold).await;
-
-    // Issue #619: paused queues are the most likely explanation for idle
-    // workers alongside a full queue, so surface them on the fleet page.
-    let paused_queues = load_paused_queues_from_shards(&api_state).await;
-
-    let stats = compute_fleet_stats(&shard_results);
+    let stats = compute_fleet_stats(shard_results);
     let banner_state = determine_banner_state(&stats);
     let is_multi_shard = shard_results.len() > 1;
 
@@ -150,10 +162,10 @@ pub(super) async fn list_workers_ui(
 
     let build_id_filter = params.build_id.as_deref().filter(|s| !s.is_empty());
 
-    Ok(render_workers_page(
+    render_workers_page(
         &stats,
         banner_state,
-        &paused_queues,
+        paused_queues,
         &grouped,
         &shard_errors,
         is_multi_shard,
@@ -174,7 +186,7 @@ pub(super) async fn list_workers_ui(
         &limit_raw,
         limit_error.as_deref(),
         page_error.as_deref(),
-    ))
+    )
 }
 
 /// Parses the Workers page's `status` filter from a raw query-string value.

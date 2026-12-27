@@ -43,6 +43,9 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 fn init_sql() -> Vec<u8> {
     autumn_harvest::test_init_sql().as_bytes().to_vec()
 }
@@ -472,4 +475,61 @@ async fn fail_now_requires_admin() {
         row.state, "RUNNING",
         "guarded request must not mutate the task"
     );
+}
+
+// ── Retry-now ────────────────────────────────────────────────────────────────
+
+/// A backing-off task becomes claimable at once, with its attempt kept. The
+/// SQLite twin is `retry_now_over_http_runs_a_backing_off_task_at_once`.
+#[tokio::test]
+async fn retry_now_over_http_advances_a_backing_off_task() {
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let app = build_app(&pool);
+
+    let (exec_id, activity_id) = seed_execution_with_scheduled_activity(&pool).await;
+    let task_id = seed_task(&pool, exec_id, activity_id, "activity", "PENDING").await;
+    let uri = format!("/workflows/{exec_id}/activities/{task_id}/retry-now");
+
+    let (status, body) = post_json(&app, &uri, json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    wire_contract::retry_now_shape(&body);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["advanced"], true);
+    assert_eq!(body["already_eligible"], false);
+    assert_eq!(body["queue"], "default");
+    assert!(body["next_retry_at"].is_string(), "body: {body}");
+
+    let mut conn = pool.get().await.expect("pooled conn");
+    let audit: CountRow = diesel::sql_query(
+        "SELECT COUNT(*) AS n FROM harvest_audit_log \
+         WHERE operation = 'activity.retry_now' AND status = 'succeeded' AND target_id = $1",
+    )
+    .bind::<diesel::sql_types::Text, _>(task_id.to_string())
+    .get_result(&mut conn)
+    .await
+    .expect("audit count");
+    assert_eq!(audit.n, 1, "one succeeded audit row must exist");
+
+    // The task is claimable now, so a repeat is a no-op.
+    let (status, body) = post_json(&app, &uri, json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    wire_contract::retry_now_shape(&body);
+    assert_eq!(body["advanced"], false);
+    assert_eq!(body["already_eligible"], true);
+
+    // A done task is a conflict, and an unknown task is not found.
+    diesel::sql_query("UPDATE harvest_task_queue SET state = 'COMPLETED' WHERE id = $1")
+        .bind::<diesel::sql_types::Uuid, _>(task_id)
+        .execute(&mut conn)
+        .await
+        .expect("complete the task");
+    let (status, body) = post_json(&app, &uri, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+    let unknown = format!(
+        "/workflows/{exec_id}/activities/{}/retry-now",
+        Uuid::new_v4()
+    );
+    let (status, body) = post_json(&app, &unknown, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
 }

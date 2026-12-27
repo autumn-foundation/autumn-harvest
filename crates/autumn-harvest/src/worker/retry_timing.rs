@@ -104,7 +104,7 @@ pub fn task_attempt(task: &TaskQueueItem) -> u32 {
 /// The retry jitter seed of a queued activity, from its execution and
 /// activity ids.
 pub(super) fn retry_stream_seed(task: &TaskQueueItem) -> u64 {
-    retry_stream_seed_from_ids(task.workflow_exec_id, task.activity_id)
+    crate::policy::retry_stream_seed_from_ids(task.workflow_exec_id, task.activity_id)
 }
 
 /// Retry jitter seed for a local activity (issue #1792).
@@ -112,7 +112,7 @@ pub(super) fn retry_stream_seed(task: &TaskQueueItem) -> u64 {
 /// The seed comes from the execution id and the activity id. With seed `0`,
 /// every local activity draws the same jitter and stays in step.
 pub(super) fn local_retry_stream_seed(exec_id: ExecutionId, activity_id: ActivityExecId) -> u64 {
-    retry_stream_seed_from_ids(Some(exec_id.as_uuid()), Some(activity_id.as_uuid()))
+    crate::policy::retry_stream_seed_from_ids(Some(exec_id.as_uuid()), Some(activity_id.as_uuid()))
 }
 
 /// The policy delay before local-activity `attempt`, jittered per activity.
@@ -123,28 +123,6 @@ pub(super) fn local_policy_delay(
     attempt: u32,
 ) -> Option<Duration> {
     policy?.next_delay_with_seed(attempt, local_retry_stream_seed(exec_id, activity_id))
-}
-
-/// Hashes the ids into a jitter seed with the FNV-1a 64-bit offset basis and
-/// prime, one 8-byte word at a time. A missing id adds nothing.
-#[allow(clippy::missing_const_for_fn)]
-fn retry_stream_seed_from_ids(exec_id: Option<uuid::Uuid>, activity_id: Option<uuid::Uuid>) -> u64 {
-    let mut seed = 0xcbf2_9ce4_8422_2325_u64;
-    if let Some(exec) = exec_id {
-        let raw = exec.as_u128().to_le_bytes();
-        seed ^= u64::from_le_bytes(raw[..8].try_into().unwrap_or([0_u8; 8]));
-        seed = seed.wrapping_mul(0x1000_0000_01b3);
-        seed ^= u64::from_le_bytes(raw[8..].try_into().unwrap_or([0_u8; 8]));
-        seed = seed.wrapping_mul(0x1000_0000_01b3);
-    }
-    if let Some(activity) = activity_id {
-        let raw = activity.as_u128().to_le_bytes();
-        seed ^= u64::from_le_bytes(raw[..8].try_into().unwrap_or([0_u8; 8]));
-        seed = seed.wrapping_mul(0x1000_0000_01b3);
-        seed ^= u64::from_le_bytes(raw[8..].try_into().unwrap_or([0_u8; 8]));
-        seed = seed.wrapping_mul(0x1000_0000_01b3);
-    }
-    seed
 }
 
 /// PostgreSQL's bind-parameter ceiling for one statement.

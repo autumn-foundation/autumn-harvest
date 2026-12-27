@@ -53,7 +53,7 @@ const ERASE_PAGE_SIZE: i64 = 200;
 const ERASE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The counts of an erase outcome that the report sums.
-const ERASE_COUNTS: [&str; 9] = [
+const ERASE_COUNTS: [&str; 10] = [
     "events_scrubbed",
     "fields_tombstoned",
     "signals_scrubbed",
@@ -63,6 +63,7 @@ const ERASE_COUNTS: [&str; 9] = [
     "entity_states_scrubbed",
     "completion_deliveries_scrubbed",
     "dead_letters_scrubbed",
+    "trigger_outbox_rows_deleted",
 ];
 
 /// The `harvest agents` subcommands.
@@ -717,7 +718,8 @@ fn is_terminal(run: &Value) -> bool {
 
 /// One report over the erase outcomes of every run of an agent.
 ///
-/// Each count sums the outcome of each run and of each child it erased.
+/// Each count sums the outcome of each run, of each child it erased and
+/// of each trigger target it erased.
 pub fn erase_report(agent_id: &str, stores: &StoresOutcome, outcomes: &[Value]) -> Value {
     let mut totals = Map::new();
     for key in ERASE_COUNTS {
@@ -725,6 +727,7 @@ pub fn erase_report(agent_id: &str, stores: &StoresOutcome, outcomes: &[Value]) 
     }
     let mut runs = 0_u64;
     let mut skipped = Vec::new();
+    let mut skipped_targets = Vec::new();
     let mut failures = Vec::new();
     let mut stack: Vec<&Value> = outcomes.iter().collect();
     while let Some(outcome) = stack.pop() {
@@ -736,6 +739,7 @@ pub fn erase_report(agent_id: &str, stores: &StoresOutcome, outcomes: &[Value]) 
         }
         for (key, into) in [
             ("skipped_children", &mut skipped),
+            ("skipped_trigger_targets", &mut skipped_targets),
             ("failures", &mut failures),
         ] {
             if let Some(items) = outcome.get(key).and_then(Value::as_array) {
@@ -744,6 +748,9 @@ pub fn erase_report(agent_id: &str, stores: &StoresOutcome, outcomes: &[Value]) 
         }
         if let Some(children) = outcome.get("children").and_then(Value::as_array) {
             stack.extend(children);
+        }
+        if let Some(targets) = outcome.get("trigger_targets").and_then(Value::as_array) {
+            stack.extend(targets.iter().filter_map(|target| target.get("outcome")));
         }
     }
     let mut report = Map::new();
@@ -766,6 +773,10 @@ pub fn erase_report(agent_id: &str, stores: &StoresOutcome, outcomes: &[Value]) 
     report.insert("runs_erased".to_owned(), json!(runs));
     report.extend(totals);
     report.insert("skipped_children".to_owned(), Value::Array(skipped));
+    report.insert(
+        "skipped_trigger_targets".to_owned(),
+        Value::Array(skipped_targets),
+    );
     report.insert("failures".to_owned(), Value::Array(failures));
     Value::Object(report)
 }
@@ -888,6 +899,41 @@ mod tests {
         assert!(report.get("stores_error").is_none());
         assert_eq!(report["skipped_children"].as_array().unwrap().len(), 1);
         assert_eq!(report["failures"].as_array().unwrap().len(), 1);
+    }
+
+    /// A trigger target of an erased run is erased too. The report sums its
+    /// counts, and lists its skipped trigger targets.
+    #[test]
+    fn erase_report_counts_trigger_targets() {
+        let nested = json!({
+            "events_scrubbed": 2,
+            "skipped_trigger_targets": [{"trigger_id": "t2", "execution_id": "live"}],
+        });
+        let target = json!({
+            "events_scrubbed": 4,
+            "trigger_targets": [{"trigger_id": "t2", "outcome": nested}],
+        });
+        let outcomes = [json!({
+            "events_scrubbed": 1,
+            "trigger_targets": [{"trigger_id": "t1", "outcome": target}],
+        })];
+        let stores = StoresOutcome {
+            reset: true,
+            error: None,
+            episodes_erased: 0,
+            facts_erased: 0,
+            lessons_removed: 0,
+            memory_entries_erased: None,
+            transcripts_erased: None,
+        };
+        let report = erase_report("support/ada", &stores, &outcomes);
+        assert_eq!(report["runs_erased"], 3, "{report}");
+        assert_eq!(report["events_scrubbed"], 7, "{report}");
+        assert_eq!(
+            report["skipped_trigger_targets"],
+            json!([{"trigger_id": "t2", "execution_id": "live"}]),
+            "{report}"
+        );
     }
 
     #[test]
