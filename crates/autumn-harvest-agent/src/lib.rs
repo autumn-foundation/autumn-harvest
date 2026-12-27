@@ -323,4 +323,7 @@ mod guide_snippets {
 
     #[doc = include_str!("../../../docs/agent-swarm.md")]
     struct AgentSwarmGuide;
+
+    #[doc = include_str!("../../../docs/reversibility.md")]
+    struct ReversibilityGuide;
 }
