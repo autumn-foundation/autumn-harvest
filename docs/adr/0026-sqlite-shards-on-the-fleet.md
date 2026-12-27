@@ -3,8 +3,12 @@
 ## Status
 
 Proposed. Issues #2949 and #2948, epic #2019. It replaces the shared-file
-draft of the earlier plan for issue #2948. Each decision below is built,
-in tenant mode and in slot mode.
+draft of the earlier plan for issue #2948. Slot mode builds each decision
+below, with one limit: decision 8 does not cover the control file across
+hosts, as the last paragraph of this section states. Tenant mode builds
+each decision that applies to a tenant file, except the task market of
+decision 9. A per-tenant deployment has no task market, so its drivers
+claim and decide their queues inline.
 
 Slot mode places each start on a slot file, from each start surface. It
 routes an exec id, a by-id lookup and a route of one schedule to their
@@ -20,9 +24,9 @@ Harvest file has no takeover across hosts yet. Issue #2948 tracks it.
 
 ## Context
 
-- One SQLite file is one shard and one writer. The plugin refuses
-  `all_writable_shards`, queues, `worker_enabled = false` and a second
-  daemon on one file.
+- Before this record, one SQLite file was one shard and one writer. The
+  plugin then refused `all_writable_shards`, queues,
+  `worker_enabled = false` and a second daemon on one file.
 - Postgres shards with `ShardRouter`, and it fences each decision inside
   the commit ([ADR 0009](0009-decision-owner.md)). It routes workflow
   tasks and activity tasks by queue.

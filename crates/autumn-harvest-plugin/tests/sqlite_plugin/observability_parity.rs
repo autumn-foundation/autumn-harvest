@@ -158,7 +158,8 @@ fn seed_task(conn: &rusqlite::Connection, queue: &str, state: &str, run_at: i64)
 }
 
 /// `GET /admin/metrics` renders the four queue families, as on Postgres.
-/// One driver drains every queue, so each listed queue has one worker.
+/// This app sets no worker queue list and no task market, so its one driver
+/// serves each queue. So each listed queue has one active worker.
 #[tokio::test(flavor = "multi_thread")]
 async fn admin_metrics_renders_the_queue_families() {
     let dir = tempfile::tempdir().unwrap();
