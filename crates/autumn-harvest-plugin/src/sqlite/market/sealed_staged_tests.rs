@@ -287,6 +287,8 @@ fn staged_verdict(decision: &RemoteDecision) -> RemoteVerdict {
         tail_seq: decision.tail_seq,
         worker_id: "w-1".to_owned(),
         cycle,
+        revision: autumn_harvest_sqlite::DECIDER_REVISION,
+        build: String::new(),
     }
 }
 

@@ -851,6 +851,7 @@ fn map_sqlite_error(error: SqliteError) -> AutumnError {
         SqliteError::AlreadyExists { .. }
         | SqliteError::WorkflowNotRunning { .. }
         | SqliteError::WorkflowPaused { .. }
+        | SqliteError::UpdateBuildIncompatible { .. }
         | SqliteError::PauseRefused { .. }
         | SqliteError::CalendarExists(_)
         | SqliteError::DagTriggerRejected { .. }

@@ -724,6 +724,7 @@ impl SqliteRuntime {
             admitted_local,
             triggers,
             slot_admission,
+            min_revision: crate::remote_decision::DECIDER_REVISION,
         };
         self.remote_decisions.outbox.push(decision.clone());
         self.remote_decisions.outstanding.insert(
@@ -907,6 +908,8 @@ impl SqliteRuntime {
             tail_seq: decision.tail_seq,
             worker_id: self.worker_id.clone(),
             cycle,
+            revision: crate::remote_decision::DECIDER_REVISION,
+            build: self.worker_build.clone(),
         };
         remote_wire::seal_verdict(&self.payload_codecs, verdict)
     }
@@ -1374,6 +1377,20 @@ impl SqliteRuntime {
         };
         // The decision names the run. A verdict field never does.
         let exec = outstanding.decision.exec_id;
+        // A decider of an older revision froze none of the values that this
+        // driver reads from the verdict. A decider whose build a revoked
+        // compat pair no longer lets run the run decided it with the wrong
+        // code. Neither verdict settles unless its local body ran. The next
+        // drive publishes a fresh decision, with the builds of now.
+        let allowed = crate::build_routing::allowed_builds_of_run(&self.conn, exec)?;
+        if !verdict.settles_under(outstanding.decision.min_revision, allowed.as_deref()) {
+            tracing::info!(
+                execution_id = %exec,
+                revision = verdict.revision,
+                "harvest-sqlite drops a verdict of a decider that may not decide the run"
+            );
+            return Ok(false);
+        }
         if let Some(budget) = verdict.cycle.cut_budget() {
             // A cut at the threshold fails the run. Its triggers read the
             // frozen policy of each target type, as a settle does.

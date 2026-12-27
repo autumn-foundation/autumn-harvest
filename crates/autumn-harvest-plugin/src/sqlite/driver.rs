@@ -1135,7 +1135,8 @@ pub enum Command {
     /// Apply the verdict of a remote decision from the task market. The
     /// reply says whether the row of the verdict may go.
     ApplyRemoteDecision {
-        verdict: autumn_harvest_sqlite::RemoteVerdict,
+        /// Boxed: a verdict is far larger than each other command.
+        verdict: Box<autumn_harvest_sqlite::RemoteVerdict>,
         reply: oneshot::Sender<SqliteResult<bool>>,
     },
     /// Answer at the next idle point: after a pass that made no progress.
@@ -1979,10 +1980,10 @@ async fn job(runtime: &mut SqliteRuntime, command: Command) {
 /// Its row then goes too, so no later sync adopts the row again.
 pub(super) async fn apply_decision(
     runtime: &mut SqliteRuntime,
-    verdict: autumn_harvest_sqlite::RemoteVerdict,
+    verdict: Box<autumn_harvest_sqlite::RemoteVerdict>,
 ) -> SqliteResult<bool> {
     let decision_id = verdict.decision_id.clone();
-    let applied = runtime.apply_remote_decision(verdict).await;
+    let applied = runtime.apply_remote_decision(*verdict).await;
     let waits = runtime.remote_decision_waits(&decision_id);
     match applied {
         // A cut that counted its strike answers with this error.
