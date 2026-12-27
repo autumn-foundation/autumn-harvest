@@ -89,6 +89,8 @@ impl HistoryMatcher {
             };
         }
 
+        self.race_indexes.last_start = Some(self.cursor);
+
         // Advance past TimerStarted, then scan for the first resolution event.
         self.cursor += 1;
         let mut scan_cursor = self.cursor;
@@ -119,22 +121,7 @@ impl HistoryMatcher {
                 }
 
                 WorkflowEvent::TimerFired { timer_id: id } if id.as_str() == timer_id => {
-                    // The first matching signal recorded after this fire is
-                    // the exact event that lost the race. It stays deliverable
-                    // to a later signal wait. If the timeout branch
-                    // intentionally ignores it, the completed history must
-                    // still pass the strict unconsumed check. Each race claims
-                    // a distinct loser, so skip indices already claimed.
-                    let loser_index = (scan_cursor + 1..self.events.len()).find(|idx| {
-                        !self.late_race_signal_events.contains(idx)
-                            && matches!(
-                                &self.events[*idx],
-                                WorkflowEvent::SignalReceived { signal_name: n, .. } if n == signal_name
-                            )
-                    });
-                    if let Some(idx) = loser_index {
-                        self.late_race_signal_events.insert(idx);
-                    }
+                    self.excuse_late_race_signal(signal_name, scan_cursor + 1);
                     if let Some(command_cursor) = first_interleaved_command {
                         self.consumed_out_of_order_events.insert(scan_cursor);
                         self.cursor = command_cursor;

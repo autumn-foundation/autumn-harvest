@@ -657,17 +657,7 @@ impl HistoryMatcher {
         timer_id: &str,
     ) {
         self.consumed_signal_events.insert(signal_pos);
-        let mut fired_scan = signal_pos + 1;
-        while fired_scan < self.events.len() {
-            if !self.is_consumed(fired_scan)
-                && let WorkflowEvent::TimerFired { timer_id: id } = &self.events[fired_scan]
-                && id.as_str() == timer_id
-            {
-                self.consumed_out_of_order_events.insert(fired_scan);
-                break;
-            }
-            fired_scan += 1;
-        }
+        self.consume_stray_fire(timer_id, signal_pos + 1);
         self.cursor = first_interleaved_command.unwrap_or_else(|| signal_pos.saturating_add(1));
         self.advance_to_next_unconsumed_event();
     }

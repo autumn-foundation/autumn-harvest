@@ -48,7 +48,7 @@ impl HistoryMatcher {
         false
     }
 
-    /// Pure, read-only scan: does recorded history contain **any**
+    /// Read-only lookup: does recorded history contain **any**
     /// `TimerStarted` event for `timer_id`?
     ///
     /// Used by `wait_for_signal_timeout`'s signal-win branch (issue #476). It
@@ -60,12 +60,7 @@ impl HistoryMatcher {
     /// consumption state.
     #[must_use]
     pub fn history_contains_timer_started(&self, timer_id: &str) -> bool {
-        self.events.iter().any(|ev| {
-            matches!(
-                ev,
-                WorkflowEvent::TimerStarted { timer_id: id, .. } if id.as_str() == timer_id
-            )
-        })
+        self.timer_started_anywhere(timer_id)
     }
 
     /// Match a timer command against history.

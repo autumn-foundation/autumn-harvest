@@ -380,7 +380,7 @@ impl ExternalTerminalIndex {
 /// run of consumed entries costs about one step after its first query.
 /// `formal/verus/src/scan_skip.rs` proves that the links stay sound.
 #[derive(Debug, Default)]
-struct SkipList {
+pub struct SkipList {
     positions: Vec<usize>,
     /// It is empty until the first push. It then holds one slot more than
     /// `positions`.
@@ -389,7 +389,7 @@ struct SkipList {
 
 impl SkipList {
     /// Adds `position`. It must be greater than every position in the list.
-    fn push(&mut self, position: usize) {
+    pub fn push(&mut self, position: usize) {
         if self.next.is_empty() {
             self.next.push(0);
         }
@@ -398,7 +398,11 @@ impl SkipList {
     }
 
     /// The first position at or after `from` that `consumed` does not hold.
-    fn first_unconsumed(&mut self, from: usize, consumed: impl Fn(usize) -> bool) -> Option<usize> {
+    pub fn first_unconsumed(
+        &mut self,
+        from: usize,
+        consumed: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
         if self.positions.is_empty() {
             return None;
         }

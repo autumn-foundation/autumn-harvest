@@ -45,6 +45,11 @@ pub(super) struct ConsumedView<'m> {
 
 impl ConsumedView<'_> {
     /// Whether a scan treats the event at `index` as consumed.
+    ///
+    /// Every scan calls this once per event. Without the hint, a new caller
+    /// made the compiler emit a call: +0.8% `Ir` on a cold signal replay
+    /// (`docs/performance-race-settle.md`).
+    #[inline]
     pub(super) fn contains(&self, index: usize) -> bool {
         #[cfg(test)]
         crate::activity_scan_index::steps::count();

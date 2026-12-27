@@ -101,5 +101,11 @@ harness = false
 name = "dag_drive_profile"
 harness = false
 
+# Deterministic profiling harness for runs that wait on children and signals.
+# See `benches/composition_drive_profile.rs`.
+[[bench]]
+name = "composition_drive_profile"
+harness = false
+
 [lints]
 workspace = true
