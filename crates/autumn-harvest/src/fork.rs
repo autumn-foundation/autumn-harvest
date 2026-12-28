@@ -1604,10 +1604,16 @@ mod tests {
         };
         // 42 bytes: over the default cap, under the declared cap.
         let mid = json!("X".repeat(40));
-        assert!(check_override_outputs(Some(&registry), None, &[], &with("charge", mid.clone())).is_ok());
-        let Err(WorkflowForkError::InvalidOverride { message }) =
-            check_override_outputs(Some(&registry), None, &[], &with("charge", json!("X".repeat(80))))
-        else {
+        assert!(
+            check_override_outputs(Some(&registry), None, &[], &with("charge", mid.clone()))
+                .is_ok()
+        );
+        let Err(WorkflowForkError::InvalidOverride { message }) = check_override_outputs(
+            Some(&registry),
+            None,
+            &[],
+            &with("charge", json!("X".repeat(80))),
+        ) else {
             panic!("an output over the declared cap is refused");
         };
         assert!(message.contains("over the cap of 64"), "{message}");
