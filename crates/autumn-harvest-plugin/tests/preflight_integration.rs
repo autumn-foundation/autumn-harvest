@@ -62,8 +62,9 @@ fn database_url_with_credentials(database_url: &str, user: &str, password: &str)
     format!("{scheme}://{user}:{password}@{}", &rest[host_start..])
 }
 
-async fn create_read_only_harvest_role(database_url: &str) -> String {
+async fn create_read_only_harvest_role(database_url: &str, db: &TestPg) -> String {
     let role = format!("harvest_ro_{}", uuid::Uuid::new_v4().simple());
+    db.drop_role_after(&role);
     let mut conn = <AsyncPgConnection as AsyncConnection>::establish(database_url)
         .await
         .expect("failed to connect as migration owner");
@@ -87,8 +88,9 @@ async fn create_read_only_harvest_role(database_url: &str) -> String {
     database_url_with_credentials(database_url, &role, READ_ONLY_TEST_PASSWORD)
 }
 
-async fn create_harvest_role_without_table_select(database_url: &str) -> String {
+async fn create_harvest_role_without_table_select(database_url: &str, db: &TestPg) -> String {
     let role = format!("harvest_no_select_{}", uuid::Uuid::new_v4().simple());
+    db.drop_role_after(&role);
     let mut conn = <AsyncPgConnection as AsyncConnection>::establish(database_url)
         .await
         .expect("failed to connect as migration owner");
@@ -118,8 +120,9 @@ async fn create_harvest_role_without_table_select(database_url: &str) -> String 
     database_url_with_credentials(database_url, &role, WRITE_NO_SELECT_TEST_PASSWORD)
 }
 
-async fn create_harvest_role_without_sequence_usage(database_url: &str) -> String {
+async fn create_harvest_role_without_sequence_usage(database_url: &str, db: &TestPg) -> String {
     let role = format!("harvest_no_seq_{}", uuid::Uuid::new_v4().simple());
+    db.drop_role_after(&role);
     let mut conn = <AsyncPgConnection as AsyncConnection>::establish(database_url)
         .await
         .expect("failed to connect as migration owner");
@@ -483,7 +486,7 @@ async fn unreachable_shard_is_reported_without_hiding_healthy_shard() {
 
 #[tokio::test]
 async fn shard_availability_fails_when_role_lacks_harvest_table_write_privileges() {
-    let (database_url, _container) = setup_database_url_with_migrations().await;
+    let (database_url, db) = setup_database_url_with_migrations().await;
     let admin_pool = build_test_pool(&database_url);
     register_active_worker(
         &admin_pool,
@@ -492,7 +495,7 @@ async fn shard_availability_fails_when_role_lacks_harvest_table_write_privileges
         &[0],
     )
     .await;
-    let read_only_url = create_read_only_harvest_role(&database_url).await;
+    let read_only_url = create_read_only_harvest_role(&database_url, &db).await;
     let state = api_state(
         HarvestDbPool::from(build_test_pool(&read_only_url)),
         runtime_for(
@@ -528,7 +531,7 @@ async fn shard_availability_fails_when_role_lacks_harvest_table_write_privileges
 
 #[tokio::test]
 async fn shard_availability_fails_when_role_lacks_harvest_table_select_privileges() {
-    let (database_url, _container) = setup_database_url_with_migrations().await;
+    let (database_url, db) = setup_database_url_with_migrations().await;
     let admin_pool = build_test_pool(&database_url);
     register_active_worker(
         &admin_pool,
@@ -537,7 +540,7 @@ async fn shard_availability_fails_when_role_lacks_harvest_table_select_privilege
         &[0],
     )
     .await;
-    let no_select_url = create_harvest_role_without_table_select(&database_url).await;
+    let no_select_url = create_harvest_role_without_table_select(&database_url, &db).await;
     let state = api_state(
         HarvestDbPool::from(build_test_pool(&no_select_url)),
         runtime_for(
@@ -581,7 +584,7 @@ async fn shard_availability_fails_when_role_lacks_harvest_table_select_privilege
 
 #[tokio::test]
 async fn shard_availability_fails_when_role_lacks_harvest_sequence_usage() {
-    let (database_url, _container) = setup_database_url_with_migrations().await;
+    let (database_url, db) = setup_database_url_with_migrations().await;
     let admin_pool = build_test_pool(&database_url);
     register_active_worker(
         &admin_pool,
@@ -590,7 +593,7 @@ async fn shard_availability_fails_when_role_lacks_harvest_sequence_usage() {
         &[0],
     )
     .await;
-    let no_sequence_url = create_harvest_role_without_sequence_usage(&database_url).await;
+    let no_sequence_url = create_harvest_role_without_sequence_usage(&database_url, &db).await;
     let state = api_state(
         HarvestDbPool::from(build_test_pool(&no_sequence_url)),
         runtime_for(

@@ -1849,7 +1849,8 @@ async fn result_listeners(db: &TestPg) -> i64 {
     let mut conn = db.pool.get().await.expect("conn");
     diesel::sql_query(
         "SELECT count(*)::bigint AS n FROM pg_stat_activity \
-         WHERE query = 'LISTEN \"harvest_events\"'",
+         WHERE datname = current_database() \
+         AND query = 'LISTEN \"harvest_events\"'",
     )
     .get_result::<Count>(&mut conn)
     .await

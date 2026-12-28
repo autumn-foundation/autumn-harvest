@@ -23,6 +23,9 @@ pub struct TestPg {
     guard: Guard,
     /// The databases that [`TestPg::sibling`] made on a shared server.
     siblings: std::sync::Mutex<Vec<String>>,
+    /// The roles that [`TestPg::drop_role_after`] names. Roles belong to
+    /// the whole server, so a database drop does not remove them.
+    roles: std::sync::Mutex<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -76,6 +79,7 @@ impl TestPg {
             url: format!("postgres://postgres:postgres@{host}:{port}/postgres"),
             guard: Guard::Container(Box::new(container)),
             siblings: std::sync::Mutex::default(),
+            roles: std::sync::Mutex::default(),
         }
     }
 
@@ -90,6 +94,7 @@ impl TestPg {
                 name,
             },
             siblings: std::sync::Mutex::default(),
+            roles: std::sync::Mutex::default(),
         }
     }
 
@@ -112,6 +117,18 @@ impl TestPg {
                 .push(name.clone());
         }
         with_database(&admin_url, &name)
+    }
+
+    /// Drops the role `role` after the databases of this guard, also when the
+    /// test fails. A container takes its roles with it, so the call does
+    /// nothing there.
+    pub fn drop_role_after(&self, role: &str) {
+        if matches!(self.guard, Guard::Database { .. }) {
+            self.roles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(role.to_owned());
+        }
     }
 
     /// Like [`TestPg::sibling`], with the full test schema.
@@ -166,6 +183,12 @@ impl Drop for TestPg {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         names.push(name.clone());
+        let roles = std::mem::take(
+            &mut *self
+                .roles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         let dropper = std::thread::spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -179,6 +202,17 @@ impl Drop for TestPg {
                 };
                 for name in names {
                     drop_database(&mut admin, &name).await;
+                }
+                // The role grants lived in the dropped databases, so the
+                // role owns nothing now.
+                for role in roles {
+                    if admin
+                        .batch_execute(&format!("DROP ROLE IF EXISTS \"{role}\""))
+                        .await
+                        .is_err()
+                    {
+                        eprintln!("warning: could not drop test role {role}");
+                    }
                 }
             });
         });
