@@ -451,6 +451,7 @@ dependencies = [
  "aes-gcm",
  "arbitrary",
  "async-trait",
+ "autumn-harvest",
  "autumn-harvest-agent",
  "autumn-harvest-macros",
  "autumn-harvest-wasm",
@@ -686,6 +687,7 @@ name = "autumn-harvest-sqlite"
 version = "0.12.0"
 dependencies = [
  "autumn-harvest",
+ "autumn-harvest-sqlite",
  "futures",
  "jiff 1.1.0",
  "rusqlite",

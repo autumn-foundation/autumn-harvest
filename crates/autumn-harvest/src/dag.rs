@@ -39,9 +39,9 @@ use crate::policy::{MapFailurePolicy, RetryPolicy, TaskStatus, TriggerRule};
 #[derive(Clone)]
 pub struct DagCondition {
     predicate: Arc<dyn Fn(&[Value]) -> bool + Send + Sync>,
-    /// The parsed text of a condition from [`DagTaskRef::when`] (issue
-    /// #3202). `None` for a closure.
-    expr: Option<Arc<crate::dag_expr::Condition>>,
+    /// The text of a condition from [`DagTaskRef::when`] (issue #3202).
+    /// `None` for a closure.
+    source: Option<Arc<str>>,
 }
 
 impl DagCondition {
@@ -52,18 +52,18 @@ impl DagCondition {
     {
         Self {
             predicate: Arc::new(f),
-            expr: None,
+            source: None,
         }
     }
 
     /// Create a condition from a parsed condition text (issue #3202).
+    #[cfg(feature = "stored-dags")]
     #[must_use]
     pub fn from_expr(condition: crate::dag_expr::Condition) -> Self {
-        let condition = Arc::new(condition);
-        let eval = Arc::clone(&condition);
+        let source = Some(Arc::from(condition.source()));
         Self {
-            predicate: Arc::new(move |outputs| eval.evaluate(outputs)),
-            expr: Some(condition),
+            predicate: Arc::new(move |outputs| condition.evaluate(outputs)),
+            source,
         }
     }
 
@@ -71,7 +71,7 @@ impl DagCondition {
     /// no text, so a stored DAG cannot hold it.
     #[must_use]
     pub fn source(&self) -> Option<&str> {
-        self.expr.as_deref().map(crate::dag_expr::Condition::source)
+        self.source.as_deref()
     }
 
     /// Evaluate the predicate against the given upstream outputs.
@@ -586,8 +586,8 @@ impl DagTaskRef {
     /// Set a condition as text (issue #3202). It replaces a
     /// [`condition`](Self::condition) closure.
     ///
-    /// The text is one Rhai expression, in the locked engine of
-    /// [`crate::dag_expr`]. Each name in it is the name of an upstream node:
+    /// The text is one Rhai expression, in the locked engine of the
+    /// `dag_expr` module. It needs the `stored-dags` feature. Each name in it is the name of an upstream node:
     /// an activity name, or the signal name of a gate. Its value is the
     /// output of that node. A node that failed or was skipped gives `()`.
     ///
@@ -852,6 +852,7 @@ impl DagMapTaskRef {
     /// A plain handle to this mapped node, before [`over`](Self::over)
     /// names its source. A stored DAG can name a node before it declares
     /// it, so its compiler needs the handle first (issue #3202).
+    #[cfg(feature = "stored-dags")]
     pub(crate) fn task_ref(&self) -> DagTaskRef {
         DagTaskRef {
             tasks: Rc::clone(&self.tasks),
@@ -1262,6 +1263,7 @@ impl DagBuilder {
 /// Parse each condition text against the names of its node's upstreams
 /// (issue #3202). The position of a name is the position of its output in
 /// the slice that the walk passes to the condition.
+#[cfg(feature = "stored-dags")]
 fn compile_conditions(tasks: &mut [PendingDagTask]) -> Result<(), DagBuildError> {
     let names: Vec<String> = tasks.iter().map(|t| t.activity_name.clone()).collect();
     for task in tasks.iter_mut() {
@@ -1282,6 +1284,25 @@ fn compile_conditions(tasks: &mut [PendingDagTask]) -> Result<(), DagBuildError>
         task.condition = Some(DagCondition::from_expr(condition));
     }
     Ok(())
+}
+
+/// Without the `stored-dags` feature no condition text compiles, so a node
+/// with one fails the build.
+#[cfg(not(feature = "stored-dags"))]
+#[allow(
+    clippy::needless_pass_by_ref_mut,
+    reason = "the same signature as the `stored-dags` version, which writes each condition"
+)]
+fn compile_conditions(tasks: &mut [PendingDagTask]) -> Result<(), DagBuildError> {
+    tasks
+        .iter()
+        .find(|t| t.when.is_some())
+        .map_or(Ok(()), |task| {
+            Err(DagBuildError::InvalidCondition {
+                task: task.activity_name.clone(),
+                message: "a condition text needs the `stored-dags` feature".to_owned(),
+            })
+        })
 }
 
 /// Validate every node's compensator declaration (issue #780).

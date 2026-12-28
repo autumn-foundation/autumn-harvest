@@ -1304,7 +1304,7 @@ mod tests {
                 None => section,
                 Some(text) if text.is_empty() => section,
                 Some(text) if text == section || text.ends_with(&format!("\n\n{section}")) => text,
-                Some(text) => text + "\n\n" + &section,
+                Some(text) => text + "\n\n" + section.as_str(),
             });
         }
         let mut out = profile.clone();

@@ -10,6 +10,21 @@ and a run of each replays the same way.
 
 Design record: [`docs/design/DESIGN-3202.md`](design/DESIGN-3202.md).
 
+## Turn it on
+
+Stored DAGs need the `stored-dags` feature of `autumn-harvest`. For the
+`SQLite` store, also turn on `stored-dags` in `autumn-harvest-sqlite`.
+
+```toml
+autumn-harvest = { version = "0.12", features = ["stored-dags"] }
+autumn-harvest-sqlite = { version = "0.12", features = ["stored-dags"] }
+```
+
+The feature links Rhai. Rhai adds `Add` impls for `String`, so
+`s + &other` with `other: String` stops compiling in your crate. Write
+`s + other.as_str()` there. Without the feature, a `when` text on the
+builder fails the build with `DagBuildError::InvalidCondition`.
+
 ## A document
 
 ```json
