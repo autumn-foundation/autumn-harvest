@@ -106,6 +106,7 @@ async fn set_policy(client: &TestClient, queue: &str, build_id: &str) -> Value {
 /// The policy of `queue` in the routing read.
 async fn policy_of(client: &TestClient, queue: &str) -> Value {
     let (status, body) = get(client, "/admin/build-routing").await;
+    super::wire_contract::build_routing_shape(&body);
     assert_eq!(status, 200, "{body}");
     body["policies"]
         .as_array()
@@ -347,6 +348,7 @@ async fn a_compat_pair_declares_lists_and_revokes() {
 
     let (status, listed) = get(&client, "/admin/build-routing/compat").await;
     assert_eq!(status, 200, "{listed}");
+    super::wire_contract::build_compat_shape(&listed);
     assert_eq!(listed["entries"], json!([first]), "{listed}");
     assert_eq!(listed["diverged_pairs"], json!([]), "{listed}");
     assert_eq!(listed["shard_errors"], json!([]), "{listed}");

@@ -41,6 +41,9 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 type HarvestApiApp = axum::Router;
 
 /// Actor identity sent as `x-harvest-actor`.
@@ -207,6 +210,7 @@ async fn set_show_clear_round_trip_with_audit() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "set body: {body}");
+    wire_contract::fairness_set_shape(&body);
     assert_eq!(body["queue_name"], "email-workers");
     assert_eq!(body["fairness_key"], "tenant-a");
     assert_eq!(body["weight"], 4.0);
@@ -230,6 +234,7 @@ async fn set_show_clear_round_trip_with_audit() {
     // ── show ─────────────────────────────────────────────────────────────
     let (status, body) = send(&app, "GET", "/admin/queues/email-workers/fairness", None).await;
     assert_eq!(status, StatusCode::OK, "show body: {body}");
+    wire_contract::fairness_view_shape(&body);
     assert_eq!(body["queue_name"], "email-workers");
     assert_eq!(body["status"], "complete");
     assert_eq!(body["weights_uniform"], true);
@@ -257,6 +262,7 @@ async fn set_show_clear_round_trip_with_audit() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "clear body: {body}");
+    wire_contract::fairness_clear_shape(&body);
     assert_eq!(body["queue_name"], "email-workers");
     assert_eq!(body["fairness_key"], "tenant-a");
     assert_eq!(body["cleared"], true);

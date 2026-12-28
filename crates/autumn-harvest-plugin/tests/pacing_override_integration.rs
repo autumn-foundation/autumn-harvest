@@ -58,6 +58,9 @@ use testcontainers::ImageExt;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
+
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
 use uuid::Uuid;
 
 type HarvestApiApp = axum::Router;
@@ -553,6 +556,7 @@ async fn rate_limit_override_activates_immediately_and_reverts_at_ttl_with_no_re
     )
     .await;
     assert_eq!(status, StatusCode::OK, "override response: {body}");
+    wire_contract::pacing_override_shape(&body);
     assert_eq!(body["override_active"], json!(true));
     assert_eq!(body["effective_refill_rate"], json!(1000.0));
     assert_eq!(body["effective_burst"], json!(1000.0));
@@ -758,6 +762,7 @@ async fn rate_limit_override_delete_reverts_immediately_before_ttl() {
     // explicit DELETE taking effect.
     let (status, body) = delete_json(&app, &format!("/admin/rate-limits/{name}/override")).await;
     assert_eq!(status, StatusCode::OK, "clear response: {body}");
+    wire_contract::pacing_override_shape(&body);
     assert_eq!(body["override_active"], json!(false));
     assert_eq!(body["effective_refill_rate"], json!(0.001));
 

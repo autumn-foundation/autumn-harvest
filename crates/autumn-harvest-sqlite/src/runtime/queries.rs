@@ -135,6 +135,24 @@ impl SqliteRuntime {
         self.query_timeout
     }
 
+    /// Whether a drive fires due schedules. The SQLite plugin sets it from
+    /// `harvest.scheduler_enabled`.
+    #[must_use]
+    pub const fn schedules_enabled(&self) -> bool {
+        self.schedules_enabled
+    }
+
+    /// Prove that the runtime can write its Harvest file. The write rolls
+    /// back, so the file does not change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
+    /// file refuses the write.
+    pub fn probe_write(&self) -> crate::error::SqliteResult<()> {
+        crate::admin_reads::probe_write(&self.conn)
+    }
+
     /// The history policy of each drive. A replay outside a drive uses it,
     /// so `ctx.should_continue_as_new()` answers as on the drive.
     #[must_use]

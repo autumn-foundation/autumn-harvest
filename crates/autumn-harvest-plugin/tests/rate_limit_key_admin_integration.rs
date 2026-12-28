@@ -29,6 +29,9 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 fn init_sql() -> Vec<u8> {
     autumn_harvest::test_init_sql().as_bytes().to_vec()
 }
@@ -128,6 +131,7 @@ async fn dynamic_composite_key_is_listed_by_admin_rate_limits() {
     seed_bucket(&url, "send_email").await;
 
     let (status, body) = admin_get(&app, "/admin/rate-limits").await;
+    wire_contract::rate_limit_list_shape(&body);
     assert_eq!(status, StatusCode::OK, "body: {body}");
     let arr = body.as_array().expect("array of buckets");
     let keys: Vec<&str> = arr

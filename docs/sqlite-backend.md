@@ -1067,9 +1067,25 @@ task claimed before the hold also completes.
 **The held count.** A held Postgres workflow task is a `PENDING` row of the
 queue, so the held count, the paused-queue list and the resume count it. A
 run here has no such row. So a queue hold counts a run when its next drive
-has work: a first drive, which a retry in its backoff also waits for, or a
-staged signal. The diagnosis reports the same drive as a `PENDING` workflow
-task. A run that only waits for a timer or an activity counts no task.
+has work, at the events that make a Postgres workflow task:
+
+- a first drive, which a retry in its backoff also waits for;
+- a staged signal;
+- a timer that is due;
+- a cancel request that no drive has read yet;
+- an activity, child, external or update result, or a fired timer, as the
+  newest event of the history. An update here appends its result at once
+  and does not drive the run, so the drive that reads it is still held.
+
+The diagnosis reports the same drive as a `PENDING` workflow task. A run
+that only waits for a timer that is not due or an open activity counts no
+task.
+
+**A known difference in the count.** A Postgres workflow task completes
+when a drive reads a result. A drive here that reads a result and adds no
+command, for example a run that waits for a signal after the result, leaves
+the result as the newest event. That run counts until its next event. The
+count is an operator figure, so this changes no run.
 
 **One difference from Postgres.** This backend has one shard, so every hold
 is fleet-wide and `scope_shard_id` is `None`.
@@ -4959,10 +4975,6 @@ The silent gaps have issues too. Each one has a port issue, #3195:
 - **A start-to-close timeout is terminal.** Postgres retries a
   start-to-close timeout per the retry policy. This backend seals the
   activity with `ActivityTimedOut { StartToClose }` and makes no retry.
-- **`GET /admin/preflight` runs a subset of the Postgres checks.** The
-  checks of the catalog, the schedules, the retention visibility and the
-  history ceiling do not run. The write privilege probe has no twin. See
-  [Admin reads](sqlite-plugin.md#admin-reads).
 
 ### The parity guard (issue #2942)
 

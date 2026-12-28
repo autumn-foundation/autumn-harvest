@@ -4340,6 +4340,7 @@ async fn harvest_api_lists_and_replays_dead_letters() {
     let (replay_status, replay_json) =
         post_json(&app, format!("/dead-letters/{dlq_id}/replay"), json!({})).await;
     assert_eq!(replay_status, StatusCode::ACCEPTED);
+    wire_contract::dead_letter_replay_shape(&replay_json);
     assert_eq!(replay_json["ok"], true);
     assert_eq!(replay_json["dead_letter_id"], dlq_id.to_string());
     let replayed_task_id = replay_json["task_id"]

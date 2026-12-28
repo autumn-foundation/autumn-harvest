@@ -24,6 +24,13 @@ tables = []
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/admin_reads.md"
 
+["probe_write"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_write_probe"]
+measured = "unmeasured"
+
 ["schedule_overrides"]
 driver = "per_request"
 backend = ["sqlite"]
