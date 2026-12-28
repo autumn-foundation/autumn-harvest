@@ -1121,14 +1121,8 @@ async fn fire_due_debounced_starts_fires_each_assigned_shards_own_due_row() {
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
 
     let mut pools = BTreeMap::new();
-    pools.insert(
-        ShardId::new(0),
-        build_test_pool(container0.url()),
-    );
-    pools.insert(
-        ShardId::new(1),
-        build_test_pool(container1.url()),
-    );
+    pools.insert(ShardId::new(0), build_test_pool(container0.url()));
+    pools.insert(ShardId::new(1), build_test_pool(container1.url()));
     let sharded_pool = ShardedDbPool::from_map(pools, ShardId::new(0));
 
     let metrics = no_op_metrics();
@@ -1181,10 +1175,7 @@ async fn fire_due_debounced_starts_skips_an_unreachable_shard_and_still_fires_th
 
     let mut pools = BTreeMap::new();
     pools.insert(ShardId::new(0), unreachable_pool());
-    pools.insert(
-        ShardId::new(1),
-        build_test_pool(container1.url()),
-    );
+    pools.insert(ShardId::new(1), build_test_pool(container1.url()));
     let sharded_pool = ShardedDbPool::from_map(pools, ShardId::new(0));
 
     let metrics = no_op_metrics();

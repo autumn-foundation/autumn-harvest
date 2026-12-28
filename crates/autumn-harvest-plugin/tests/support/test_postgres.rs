@@ -210,14 +210,19 @@ async fn create_database(admin_url: &str, prefix: &str) -> String {
 
 /// Drops the database `name`. A new session can race the drop, so it tries
 /// again. A drop that still fails prints a warning.
+///
+/// The two statements go as separate queries. Postgres runs a multi-statement
+/// query in one implicit transaction, and `DROP DATABASE` refuses to run in
+/// a transaction.
 async fn drop_database(admin: &mut AsyncPgConnection, name: &str) {
-    let sql = format!(
+    let terminate = format!(
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-         WHERE datname = '{name}' AND pid <> pg_backend_pid(); \
-         DROP DATABASE IF EXISTS \"{name}\""
+         WHERE datname = '{name}' AND pid <> pg_backend_pid()"
     );
+    let drop = format!("DROP DATABASE IF EXISTS \"{name}\"");
     for _ in 0..5 {
-        if admin.batch_execute(&sql).await.is_ok() {
+        if admin.batch_execute(&terminate).await.is_ok() && admin.batch_execute(&drop).await.is_ok()
+        {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
