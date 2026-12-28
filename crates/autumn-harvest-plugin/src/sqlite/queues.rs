@@ -31,8 +31,9 @@
 //!
 //! Each file keeps its own fairness weights, as each Postgres shard does. A
 //! weight write reaches each file, and a write that misses a file is a
-//! `207`. A run on this backend takes no fairness key, so the claim reads
-//! no weight and `state` is always empty.
+//! `207`. A file resolves the weight of a key when it publishes a task to
+//! the task market. The fair claim state lives in the market, so `state`
+//! reads it there.
 
 // An audit route label such as `POST /admin/queues/{queue_name}/fairness`
 // names an axum path parameter, not a format argument.
@@ -500,11 +501,32 @@ async fn queue_fairness(
         }
     }
     let weights_uniform = views.windows(2).all(|pair| pair[0] == pair[1]);
+    // The fair state lives in the task market, which the claims of every
+    // process share. Its rows name the control shard. A failed read shows
+    // no state, as a Postgres shard that fails shows none.
+    let fair_state = match state.workers.get() {
+        Some(workers) => claim_state::fairness_state(workers, &queue)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "the fair claim state did not read");
+                Vec::new()
+            }),
+        None => Vec::new(),
+    };
+    let control = super::workers::control_shard(&state);
+    let fair_state: Vec<Value> = fair_state
+        .into_iter()
+        .filter_map(|row| {
+            let mut value = serde_json::to_value(row).ok()?;
+            value.as_object_mut()?.insert("shard_id".to_owned(), json!(control));
+            Some(value)
+        })
+        .collect();
     Ok(Json(json!({
         "queue_name": queue,
         "weights": weights.into_values().collect::<Vec<_>>(),
         "weights_uniform": weights_uniform,
-        "state": [],
+        "state": fair_state,
         "status": collected.status,
         "unavailable_shards": collected.unavailable_shards,
     })))

@@ -623,3 +623,42 @@ async fn the_task_priority_route_requires_admin() {
     assert_eq!(status, 401);
     assert_eq!(stored_priority(dir.path(), &task_id), 0);
 }
+
+/// Twin of `fairness_weights_integration::show_reports_the_claim_state_of_each_key`.
+/// The fair state of a key lives in the task market on the control database.
+#[tokio::test(flavor = "multi_thread")]
+async fn show_reports_the_claim_state_of_each_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let conn = open(dir.path(), "control.db");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS harvest_fleet_fairness (
+             queue TEXT NOT NULL, fairness_key TEXT NOT NULL,
+             pass DOUBLE PRECISION NOT NULL, last_start DOUBLE PRECISION NOT NULL,
+             updated_at BIGINT NOT NULL, PRIMARY KEY (queue, fairness_key));",
+    )
+    .expect("the fair state table");
+    conn.execute(
+        "INSERT INTO harvest_fleet_fairness (queue, fairness_key, pass, last_start, updated_at) \
+         VALUES ('email-workers', 'tenant-a', 10.0, 9.0, ?1), \
+                ('email-workers', 'tenant-b', 9.5, 8.0, ?1), \
+                ('other', 'tenant-a', 1.0, 1.0, ?1)",
+        [now_ms()],
+    )
+    .expect("seed the fair state");
+
+    let (status, body) = get(&client, "/admin/queues/email-workers/fairness").await;
+
+    assert_eq!(status, 200, "{body}");
+    let state = body["state"].as_array().expect("state array");
+    assert_eq!(state.len(), 2, "only the rows of this queue: {body}");
+    // The clock V is 9. tenant-b has lag 0.5 and tenant-a has lag 1.
+    assert_eq!(state[0]["fairness_key"], "tenant-b", "smallest lag first");
+    assert_eq!(state[0]["lag"], 0.5);
+    assert_eq!(state[1]["fairness_key"], "tenant-a");
+    assert_eq!(state[1]["lag"], 1.0);
+    for row in state {
+        assert_eq!(row["shard_id"], 0, "each row names its shard: {row}");
+        assert_eq!(row["queue_name"], "email-workers");
+    }
+}

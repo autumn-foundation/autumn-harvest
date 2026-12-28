@@ -1655,14 +1655,9 @@ write drops the lines of that cycle and never fails the cycle.
 
 The sections below list more served routes: the admin reads, the
 schedules and calendars, erasure, the codec rotation, the metrics and the
-agent routes. A route that the plugin does not serve yet answers `501` and
-links the epic. These are the routes of these groups:
-
-- the task eligibility routes and `PATCH /tasks/{id}` (#2948).
-
-The test `route_parity` in the SQLite plugin suite holds this list. It fails
-when a listed route is served, or when a route answers `501` and is not
-listed.
+agent routes. The plugin serves each route of the Postgres router. The
+test `route_parity` in the SQLite plugin suite fails when a route answers
+`501`.
 
 ### Progress streams
 
@@ -2098,9 +2093,22 @@ cannot drift on a field.
 - Each file keeps its own fairness weights, as each Postgres shard does. A
   weight write reaches each file, a slot of another host through the
   inbox. A write that misses a file is a `207`. A new key on a queue at the cap of 1,000 overrides is a `409`.
-- A run on SQLite takes no fairness key, so the claim reads no weight.
-  `state` in the answer of `GET /admin/queues/{queue_name}/fairness` is
-  always empty. The fair claim of a key is a gap (#2948).
+- A file resolves the weight of a key when it publishes a task to the
+  task market, and the market row carries it. A weight write reaches a
+  waiting row at its next publish. With `fairness_keys` on, a market
+  claim orders by priority, then by the fair lag of the key. `state` in
+  the answer of `GET /admin/queues/{queue_name}/fairness` reads the fair
+  state of the market. Its rows name the control shard.
+- `PATCH /tasks/{id}` writes each file, with the Postgres body, status
+  codes and audit row. A task that waits in the task market takes the new
+  priority there too.
+- `GET /admin/queues/{queue_name}/eligibility` and
+  `GET /admin/tasks/{id}/eligibility` call the reason rule of the Postgres
+  routes. They read the worker registry, so they need the control
+  database. A task that waits in the task market is pending. This backend
+  has no sticky worker, and in one file each process may drive the file.
+  So no row reports `sticky_owned_by_other_worker`, and one file reports
+  no `wrong_shard_assignment`.
 
 The plugin serves the eight `/admin/build-routing` routes with the Postgres
 bodies, status codes and audit rows. Each write needs an admin, as on
@@ -3315,7 +3323,7 @@ JSON route behind the page.
 - A route refuses a query parameter that it does not read with a `400`.
   Postgres ignores it. `/history` ignores it, as on Postgres. `/result`
   refuses it on both backends. A start option this backend cannot honour, such as
-  `priority` or `start_at`, is a `400`
+  `start_at`, is a `400`
   that names it. Neither is ever an empty `200`.
 - An empty request body is the default body. Postgres needs a JSON body.
 - A signal idempotency key dedupes across the whole run chain. Postgres
