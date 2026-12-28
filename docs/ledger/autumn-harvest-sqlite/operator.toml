@@ -16,6 +16,13 @@ tables = ["harvest_activity_pauses", "harvest_executions", "harvest_queue_pauses
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/operator.md"
 
+["oldest_pending_ages"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_activity_pauses", "harvest_executions", "harvest_queue_pauses", "harvest_tasks"]
+measured = "unmeasured"
+
 ["count"]
 driver = "per_request"
 backend = ["sqlite"]

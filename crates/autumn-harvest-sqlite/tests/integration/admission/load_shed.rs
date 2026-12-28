@@ -257,9 +257,8 @@ fn item(id: &str) -> BatchStartItem {
     }
 }
 
-/// Mirrors the batch checks of the Postgres route: a best-effort batch
-/// rejects each shed item, and an atomic batch of shed items asks for a
-/// retry.
+/// Mirrors the batch checks of the Postgres route. A best-effort batch
+/// rejects each shed item. An atomic batch of shed items asks for a retry.
 #[tokio::test]
 async fn a_batch_rejects_each_shed_item() {
     let (mut rt, _clock, _spy, _shedder) = shedding();
