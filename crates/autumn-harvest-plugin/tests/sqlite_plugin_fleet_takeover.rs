@@ -538,7 +538,7 @@ fn trigger_rows(path: &Path, id: uuid::Uuid) -> i64 {
 }
 
 /// A trigger create that commits in a slot file but does not reach the
-/// replica fails, and the fan-out takes the row out of that file too. So
+/// replica fails. The fan-out then takes the row out of that file too. So
 /// no file fires a trigger that the create refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_trigger_that_does_not_reach_the_replica_leaves_no_row() {
