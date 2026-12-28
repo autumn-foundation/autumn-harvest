@@ -405,7 +405,7 @@ required-features = ["debugger"]
 
 [dev-dependencies]
 # The crate's own tests cover the stored DAG code.
-autumn-harvest = { path = ".", features = ["stored-dags"] }
+autumn-harvest = { path = ".", default-features = false, features = ["stored-dags"] }
 # Self-signed certificates for the in-memory `pq_tls` handshake tests. The
 # Redis adapter already uses the same version.
 rcgen = "0.14"
