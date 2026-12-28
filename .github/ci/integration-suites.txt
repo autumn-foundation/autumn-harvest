@@ -366,6 +366,7 @@ linux        autumn-harvest-conformance  conformance                  -         
 linux        autumn-harvest-plugin  activity_cap_override_integration -                         -
 linux        autumn-harvest-plugin  activity_defaults_integration    -                          -
 linux        autumn-harvest-plugin  activity_info_api_integration    -                          -
+linux        autumn-harvest-plugin  admin_route_twins_integration    -                          -
 linux        autumn-harvest-plugin  admission_gate_authoritative_localpg  -                          -
 linux        autumn-harvest-plugin  agent_profile_integration        -                          -
 linux        autumn-harvest-plugin  api_rate_limit_integration       -                          -
@@ -459,6 +460,7 @@ linux        autumn-harvest-plugin  start_source_integration         -          
 linux        autumn-harvest-plugin  start_throttle_integration       -                          -
 linux        autumn-harvest-plugin  status_summary_integration       -                          -
 linux        autumn-harvest-plugin  status_summary_stalled_perf      -                          -
+linux        autumn-harvest-plugin  task_priority_integration        -                          -
 linux        autumn-harvest-plugin  telemetry_propagation_tests      -                          -
 linux        autumn-harvest-plugin  tenant_binding_integration       -                          -
 linux        autumn-harvest-plugin  terminate_integration            -                          -
@@ -483,6 +485,7 @@ linux        autumn-harvest-plugin  workflow_rerun_integration       -          
 linux        autumn-harvest-plugin  workflow_reset_integration       -                          -
 linux        autumn-harvest-plugin  workflow_result_integration      -                          -
 linux        autumn-harvest-plugin  workflow_summaries_integration   -                          -
+linux        autumn-harvest-plugin  write_audit_integration          -                          -
 linux        autumn-harvest-redis   dispatch_redis                   -                          -
 linux        autumn-harvest-redis   integration_redis                -                          -
 linux        autumn-harvest-redis   tls_redis                        -                          -

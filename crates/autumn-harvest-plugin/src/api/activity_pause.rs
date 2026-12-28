@@ -1006,6 +1006,11 @@ pub struct ActivityCatalogEntry {
 }
 
 /// Snapshot the registered activity catalogue for the read endpoints.
+///
+/// The catalogue leaves out the reserved engine activities, such as the
+/// session activities. The SQLite catalogue holds only the activities of the
+/// app, so both backends list the same names. A hold on a reserved name still
+/// shows, because the read merges each hold row.
 fn registered_activity_catalog(
     runtime: &HarvestApiRuntime,
 ) -> std::collections::BTreeMap<String, ActivityCatalogEntry> {
@@ -1013,6 +1018,7 @@ fn registered_activity_catalog(
         .registry
         .activities
         .values()
+        .filter(|info| !::autumn_harvest::activity_defaults::is_reserved_activity(info.name))
         .map(|info| {
             (
                 info.name.to_string(),

@@ -425,6 +425,10 @@ pub struct RemoteServe<'a> {
     pub metrics: &'a std::sync::Arc<dyn MetricsRecorder>,
     /// The build id of the serving process. The attempt metrics name it.
     pub worker_build: &'a str,
+    /// The outlier window of the serving process. The attempt counts in it,
+    /// as a Postgres worker counts each task that it runs. `None` counts
+    /// nothing.
+    pub task_outcomes: Option<&'a autumn_harvest::worker_outlier::TaskOutcomeWindow>,
     /// The write ledger switch of the serving process. `None` stages no
     /// entry. The driver of the run stores the staged entries.
     pub write_ledger: Option<&'a std::sync::Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
@@ -490,6 +494,7 @@ pub async fn run_remote_task(
     let recorder = AttemptRecorder {
         metrics: serve.metrics.as_ref(),
         build: serve.worker_build,
+        outcomes: serve.task_outcomes,
     };
     let mut ticket = match remote_gate(task, &stored, serve, claim_now) {
         Ok(ticket) => ticket,
@@ -557,6 +562,13 @@ pub async fn run_remote_task(
         }
     }
     if past_publish_close {
+        // The driver records the attempt metric by the deadline in force.
+        // The outlier window still counts the body here, because only this
+        // process ran it. A slow body past its deadline then still counts
+        // against this process.
+        if let Some(window) = serve.task_outcomes {
+            window.record(outcome.is_err(), elapsed);
+        }
         ticket.cancel();
     } else {
         ticket.finish_and_record(
@@ -851,6 +863,7 @@ fn record_deferred_attempt(
     let recorder = AttemptRecorder {
         metrics,
         build: &result.served_build,
+        outcomes: None,
     };
     let elapsed = std::time::Duration::from_millis(result.elapsed_ms);
     match finished {
@@ -911,6 +924,7 @@ fn record_taken_attempt(
     let recorder = AttemptRecorder {
         metrics,
         build: &result.served_build,
+        outcomes: None,
     };
     let elapsed = std::time::Duration::from_millis(result.elapsed_ms);
     let failure = result.outcome.as_ref().err().map(|error| {
@@ -934,7 +948,11 @@ pub fn record_expired_attempt(
     task: &ClaimedTask,
     elapsed: std::time::Duration,
 ) {
-    let recorder = AttemptRecorder { metrics, build: "" };
+    let recorder = AttemptRecorder {
+        metrics,
+        build: "",
+        outcomes: None,
+    };
     record_timed_out_attempt(recorder, task, elapsed, TimeoutType::ScheduleToClose);
 }
 
@@ -965,6 +983,7 @@ fn remote_gate<'s>(
             let recorder = AttemptRecorder {
                 metrics: serve.metrics.as_ref(),
                 build: serve.worker_build,
+                outcomes: serve.task_outcomes,
             };
             record_attempt(recorder, stored, std::time::Duration::ZERO, &failed, true);
             Err(Box::new(RemoteResult {
@@ -1010,6 +1029,7 @@ fn remote_owner<'a>(
         activity_defaults: defaults,
         served_queues: None,
         worker_build: serve.worker_build,
+        task_outcomes: serve.task_outcomes,
         shard_label: 0,
         progress: serve.progress.clone(),
     }
@@ -1163,10 +1183,16 @@ fn record_timed_out_attempt(
 /// driver marks the claim in the transaction that takes it, see
 /// [`take_unrecorded_attempt`](crate::remote_task::take_unrecorded_attempt).
 /// Each attempt then records once.
+///
+/// `outcomes` is the outlier window of the process that ran the body. The
+/// inline drain and a serving process count each attempt there. A path
+/// that records on the driver for a serving process counts nothing. So an
+/// attempt counts only on the process that ran it, as on Postgres.
 #[derive(Clone, Copy)]
 struct AttemptRecorder<'a> {
     metrics: &'a dyn MetricsRecorder,
     build: &'a str,
+    outcomes: Option<&'a autumn_harvest::worker_outlier::TaskOutcomeWindow>,
 }
 
 impl RunOwner<'_> {
@@ -1175,6 +1201,7 @@ impl RunOwner<'_> {
         AttemptRecorder {
             metrics: self.metrics.as_ref(),
             build: self.worker_build,
+            outcomes: self.task_outcomes,
         }
     }
 }
@@ -1204,6 +1231,9 @@ fn emit_attempt_of(
     } else {
         ActivityStatus::Completed
     };
+    if let Some(window) = recorder.outcomes {
+        window.record(failure.is_some(), elapsed);
+    }
     let build = autumn_harvest::telemetry::build_id_label(recorder.build);
     autumn_harvest::telemetry::emit_activity_attempt(
         recorder.metrics,
@@ -1611,12 +1641,16 @@ pub struct RunOwner<'a> {
     /// The build id of the worker. A claim takes only the tasks of a run
     /// that this build may run. See [`build_routing`](crate::build_routing).
     pub worker_build: &'a str,
+    /// The outlier window of the process. Each attempt that this drain runs
+    /// counts in it. `None` counts nothing.
+    pub task_outcomes: Option<&'a autumn_harvest::worker_outlier::TaskOutcomeWindow>,
     /// The label of the slot of the file on the dispatch metric. Each claim
     /// counts once on it, as each Postgres dispatch counts on its shard. An
     /// unclaimed file counts on 0, the label of the Postgres default shard.
     pub shard_label: u16,
     /// Where the live chunks of each activity attempt go. `None` drops
-    /// them. A local activity gets no sink, as on Postgres.
+    /// them. A local body with a context sends its chunks here too, as on
+    /// Postgres.
     pub progress:
         Option<std::sync::Arc<dyn autumn_harvest::activity_progress::ActivityProgressSink>>,
 }
@@ -4043,6 +4077,10 @@ pub async fn run_local_attempt(
                 .with_previous_failure(previous_failure)
                 .with_write_ledger(owner.write_ledger.cloned())
                 .with_metrics(std::sync::Arc::clone(owner.metrics));
+            let ctx = match &owner.progress {
+                Some(sink) => ctx.with_progress_sink(std::sync::Arc::clone(sink)),
+                None => ctx,
+            };
             let body = run_local_handler(&spec.body, &ctx, run.input.clone());
             let Some(result) = within_budget(body, budget).await else {
                 return (Err(local_timeout_error(run, budget)), Vec::new(), None);
@@ -4475,6 +4513,7 @@ mod tests {
             activity_defaults: &TEST_RUN_DEFAULTS,
             served_queues: None,
             worker_build: "",
+            task_outcomes: None,
             shard_label: 0,
             write_ledger: None,
             progress: None,

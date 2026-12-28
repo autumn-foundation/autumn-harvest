@@ -138,6 +138,7 @@ async fn start_run(client: &TestClient, name: &str, workflow_id: &str) -> String
 /// The usage group `name` of the default window.
 async fn usage_group(client: &TestClient, name: &str) -> Value {
     let usage = get(client, &usage_path(None)).await;
+    super::wire_contract::usage_shape(&usage.body);
     assert_eq!(usage.status, 200, "{usage:?}");
     usage.body["groups"]
         .as_array()
@@ -194,6 +195,7 @@ async fn the_openapi_document_is_the_postgres_document() {
     let client = app(dir.path(), "test");
 
     let response = client.get("/harvest/openapi.json").send().await;
+    super::wire_contract::openapi_shape(&serde_json::from_slice(&response.body).expect("JSON"));
 
     assert_eq!(response.status.as_u16(), 200);
     let content_type = response
@@ -354,6 +356,7 @@ async fn preflight_endpoint_returns_all_green_single_shard_report() {
     let client = app(dir.path(), "dev");
 
     let report = get(&client, "/admin/preflight").await;
+    super::wire_contract::preflight_shape(&report.body);
 
     assert_eq!(report.status, 200, "{report:?}");
     assert_eq!(report.body["overall_status"], "pass", "{report:?}");
@@ -369,8 +372,13 @@ async fn preflight_endpoint_returns_all_green_single_shard_report() {
         "migrations",
         "shard_availability",
         "writer_lock",
+        "catalog_consistency",
+        "schedule_resolvability",
         "worker_coverage",
+        "dlq_read_access",
+        "retention_visibility",
         "admin_auth_boundary",
+        "history_ceiling_config",
         "scanner_liveness",
     ] {
         assert!(names.contains(&name), "{name} missing: {names:?}");
@@ -384,6 +392,122 @@ async fn preflight_endpoint_returns_all_green_single_shard_report() {
         .find(|check| check["name"] == "shard_availability")
         .expect("shard_availability");
     assert_eq!(shards["details"]["shards"][0]["shard_id"], json!(0));
+    assert_eq!(shards["details"]["shards"][0]["writable"], json!(true));
+}
+
+/// The `name` check of `report`.
+fn named_check(report: &Answer, name: &str) -> Value {
+    report.body["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["name"] == name)
+        .cloned()
+        .unwrap_or_else(|| panic!("no {name} check: {report:?}"))
+}
+
+/// The catalog check reads the registrations of the plugin, as the
+/// Postgres check reads the registry.
+#[tokio::test(flavor = "multi_thread")]
+async fn preflight_checks_the_catalog_of_the_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+
+    let catalog = named_check(
+        &get(&client, "/admin/preflight").await,
+        "catalog_consistency",
+    );
+
+    assert_eq!(catalog["status"], "pass", "{catalog}");
+    assert_eq!(
+        catalog["details"],
+        json!({ "workflow_count": 4, "activity_count": 3, "dag_count": 0, "failures": [] })
+    );
+}
+
+/// The code schedule resolves, and the driver fires it.
+#[tokio::test(flavor = "multi_thread")]
+async fn preflight_resolves_the_code_schedule() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+
+    let schedules = named_check(
+        &get(&client, "/admin/preflight").await,
+        "schedule_resolvability",
+    );
+
+    assert_eq!(schedules["status"], "pass", "{schedules}");
+    assert_eq!(schedules["details"]["runtime_schedule_count"], 1);
+    assert_eq!(schedules["details"]["database_schedule_count"], 0);
+    assert_eq!(
+        schedules["details"]["scheduler"],
+        json!({ "running": true })
+    );
+}
+
+/// A stored schedule of a workflow that no code registers fails the check,
+/// as on Postgres. The report names the shard of the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn schedule_referencing_missing_runtime_registration_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+    // The boot upserts the code schedule, so its row is there to copy.
+    get(&client, "/admin/preflight").await;
+    rusqlite::Connection::open(dir.path().join("app.harvest.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO harvest_schedules \
+               (workflow_name, schedule_json, input_json, overlap_policy, max_active_runs) \
+             SELECT 'missing_workflow', schedule_json, input_json, overlap_policy, \
+                    max_active_runs \
+             FROM harvest_schedules WHERE workflow_name = 'nightly'",
+            [],
+        )
+        .unwrap();
+
+    let report = get(&client, "/admin/preflight").await;
+
+    assert_eq!(report.body["overall_status"], "fail", "{report:?}");
+    let schedules = named_check(&report, "schedule_resolvability");
+    assert_eq!(schedules["status"], "fail", "{schedules}");
+    assert_eq!(schedules["affected_shards"], json!([0]));
+    assert_eq!(
+        schedules["details"]["failures"],
+        json!([{
+            "kind": "workflow",
+            "name": "missing_workflow",
+            "source": "database",
+            "shard_id": 0,
+        }])
+    );
+}
+
+/// The retention check reports the retention configuration of the file, and
+/// the ceiling check reports the history policy of the driver.
+#[tokio::test(flavor = "multi_thread")]
+async fn preflight_reports_the_retention_and_the_history_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+
+    let report = get(&client, "/admin/preflight").await;
+
+    let retention = named_check(&report, "retention_visibility");
+    assert_eq!(retention["status"], "pass", "{retention}");
+    assert_eq!(
+        retention["details"]["config"],
+        serde_json::to_value(autumn_harvest::retention::RetentionConfig::default()).unwrap()
+    );
+    let ceiling = named_check(&report, "history_ceiling_config");
+    assert_eq!(ceiling["status"], "pass", "{ceiling}");
+    let policy = autumn_harvest::WorkflowHistoryPolicy::default();
+    assert_eq!(
+        ceiling["details"]["continue_as_new_threshold"],
+        json!(policy.continue_as_new_threshold())
+    );
+    assert_eq!(
+        ceiling["details"]["ceiling_enabled"],
+        json!(policy.event_hard_cap().is_some())
+    );
 }
 
 /// Store one dead letter of a gone run in the Harvest file under `dir`.

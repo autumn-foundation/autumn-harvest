@@ -225,6 +225,8 @@ fn reset_body(event_id: i64) -> Value {
 
 // ── POST /workflows/{id}/reset ───────────────────────────────────────────────
 
+/// Mirrors `workflow_reset_integration::reset_forks_200_event_execution_and_tears_down_source`
+/// and `reset_fork_completes_with_current_code_and_observes_buffered_signal`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reset_makes_a_new_run_with_the_postgres_body() {
     let dir = tempfile::tempdir().unwrap();
@@ -282,6 +284,8 @@ async fn a_reset_makes_a_new_run_with_the_postgres_body() {
     assert_eq!(rows[0]["route_or_command"], "POST /workflows/{id}/reset");
 }
 
+/// Mirrors `workflow_reset_integration::reset_rejects_unresolved_side_effect_boundary_with_hint`
+/// and `reset_on_terminal_source_returns_conflict`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reset_answers_the_postgres_errors() {
     let dir = tempfile::tempdir().unwrap();
@@ -340,6 +344,8 @@ async fn a_reset_answers_the_postgres_errors() {
 
 // ── POST /workflows/batch_reset ──────────────────────────────────────────────
 
+/// Mirrors `workflow_reset_integration::batch_reset_preview_reports_an_erased_source_as_skipped`
+/// and `batch_reset_skips_an_erased_source_and_resets_the_rest`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batch_reset_previews_then_resets_its_cohort() {
     let dir = tempfile::tempdir().unwrap();
@@ -418,6 +424,8 @@ async fn a_batch_reset_previews_then_resets_its_cohort() {
 
 // ── POST /workflows/batch_start ──────────────────────────────────────────────
 
+/// The Postgres twin of the same name is in
+/// `admin_route_twins_integration.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batch_start_reports_each_item() {
     let dir = tempfile::tempdir().unwrap();
@@ -479,6 +487,7 @@ async fn a_batch_start_reports_each_item() {
 
 // ── /batch-operations ────────────────────────────────────────────────────────
 
+/// Mirrors `batch_operations_integration::batch_terminate_finalizes_non_running_workflows`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batch_operation_terminates_its_targets() {
     let dir = tempfile::tempdir().unwrap();
@@ -581,6 +590,7 @@ async fn a_batch_operation_terminates_its_targets() {
 
 // ── POST /dags/{dag_name}/runs/{run_exec_id}/retry ───────────────────────────
 
+/// Mirrors `dag_retry_integration::retry_linear_dag_from_failed_node_carries_upstream_and_completes`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_dag_run_retries_from_its_failed_node() {
     let dir = tempfile::tempdir().unwrap();
@@ -662,6 +672,7 @@ async fn a_failed_dag_run_retries_from_its_failed_node() {
     );
 }
 
+/// The Postgres twin of the same name is in `dag_retry_integration.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_of_another_type_does_not_retry() {
     let dir = tempfile::tempdir().unwrap();

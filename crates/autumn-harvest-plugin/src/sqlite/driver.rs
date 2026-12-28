@@ -28,7 +28,7 @@
 //! #2471). So it is one more writer turn, never a second writer.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -212,6 +212,12 @@ pub struct Registry {
     /// at each start. The control driver reloads them from the control file,
     /// so one change reaches each tenant within one TTL.
     pub run_defaults: Arc<autumn_harvest::run_defaults::RunDefaultsCache>,
+    /// The control database path that holds the run-default and activity
+    /// overrides and the route completion triggers, when the fleet has
+    /// ownership on. Each host keeps its own control file, so the one
+    /// database that every host shares holds them, as the default shard of
+    /// Postgres does. `None` keeps them in the control file.
+    pub fleet_store: Option<PathBuf>,
     /// The worker id that hosts each worker session.
     ///
     /// One id serves each open of each file in this process. So a fleet that
@@ -281,6 +287,10 @@ pub struct Registry {
     /// The `[harvest.worker] build_id` of this process. A driver claims and
     /// decides only the runs that this build may run. Empty by default.
     pub worker_build: String,
+    /// The outlier window of this process. Each driver, the decider and the
+    /// serving loops count each attempt that they run in it. The heartbeat
+    /// publishes a snapshot of it in the worker registry.
+    pub task_outcomes: Arc<autumn_harvest::worker_outlier::TaskOutcomeWindow>,
 }
 
 impl Registry {
@@ -312,6 +322,7 @@ impl Registry {
             start_idempotency_window:
                 autumn_harvest::start_idempotency::DEFAULT_START_IDEMPOTENCY_WINDOW,
             run_defaults: Arc::default(),
+            fleet_store: None,
             worker_id: uuid::Uuid::new_v4().to_string(),
             retention: RetentionConfig::default(),
             effective_config: None,
@@ -330,6 +341,7 @@ impl Registry {
             relay: None,
             served_queues: None,
             worker_build: String::new(),
+            task_outcomes: Arc::default(),
         }
     }
 }
@@ -1135,7 +1147,8 @@ pub enum Command {
     /// Apply the verdict of a remote decision from the task market. The
     /// reply says whether the row of the verdict may go.
     ApplyRemoteDecision {
-        verdict: autumn_harvest_sqlite::RemoteVerdict,
+        /// Boxed: a verdict is far larger than each other command.
+        verdict: Box<autumn_harvest_sqlite::RemoteVerdict>,
         reply: oneshot::Sender<SqliteResult<bool>>,
     },
     /// Answer at the next idle point: after a pass that made no progress.
@@ -1266,6 +1279,7 @@ impl Driver {
             runtime.expect_decision_adoption();
         }
         runtime.set_worker_build(registry.worker_build.clone());
+        runtime.set_task_outcomes(Some(Arc::clone(&registry.task_outcomes)));
         runtime
             .set_worker_labels(registry.worker_labels.clone())
             .map_err(|error| format!("cannot set the worker labels: {error}"))?;
@@ -1278,6 +1292,7 @@ impl Driver {
         runtime.set_run_ceilings(registry.run_ceilings);
         runtime.set_start_idempotency_window(registry.start_idempotency_window);
         runtime.set_run_defaults(Arc::clone(&registry.run_defaults));
+        runtime.set_run_default_store(registry.fleet_store.clone());
         runtime
             .set_payload_codecs(registry.codecs.clone())
             .map_err(|error| format!("cannot install the payload codecs: {error}"))?;
@@ -1307,7 +1322,8 @@ impl Driver {
         )?;
         runtime.set_served_queues(None);
         runtime.set_decision_market(false);
-        // The market already matched the build of the claim.
+        // The market already matched the build of the claim. The serving
+        // loop names that build on each verdict.
         runtime.set_worker_build(String::new());
         Ok(runtime)
     }
@@ -1979,10 +1995,10 @@ async fn job(runtime: &mut SqliteRuntime, command: Command) {
 /// Its row then goes too, so no later sync adopts the row again.
 pub(super) async fn apply_decision(
     runtime: &mut SqliteRuntime,
-    verdict: autumn_harvest_sqlite::RemoteVerdict,
+    verdict: Box<autumn_harvest_sqlite::RemoteVerdict>,
 ) -> SqliteResult<bool> {
     let decision_id = verdict.decision_id.clone();
-    let applied = runtime.apply_remote_decision(verdict).await;
+    let applied = runtime.apply_remote_decision(*verdict).await;
     let waits = runtime.remote_decision_waits(&decision_id);
     match applied {
         // A cut that counted its strike answers with this error.

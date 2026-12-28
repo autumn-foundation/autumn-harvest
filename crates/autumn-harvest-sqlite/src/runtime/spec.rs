@@ -445,6 +445,9 @@ pub struct WorkflowPolicies {
     run_defaults: Arc<RunDefaultsCache>,
     /// Whether this runtime reloads `run_defaults` from its own file.
     owns_cache: bool,
+    /// The database that holds the overrides, when it is not this file. A
+    /// fleet with many hosts keeps them on its control database.
+    store: Option<std::path::PathBuf>,
 }
 
 impl Default for WorkflowPolicies {
@@ -453,11 +456,22 @@ impl Default for WorkflowPolicies {
             declared: HashMap::new(),
             run_defaults: Arc::default(),
             owns_cache: true,
+            store: None,
         }
     }
 }
 
 impl WorkflowPolicies {
+    /// The database that holds the overrides, when it is not this file.
+    pub(crate) fn store(&self) -> Option<&std::path::Path> {
+        self.store.as_deref()
+    }
+
+    /// Read the overrides from the database at `store`, not from this file.
+    pub(crate) fn set_store(&mut self, store: Option<std::path::PathBuf>) {
+        self.store = store;
+    }
+
     /// Register the declared policy of `name`.
     pub(super) fn insert(&mut self, name: String, policy: WorkflowPolicy) {
         self.declared.insert(name, policy);
@@ -581,6 +595,8 @@ pub fn fresh_run_config(
         chain_deadline_at: chain_ms.and_then(|ms| chain_deadline_at(now, ms)),
         queue_name: None,
         build: store::RunBuild::Policy,
+        priority: 0,
+        fairness_key: None,
     })
 }
 

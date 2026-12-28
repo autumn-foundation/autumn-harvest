@@ -127,6 +127,9 @@ pub fn tenant_harvest_replica_root(base: &str, key: &FleetDbKey) -> String {
 pub struct TenantReplica {
     destination: Arc<dyn ReplicaDestination>,
     settings: ReplicationSettings,
+    /// Whether each write waits for its WAL frames to reach the replica
+    /// before the call answers. See [`TenantReplica::ship_before_ack`].
+    ship_before_ack: bool,
 }
 
 impl std::fmt::Debug for TenantReplica {
@@ -134,6 +137,7 @@ impl std::fmt::Debug for TenantReplica {
         f.debug_struct("TenantReplica")
             .field("destination", &self.destination.describe())
             .field("root", &self.settings.root)
+            .field("ship_before_ack", &self.ship_before_ack)
             .finish_non_exhaustive()
     }
 }
@@ -145,7 +149,30 @@ impl TenantReplica {
         Self {
             destination,
             settings,
+            ship_before_ack: false,
         }
+    }
+
+    /// Hold the answer of each write until its WAL frames reach the replica.
+    ///
+    /// Without it, a file ships on the sync interval. A takeover across
+    /// hosts then loses up to `rpo_secs` of acknowledged writes. With it, a
+    /// write answers only after the replica holds it. So a takeover loses no
+    /// acknowledged write, as on Postgres. Each write then waits for one
+    /// upload. A ship that fails answers `503`: the write is in the local
+    /// file, but a takeover can lose it, so the client retries. It is off by
+    /// default. `[harvest.sqlite] ship_before_ack = true` turns it on too.
+    #[must_use]
+    pub const fn ship_before_ack(mut self, on: bool) -> Self {
+        self.ship_before_ack = on;
+        self
+    }
+
+    /// Whether each write waits for the replica. See
+    /// [`Self::ship_before_ack`].
+    #[must_use]
+    pub const fn ships_before_ack(&self) -> bool {
+        self.ship_before_ack
     }
 
     /// The replication root that each tenant prefix hangs off.
@@ -169,6 +196,7 @@ impl TenantReplica {
         Self {
             destination: Arc::clone(&self.destination),
             settings,
+            ship_before_ack: self.ship_before_ack,
         }
     }
 
@@ -654,6 +682,59 @@ impl Replicas {
         });
         shipper.claim();
         self.open_map().insert(key.clone(), shipper);
+    }
+
+    /// Whether a write to a file of this fleet waits for the replica. See
+    /// [`TenantReplica::ship_before_ack`].
+    pub const fn ships_before_ack(&self) -> bool {
+        self.replica.ship_before_ack
+    }
+
+    /// Ship the open file of `key` until the replica holds each frame that
+    /// it committed. It blocks the thread.
+    ///
+    /// A write that waits for the replica calls it before it answers. It
+    /// waits for a tick in flight, so the frames of that tick count too.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when this host does not hold the range at the epoch
+    /// of the file. A newer epoch that fenced the file and a failed ship also
+    /// return a message. The write is then in the local file only.
+    pub fn ship_now(&self, key: &FleetDbKey) -> Result<(), String> {
+        let shipper = self
+            .open_map()
+            .get(key)
+            .cloned()
+            .ok_or_else(|| format!("{key} has no open Harvest replica"))?;
+        if shipper.fenced() {
+            return Err(format!("{key}: a newer owner fenced the Harvest replica"));
+        }
+        match self.hold(key, shipper.epoch) {
+            Hold::Held => {}
+            Hold::Lost => {
+                fence(key, &shipper, "another owner holds the range");
+                return Err(format!("{key}: another owner holds the range"));
+            }
+            Hold::Unknown => {
+                return Err(format!("{key}: the local lease of the range ran out"));
+            }
+        }
+        if !shipper.claim() {
+            return Err(format!(
+                "{key}: another process holds the Harvest replicator lock"
+            ));
+        }
+        let (outcome, newest) = {
+            let mut replicator = shipper.replicator();
+            let outcome = ship_until_caught_up(&mut replicator, &|| shipper.fenced());
+            (outcome, replicator.fenced_by())
+        };
+        if let Some(newest) = newest {
+            fence(key, &shipper, &format!("epoch {newest} took over"));
+            return Err(format!("{key}: epoch {newest} took over"));
+        }
+        outcome.map_err(|error| format!("{key}: the Harvest replica ship failed: {error}"))
     }
 
     /// Ship each open file once, and retry each parked one. It blocks the

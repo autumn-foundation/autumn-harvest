@@ -29,6 +29,9 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 type HarvestApiApp = axum::Router;
 
 const READ_ONLY_TEST_PASSWORD: &str = "harvest_readonly_password";
@@ -397,6 +400,7 @@ async fn preflight_endpoint_returns_all_green_single_shard_report() {
     let app = harvest_api_router(state);
 
     let (status, body) = get_json(&app, "/admin/preflight").await;
+    wire_contract::preflight_shape(&body);
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["overall_status"], "pass");

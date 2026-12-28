@@ -270,8 +270,10 @@ It needs no file system feature.
   create a missing target.
 - Across shards, a send goes through the outbox. It lands up to one scanner
   poll interval later.
-- On SQLite, live tokens reach only an in-process `LiveSink`. No HTTP
-  route serves them.
+- On SQLite, live tokens stay in the process that drives the run. Under
+  `HarvestPlugin`, `GET /workflows/{id}/stream` serves them there
+  ([backends](streaming-progress.md#backends)). An agent on a bare
+  `SqliteRuntime` sends them only to an in-process `LiveSink`.
 - On SQLite, a running activity never sees a cancel. An interrupt ends the
   wait, but the model call runs to its end.
 - Live tokens are best effort, and nothing stores them. A client that
@@ -414,7 +416,7 @@ where one exists.
   an orchestration also returns one.
 - **Durable agents have backend limits.** A peer send needs a running target.
   A Golem agent call and a Temporal Signal-with-Start create a missing one.
-  On SQLite, live tokens reach only an in-process `LiveSink`, and a running
+  On SQLite, live tokens stay in the process that drives the run, and a running
   model call never sees an interrupt. See [durable agents](#12-durable-agents).
 - **Behind Temporal on throughput, on one measured box.** harvest publishes
   its own reproducible end-to-end numbers and the harness that produces them

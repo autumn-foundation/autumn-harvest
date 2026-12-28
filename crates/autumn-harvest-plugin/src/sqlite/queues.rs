@@ -24,15 +24,17 @@
 //! pending demand. A task that a process holds is in flight. See
 //! [`super::market::claim_state`].
 //!
-//! A driver whose queue list comes from the code serves each queue of its
-//! files. Its row names only the declared queues. So the coverage report
-//! can name an undeclared queue as uncovered while that driver claims its
-//! tasks. The registry does not record that rule yet.
+//! A driver with no task market whose queue list comes from the code serves
+//! each queue of its files. Its row names only the known queues, and its
+//! `every_queue` flag records the rule. So the coverage report counts that
+//! row as a cover of each queue of its files. The scaling signal counts it
+//! for each queue with tasks.
 //!
 //! Each file keeps its own fairness weights, as each Postgres shard does. A
 //! weight write reaches each file, and a write that misses a file is a
-//! `207`. A run on this backend takes no fairness key, so the claim reads
-//! no weight and `state` is always empty.
+//! `207`. A file resolves the weight of a key when it publishes a task to
+//! the task market. The fair claim state lives in the market, so `state`
+//! reads it there.
 
 // An audit route label such as `POST /admin/queues/{queue_name}/fairness`
 // names an axum path parameter, not a format argument.
@@ -178,7 +180,17 @@ struct CoverageRead<'a> {
 
 impl CoverageRead<'_> {
     /// Whether a live registry row that covers this shard polls `queue`.
+    ///
+    /// A row that claims each queue covers each queue of the files of its
+    /// process. Those are the files that it drives or may drive. The rule
+    /// also covers a queue that the row does not list.
     fn covers(&self, rows: &[OwnedRow], queue: &str) -> bool {
+        let every = rows.iter().any(|row| {
+            row.every_queue && worker_is_live(&row.row) && self.fleet.covers(row, self.shard_id)
+        });
+        if every {
+            return true;
+        }
         if self.slot_fleet {
             return claim_state::polled(rows, queue);
         }
@@ -390,12 +402,16 @@ impl super::front::Forward for ReadQueueCounts {
 }
 
 /// The scaling signal of each queue, as the Postgres aggregate gives it.
+/// `GET /admin/metrics` renders the same signals.
 ///
 /// The task counts add up over each file. A file that fails to read fails
 /// the whole read, as a Postgres shard does. Each remote task counts once,
 /// by its market row. `active_workers` counts each healthy `Active`
-/// registry row that names the queue.
-async fn scaling_signals(state: &ApiState) -> Result<Vec<QueueScalingSignal>, AutumnError> {
+/// registry row that names the queue. A row that claims each queue counts
+/// for each queue with tasks too.
+pub(super) async fn scaling_signals(
+    state: &ApiState,
+) -> Result<Vec<QueueScalingSignal>, AutumnError> {
     let now = Timestamp::now();
     // A slot of another host answers through its owner, which names the
     // market key of its file.
@@ -424,6 +440,8 @@ async fn scaling_signals(state: &ApiState) -> Result<Vec<QueueScalingSignal>, Au
         None => Vec::new(),
     };
     let mut workers: HashMap<String, i64> = HashMap::new();
+    // The listed queues of each active row that claims each queue.
+    let mut every: Vec<BTreeSet<&str>> = Vec::new();
     for owned in &rows {
         let row = &owned.row;
         let active = row.health == WorkerHealth::Healthy
@@ -433,8 +451,16 @@ async fn scaling_signals(state: &ApiState) -> Result<Vec<QueueScalingSignal>, Au
         } else {
             None
         };
-        for queue in queues.into_iter().flatten().filter_map(Value::as_str) {
-            *workers.entry(queue.to_owned()).or_default() += 1;
+        let listed: BTreeSet<&str> = queues
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        for queue in &listed {
+            *workers.entry((*queue).to_owned()).or_default() += 1;
+        }
+        if active && owned.every_queue {
+            every.push(listed);
         }
     }
     for (queue, active_workers) in workers {
@@ -442,6 +468,15 @@ async fn scaling_signals(state: &ApiState) -> Result<Vec<QueueScalingSignal>, Au
             .entry(queue.clone())
             .or_insert_with(|| empty_signal(&queue))
             .active_workers = active_workers;
+    }
+    // A driver that claims each queue serves each queue with tasks, also a
+    // queue that its row does not list.
+    for signal in signals.values_mut() {
+        let unlisted = every
+            .iter()
+            .filter(|listed| !listed.contains(signal.queue.as_str()))
+            .count();
+        signal.active_workers += i64::try_from(unlisted).unwrap_or(i64::MAX);
     }
     Ok(signals.into_values().collect())
 }
@@ -500,11 +535,34 @@ async fn queue_fairness(
         }
     }
     let weights_uniform = views.windows(2).all(|pair| pair[0] == pair[1]);
+    // The fair state lives in the task market, which the claims of every
+    // process share. Its rows name the control shard. A failed read shows
+    // no state, as a Postgres shard that fails shows none.
+    let fair_state = match state.workers.get() {
+        Some(workers) => claim_state::fairness_state(workers, &queue)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "the fair claim state did not read");
+                Vec::new()
+            }),
+        None => Vec::new(),
+    };
+    let control = super::workers::control_shard(&state);
+    let fair_state: Vec<Value> = fair_state
+        .into_iter()
+        .filter_map(|row| {
+            let mut value = serde_json::to_value(row).ok()?;
+            value
+                .as_object_mut()?
+                .insert("shard_id".to_owned(), json!(control));
+            Some(value)
+        })
+        .collect();
     Ok(Json(json!({
         "queue_name": queue,
         "weights": weights.into_values().collect::<Vec<_>>(),
         "weights_uniform": weights_uniform,
-        "state": [],
+        "state": fair_state,
         "status": collected.status,
         "unavailable_shards": collected.unavailable_shards,
     })))

@@ -53,6 +53,7 @@ mod dead_letters;
 mod decode;
 mod diagnose;
 mod driver;
+mod eligibility;
 mod erase_fleet;
 mod fanout;
 mod fence;
@@ -98,6 +99,7 @@ mod slots;
 mod status;
 mod stream_hub;
 mod streams;
+mod task_priority;
 mod tls_policy;
 mod triage;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
@@ -268,6 +270,9 @@ struct Slot {
     /// The drain of the inbox rows of the control file, while this process
     /// drives it, and its stop token.
     control_inbox: Option<Relay>,
+    /// The copy of the shared route completion triggers into the control
+    /// file, while this process drives it, and its stop token.
+    trigger_sync: Option<Relay>,
     /// The write ledger pump of the control file (issue #3074).
     ledger_pump: Option<Relay>,
     /// The completion-callback delivery pump of the control file.
@@ -817,18 +822,20 @@ async fn stop(slot: &Mutex<Slot>) {
         );
         crate::plugin::stop_connectors(loops).await;
     }
-    let (tls_refresh, inbox_sweep, control_inbox) = {
+    let (tls_refresh, inbox_sweep, control_inbox, trigger_sync) = {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         (
             slot.tls_refresh.take(),
             slot.inbox_sweep.take(),
             slot.control_inbox.take(),
+            slot.trigger_sync.take(),
         )
     };
     stop_loop(tls_refresh, "TLS policy refresh").await;
     // The inbox sweeps apply through the drivers, so they stop first.
     stop_loop(inbox_sweep, "inbox sweep").await;
     stop_loop(control_inbox, "control inbox").await;
+    stop_loop(trigger_sync, "completion trigger sync").await;
     let (driver, fleet, relay, wake_sweep, ledger_pump, audit_pump, fleet_loops) = {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         (
@@ -1388,6 +1395,60 @@ async fn fleet_gate_store(
     Ok(Some(Arc::new(store.with_metrics(metrics))))
 }
 
+/// The shared store of a fleet with ownership on: its control database.
+///
+/// Each host keeps its own control file. So the run-default and activity
+/// overrides live on the control database, which every host shares, as
+/// they live on the one default shard of Postgres. The route completion
+/// triggers get a copy there too. The open adds the override
+/// tables. The first host copies the overrides of its control file there,
+/// so a deployment that turns ownership on keeps them. `None` without
+/// ownership or without a control database file.
+///
+/// # Errors
+///
+/// Returns the refusal of the open or of the copy.
+async fn shared_fleet_store(
+    state: &AppState,
+    files: &Files,
+    control_file: &std::path::Path,
+) -> autumn_web::AutumnResult<Option<PathBuf>> {
+    // The slot fleet joins the ownership of the app only at its start, so
+    // the config decides here.
+    let ownership = state
+        .config()
+        .database
+        .fleet
+        .as_ref()
+        .is_some_and(|config| config.ownership.is_some());
+    let Some(pool) = state
+        .pool()
+        .filter(|_| ownership && files.fleet().is_some())
+    else {
+        return Ok(None);
+    };
+    let Some(path) = control_watch::control_file(pool)
+        .await
+        .map_err(AutumnError::service_unavailable_msg)?
+    else {
+        return Ok(None);
+    };
+    let control_file = control_file.to_path_buf();
+    let store = path.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = autumn_harvest_sqlite::run_defaults::open_fleet_store(&store)?;
+        autumn_harvest_sqlite::run_defaults::adopt_into_fleet_store(&conn, &control_file)
+    })
+    .await
+    .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?
+    .map_err(|error| {
+        AutumnError::service_unavailable_msg(format!(
+            "cannot open the run-default overrides on the control database: {error}"
+        ))
+    })?;
+    Ok(Some(path))
+}
+
 /// The gate stores of a start: the store that each file reads beside its
 /// own gates, and the fleet store on the control database.
 ///
@@ -1449,6 +1510,10 @@ async fn start(
     // The check above refused a front with no control database.
     let front = runtime_config.worker_enabled == Some(false);
     let (parts, code_path, per_tenant, tenant_replica, code_slots) = take_start_inputs(slot);
+    let tenant_replica = tenant_replica.map(|replica| {
+        let on = replica.ships_before_ack() || sqlite_config.ship_before_ack;
+        replica.ship_before_ack(on)
+    });
     let Some(mut parts) = parts else {
         // A second startup in one process keeps the running driver.
         return Ok(());
@@ -1490,6 +1555,7 @@ async fn start(
         run_ceilings: parts.run_ceilings,
         start_idempotency_window: parts.start_idempotency_window,
         run_defaults: Arc::default(),
+        fleet_store: shared_fleet_store(state, &files, &path).await?,
         worker_id: uuid::Uuid::new_v4().to_string(),
         effective_config: Some(effective_config),
         codecs: parts.codecs,
@@ -1507,10 +1573,15 @@ async fn start(
         relay: relay::Relay::of_slots(&files, handles, &parts.worker_config, market_pool),
         served_queues: served_without_market(&queues),
         worker_build: parts.worker_config.build_id.clone(),
+        task_outcomes: Arc::new(
+            autumn_harvest::worker_outlier::TaskOutcomeWindow::for_heartbeat(
+                parts.worker_config.worker_heartbeat_interval,
+            ),
+        ),
     });
     let spread = ControlSpread::of(&files);
     let workers = WorkersBoot::of(&parts.worker_config, &registry, &path, front, &queues);
-    let inbox = control_inbox(state).await?;
+    let inbox = control_inbox(state, &path, &registry.codecs).await?;
     handles.keep_inbox(inbox.as_ref());
     // A front opens no control runtime: it drives no file.
     let runtime = if front {
@@ -1679,10 +1750,13 @@ impl WorkersBoot {
                     .collect(),
             })
             .ok(),
+            // A driver with no task market and no queue list claims each
+            // queue of its files. Its row names only the known queues.
+            every_queue: registry.own().is_none(),
+            task_stats: None,
         };
-        self.serve_market(&registry, slot, handles);
         let heartbeat = workers::Heartbeat {
-            workers: registry,
+            workers: Arc::clone(&registry),
             state: api::ApiState {
                 handle: Arc::clone(&handles.control),
                 fleet: Arc::clone(&handles.fleet),
@@ -1701,7 +1775,12 @@ impl WorkersBoot {
                 .as_ref()
                 .and_then(|relay| relay.market())
                 .cloned(),
+            task_outcomes: Arc::clone(&self.registry.task_outcomes),
+            metrics: Arc::clone(&self.registry.metrics),
         };
+        // The window enters its cohort before the market serves a task.
+        heartbeat.seed_cohort();
+        self.serve_market(&registry, slot, handles);
         let stop = CancellationToken::new();
         let task = tokio::spawn(heartbeat.run(stop.clone()));
         slot.lock()
@@ -1812,6 +1891,7 @@ impl WorkersBoot {
             breakers,
             metrics: Arc::clone(&self.registry.metrics),
             worker_build: self.registry.worker_build.clone(),
+            task_outcomes: Arc::clone(&self.registry.task_outcomes),
             write_ledger: self.registry.write_ledger.clone(),
             result_caps: self
                 .registry
@@ -2220,14 +2300,20 @@ async fn slot_replicas(
 /// The inbox on the control database, or `None` with no control database.
 ///
 /// Slot mode relays its external requests through it, and a front process
-/// sends its writes through it. A DONE row stays for `rpo_secs +
+/// sends its writes through it. The rows of the control file carry the key
+/// of its volume, so a host drains only the rows of its own control file. A DONE row stays for `rpo_secs +
 /// lease_secs`, so the first open of a takeover can re-apply it. The
-/// defaults of the app config fill a missing section.
+/// defaults of the app config fill a missing section. Each payload field of
+/// a row is sealed under `codecs`, as a row of the task market is.
 ///
 /// # Errors
 ///
 /// Returns the error of the inbox table DDL.
-async fn control_inbox(state: &AppState) -> autumn_web::AutumnResult<Option<Arc<inbox::Inbox>>> {
+async fn control_inbox(
+    state: &AppState,
+    control_file: &std::path::Path,
+    codecs: &autumn_harvest::payload_codec::PayloadCodecs,
+) -> autumn_web::AutumnResult<Option<Arc<inbox::Inbox>>> {
     let Some(pool) = state.pool() else {
         return Ok(None);
     };
@@ -2245,8 +2331,14 @@ async fn control_inbox(state: &AppState) -> autumn_web::AutumnResult<Option<Arc<
     let keep = Duration::from_secs(rpo.saturating_add(lease));
     let inbox = inbox::Inbox::open(pool.clone(), keep)
         .await
+        .map_err(AutumnError::service_unavailable_msg)?
+        .with_codecs(codecs.clone());
+    let key = control_file.to_path_buf();
+    let key = tokio::task::spawn_blocking(move || front::control_key_of(&key))
+        .await
+        .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?
         .map_err(AutumnError::service_unavailable_msg)?;
-    Ok(Some(Arc::new(inbox)))
+    Ok(Some(Arc::new(inbox.for_control(key))))
 }
 
 /// The fleet of a front process. It opens no file, runs no loop and
@@ -2448,7 +2540,15 @@ async fn open_control(
             Err(_) if sibling() => return Ok(ControlOpen::Sibling),
             Err(error) => return Err(error),
         };
-        // No router goes in: the control file mints its own ids.
+        // The control file has no slot, so it still mints `UNENCODED` ids.
+        // The router places a child of a control run on a slot file, as a
+        // slot driver places one, and the relay starts it there.
+        runtime.set_shard_router(
+            spread
+                .occupancy
+                .as_ref()
+                .map(|occupancy| occupancy.router().clone()),
+        );
         runtime.set_fleet_occupancy(spread.occupancy);
         // The gates of a fleet live on the control database. Each gate of
         // an older build moves there once, with its id.
@@ -2732,6 +2832,15 @@ impl ControlBoot {
                 .unwrap_or_else(PoisonError::into_inner)
                 .control_inbox = Some((stop, task));
         }
+        if let Some(store) = registry.fleet_store.clone() {
+            let stop = CancellationToken::new();
+            let task =
+                completion_triggers::spawn_sync(handle.clone(), store, self.tick, stop.clone());
+            self.slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .trigger_sync = Some((stop, task));
+        }
         start_audit_export(
             &self.slot,
             self.audit_export.clone(),
@@ -2759,7 +2868,7 @@ impl ControlBoot {
     fn front_handle(&self) -> Option<HarvestSqlite> {
         let inbox = self.inbox.as_ref()?;
         let registry = &self.registry;
-        let front = front::Front::new(Arc::clone(inbox), front::CONTROL_KEY.to_owned(), -1);
+        let front = front::Front::new(Arc::clone(inbox), inbox.control_key().to_owned(), -1);
         Some(HarvestSqlite::front(
             self.path.clone(),
             Arc::clone(&self.catalog),
@@ -3048,10 +3157,15 @@ async fn replica_from_config(state: &AppState) -> Option<TenantReplica> {
     })
     .await;
     match built {
-        Ok(Ok(runtime)) => Some(TenantReplica::new(
-            Arc::clone(runtime.replicator.destination()),
-            runtime.settings,
-        )),
+        Ok(Ok(runtime)) => Some(
+            TenantReplica::new(
+                Arc::clone(runtime.replicator.destination()),
+                runtime.settings,
+            )
+            .ship_before_ack(
+                HarvestSqliteConfig::load().is_ok_and(|config| config.ship_before_ack),
+            ),
+        ),
         Ok(Err(autumn_web::replication::SetupError::Disabled)) => None,
         Ok(Err(error)) => {
             tracing::warn!(%error, "cannot build the tenant Harvest replica from [replication]");

@@ -3203,6 +3203,11 @@ standalone note rather than part of the claim-path attribution table above:
   replay was quadratic: 52.16% of all `Ir` of the signal inbox at N=400.
   An index by timer id and signal name answers it now: -50.91% `Ir` for the
   inbox, -30.38% for the child runs, -18.80% for a poller.
+* [`docs/performance-child-fan-out-drive.md`](performance-child-fan-out-drive.md)
+  — a parent that starts N child runs and joins them, on `SqliteRuntime`.
+  Each parent cycle checked each open child again, and wrote nothing: up to
+  34% of all `Ir` at N=800. One pass over the history and one state read
+  answer it now: -31.22% `Ir` at N=800, -23.41% at N=400.
 * [`docs/performance-agent-model-turn.md`](performance-agent-model-turn.md)
   — `AgentHarness::model_turn`, the activity side of one agent model turn
   (issues #1973, #2264); baseline only. The delta form re-hashes the whole

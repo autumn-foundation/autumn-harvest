@@ -51,6 +51,7 @@ mod list_filters;
 pub(crate) mod list_keys;
 mod list_query;
 mod metrics;
+pub(crate) mod open_children;
 mod parsing;
 mod progress_stream;
 mod queue_pause;
@@ -193,6 +194,10 @@ pub(crate) use dlq_bulk::{fan_out_rows, fan_out_spread_secs};
 pub use eligibility::{
     EligibilityShardError, EligibilitySummary, EligibleWorkerInfo, IneligibleWorkerInfo,
     QueueEligibilityResponse, ShardEligibilityResponse, TaskEligibilityResponse,
+};
+#[cfg(feature = "sqlite")]
+pub(crate) use eligibility::{
+    EligibilityTask, EligibilityWorker, ShardFacts, assess_shard, merge_shards,
 };
 pub(crate) use eligibility::{
     OperatorPauseHolds, sort_reason_codes, task_intrinsic_impediment_reasons,

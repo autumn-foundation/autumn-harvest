@@ -249,6 +249,7 @@ async fn fork_route_creates_a_recorded_fork_and_leaves_the_source() {
     let before = load(&mut conn, &source_id).await;
 
     let (status, body) = post_fork(&app, &source_id, json!({ "reason": "what-if" }), true).await;
+    wire_contract::fork_shape(&body);
     assert_eq!(status, StatusCode::CREATED, "body: {body}");
     for field in [
         "new_exec_id",

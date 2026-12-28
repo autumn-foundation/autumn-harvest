@@ -1042,35 +1042,62 @@ fn check_catalog_consistency(api_state: &HarvestApiState) -> PreflightCheckResul
             json!({}),
         );
     };
-
-    let mut kinds = CatalogFailureKinds::default();
-
-    let mut failures = dag_unregistered_activity_failures(
-        runtime
+    let registry = runtime.registry();
+    catalog_consistency_of(&CatalogFacts {
+        workflows: registry.workflows.values().collect(),
+        dags: runtime
             .dags()
             .values()
-            .map(|dag| (dag.name.as_str(), dag.definition.tasks())),
-        |name| runtime.registry().activities.contains_key(name),
-    );
+            .map(|dag| (dag.name.as_str(), dag.definition.tasks()))
+            .collect(),
+        activities: registry
+            .activities
+            .values()
+            .map(|activity| (activity.name, activity.default_queue))
+            .collect(),
+    })
+}
+
+/// The registrations that the catalog check reads. Each backend fills it
+/// from its own registry, so the two backends check by one rule.
+pub(crate) struct CatalogFacts<'a> {
+    /// Each registered workflow.
+    pub(crate) workflows: Vec<&'a autumn_harvest::WorkflowInfo>,
+    /// Each registered DAG by name, with its tasks.
+    pub(crate) dags: Vec<(&'a str, &'a [autumn_harvest::DagTask])>,
+    /// Each registered activity by name, with the default queue that it
+    /// declares.
+    pub(crate) activities: Vec<(&'a str, Option<&'a str>)>,
+}
+
+/// The `catalog_consistency` check of `facts`.
+pub(crate) fn catalog_consistency_of(facts: &CatalogFacts<'_>) -> PreflightCheckResult {
+    let activities: HashSet<&str> = facts.activities.iter().map(|(name, _)| *name).collect();
+    let workflows: HashSet<&str> = facts.workflows.iter().map(|info| info.name).collect();
+    let mut kinds = CatalogFailureKinds::default();
+
+    let mut failures = dag_unregistered_activity_failures(facts.dags.iter().copied(), |name| {
+        activities.contains(name)
+    });
     kinds.unregistered_dag_activity = !failures.is_empty();
 
     // Issue #802: opt-in declared dependencies. A workflow that never declared
     // any contributes nothing, so this is a pure addition for existing catalogs.
     let declared = workflow_unregistered_dependency_failures(
-        runtime.registry().workflows.values(),
-        |name| runtime.registry().activities.contains_key(name),
-        |name| runtime.registry().workflows.contains_key(name),
+        facts.workflows.iter().copied(),
+        |name| activities.contains(name),
+        |name| workflows.contains(name),
     );
     kinds.unresolved_declared_dependency = !declared.is_empty();
     failures.extend(declared);
 
-    for activity in runtime.registry().activities.values() {
-        if activity.default_queue == Some("") {
+    // Sort by name, so the list does not follow the order of a hash map.
+    let mut declared_queues = facts.activities.clone();
+    declared_queues.sort_unstable();
+    for (name, queue) in declared_queues {
+        if queue == Some("") {
             kinds.empty_default_queue = true;
-            failures.push(format!(
-                "activity '{}' declares an empty default queue",
-                activity.name
-            ));
+            failures.push(format!("activity '{name}' declares an empty default queue"));
         }
     }
 
@@ -1091,9 +1118,9 @@ fn check_catalog_consistency(api_state: &HarvestApiState) -> PreflightCheckResul
         remediation.as_deref(),
         Vec::new(),
         json!({
-            "workflow_count": runtime.registry().workflows.len(),
-            "activity_count": runtime.registry().activities.len(),
-            "dag_count": runtime.dags().len(),
+            "workflow_count": facts.workflows.len(),
+            "activity_count": facts.activities.len(),
+            "dag_count": facts.dags.len(),
             "failures": failures,
         }),
     )
@@ -1595,8 +1622,22 @@ async fn observe_dlq_read_access(shard_id: i32, shard_pool: &DbPool) -> ShardObs
 }
 
 fn check_retention_visibility(api_state: &HarvestApiState) -> PreflightCheckResult {
-    api_state.runtime().map_or_else(
-        |_| {
+    retention_visibility_of(
+        api_state
+            .runtime()
+            .ok()
+            .map(|runtime| runtime.retention_config().clone())
+            .as_ref(),
+    )
+}
+
+/// The `retention_visibility` check of `config`. `None` means that no
+/// runtime is available to report it.
+pub(crate) fn retention_visibility_of(
+    config: Option<&autumn_harvest::retention::RetentionConfig>,
+) -> PreflightCheckResult {
+    config.map_or_else(
+        || {
             check(
                 "retention_visibility",
                 PreflightStatus::Fail,
@@ -1606,14 +1647,14 @@ fn check_retention_visibility(api_state: &HarvestApiState) -> PreflightCheckResu
                 json!({}),
             )
         },
-        |runtime| {
+        |config| {
             check(
                 "retention_visibility",
                 PreflightStatus::Pass,
                 "retention configuration is visible to the management API",
                 None,
                 Vec::new(),
-                json!({ "config": runtime.retention_config() }),
+                json!({ "config": config }),
             )
         },
     )
@@ -1828,7 +1869,15 @@ fn check_history_ceiling_config(api_state: &HarvestApiState) -> PreflightCheckRe
         .runtime()
         .ok()
         .map(|rt| rt.registry().history_policy().continue_as_new_threshold());
+    history_ceiling_of(ceiling, soft_threshold)
+}
 
+/// The `history_ceiling_config` check of a hard event `ceiling` and a soft
+/// continue-as-new threshold. `None` means unset or unknown.
+pub(crate) fn history_ceiling_of(
+    ceiling: Option<u64>,
+    soft_threshold: Option<u64>,
+) -> PreflightCheckResult {
     match (ceiling, soft_threshold) {
         (Some(ceiling), Some(threshold)) => check(
             "history_ceiling_config",

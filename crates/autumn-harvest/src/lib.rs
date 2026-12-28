@@ -619,6 +619,9 @@ pub mod slot_tuner;
 pub mod stall_diagnosis;
 /// Request-scoped idempotency keys for plain workflow starts (issue #808).
 pub mod start_idempotency;
+/// The child links that a purge keeps with the summary of a parent.
+#[cfg(feature = "db")]
+pub mod summary_child_links;
 /// One physical table over two diesel `table!` declarations (issue #2492).
 #[cfg(feature = "db")]
 pub mod table_split;

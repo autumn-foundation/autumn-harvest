@@ -1,5 +1,25 @@
 # 🏛️ Keystone findings: what the multi-process SQLite design (#2948) must decide (single-writer assumption in 41 of 163 files)
 
+> **Review (2026-12-28).** The review condition fired: PR #3182 merged on
+> 2026-12-27 with most of #2948.
+>
+> - **Design inputs.** [ADR 0026](../adr/0026-sqlite-shards-on-the-fleet.md)
+>   rejects run claims in one shared file and keeps one driver for each
+>   file. So the single-writer decisions below still hold for each file, and
+>   the lease columns, the one-way door named below, were not built.
+> - **Parity gaps.** The gap lists fell from 64 to 3. The lists are no longer
+>   a full measure. Issue #3195 has 92 unticked items on 2026-12-28, and
+>   merged PRs already cover some of them.
+> - **Lead time.** No finding. From 2026-12-21 to 12-27, 8 PRs changed both
+>   backends and stayed open 19.4 hours at the median. The 4 Postgres-only
+>   PRs stayed open 28.4 hours. The sample is small.
+> - **Batch size.** PR #3182 alone added 195,054 lines in 799 files over 6
+>   days, and drew 119 review threads.
+> - **Next door.** The control database formats close at the next release. See
+>   [the deferral record](2026-12-28-sqlite-fleet-wire-format-deferral.md).
+>
+> This closes the review. The parity re-check stays due by 2027-03-21.
+
 **Status:** findings memo. No RFC. The design belongs to the ADR that issue
 #2948 asks for. This memo gives that ADR its evidence and names the parts
 that are hard to undo.

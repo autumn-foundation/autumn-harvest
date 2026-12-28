@@ -1872,6 +1872,31 @@ async fn erasing_a_parent_ignores_a_legacy_child_id_that_names_no_shard() {
     assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
 }
 
+/// The same legacy child id, with no pool. The installed router names the
+/// shards of the deployment, and the id names none of them. So the erasure
+/// completes, and reports no failure for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erasing_a_parent_without_a_pool_ignores_a_legacy_child_id() {
+    let (urls, _container) = setup_shard_databases(&SHARDS).await;
+    let sharded = build_sharded_pool(&urls);
+    install_globals(&router_for(&SHARDS), &sharded);
+    let parent = ExecutionId::new_for_shard(ShardId::new(PARENT_SHARD));
+    let mut bytes = *uuid::Uuid::new_v4().as_bytes();
+    bytes[0] = 0x3a;
+    bytes[1] = 0x7f;
+    let child = ExecutionId::from_uuid(uuid::Uuid::from_bytes(bytes));
+    terminal_parent_naming(&sharded, parent, child).await;
+
+    let outcome = {
+        let mut conn = shard_conn(&sharded, PARENT_SHARD).await;
+        autumn_harvest::erase::erase_workflow_payloads(&mut conn, parent, "gdpr")
+            .await
+            .expect("erase must succeed")
+    };
+
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+}
+
 /// Without a sharded pool, a delivered cross-shard child is a failure that
 /// names it. The erasure never omits it. Twin of the SQLite
 /// `an_erasure_without_a_fleet_names_a_delivered_cross_slot_child`.
@@ -4316,4 +4341,146 @@ async fn erasing_a_source_without_a_pool_reports_a_cross_shard_trigger_target_as
         !autumn_harvest::erase::execution_input_is_erased(&stored_input(&sharded, 1, target).await),
         "the target is out of reach"
     );
+}
+
+/// Make `parent` two days old, then run one retention pass over `sharded`
+/// with a summary policy. The pass demotes the parent into a summary.
+async fn purge_parent_into_a_summary(sharded: &ShardedDbPool, parent: ExecutionId) {
+    use autumn_harvest::retention::{RetentionConfig, RetentionRuntime, SummaryPolicy};
+    {
+        let mut conn = shard_conn(sharded, PARENT_SHARD).await;
+        let old = Timestamp::now() - autumn_harvest::time::days(2);
+        diesel::update(harvest_workflow_executions::table.find(parent.as_uuid()))
+            .set((
+                harvest_workflow_executions::started_at.eq(old.to_diesel()),
+                harvest_workflow_executions::completed_at.eq(Some(old).to_diesel()),
+            ))
+            .execute(&mut *conn)
+            .await
+            .expect("age the parent");
+        // Retention skips a run with a task in flight. The start enqueued one.
+        diesel::sql_query("DELETE FROM harvest_task_queue WHERE workflow_exec_id = $1")
+            .bind::<diesel::sql_types::Uuid, _>(parent.as_uuid())
+            .execute(&mut *conn)
+            .await
+            .expect("drop the task of the parent");
+    }
+    let config = RetentionConfig {
+        max_age_secs: Some(Duration::from_hours(24).as_secs()),
+        audit_retention_days: 0,
+        schedule_decision_retention_days: 0,
+        ..RetentionConfig::default()
+    }
+    .with_summary_retention(SummaryPolicy::for_days(30));
+    let runtime = RetentionRuntime::spawn(
+        sharded.clone(),
+        config,
+        Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+        None,
+        None,
+    )
+    .expect("the retention runtime spawns");
+    let baseline = runtime.monitor().iterations_completed();
+    runtime.run_now();
+    for _ in 0..400 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if runtime.monitor().iterations_completed() > baseline {
+            break;
+        }
+    }
+    runtime.shutdown();
+    let mut conn = shard_conn(sharded, PARENT_SHARD).await;
+    let rows: i64 = harvest_workflow_executions::table
+        .filter(harvest_workflow_executions::id.eq(parent.as_uuid()))
+        .count()
+        .get_result(&mut *conn)
+        .await
+        .expect("count the parent rows");
+    assert_eq!(rows, 0, "retention purged the parent");
+    let summaries: i64 = autumn_harvest::schema::harvest_execution_summaries::table
+        .filter(
+            autumn_harvest::schema::harvest_execution_summaries::execution_id.eq(parent.as_uuid()),
+        )
+        .count()
+        .get_result(&mut *conn)
+        .await
+        .expect("count the parent summaries");
+    assert_eq!(summaries, 1, "retention kept a summary of the parent");
+}
+
+/// Retention purged the parent into a summary after the relay delivered
+/// the result of its cross-shard child. The purge keeps the link to the
+/// child, so the erasure of the parent still reaches that child. Twin of
+/// the SQLite `an_erasure_of_a_purged_parent_reaches_a_delivered_cross_slot_child`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erasing_a_purged_parent_reaches_a_delivered_cross_shard_child() {
+    let (urls, _container) = setup_shard_databases(&SHARDS).await;
+    let sharded = build_sharded_pool(&urls);
+    install_globals(&router_for(&SHARDS), &sharded);
+    let (parent, child_id) = delivered_cross_shard_pair(&sharded, "erase-purged").await;
+    purge_parent_into_a_summary(&sharded, parent).await;
+
+    let outcome = {
+        let mut parent_conn = shard_conn(&sharded, PARENT_SHARD).await;
+        autumn_harvest::erase::erase_workflow_payloads_with_pool(
+            &mut parent_conn,
+            parent,
+            "gdpr",
+            Some(&sharded),
+        )
+        .await
+        .expect("erase must succeed")
+    };
+
+    assert!(outcome.summary_scrubbed, "{outcome:?}");
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    assert_eq!(
+        outcome
+            .children
+            .iter()
+            .map(|child| child.execution_id.clone())
+            .collect::<Vec<_>>(),
+        vec![child_id.to_string()],
+        "{outcome:?}"
+    );
+    let mut child_conn = shard_conn(&sharded, 1).await;
+    let input: Value = harvest_workflow_executions::table
+        .find(child_id.as_uuid())
+        .select(harvest_workflow_executions::input)
+        .first(&mut *child_conn)
+        .await
+        .expect("the child row stays on its shard");
+    assert!(
+        autumn_harvest::erase::execution_input_is_erased(&input),
+        "{input}"
+    );
+}
+
+/// The summary GC removes the summary of a purged parent. The links of
+/// that summary go with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_summary_gc_removes_the_child_links_of_a_summary() {
+    let (urls, _container) = setup_shard_databases(&SHARDS).await;
+    let sharded = build_sharded_pool(&urls);
+    install_globals(&router_for(&SHARDS), &sharded);
+    let (parent, child_id) = delivered_cross_shard_pair(&sharded, "erase-purged-gc").await;
+    purge_parent_into_a_summary(&sharded, parent).await;
+
+    let mut conn = shard_conn(&sharded, PARENT_SHARD).await;
+    let links = autumn_harvest::summary_child_links::of_parent(&mut conn, parent)
+        .await
+        .expect("read the links");
+    assert_eq!(links, vec![child_id]);
+    diesel::delete(
+        autumn_harvest::schema::harvest_execution_summaries::table.filter(
+            autumn_harvest::schema::harvest_execution_summaries::execution_id.eq(parent.as_uuid()),
+        ),
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("remove the summary");
+    let links = autumn_harvest::summary_child_links::of_parent(&mut conn, parent)
+        .await
+        .expect("read the links");
+    assert!(links.is_empty(), "{links:?}");
 }

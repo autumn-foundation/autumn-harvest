@@ -163,6 +163,9 @@ async fn the_calendar_routes_round_trip() {
     let listed = client.get("/harvest/calendars").send().await;
     listed.assert_ok();
     let listed: Value = listed.json();
+    for calendar in listed.as_array().unwrap() {
+        super::wire_contract::calendar_shape(calendar);
+    }
     let names: Vec<&str> = listed
         .as_array()
         .unwrap()
@@ -184,6 +187,7 @@ async fn the_calendar_routes_round_trip() {
         .await;
     created.assert_status(201);
     let created: Value = created.json();
+    super::wire_contract::calendar_shape(&created);
     assert_eq!(created["name"], "ops-freeze");
     assert_eq!(created["description"], "change freeze");
     assert_eq!(created["built_in"], false);
@@ -205,6 +209,7 @@ async fn the_calendar_routes_round_trip() {
         .send()
         .await
         .json();
+    super::wire_contract::calendar_detail_shape(&one);
     assert_eq!(one["exclusion_dates"], json!([]), "{one}");
     client
         .put("/harvest/calendars/ops-freeze")

@@ -23,9 +23,13 @@
 //! - The registry is one table on the control database, so it is a read of
 //!   the control shard. A failed read of it makes that shard unavailable.
 //!
-//! The workers block lists no outliers. This backend records no task
-//! statistics of a worker, so it finds no gray failure.
+//! The workers block lists the outliers, as on Postgres. Each process
+//! counts its activity attempts in an outlier window, and its heartbeat
+//! publishes a snapshot with its cohort key in the registry. A healthy
+//! `Active` row gives its snapshot. The shared merge then compares each
+//! process with the peers of its cohort.
 
+use autumn_harvest::workers::{LiveWorkerTaskStats, WorkerHealth, WorkerStatus};
 use autumn_harvest_sqlite::{ExecutionFilter, StalledQuery};
 use autumn_web::reexports::axum;
 use axum::extract::State;
@@ -134,11 +138,16 @@ async fn with_registry(state: &ApiState, observations: &mut Vec<ShardObservation
     let observation = &mut observations[index];
     match workers {
         Ok(rows) if observation.error.is_none() => {
+            let task_stats = live_task_stats(&rows);
             let workers = rows.into_iter().map(|row| row.row).collect();
             match observation.rows.first_mut() {
-                Some(bundle) => bundle.workers = workers,
+                Some(bundle) => {
+                    bundle.workers = workers;
+                    bundle.task_stats = task_stats;
+                }
                 None => observation.rows.push(ShardBundle {
                     workers,
+                    task_stats,
                     ..ShardBundle::default()
                 }),
             }
@@ -149,4 +158,26 @@ async fn with_registry(state: &ApiState, observations: &mut Vec<ShardObservation
             observation.error = Some(error);
         }
     }
+}
+
+/// The published task statistics of each healthy `Active` row of `rows`, as
+/// the Postgres read loads them. A `Draining` or stale row, and a row of an
+/// older build, give none. The beat of the row orders two snapshots of one
+/// worker, as the snapshot sequence does on Postgres.
+pub(super) fn live_task_stats(rows: &[super::workers::OwnedRow]) -> Vec<LiveWorkerTaskStats> {
+    rows.iter()
+        .filter(|owned| {
+            owned.row.health == WorkerHealth::Healthy
+                && owned.row.worker.status == WorkerStatus::Active.as_str()
+        })
+        .filter_map(|owned| {
+            let (published, beat) = owned.stats.clone()?;
+            Some(LiveWorkerTaskStats {
+                worker_id: owned.row.worker.worker_id.clone(),
+                cohort: published.cohort,
+                stats: published.stats,
+                snapshot_seq: beat,
+            })
+        })
+        .collect()
 }

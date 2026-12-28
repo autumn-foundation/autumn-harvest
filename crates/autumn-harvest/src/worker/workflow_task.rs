@@ -124,6 +124,9 @@ pub(super) async fn process_workflow_task(
     cycle_failure: &CycleFailure,
     // Issue #2251: the shard of the claim's pool. See `process_task`.
     owner_shard: crate::types::ShardId,
+    // The pool of the claim. A local activity sends its live chunks with
+    // `pg_notify` on it, as a dispatched activity does. `None` drops them.
+    live_progress: Option<&super::DbPool>,
 ) -> HarvestResult<()> {
     // Issue #2257: the resident duration starts before the history load.
     let prepare_started = std::time::Instant::now();
@@ -1004,6 +1007,12 @@ pub(super) async fn process_workflow_task(
                     },
                     &update_result_metrics,
                     byte_cap_breach,
+                    live_progress.map(|pool| {
+                        std::sync::Arc::new(crate::activity_progress::LazyNotifyProgressSink::new(
+                            pool.clone(),
+                        ))
+                            as std::sync::Arc<dyn crate::activity_progress::ActivityProgressSink>
+                    }),
                 )
                 .await
                 {

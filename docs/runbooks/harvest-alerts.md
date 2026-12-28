@@ -98,9 +98,10 @@ the worst 20, and `outliers_total` gives the full count. Any outlier degrades
 the block with the `worker_outlier` reason code. See
 [harvest_worker_gray_failure](#harvest_worker_gray_failure).
 
-The SQLite backend serves the same body, but its `outliers` list is always
-empty. Its worker registry records no task statistics, so it finds no gray
-failure (#2948). See [`sqlite-plugin.md`](../sqlite-plugin.md#status-summary).
+The SQLite backend serves the same body and the same gauge. Each process
+writes its task statistics to its worker registry row, and the block
+compares the rows of one cohort. See
+[`sqlite-plugin.md`](../sqlite-plugin.md#status-summary).
 
 Each subsystem block carries its verdict, its `reason_codes`, its headline
 numbers (flattened into the block), and a `drill_down` path — which is
@@ -242,10 +243,9 @@ Missing migrations, unreachable shard, no worker for a required queue, stale
 workers, disabled scheduler path for registered schedules, DLQ read failure, or
 an admin API mounted without the expected auth boundary.
 
-On the SQLite backend, preflight runs a subset of these checks. The
-catalog, schedule, retention visibility and history ceiling checks do not
-run there, and the write privilege probe has no twin. Issue #3195 ports
-them. See [Admin reads](../sqlite-plugin.md#admin-reads).
+The SQLite backend runs the same checks. Its write probe makes a table in
+a savepoint and rolls it back, and `writer_lock` reports a failed probe.
+See [Admin reads](../sqlite-plugin.md#admin-reads).
 
 A `catalog_consistency` failure means the registration itself is inconsistent —
 a DAG or an opted-in workflow references an activity or child workflow that is

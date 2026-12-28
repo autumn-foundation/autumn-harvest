@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
+use autumn_harvest::activity_progress::ActivityProgressSink;
 use autumn_harvest::event::ForkEffects;
 use autumn_harvest::executor::LentCycle;
 use autumn_harvest::frame::boxed;
@@ -326,6 +327,8 @@ struct DecidedRemote<'a> {
     headers: &'a HashMap<String, String>,
     /// The effects of the last fork marker of the history, if any.
     fork: Option<ForkEffects>,
+    /// Where the live chunks of the local activity of the cycle go.
+    progress: Option<&'a std::sync::Arc<dyn ActivityProgressSink>>,
 }
 
 /// One published decision that waits for its verdict.
@@ -490,6 +493,7 @@ impl SqliteRuntime {
                 builds: crate::build_routing::allowed_builds_of_run(&self.conn, exec)?,
                 admitted: false,
                 held,
+                priority: None,
             });
         }
         Ok(running)
@@ -698,6 +702,8 @@ impl SqliteRuntime {
         // The decider freezes the type of each target that a terminal
         // outcome fires, so it needs the triggers of the type.
         let triggers = crate::completion_trigger::load_by_source(&self.conn, &row.workflow_name)?;
+        let claim_order =
+            crate::fairness::run_claim_order(&self.conn, &exec.to_string(), row.config.queue())?;
         let decision = RemoteDecision {
             decision_id: RemoteDecision::id_of(exec, key.tail_seq),
             exec_id: exec,
@@ -724,6 +730,8 @@ impl SqliteRuntime {
             admitted_local,
             triggers,
             slot_admission,
+            claim_order,
+            min_revision: crate::remote_decision::DECIDER_REVISION,
         };
         self.remote_decisions.outbox.push(decision.clone());
         self.remote_decisions.outstanding.insert(
@@ -820,7 +828,27 @@ impl SqliteRuntime {
     /// The codecs of the runtime open the payloads of the decision in
     /// memory, and they seal each command payload of the verdict. A payload
     /// that does not open gives a failed task too.
+    ///
+    /// A local activity of the cycle sends its live chunks to the progress
+    /// sink of this runtime. A serving process that relays them to the
+    /// driver of the file calls [`Self::decide_remote_relaying`].
     pub async fn decide_remote(&mut self, decision: &RemoteDecision) -> RemoteVerdict {
+        let progress = self.activity_progress_sink();
+        self.decide_remote_relaying(decision, progress).await
+    }
+
+    /// As [`Self::decide_remote`], with `progress` as the sink of the live
+    /// chunks of the local activity of the cycle.
+    ///
+    /// The stream hub of the run lives on the driver of its file. So a
+    /// serving process gives a relay here. The task market carries each
+    /// chunk to the driver, as it carries the chunks of a remote activity.
+    /// `None` drops the chunks.
+    pub async fn decide_remote_relaying(
+        &mut self,
+        decision: &RemoteDecision,
+        progress: Option<std::sync::Arc<dyn ActivityProgressSink>>,
+    ) -> RemoteVerdict {
         let handler = self.workflows.get(&decision.workflow_name).copied();
         let opened = handler.map(|handler| {
             remote_wire::open_decision(&self.payload_codecs, decision)
@@ -887,6 +915,7 @@ impl SqliteRuntime {
                             input: &plain_input,
                             headers: &headers,
                             fork,
+                            progress: progress.as_ref(),
                         };
                         boxed(|| self.record_remote_steps(decided, cycle)).await
                     }
@@ -907,6 +936,8 @@ impl SqliteRuntime {
             tail_seq: decision.tail_seq,
             worker_id: self.worker_id.clone(),
             cycle,
+            revision: crate::remote_decision::DECIDER_REVISION,
+            build: self.worker_build.clone(),
         };
         remote_wire::seal_verdict(&self.payload_codecs, verdict)
     }
@@ -1293,7 +1324,10 @@ impl SqliteRuntime {
         run: worker::LocalRun,
     ) -> RecordedLocal {
         let DecidedRemote {
-            decision, headers, ..
+            decision,
+            headers,
+            progress,
+            ..
         } = decided;
         let Some(spec) = self.activities.get(&run.name) else {
             return RecordedLocal {
@@ -1329,11 +1363,11 @@ impl SqliteRuntime {
             activity_defaults: self.workflow_policies.run_defaults(),
             served_queues: None,
             worker_build: &self.worker_build,
+            task_outcomes: self.task_outcomes.as_deref(),
             shard_label: 0,
-            // A local activity gets no progress sink on either backend, so
-            // its live chunks drop. The inline drive passes none to a local
-            // body either.
-            progress: None,
+            // The local body sends its live chunks here, as an inline local
+            // body sends them to the sink of its runtime.
+            progress: progress.cloned(),
         };
         record_local_attempt(
             decision.exec_id,
@@ -1374,6 +1408,28 @@ impl SqliteRuntime {
         };
         // The decision names the run. A verdict field never does.
         let exec = outstanding.decision.exec_id;
+        // A decider of an older revision froze none of the values that this
+        // driver reads from the verdict. A decider whose build a revoked
+        // compat pair no longer lets run the run decided it with the wrong
+        // code. Neither verdict settles unless its local body ran. The next
+        // drive publishes a fresh decision, with the builds of now. A storage
+        // fault in this read keeps the decision, as a failed settle does. So
+        // a local body that ran never runs again.
+        let allowed = match crate::build_routing::allowed_builds_of_run(&self.conn, exec) {
+            Ok(allowed) => allowed,
+            Err(err) => {
+                self.remote_decisions.keep(outstanding);
+                return Err(err);
+            }
+        };
+        if !verdict.settles_under(outstanding.decision.min_revision, allowed.as_deref()) {
+            tracing::info!(
+                execution_id = %exec,
+                revision = verdict.revision,
+                "harvest-sqlite drops a verdict of a decider that may not decide the run"
+            );
+            return Ok(false);
+        }
         if let Some(budget) = verdict.cycle.cut_budget() {
             // A cut at the threshold fails the run. Its triggers read the
             // frozen policy of each target type, as a settle does.

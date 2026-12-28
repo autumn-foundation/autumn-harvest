@@ -448,6 +448,7 @@ impl SqliteRuntime {
             callback_config: None,
             served_queues: None,
             worker_build: String::new(),
+            task_outcomes: None,
             remote_decisions: super::remote_decisions::Decisions::default(),
         })
     }

@@ -86,7 +86,12 @@ impl SqliteRuntime {
         // The race losers that this batch cancels. The recorder reads them
         // after the commit too.
         let mut losers = RaceLosers::default();
+        let mut starts = composition::RecordedStarts::new(history);
+        // True after a check found the run `RUNNING`, until a command that
+        // can write follows.
+        let mut running = false;
         for cmd in commands {
+            let was_running = std::mem::take(&mut running);
             if dedicated && session::is_drop_release_command(cmd) {
                 continue;
             }
@@ -293,14 +298,26 @@ impl SqliteRuntime {
                         delivery: super::delivery_of(self.shard_identity.as_ref(), self.fleet_occupancy.is_some()),
                         frozen: self.remote_decisions.frozen.as_ref(),
                     };
-                    if composition::apply_command(&tx, &registry, exec, history, cmd, at)? {
-                        produced = true;
-                    }
+                    let changed =
+                        composition::apply_command(&tx, &registry, exec, &mut starts, cmd, at)?;
+                    produced |= changed;
+                    // A parked parent emits the start of each open child again,
+                    // and such a start writes nothing. The last check then
+                    // still holds, so a wide fan-out reads the state once.
+                    let parked_child = !changed
+                        && matches!(
+                            cmd,
+                            WorkflowCommand::StartChildWorkflow { .. }
+                                | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
+                        );
                     // A cancel can reach this run through a parent-close cascade.
                     // A sealed run applies no more of its batch.
-                    if store::execution_state(&tx, exec)? != "RUNNING" {
+                    if !(was_running && parked_child)
+                        && store::execution_state(&tx, exec)? != "RUNNING"
+                    {
                         break;
                     }
+                    running = true;
                 }
                 // Cancellable timers (issue #2029, #768), in command order.
                 cmd @ (WorkflowCommand::ArmTimer { .. } | WorkflowCommand::CancelTimer { .. }) => {
