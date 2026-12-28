@@ -408,6 +408,11 @@ async fn a_quarantined_remote_task_fails_its_run_even_when_the_workflow_catches_
         metrics.seen.lock().unwrap().as_slice(),
         [("remote".to_owned(), "poison_pill".to_owned())]
     );
+    assert_eq!(
+        metrics.terminals.lock().unwrap().as_slice(),
+        ["forgiving_flow/Failed".to_owned()],
+        "the seal records one failed terminal, and the drive none"
+    );
     let history = rt.load_history(exec).unwrap();
     assert!(
         matches!(history.last(), Some(WorkflowEvent::WorkflowFailed { .. })),
@@ -416,13 +421,26 @@ async fn a_quarantined_remote_task_fails_its_run_even_when_the_workflow_catches_
     assert_replays("forgiving_flow", forgiving_flow_info().handler, history).await;
 }
 
-/// Records each `harvest.task.quarantined` call.
+/// Records each `harvest.task.quarantined` call and each workflow terminal.
 #[derive(Default)]
 struct Quarantines {
     seen: std::sync::Mutex<Vec<(String, String)>>,
+    terminals: std::sync::Mutex<Vec<String>>,
 }
 
 impl autumn_harvest::telemetry::MetricsRecorder for Quarantines {
+    fn record_workflow_terminal(
+        &self,
+        workflow_name: &str,
+        _queue: &str,
+        outcome: autumn_harvest::telemetry::WorkflowStatus,
+    ) {
+        self.terminals
+            .lock()
+            .unwrap()
+            .push(format!("{workflow_name}/{outcome:?}"));
+    }
+
     fn record_task_quarantined(&self, queue: &str, reason: &str) {
         self.seen
             .lock()

@@ -610,9 +610,10 @@ impl SqliteRuntime {
     /// the failed attempt. It marks the task `FAILED`, and seals the run
     /// `FAILED` with `WorkflowFailed`. So the workflow code cannot catch the
     /// failure and go on. The seal writes no second dead letter, as the
-    /// Postgres reclaimer writes one row. The commit records the
-    /// `harvest.task.quarantined` counter. The seal records the terminal of
-    /// the run.
+    /// Postgres reclaimer writes one row. After the commit, the call records
+    /// the failed terminal of the run and the `harvest.task.quarantined`
+    /// counter, as the Postgres reclaimer records both. No later drive
+    /// records the terminal again.
     ///
     /// The dead letter keeps one envelope layer of the input, under the
     /// shared `dead_letter_input` rule.
@@ -651,6 +652,7 @@ impl SqliteRuntime {
         if sealed {
             tracing::warn!(%exec, %error, "a remote task crashed its claimants; failing the run");
             self.history_cache.forget(exec);
+            self.record_call_seal(exec, autumn_harvest::telemetry::WorkflowStatus::Failed);
             self.metrics.record_task_quarantined(
                 &task.queue,
                 autumn_harvest::poison_pill::QUARANTINE_REASON,

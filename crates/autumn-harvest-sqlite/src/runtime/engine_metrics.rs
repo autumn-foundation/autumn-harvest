@@ -233,6 +233,8 @@ impl SqliteRuntime {
     ///   scan ends such a run outside a decision.
     /// - A start that replaces its live prior. The Postgres start records
     ///   the prior `cancelled`.
+    /// - A quarantine of a remote task. The Postgres poison-pill reclaimer
+    ///   fails the run outside a decision too.
     ///
     /// None of these Postgres closes records a duration or a history size.
     /// Each one reports the unfinished update handlers of the run. A canary
