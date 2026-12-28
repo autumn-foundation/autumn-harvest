@@ -552,7 +552,8 @@ impl SqliteRuntime {
     /// The answer of an atomic batch when load shedding refuses one or more
     /// of its `prepared` items, as on Postgres. `None` when no item sheds.
     ///
-    /// Each item meets the admission gates first, so an item that a gate
+    /// An item whose key has a live run is left out: it creates no run.
+    /// Each other item meets the admission gates first, so an item that a gate
     /// and the shedder both refuse gets the gate error. The answer is `429`
     /// with `Retry-After` only when each refused item sheds. A gate block
     /// keeps the conflict answer, so a caller does not retry an operator
@@ -576,6 +577,15 @@ impl SqliteRuntime {
         let mut last = None;
         for (local, workflow_id, item) in prepared {
             let name = items[*local].workflow_name.as_str();
+            // An item whose key has a live run admits no run. The gates and
+            // the shedder do not bind it, as on Postgres. The transaction
+            // reports it as an existing execution.
+            if !workflow_id.trim().is_empty()
+                && crate::store::find_active_execution_by_key(&self.conn, name, workflow_id)?
+                    .is_some()
+            {
+                continue;
+            }
             let queue = item.config.queue();
             let run = super::admission::gate::NewRun {
                 workflow_name: name,

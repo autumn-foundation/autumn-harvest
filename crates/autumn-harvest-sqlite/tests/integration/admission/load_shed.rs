@@ -357,6 +357,47 @@ async fn an_atomic_batch_meets_the_gates_before_the_shedder() {
     assert_eq!(run_count(&rt, "shed_waiting"), 0);
 }
 
+/// Mirrors the idempotent bypass of the Postgres batch route. An atomic
+/// batch item whose key has a live run admits no run, so it does not shed.
+/// The batch reports the existing execution, not `429`.
+#[tokio::test]
+async fn an_atomic_batch_item_with_a_live_run_does_not_shed() {
+    let (mut rt, _clock, _spy, _shedder) = shedding();
+    let live = rt
+        .start_workflow_with_reuse_policy(
+            "shed_waiting",
+            "live",
+            json!(1),
+            WorkflowIdReusePolicy::AllowDuplicate,
+        )
+        .unwrap()
+        .exec_id;
+    rt.run_until_idle().await.unwrap();
+    let mut attach = item("live");
+    attach.workflow_name = "shed_waiting".to_string();
+    let report = rt
+        .batch_start(&BatchStartRequest {
+            items: vec![attach],
+            atomic: true,
+        })
+        .unwrap();
+    let BatchStartReport::Rejected {
+        rejected,
+        retry_after_secs,
+        ..
+    } = report
+    else {
+        panic!("{report:?}");
+    };
+    assert_eq!(retry_after_secs, None);
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(
+        rejected[0].execution_id.as_deref(),
+        Some(live.to_string().as_str())
+    );
+    assert_eq!(run_count(&rt, "shed_waiting"), 1);
+}
+
 /// A rerun and a fork admit a fresh run, so they shed, as on Postgres.
 #[tokio::test]
 async fn a_rerun_and_a_fork_shed() {
