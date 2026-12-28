@@ -85,6 +85,23 @@ const DECISION_PREFIX: &str = "decision:";
 /// So a driver sees at least 24 beats in each window.
 pub const DECISION_BEAT_INTERVAL: Duration = Duration::from_secs(5);
 
+/// The wire revision of the decisions and the verdicts of this build.
+///
+/// A later build that adds a verdict field that its driver must read bumps
+/// it. Revision 1 carries the frozen runs, the frozen trigger targets and
+/// target types, the body admission, the slot admission and the build of
+/// the decider. A verdict of a build before revision 1 has none of them,
+/// and it reads as revision 0.
+///
+/// A driver publishes each decision with the revision that it needs, see
+/// [`RemoteDecision::min_revision`]. The market claim of a decider skips a
+/// row that needs a later revision. A verdict below that revision whose
+/// local body did not run never settles, see
+/// [`RemoteVerdict::settles_under`]. So a decider of an older build never
+/// makes the driver read its own registry for a value that the decider
+/// had to freeze.
+pub const DECIDER_REVISION: u32 = 1;
+
 /// One decision cycle that the market hands to a serving process.
 ///
 /// It holds what the core executor needs. The serving process does not
@@ -172,6 +189,12 @@ pub struct RemoteDecision {
     /// with an admitted local body waits too, see [`Self::needs_admission`].
     #[serde(default)]
     pub slot_admission: bool,
+    /// The lowest wire revision of a decider whose verdict the driver
+    /// settles, see [`DECIDER_REVISION`]. The market claim of a decider of
+    /// a lower revision skips the row. A publish from an older process has
+    /// 0, so each decider may claim it.
+    #[serde(default)]
+    pub min_revision: u32,
 }
 
 /// The answer of the driver to a claim of a decision that waits for its
@@ -301,6 +324,33 @@ pub struct RemoteVerdict {
     pub worker_id: String,
     /// The outcome of the cycle and its command batch.
     pub cycle: WireCycle,
+    /// The wire revision of the decider, see [`DECIDER_REVISION`]. A
+    /// verdict of an older process has 0.
+    #[serde(default)]
+    pub revision: u32,
+    /// The worker build of the decider. The settle checks it against the
+    /// compat pairs of now, so a pair that an operator revoked after the
+    /// claim applies. A verdict of an older process has none.
+    #[serde(default)]
+    pub build: String,
+}
+
+impl RemoteVerdict {
+    /// Whether the driver may settle this verdict of a decision that needs
+    /// `min_revision`, for a run that the builds `allowed` may run. `None`
+    /// lets each build run it.
+    ///
+    /// A verdict whose local body ran always settles. That body must never
+    /// run again. Any other verdict settles only when its decider meets the
+    /// revision and its build may run the run now. Else the driver drops
+    /// the decision, and the next drive publishes a fresh one, as a
+    /// Postgres workflow task waits for a compatible worker.
+    #[must_use]
+    pub fn settles_under(&self, min_revision: u32, allowed: Option<&[String]>) -> bool {
+        (self.cycle.ran_a_local_body() || self.cycle.seal_failed)
+            || (self.revision >= min_revision
+                && allowed.is_none_or(|builds| builds.contains(&self.build)))
+    }
 }
 
 /// One decided cycle, in a form that crosses a process.
@@ -1699,4 +1749,72 @@ impl WireCommand {
 /// A result sender whose receiver is gone.
 fn closed<T>() -> tokio::sync::oneshot::Sender<T> {
     tokio::sync::oneshot::channel().0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A verdict of `revision` and `build` that ran no local body.
+    fn verdict(revision: u32, build: &str) -> RemoteVerdict {
+        RemoteVerdict {
+            decision_id: "decision:x".to_owned(),
+            exec_id: ExecutionId::new(),
+            tail_seq: 1,
+            worker_id: "w".to_owned(),
+            cycle: WireCycle::task_failed("test".to_owned()),
+            revision,
+            build: build.to_owned(),
+        }
+    }
+
+    /// The same verdict with one local attempt that ran.
+    fn ran(mut verdict: RemoteVerdict) -> RemoteVerdict {
+        verdict.cycle.local = Some(RecordedLocal {
+            activity_id: ActivityExecId::new(),
+            attempts: vec![RecordedAttempt {
+                attempt: 1,
+                result: Ok(Value::Null),
+                llm_calls: Vec::new(),
+                staged_writes: Vec::new(),
+                deadline_cut: false,
+            }],
+        });
+        verdict
+    }
+
+    #[test]
+    fn a_verdict_below_the_revision_does_not_settle() {
+        assert!(!verdict(0, "v2").settles_under(1, None));
+        assert!(verdict(1, "v2").settles_under(1, None));
+        assert!(verdict(2, "v2").settles_under(1, None));
+        assert!(verdict(0, "").settles_under(0, None));
+    }
+
+    #[test]
+    fn a_verdict_of_a_build_outside_the_allowed_builds_does_not_settle() {
+        let allowed = ["v2".to_owned(), "v3".to_owned()];
+        assert!(verdict(1, "v3").settles_under(1, Some(&allowed)));
+        assert!(!verdict(1, "v1").settles_under(1, Some(&allowed)));
+        assert!(!verdict(1, "").settles_under(1, Some(&allowed)));
+    }
+
+    #[test]
+    fn a_verdict_whose_body_ran_always_settles() {
+        let allowed = ["v2".to_owned()];
+        assert!(ran(verdict(0, "v1")).settles_under(1, Some(&allowed)));
+        let mut unsealed = verdict(0, "v1");
+        unsealed.cycle.seal_failed = true;
+        assert!(unsealed.settles_under(1, Some(&allowed)));
+    }
+
+    #[test]
+    fn a_verdict_of_an_older_process_reads_revision_zero() {
+        let mut old = serde_json::to_value(verdict(1, "v1")).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        fields.remove("revision");
+        fields.remove("build");
+        let old: RemoteVerdict = serde_json::from_value(old).unwrap();
+        assert_eq!((old.revision, old.build.as_str()), (0, ""));
+    }
 }

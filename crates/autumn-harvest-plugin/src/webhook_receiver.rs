@@ -506,6 +506,7 @@ async fn handle_webhook(
     // A SQLite app starts and signals through its handle (issue #2471).
     let sqlite = sqlite_dispatch(
         &api_state,
+        &headers,
         target,
         path,
         &workflow_id,
@@ -631,10 +632,13 @@ fn namespaced_key(path: &str, signal_name: &str, delivery_id: &str) -> String {
 /// unchanged. Before startup it answers `503`, which releases the replay
 /// key, so the provider retries. The queue of the binding reaches the run,
 /// as on Postgres. A new run records the `webhook` source, as the
-/// Postgres delegation does.
+/// Postgres delegation does. The start writes the audit row of the route
+/// that the Postgres delegation calls, with the actor of `headers`.
 #[cfg(feature = "sqlite")]
+#[allow(clippy::too_many_arguments)]
 async fn sqlite_dispatch(
     api_state: &HarvestApiState,
+    headers: &axum::http::HeaderMap,
     target: WebhookTarget,
     path: &str,
     workflow_id: &WorkflowId,
@@ -653,10 +657,15 @@ async fn sqlite_dispatch(
         }
     };
     let workflow_id = workflow_id.as_str().to_string();
+    let trigger = crate::sqlite::triggers::Trigger {
+        files: &files,
+        flags: api_state,
+        headers,
+    };
     Some(match target {
         WebhookTarget::Starts { workflow } => {
             crate::sqlite::triggers::start(
-                &files,
+                trigger,
                 workflow,
                 Some(workflow_id),
                 payload.clone(),
@@ -671,7 +680,7 @@ async fn sqlite_dispatch(
             signal_name,
         } => {
             crate::sqlite::triggers::signal_with_start(
-                &files,
+                trigger,
                 workflow,
                 workflow_id,
                 signal_name.to_string(),
@@ -698,9 +707,10 @@ const fn webhook_provenance() -> crate::sqlite::triggers::Provenance {
 
 /// The Postgres build has no SQLite handle.
 #[cfg(not(feature = "sqlite"))]
-#[allow(clippy::unused_async)]
+#[allow(clippy::unused_async, clippy::too_many_arguments)]
 async fn sqlite_dispatch(
     _api_state: &HarvestApiState,
+    _headers: &axum::http::HeaderMap,
     _target: WebhookTarget,
     _path: &str,
     _workflow_id: &WorkflowId,
@@ -982,8 +992,10 @@ mod tests {
     async fn a_sqlite_delivery_before_startup_is_a_503() {
         let api_state = HarvestApiState::new();
         api_state.set_sqlite_backend();
+        let headers = axum::http::HeaderMap::new();
         let response = sqlite_dispatch(
             &api_state,
+            &headers,
             WebhookTarget::Starts { workflow: "orders" },
             "/hooks/orders",
             &WorkflowId::new("o-1"),
@@ -1006,6 +1018,7 @@ mod tests {
         assert!(
             sqlite_dispatch(
                 &postgres,
+                &headers,
                 WebhookTarget::Starts { workflow: "orders" },
                 "/hooks/orders",
                 &WorkflowId::new("o-1"),

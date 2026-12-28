@@ -64,7 +64,7 @@ pub async fn dispatch(
     #[cfg(feature = "sqlite")]
     if let Some(files) = api_state.sqlite_files() {
         let response = match files {
-            Ok(files) => sqlite_dispatch(&files, request, workflow_id.clone()).await,
+            Ok(files) => sqlite_dispatch(api_state, &files, request, workflow_id.clone()).await,
             // `503` is transient, so the message waits for the boot.
             Err(error) => axum::response::IntoResponse::into_response(error),
         };
@@ -134,14 +134,24 @@ pub async fn dispatch(
 /// start idempotency key of its run. In `WorkflowId` mode it dedupes on the
 /// mapped `workflow_id`. A `SignalsWithStart` binding dedupes on the
 /// derived key. A new run of each binding records the `broker` source, and
-/// the rendered coordinates as its reference, as on Postgres.
+/// the rendered coordinates as its reference, as on Postgres. Each call
+/// writes the audit row of the route that the Postgres dispatch calls.
 #[cfg(feature = "sqlite")]
 async fn sqlite_dispatch(
+    api_state: &crate::api::HarvestApiState,
     files: &crate::sqlite::StartFiles,
     request: DispatchRequest<'_>,
     workflow_id: String,
 ) -> axum::response::Response {
     let workflow = request.target.workflow();
+    // The Postgres dispatch sends no headers, so the audit rows name the
+    // default actor there too.
+    let headers = axum::http::HeaderMap::new();
+    let trigger = crate::sqlite::triggers::Trigger {
+        files,
+        flags: api_state,
+        headers: &headers,
+    };
     let provenance = crate::sqlite::triggers::Provenance {
         source: autumn_harvest::StartSource::Broker,
         source_ref: Some(request.coordinates.to_owned()),
@@ -153,7 +163,7 @@ async fn sqlite_dispatch(
                 IdempotencyMode::WorkflowId => None,
             };
             crate::sqlite::triggers::start(
-                files,
+                trigger,
                 workflow,
                 Some(workflow_id),
                 request.payload,
@@ -165,7 +175,7 @@ async fn sqlite_dispatch(
         }
         ConnectorTarget::SignalsWithStart { signal_name, .. } => {
             crate::sqlite::triggers::signal_with_start(
-                files,
+                trigger,
                 workflow,
                 workflow_id,
                 signal_name.to_string(),

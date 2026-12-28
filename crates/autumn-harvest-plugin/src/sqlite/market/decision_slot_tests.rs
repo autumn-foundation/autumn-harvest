@@ -380,6 +380,7 @@ async fn a_decider_waits_for_the_admission_of_a_keyed_claim() {
         breakers: Arc::new(autumn_harvest::circuit_breaker::CircuitBreakerRegistry::empty()),
         metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
         worker_build: String::new(),
+        task_outcomes: Arc::default(),
         write_ledger: None,
         result_caps: HashMap::new(),
     };

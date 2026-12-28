@@ -9,8 +9,8 @@ use super::list_filters::{
 use super::parsing::parse_execution_id;
 use super::state::HarvestApiState;
 use crate::lineage::{
-    HeldSplit, LineageLimits, LineageTreeReport, LineageWalk, PendingPage, PendingPageRows,
-    PendingStart, lineage_root_node, root_row_from_execution,
+    LineageLimits, LineageTreeReport, LineageWalk, PendingPage, PendingPageRows, PendingStart,
+    lineage_root_node, root_row_from_execution,
 };
 use crate::shard_fanout::{FanoutStatus, ShardObservation, UnavailableShard};
 use autumn_harvest::error::HarvestError;
@@ -172,7 +172,7 @@ async fn pending_starts_on_shard(
 }
 
 /// The shared form of a Postgres relay row that waits for its start.
-fn pending_start(row: store::PendingCrossShardStart) -> PendingStart {
+pub(super) fn pending_start(row: store::PendingCrossShardStart) -> PendingStart {
     PendingStart {
         child: ExecutionId::from_uuid(row.child_exec_id),
         parent: ExecutionId::from_uuid(row.parent_exec_id),
@@ -228,24 +228,28 @@ struct PendingPageRead {
     started: Vec<store::WorkflowChildRow>,
     /// The error of each target shard that could not give its runs.
     target_errors: Vec<(i32, String)>,
+    /// Whether the read stopped at the window cap. See
+    /// [`crate::lineage::MAX_PENDING_WINDOWS`].
+    capped: bool,
 }
 
 /// One shard's relay rows of `parents` on one children page, window by
 /// window. See [`PendingPage`].
 ///
-/// A row whose child is in `found` drops. `held` holds the filters of the
-/// page. With them, the read asks the target shard of each row left for
-/// the run of its child. See [`crate::lineage::split_held`]. Each such run
+/// A row whose child is in `found` drops. The read asks the target shard
+/// of each row left for the run of its child, and applies the `filters` of
+/// the page to it. See [`crate::lineage::split_held`]. Each such run
 /// counts toward the window, as [`PendingPageRows`] says. A target that
 /// cannot answer keeps its rows and makes the read partial. The read takes no
-/// connection across a target read.
+/// connection across a target read. It stops at the window cap, and then
+/// sets `capped`.
 async fn pending_page_on_shard(
     shard_id: i32,
     pools: &BTreeMap<i32, DbPool>,
     parents: &[uuid::Uuid],
     first: PendingPage,
     found: &HashSet<uuid::Uuid>,
-    held: Option<&WorkflowChildrenFilters>,
+    filters: &WorkflowChildrenFilters,
 ) -> PendingPageRead {
     let mut kept = PendingPageRows::default();
     let mut target_errors = Vec::new();
@@ -258,24 +262,20 @@ async fn pending_page_on_shard(
                     observation: lineage_shard_unavailable(shard_id, error),
                     started: kept.started,
                     target_errors,
+                    capped: false,
                 };
             }
         };
         let left =
             crate::lineage::unstarted(read.clone(), |child| found.contains(&child.as_uuid()));
-        let split = match held {
-            Some(filters) => {
-                let mut runs = Vec::new();
-                for observation in held_children_on_shards(pools, &left).await {
-                    match observation.error {
-                        Some(error) => target_errors.push((observation.shard_id, error)),
-                        None => runs.extend(observation.rows),
-                    }
-                }
-                crate::lineage::split_held(left, runs, filters)
+        let mut runs = Vec::new();
+        for observation in held_children_on_shards(pools, &left).await {
+            match observation.error {
+                Some(error) => target_errors.push((observation.shard_id, error)),
+                None => runs.extend(observation.rows),
             }
-            None => HeldSplit::unsplit(left),
-        };
+        }
+        let split = crate::lineage::split_held(left, runs, filters);
         page = kept.absorb(&current, &read, split);
     }
     PendingPageRead {
@@ -286,6 +286,7 @@ async fn pending_page_on_shard(
         },
         started: kept.started,
         target_errors,
+        capped: kept.capped,
     }
 }
 
@@ -316,13 +317,13 @@ async fn pending_page_from_shards(
     parents: &[uuid::Uuid],
     page: Option<&PendingPage>,
     found: &HashSet<uuid::Uuid>,
-    held: Option<&WorkflowChildrenFilters>,
+    filters: &WorkflowChildrenFilters,
 ) -> Vec<PendingPageRead> {
     let Some(page) = page else {
         return Vec::new();
     };
     futures::future::join_all(expected.iter().map(|shard_id| {
-        pending_page_on_shard(*shard_id, pools, parents, page.clone(), found, held)
+        pending_page_on_shard(*shard_id, pools, parents, page.clone(), found, filters)
     }))
     .await
 }
@@ -340,65 +341,94 @@ async fn load_workflow_children_page_from_shards(
     let expected = crate::shard_fanout::expected_shards(api_state, &pools);
     let query_filters = workflow_children_store_filters(filters);
 
-    let mut observations = futures::future::join_all(expected.iter().map(|shard_id| {
-        workflow_children_on_shard(
-            *shard_id,
-            pools.get(shard_id).cloned(),
-            parent_id,
-            query_filters.clone(),
-        )
-    }))
+    // The relay rows come first, then the child runs. So a relay that
+    // creates a child and marks its row done between the reads cannot hide
+    // the child. See `relay_rows_first`. The query filters, the cursor and
+    // the page limit apply in SQL, to the relay rows too. So the page reads
+    // the run of each relay row from its target shard, as `split_held`
+    // says. The child read can list a child that the relay read gave too.
+    // That child then shows once, as the child read gives it. A shard that
+    // cannot give its relay rows or its runs may hide a child. Its error
+    // makes the read partial too.
+    let page = PendingPage::of(filters);
+    let no_child = HashSet::new();
+    let parents = [parent_id.as_uuid()];
+    let (reads, mut observations) = crate::lineage::relay_rows_first(
+        &mut (),
+        async |(): &mut ()| {
+            pending_page_from_shards(
+                &pools,
+                &expected,
+                &parents,
+                page.as_ref(),
+                &no_child,
+                filters,
+            )
+            .await
+        },
+        async |(): &mut ()| {
+            futures::future::join_all(expected.iter().map(|shard_id| {
+                workflow_children_on_shard(
+                    *shard_id,
+                    pools.get(shard_id).cloned(),
+                    parent_id,
+                    query_filters.clone(),
+                )
+            }))
+            .await
+        },
+    )
     .await;
 
-    // The query filters, the cursor and the page limit apply in SQL, to the
-    // relay rows too. So a child that the relay started can be absent from
-    // these rows, and its relay row would show it twice or as
-    // `PendingStart`. The relay can also create a child after these reads.
-    // Each relay row that the rows do not name asks the target shard for
-    // the run of its child, as `split_held` says. A shard that cannot give
-    // its relay rows or its runs may hide a child. Its error makes the read
-    // partial too.
     let found: HashSet<uuid::Uuid> = observations
         .iter()
         .flat_map(|observation| &observation.rows)
         .map(|row| row.exec_id.as_uuid())
         .collect();
-    let page = PendingPage::of(filters);
     let mut pending = Vec::new();
     let mut started = Vec::new();
-    for read in pending_page_from_shards(
-        &pools,
-        &expected,
-        &[parent_id.as_uuid()],
-        page.as_ref(),
-        &found,
-        Some(filters),
-    )
-    .await
-    {
+    let mut capped = Vec::new();
+    for read in reads {
         let mut errors: Vec<(i32, String)> = Vec::new();
         if let Some(error) = read.observation.error {
             errors.push((read.observation.shard_id, error));
         } else {
             pending.extend(read.observation.rows);
         }
+        if read.capped {
+            capped.push(read.observation.shard_id);
+        }
         started.extend(read.started);
         errors.extend(read.target_errors);
         for (shard_id, error) in errors {
-            if let Some(failed) = observations
-                .iter_mut()
-                .find(|failed| failed.shard_id == shard_id)
-            {
-                failed.error.get_or_insert(error);
-            }
+            fail_children_shard(&mut observations, shard_id, error);
+        }
+    }
+    // A capped shard keeps its rows. One more observation names it, so
+    // the page is partial.
+    for shard_id in capped {
+        if !observations
+            .iter()
+            .any(|seen| seen.shard_id == shard_id && seen.error.is_some())
+        {
+            observations.push(lineage_shard_unavailable(
+                shard_id,
+                crate::lineage::capped_reason(),
+            ));
         }
     }
 
     let mut fanout = crate::shard_fanout::collect_fanout_rows(observations);
-    fanout.rows.extend(started);
+    let mut shown = found;
+    fanout.rows.extend(
+        started
+            .into_iter()
+            .filter(|run| shown.insert(run.exec_id.as_uuid())),
+    );
     fanout.rows.extend(
         pending
             .into_iter()
+            .filter(|start| !shown.contains(&start.child.as_uuid()))
             .map(|start| start.child_row(0))
             .filter(|row| {
                 workflow_child_matches_filters(row, filters)
@@ -406,6 +436,27 @@ async fn load_workflow_children_page_from_shards(
             }),
     );
     Ok(fanout)
+}
+
+/// Mark the shard `shard_id` of a children page unavailable with `error`.
+///
+/// A target shard of a relay row can be outside the expected shards of the
+/// page. An example is a shard that this node has no pool for. Its error
+/// still makes the page partial, so it gets an observation of its own.
+fn fail_children_shard(
+    observations: &mut Vec<ShardObservation<store::WorkflowChildRow>>,
+    shard_id: i32,
+    error: String,
+) {
+    match observations
+        .iter_mut()
+        .find(|failed| failed.shard_id == shard_id)
+    {
+        Some(failed) => {
+            failed.error.get_or_insert(error);
+        }
+        None => observations.push(lineage_shard_unavailable(shard_id, error)),
+    }
 }
 
 /// The children of `pending` that their target shard holds already.
@@ -499,6 +550,38 @@ async fn children_on_shard(
     }
 }
 
+/// Fold the relay reads of one `?depth` level into the traversal. A shard
+/// error, a target error and a cap each mark the shard degraded. Returns
+/// the relay rows that the level keeps and the runs that show in their
+/// place.
+fn absorb_tree_pending(
+    reads: Vec<PendingPageRead>,
+    shard_errors: &mut std::collections::BTreeMap<i32, String>,
+    observed: &mut std::collections::BTreeSet<i32>,
+) -> (Vec<PendingStart>, Vec<store::WorkflowChildRow>) {
+    let mut pending = Vec::new();
+    let mut started = Vec::new();
+    for read in reads {
+        for (shard_id, reason) in read.target_errors {
+            shard_errors.entry(shard_id).or_insert(reason);
+        }
+        started.extend(read.started);
+        let observation = read.observation;
+        if let Some(reason) = observation.error {
+            shard_errors.entry(observation.shard_id).or_insert(reason);
+            continue;
+        }
+        if read.capped {
+            shard_errors
+                .entry(observation.shard_id)
+                .or_insert_with(crate::lineage::capped_reason);
+        }
+        observed.insert(observation.shard_id);
+        pending.extend(observation.rows);
+    }
+    (pending, started)
+}
+
 async fn load_workflow_children_tree_from_shards(
     api_state: &HarvestApiState,
     parent_id: ExecutionId,
@@ -534,15 +617,37 @@ async fn load_workflow_children_tree_from_shards(
         // result filters inspect only the row itself.
         let parent_uuids: Vec<uuid::Uuid> = frontier.iter().map(ExecutionId::as_uuid).collect();
         let mut next_frontier = Vec::new();
-        let observations = futures::future::join_all(expected.iter().map(|shard_id| {
-            workflow_children_multi_on_shard(
-                *shard_id,
-                pools.get(shard_id).cloned(),
-                parent_uuids.clone(),
-                traversal_filters.clone(),
-                depth,
-            )
-        }))
+        // A child whose start the relay has not run yet is only a relay row
+        // on the shard of its parent. It has no children yet. The page reads
+        // one window of these rows from each shard, as in page mode. The
+        // relay rows come first, so a relay between the reads hides no
+        // child. See `relay_rows_first`.
+        let (reads, observations) = crate::lineage::relay_rows_first(
+            &mut (),
+            async |(): &mut ()| {
+                pending_page_from_shards(
+                    &pools,
+                    &expected,
+                    &parent_uuids,
+                    page.as_ref(),
+                    &seen,
+                    filters,
+                )
+                .await
+            },
+            async |(): &mut ()| {
+                futures::future::join_all(expected.iter().map(|shard_id| {
+                    workflow_children_multi_on_shard(
+                        *shard_id,
+                        pools.get(shard_id).cloned(),
+                        parent_uuids.clone(),
+                        traversal_filters.clone(),
+                        depth,
+                    )
+                }))
+                .await
+            },
+        )
         .await;
 
         for observation in observations {
@@ -565,21 +670,16 @@ async fn load_workflow_children_tree_from_shards(
             }
         }
 
-        // A child whose start the relay has not run yet is only a relay row
-        // on the shard of its parent. It has no children yet. The page reads
-        // one window of these rows from each shard, as in page mode.
-        let mut pending = Vec::new();
-        for read in
-            pending_page_from_shards(&pools, &expected, &parent_uuids, page.as_ref(), &seen, None)
-                .await
-        {
-            let observation = read.observation;
-            if let Some(reason) = observation.error {
-                shard_errors.entry(observation.shard_id).or_insert(reason);
-                continue;
+        let (pending, started) = absorb_tree_pending(reads, &mut shard_errors, &mut observed);
+        // A run that shows in place of a relay row is a child of this
+        // level. The child read can list it too, and then it shows once.
+        // Its own children belong to the next level.
+        for mut run in started {
+            if seen.insert(run.exec_id.as_uuid()) {
+                next_frontier.push(run.exec_id);
+                run.depth = depth;
+                rows.push(run);
             }
-            observed.insert(observation.shard_id);
-            pending.extend(observation.rows);
         }
         for start in crate::lineage::unstarted(pending, |child| seen.contains(&child.as_uuid())) {
             seen.insert(start.child.as_uuid());
@@ -769,18 +869,27 @@ async fn build_lineage_report(
         // (and its parent named) instead of silently fitting. The relay rows
         // use the same window, so a relay backlog costs one window too.
         let window = walk.fetch_window();
-        let observations = futures::future::join_all(expected.iter().map(|shard_id| {
-            lineage_children_on_shard(
-                *shard_id,
-                pools.get(shard_id).cloned(),
-                frontier.clone(),
-                window.sql_limit(),
-            )
-        }))
+        // The relay rows come first, so a relay between the reads hides no
+        // child. See `relay_rows_first`.
+        let (pending_observations, observations) = crate::lineage::relay_rows_first(
+            &mut (),
+            async |(): &mut ()| {
+                pending_starts_from_shards(&pools, &expected, &frontier, Some(window.sql_limit()))
+                    .await
+            },
+            async |(): &mut ()| {
+                futures::future::join_all(expected.iter().map(|shard_id| {
+                    lineage_children_on_shard(
+                        *shard_id,
+                        pools.get(shard_id).cloned(),
+                        frontier.clone(),
+                        window.sql_limit(),
+                    )
+                }))
+                .await
+            },
+        )
         .await;
-        let pending_observations =
-            pending_starts_from_shards(&pools, &expected, &frontier, Some(window.sql_limit()))
-                .await;
 
         // A shard whose window came back full may have had rows cut by the
         // SQL LIMIT that the budget sentinel never got to observe.

@@ -85,9 +85,15 @@ fn slot_fleet(state: &ApiState) -> Option<&HarvestFleet> {
 
 /// The shard of the file of `handle`.
 pub(super) fn shard_of(state: &ApiState, handle: &HarvestSqlite) -> i32 {
+    shard_of_file(handle, slot_fleet(state).is_some())
+}
+
+/// The shard of `handle`. `slot_mode` is `true` when the app has a slot
+/// fleet, so the control file is the control shard.
+pub(super) fn shard_of_file(handle: &HarvestSqlite, slot_mode: bool) -> i32 {
     match handle.tenant() {
         Some(FleetDbKey::Slot(slot)) => i32::from(*slot),
-        None if slot_fleet(state).is_some() => CONTROL_SHARD,
+        None if slot_mode => CONTROL_SHARD,
         Some(FleetDbKey::Tenant { .. }) | None => FILE_SHARD,
     }
 }
@@ -366,6 +372,12 @@ pub(super) struct OwnerWatch {
     sent: Vec<(u16, OwnerHost)>,
 }
 
+impl Default for OwnerWatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OwnerWatch {
     /// A watch that begins now.
     pub(super) fn new() -> Self {
@@ -468,6 +480,10 @@ pub(super) fn lineage_files(state: &ApiState, owners: OwnerWatch) -> FanOut<'_> 
 /// The files of an admin write: the file of `scope`, or every file. A
 /// scope that no file serves is the Postgres `400`.
 ///
+/// The write reaches the owner of each file. A slot of another host takes
+/// it through the inbox. On a standby process a sibling drives the control
+/// file, so the control file takes it through the relay of this process.
+///
 /// # Errors
 ///
 /// Returns the `400` of an unknown shard.
@@ -476,6 +492,7 @@ pub(super) fn write_targets(
     scope: Option<i32>,
 ) -> Result<FanOut<'_>, AutumnError> {
     let mut targets = files(state, true);
+    targets.reach_owners = true;
     if let Some(shard) = scope {
         if !expected(state).contains(&shard) {
             return Err(AutumnError::bad_request_msg(format!(
