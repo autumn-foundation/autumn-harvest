@@ -37,13 +37,10 @@ impl SqliteRuntime {
         // itself (issue #2026). The other waits need input from outside.
         // The driver marks a run it found blocked. Prefer a run not yet marked,
         // so each waited-on run gets driven.
-        let running = composition::awaited_running_runs(&self.conn, commands)?;
-        if let Some(target) = running
-            .iter()
-            .find(|run| !self.drive_blocked.contains(run))
-            .or_else(|| running.first())
+        if let Some(target) =
+            composition::next_awaited_run(&self.conn, commands, &self.drive_blocked)?
         {
-            return Ok(RunState::WaitingWorkflow(*target));
+            return Ok(RunState::WaitingWorkflow(target));
         }
         for cmd in commands {
             match cmd {
