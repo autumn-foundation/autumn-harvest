@@ -535,6 +535,19 @@ impl RemoteRecords<'_> {
         }
     }
 
+    /// Record no attempt metric, because a reclaim on the driver recorded
+    /// the attempt as timed out. The reclaim reports nothing to a breaker,
+    /// so this process reports the timeout as a retryable failure. The
+    /// outlier window still counts the body, because only this process ran
+    /// it. See [`reclaim_records_attempt`].
+    pub fn hand_over_attempt(mut self) {
+        if let (Some(window), Some((elapsed, failure))) = (self.outcomes, self.attempt.take()) {
+            window.record(failure.is_some(), elapsed);
+        }
+        let transition = self.ticket.report(AttemptOutcome::RetryableFailure);
+        emit_circuit_transition(self.metrics, &self.ticket.name, transition);
+    }
+
     /// Record no metric. The breaker gets its dispatch back with no count.
     /// The outlier window still counts the body, because only this process
     /// ran it.

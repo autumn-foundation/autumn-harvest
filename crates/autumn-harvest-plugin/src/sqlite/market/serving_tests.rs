@@ -848,6 +848,13 @@ async fn a_new_publish_clears_the_return_reason() {
 /// loop posts and settles its records. Returns the attempt metrics of the
 /// serving process and the return reason of the row.
 async fn race_gated(lose: Lose, gated_task: RemoteTask) -> (usize, Option<String>) {
+    let (attempts, reason, _) = race_gated_breaker(lose, gated_task).await;
+    (attempts, reason)
+}
+
+/// [`race_gated`], with a breaker on the gated body. Also returns the
+/// failures that the breaker counted.
+async fn race_gated_breaker(lose: Lose, gated_task: RemoteTask) -> (usize, Option<String>, u32) {
     let take = lose != Lose::Nothing;
     let _one = GATED_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
@@ -860,6 +867,19 @@ async fn race_gated(lose: Lose, gated_task: RemoteTask) -> (usize, Option<String
     let attempts = Arc::new(Attempts::default());
     let mut serving = serving(&market, dir.path()).await;
     serving.metrics = Arc::clone(&attempts) as Arc<dyn autumn_harvest::telemetry::MetricsRecorder>;
+    let policy = autumn_harvest::policy::CircuitBreakerPolicy {
+        failure_threshold: 100,
+        window: Duration::from_secs(600),
+        cooldown: Duration::from_secs(600),
+        open_mode: autumn_harvest::policy::CircuitOpenMode::default(),
+    };
+    let breakers = Arc::new(
+        autumn_harvest::circuit_breaker::CircuitBreakerRegistry::new(HashMap::from([(
+            gated_task.name.clone(),
+            policy,
+        )])),
+    );
+    serving.breakers = Arc::clone(&breakers);
     let started = GATED_STARTS.load(Ordering::SeqCst);
     let ended = GATED_ENDS.load(Ordering::SeqCst);
     let stop = CancellationToken::new();
@@ -895,9 +915,13 @@ async fn race_gated(lose: Lose, gated_task: RemoteTask) -> (usize, Option<String
     stop.cancel();
     loops.await.unwrap();
     admit.abort();
+    let failures = breakers
+        .snapshot(&gated_task.name, std::time::Instant::now())
+        .map_or(0, |snapshot| snapshot.rolling_failure_count);
     (
         attempts.0.load(Ordering::SeqCst),
         return_reason_of(&market).await,
+        failures,
     )
 }
 
@@ -916,9 +940,10 @@ enum Lose {
 /// `activity_timeout_retry_tests::a_failed_write_on_a_held_claim_leaves_the_count_to_the_enforcer`.
 #[tokio::test]
 async fn an_expiry_that_takes_the_claim_leaves_the_attempt_to_the_driver() {
-    let (attempts, reason) = race_gated(Lose::Expiry, task("gated")).await;
+    let (attempts, reason, failures) = race_gated_breaker(Lose::Expiry, task("gated")).await;
     assert_eq!(reason.as_deref(), Some("expired"));
     assert_eq!(attempts, 0, "the serving process records nothing");
+    assert_eq!(failures, 0, "the expiry on the driver counts the breaker");
 }
 
 /// A post that wins the race records the attempt on the serving process,
@@ -964,9 +989,13 @@ async fn a_sweep_that_takes_a_timed_claim_leaves_the_attempt_to_the_driver() {
         heartbeat_timeout_ms: Some(1_000),
         ..task("gated")
     };
-    let (attempts, reason) = race_gated(Lose::Sweep, timed).await;
+    let (attempts, reason, failures) = race_gated_breaker(Lose::Sweep, timed).await;
     assert_eq!(reason, None);
     assert_eq!(attempts, 0, "the reclaim on the driver records it");
+    assert_eq!(
+        failures, 1,
+        "the reclaim reports no breaker, so the body does"
+    );
 }
 
 /// A sweep returns the claim of a task with no attempt timeout. No reclaim

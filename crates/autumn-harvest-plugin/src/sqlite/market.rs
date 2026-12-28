@@ -309,6 +309,19 @@ const RETURNED_KEEP: Duration = Duration::from_secs(600);
 /// The shortest grace before a remote task with no row returns.
 const MIN_GRACE: Duration = Duration::from_secs(10);
 
+/// What a driver records for a lost remote claim, see
+/// [`Market::driver_counts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriverRecord {
+    /// Nothing. The claimant records the attempt and its breaker outcome.
+    Nothing,
+    /// The attempt metric, at a reclaim. A reclaim reports nothing to a
+    /// breaker, so the claimant reports the timeout there.
+    Attempt,
+    /// The attempt metric and the breaker outcome, at a market expiry.
+    AttemptAndBreaker,
+}
+
 /// Whether the body of a remote claim owns its attempt metric and its
 /// breaker outcome, after the post answered `posted`.
 ///
@@ -2150,7 +2163,7 @@ impl Market {
     ///
     /// Any other loss leaves the attempt to the claimant. A returned row
     /// keeps its reason for [`RETURNED_KEEP`], or until a new publish.
-    async fn driver_counts(&self, claim: &Claim) -> Result<bool, String> {
+    async fn driver_counts(&self, claim: &Claim) -> Result<DriverRecord, String> {
         let fence = claim.fence();
         let mut conn = self.conn().await?;
         let rows: Vec<ClaimOfRow> = diesel::sql_query(CLAIM_OF_SQL)
@@ -2161,22 +2174,28 @@ impl Market {
             .await
             .map_err(|error| format!("task market read: {error}"))?;
         let Some(row) = rows.into_iter().next() else {
-            return Ok(false);
+            return Ok(DriverRecord::Nothing);
         };
-        let reclaim_counts = autumn_harvest_sqlite::reclaim_records_attempt(&claim.task);
+        let reclaim = if autumn_harvest_sqlite::reclaim_records_attempt(&claim.task) {
+            DriverRecord::Attempt
+        } else {
+            DriverRecord::Nothing
+        };
         if row.attempt != i64::from(fence.key.attempt) {
-            return Ok(false);
+            return Ok(DriverRecord::Nothing);
         }
         if row.reclaims > i64::from(fence.key.reclaims) {
-            return Ok(reclaim_counts);
+            return Ok(reclaim);
         }
         let same = row.reclaims == i64::from(fence.key.reclaims)
             && row.claimant.as_deref() == Some(fence.claimant)
             && row.state == "RETURNED";
         Ok(match (same, row.return_reason.as_deref()) {
-            (true, Some(reason)) => reason == ReturnReason::Expired.as_str(),
-            (true, None) => reclaim_counts,
-            (false, _) => false,
+            (true, Some(reason)) if reason == ReturnReason::Expired.as_str() => {
+                DriverRecord::AttemptAndBreaker
+            }
+            (true, None) => reclaim,
+            (true, Some(_)) | (false, _) => DriverRecord::Nothing,
         })
     }
 
@@ -3211,9 +3230,10 @@ impl Serving {
     }
 
     /// Commit the `records` of the body of `claim`, unless a driver records
-    /// the attempt, see [`Market::driver_counts`]. The driver then recorded
+    /// the attempt, see [`Market::driver_counts`]. A market expiry recorded
     /// the timed-out attempt and counted its breaker, as the Postgres
-    /// timeout enforcer does.
+    /// timeout enforcer does. A reclaim recorded only the attempt, so the
+    /// body reports the timeout to its breaker.
     ///
     /// When the body `owns` the attempt, it commits with no read, see
     /// [`body_owns`]. A failed read counts as no driver record, as the
@@ -3224,19 +3244,21 @@ impl Serving {
         owns: bool,
         records: autumn_harvest_sqlite::RemoteRecords<'_>,
     ) {
-        let driver_counts = !owns
-            && self
-                .market
+        let driver = if owns {
+            DriverRecord::Nothing
+        } else {
+            self.market
                 .driver_counts(claim)
                 .await
                 .unwrap_or_else(|error| {
                     tracing::warn!(%error, "harvest-sqlite cannot read a lost task market claim");
-                    false
-                });
-        if driver_counts {
-            records.discard();
-        } else {
-            records.commit();
+                    DriverRecord::Nothing
+                })
+        };
+        match driver {
+            DriverRecord::Nothing => records.commit(),
+            DriverRecord::Attempt => records.hand_over_attempt(),
+            DriverRecord::AttemptAndBreaker => records.discard(),
         }
     }
 
@@ -3508,7 +3530,10 @@ mod tests {
             ..timed
         };
         market.publish("slot-0", &again).await.unwrap();
-        assert!(market.driver_counts(&claim).await.unwrap());
+        assert_eq!(
+            market.driver_counts(&claim).await.unwrap(),
+            DriverRecord::Attempt
+        );
         assert!(body_owns(None, true));
     }
 

@@ -4472,7 +4472,8 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   timed-out attempt and counted its breaker, as the Postgres timeout
   enforcer does. A post whose claim a sweep returned records nothing when
   the task has a heartbeat or a start-to-close timeout, because the
-  reclaim recorded the attempt. A give back at a stop that the row took
+  reclaim recorded the attempt. The reclaim reports nothing to a breaker,
+  so the serving process reports the timeout there. A give back at a stop that the row took
   still records, with no read, because the driver records nothing for a
   `stopped` row. A post that lost its claim to another path still
   records, as before. The returned row keeps its reason for ten minutes,
