@@ -309,14 +309,21 @@ pub fn user_error(error: autumn_harvest::error::HarvestError) -> rusqlite::Error
     rusqlite::Error::UserFunctionError(Box::new(error))
 }
 
-/// The text of the codec failure of a codec function in a statement.
-/// `None` for each other error.
+/// The text of the failure of a codec function in a statement: a codec
+/// failure, or a payload store failure of an offloading encode. `None` for
+/// each other error.
 ///
 /// `SQLite` reports the error of a function as a plain `SQLITE_ERROR`. Its
-/// text is the text of the codec error. So the text tells a codec failure
-/// apart: it starts as the text of a codec [`HarvestError`] does.
+/// text is the text of the error of the function. So the text tells such a
+/// failure apart: it starts as the text of a codec [`HarvestError`] or of
+/// [`HarvestError::PayloadOffload`] does.
+///
+/// The Postgres worker fails a run whose local result does not encode, and
+/// it fails the run on an upload failure of the offloader too. Both leave no
+/// result of a body that ran. So a caller treats both alike.
 ///
 /// [`HarvestError`]: autumn_harvest::error::HarvestError
+/// [`HarvestError::PayloadOffload`]: autumn_harvest::error::HarvestError::PayloadOffload
 #[must_use]
 pub fn codec_failure(error: &crate::SqliteError) -> Option<&str> {
     use autumn_harvest::error::HarvestError;
@@ -328,7 +335,11 @@ pub fn codec_failure(error: &crate::SqliteError) -> Option<&str> {
     // Both unknown codec errors start with this text.
     let unknown = HarvestError::UnknownPayloadCodec { id: String::new() }.to_string();
     let unknown = unknown.trim_end_matches([':', ' ']);
-    (text.starts_with(&codec) || text.starts_with(unknown)).then_some(text.as_str())
+    let offload = HarvestError::PayloadOffload(String::new()).to_string();
+    [codec.as_str(), unknown, offload.as_str()]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+        .then_some(text.as_str())
 }
 
 /// Does `text` hold the envelope key at any depth?

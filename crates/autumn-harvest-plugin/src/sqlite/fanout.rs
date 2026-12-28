@@ -93,9 +93,15 @@ fn slot_fleet(state: &ApiState) -> Option<&HarvestFleet> {
 
 /// The shard of the file of `handle`.
 pub(super) fn shard_of(state: &ApiState, handle: &HarvestSqlite) -> i32 {
+    shard_of_file(handle, slot_fleet(state).is_some())
+}
+
+/// The shard of `handle`. `slot_mode` is `true` when the app has a slot
+/// fleet, so the control file is the control shard.
+pub(super) fn shard_of_file(handle: &HarvestSqlite, slot_mode: bool) -> i32 {
     match handle.tenant() {
         Some(FleetDbKey::Slot(slot)) => i32::from(*slot),
-        None if slot_fleet(state).is_some() => CONTROL_SHARD,
+        None if slot_mode => CONTROL_SHARD,
         Some(FleetDbKey::Tenant { .. }) | None => FILE_SHARD,
     }
 }
@@ -380,6 +386,10 @@ pub(super) struct OwnerWatch {
 }
 
 /// The liveness ping of one owner host.
+/// The longest wait for a ping that has not ended. See
+/// [`OwnerWatch::ping_silent`].
+const PING_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
 enum Ping {
     /// The ping waits for its answer. It gives `true` when the host
     /// answered.
@@ -396,6 +406,12 @@ async fn ping(file: HarvestSqlite) -> bool {
         file.forward(read).await,
         Err(HarvestSqliteError::FrontTimeout { .. })
     )
+}
+
+impl Default for OwnerWatch {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl OwnerWatch {
@@ -462,15 +478,24 @@ impl OwnerWatch {
     }
 
     /// Whether the ping of `host` found it silent. A host with no ping is
-    /// not known to be silent. It waits for a ping that has not ended.
+    /// not known to be silent.
+    ///
+    /// It waits at most [`PING_GRACE`] for a ping that has not ended, and
+    /// lets the op go after that. A sequential fan-out reaches a later host
+    /// only after the deadline of an earlier one. The ping began before
+    /// that deadline, so it has ended. A walk that sends its ops at once
+    /// does not wait one deadline for the ping first.
     async fn ping_silent(&mut self, host: &OwnerHost) -> bool {
         let Some((_, ping)) = self.pings.iter_mut().find(|(known, _)| known == host) else {
             return false;
         };
         let answered = match ping {
             Ping::Done(answered) => *answered,
-            // A ping task that panicked tells nothing, so the op goes.
-            Ping::Pending(task) => task.await.unwrap_or(true),
+            Ping::Pending(task) => match tokio::time::timeout(PING_GRACE, &mut *task).await {
+                // A ping task that panicked tells nothing, so the op goes.
+                Ok(result) => result.unwrap_or(true),
+                Err(_) => return false,
+            },
         };
         *ping = Ping::Done(answered);
         !answered
@@ -563,6 +588,10 @@ pub(super) fn lineage_files(state: &ApiState, owners: OwnerWatch) -> FanOut<'_> 
 /// The files of an admin write: the file of `scope`, or every file. A
 /// scope that no file serves is the Postgres `400`.
 ///
+/// The write reaches the owner of each file. A slot of another host takes
+/// it through the inbox. On a standby process a sibling drives the control
+/// file, so the control file takes it through the relay of this process.
+///
 /// # Errors
 ///
 /// Returns the `400` of an unknown shard.
@@ -571,6 +600,7 @@ pub(super) fn write_targets(
     scope: Option<i32>,
 ) -> Result<FanOut<'_>, AutumnError> {
     let mut targets = files(state, true);
+    targets.reach_owners = true;
     if let Some(shard) = scope {
         if !expected(state).contains(&shard) {
             return Err(AutumnError::bad_request_msg(format!(

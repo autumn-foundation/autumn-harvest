@@ -281,6 +281,10 @@ pub struct Registry {
     /// The `[harvest.worker] build_id` of this process. A driver claims and
     /// decides only the runs that this build may run. Empty by default.
     pub worker_build: String,
+    /// The outlier window of this process. Each driver, the decider and the
+    /// serving loops count each attempt that they run in it. The heartbeat
+    /// publishes a snapshot of it in the worker registry.
+    pub task_outcomes: Arc<autumn_harvest::worker_outlier::TaskOutcomeWindow>,
 }
 
 impl Registry {
@@ -330,6 +334,7 @@ impl Registry {
             relay: None,
             served_queues: None,
             worker_build: String::new(),
+            task_outcomes: Arc::default(),
         }
     }
 }
@@ -1135,7 +1140,8 @@ pub enum Command {
     /// Apply the verdict of a remote decision from the task market. The
     /// reply says whether the row of the verdict may go.
     ApplyRemoteDecision {
-        verdict: autumn_harvest_sqlite::RemoteVerdict,
+        /// Boxed: a verdict is far larger than each other command.
+        verdict: Box<autumn_harvest_sqlite::RemoteVerdict>,
         reply: oneshot::Sender<SqliteResult<bool>>,
     },
     /// Answer at the next idle point: after a pass that made no progress.
@@ -1266,6 +1272,7 @@ impl Driver {
             runtime.expect_decision_adoption();
         }
         runtime.set_worker_build(registry.worker_build.clone());
+        runtime.set_task_outcomes(Some(Arc::clone(&registry.task_outcomes)));
         runtime
             .set_worker_labels(registry.worker_labels.clone())
             .map_err(|error| format!("cannot set the worker labels: {error}"))?;
@@ -1307,7 +1314,8 @@ impl Driver {
         )?;
         runtime.set_served_queues(None);
         runtime.set_decision_market(false);
-        // The market already matched the build of the claim.
+        // The market already matched the build of the claim. The serving
+        // loop names that build on each verdict.
         runtime.set_worker_build(String::new());
         Ok(runtime)
     }
@@ -1979,10 +1987,10 @@ async fn job(runtime: &mut SqliteRuntime, command: Command) {
 /// Its row then goes too, so no later sync adopts the row again.
 pub(super) async fn apply_decision(
     runtime: &mut SqliteRuntime,
-    verdict: autumn_harvest_sqlite::RemoteVerdict,
+    verdict: Box<autumn_harvest_sqlite::RemoteVerdict>,
 ) -> SqliteResult<bool> {
     let decision_id = verdict.decision_id.clone();
-    let applied = runtime.apply_remote_decision(verdict).await;
+    let applied = runtime.apply_remote_decision(*verdict).await;
     let waits = runtime.remote_decision_waits(&decision_id);
     match applied {
         // A cut that counted its strike answers with this error.

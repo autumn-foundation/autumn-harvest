@@ -1431,6 +1431,19 @@ impl SqliteReader {
         crate::operator::parents_with_pending_child_starts(&self.conn, parents)
     }
 
+    /// The runs of `parents` that have at least one child that retention
+    /// demoted into a summary row. Each parent shows once.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`children`](Self::children).
+    pub fn parents_with_summary_children(
+        &self,
+        parents: &[ExecutionId],
+    ) -> SqliteResult<Vec<ExecutionId>> {
+        crate::operator::parents_with_summary_children(&self.conn, parents)
+    }
+
     /// The runs of `parents` that have at least one child.
     ///
     /// # Errors

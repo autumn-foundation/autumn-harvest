@@ -498,10 +498,11 @@ directory `app.harvest-slots`.
   When an open finds no room, the fan-out closes the oldest file that it
   opened, or another file that only background work used. So a deployment
   with more slot files than `max_open` reads in full. A fan-out admin
-  write does the same. A batch operation and
-  a search see the runs of the control file only. The DAG run list reads
+  write does the same. A batch operation reaches every file. A search
+  filter of the run list reads every file too. The DAG run list reads
   the home slot and the control file. A runtime schedule stays on the
-  control file. A route of one schedule, `{api}/admin/schedules/{id}/..`,
+  control file, as a Postgres runtime schedule stays on the default
+  shard. A route of one schedule, `{api}/admin/schedules/{id}/..`,
   reads the file that holds the id. App code that calls `HarvestSqlite`
   runs in the control file too.
   `HarvestFleet` opens a slot file by its `FleetDbKey`.
@@ -770,8 +771,8 @@ its slot:
   hashes the DAG name over the slot set, as on Postgres. When the old home
   opens next, it deletes its stale row, as the Postgres scheduler collects
   a stale DAG row.
-- **The canary probes stay on the control file.** `GET {api}/admin/canary`
-  reads that file. See [Synthetic liveness canary](#synthetic-liveness-canary).
+- **Each slot file runs the canary probes.** `GET {api}/admin/canary`
+  reads each slot file. See [Synthetic liveness canary](#synthetic-liveness-canary).
 - **The build refuses `all_writable_shards` on a workflow schedule.** Only a
   DAG schedule takes it, as on Postgres.
 - **The list routes read every file.** `GET {api}/admin/schedules`, the
@@ -955,10 +956,19 @@ Each file is one shard, and each row names the shard of its file:
   those gates in its start transaction. A slot file matches a `shard_id`
   gate with its slot. A control database that does not answer fails
   closed, as on Postgres. See [Admission gates](#admission-gates).
-- **Some routes stay on one file.** The batch operations, the canary
-  probes and the preflight checks read and write the file of the request.
-  Each names the shard of that file. Issue #2949 tracks the rest of the
-  fan-out.
+- **Batch operations reach every file.** A batch reset, a batch job and
+  a dry run go to the control file and to each slot file, through the
+  owner of each slot. A batch job has one id in every file, and its view
+  sums the rows of each file. A new job enrolls each slot, also a slot
+  with no file yet, so a run that comes later never joins it. A file that
+  fails makes the reset `partial`, with `unavailable_shards`. A job that
+  misses a file answers `503`. A retry with the same `idempotency_key` and
+  the same submission sends it again. A retry with another submission
+  names the stored job and changes no file, as on Postgres. A status
+  filter of the job list applies to the merged status of each job.
+- **Some routes stay on one file.** The canary probes and the preflight
+  checks read and write the file of the request. Each names the shard of
+  that file. Issue #2949 tracks the rest of the fan-out.
 - **One process keeps one set of circuit breakers.** A Postgres worker
   process keeps one breaker registry for all of its shards. In slot mode
   the control file and each slot file of one process share one registry.
@@ -1015,9 +1025,19 @@ thresholds of `HarvestPlugin::with_status_thresholds`.
   of a host that is down, is in `unavailable_shards`. Each block except
   `shards` is then at least `degraded` with `shard_unreachable`.
 
-The workers block lists no outliers. The SQLite worker registry records
-no task statistics of a worker, so this backend finds no gray failure
-(#2948).
+The workers block lists outliers, as on Postgres. Each process keeps a
+window of the outcomes of the tasks that it ran. Its heartbeat writes the
+window to its registry row, in `task_stats`, with a cohort key. The key
+names the queues, the build, the labels, the handlers, the slots and the
+codec keys of the process, with the active key. A codec key change starts
+a new cohort. The window then keeps only the tasks dispatched after the
+change, as on Postgres. The block compares the healthy `Active` rows of
+one cohort, so a process of another shape is no peer. A task counts only
+on the process that ran its body. A driver that records a remote task for
+a serving process does not count it. Each heartbeat also sets the
+`harvest_worker_outlier` gauge of the process, as on Postgres: it compares
+the process with the live rows of its cohort. A draining process, or a
+failed read of the registry, sets each dimension to `0`.
 
 ### Ownership
 
@@ -1779,8 +1799,19 @@ status codes. Both backends give the verdict with `finish` of
 
 Some Postgres tests have no SQLite twin:
 
-- The build and replica worker tests wait for several workers on one file
-  (#2948). The tests of one worker and the drain tests have twins.
+- The build tests have twins in `sqlite_plugin_processes.rs`: a remote
+  task or decision pinned to a build that no live process runs has no
+  worker, and a compat pair counts as cover. The diagnosis reads the builds
+  of the market row, which the publisher keeps current with the compat
+  pairs. The tests of one worker and the drain tests have twins.
+- Two replica tests have twins there too. The breaker of the driver is no
+  block of a remote task while a peer serves its queue. A front, which runs
+  no worker, reads no breaker as a block.
+- The rolling deploy and off-build rate limit tests have no twin, because
+  their risk does not exist here. Each market row keeps the requirement
+  that its publisher froze, and the claim checks that value. The file of
+  the run admits each remote start with the rate rule of its own driver.
+  So the build of the claimant changes neither gate.
 - A missing rate bucket is no refusal here, because a claim builds it again.
   The Postgres test of a missing bucket has no twin until that rule is
   decided.
@@ -1889,13 +1920,17 @@ schedule and a retention override. `GET /admin/canary` answers the Postgres
 body, built by the same pure merge. It needs harvest admin. A plugin with no
 canary answers an empty, complete report.
 
-The SQLite canary runs on the control file only, so these things differ:
+A single file runs the probes of its one shard. In slot mode each slot
+file is a writable shard, as on Postgres:
 
-- Each probe schedule fires once per interval on the control file.
-  Postgres fires one probe on each writable shard.
-- The report has one probe for each configured queue, on the shard of the
-  control file. Only the control router serves the route, and it reads the
-  control file. A tenant file and a slot file run no probe yet (#3195).
+- Each slot file holds each probe schedule, and fires it once per
+  interval. Postgres fires one probe on each writable shard. The control
+  file runs no probe in slot mode. Its old probe schedules move to the
+  slot files at the first boot, with their pause and override.
+- The report has one probe for each configured queue on each slot. It
+  reads a slot of another host through its owner. A slot that does not
+  answer is in `unavailable_shards`.
+- A tenant file runs no probe yet (#3195).
 
 On each backend the probe run starts on its probe queue, and the probe
 input names that queue too. A process decides the probe run only when it
@@ -2062,18 +2097,10 @@ holds scheduled work records its start once on both backends. A
 dead-letter redrive records no second start on either backend.
 
 `GET /admin/metrics` serves the four queue gauges in the Postgres text,
-built by the Postgres formatter. It needs no admin, as on Postgres. Two
-values differ:
-
-- The counts read the activity tasks only. A workflow runs on the driver,
-  so it has no task row.
-- `harvest_queue_active_workers` is always `1` for each listed queue. The
-  route reads no worker registry. A driver with a queue list or a task
-  market serves only its polled queues. So a `1` does not prove that a
-  process serves the queue. `GET /admin/queues/scaling` counts the live
-  workers. Issue
-  [#3195](https://github.com/autumn-foundation/autumn-harvest/issues/3195)
-  tracks the gap.
+built by the Postgres formatter. It needs no admin, as on Postgres. It
+renders the signals of `GET /admin/queues/scaling`: the task counts of each
+file and the live workers of the worker registry. The counts read the
+activity tasks only. A workflow runs on the driver, so it has no task row.
 
 ### Queue admin routes
 
@@ -2101,19 +2128,20 @@ cannot drift on a field.
   file. Each queue read counts it by its market row. A task that waits in
   the market is pending demand and backlog. A task that a process holds
   is in flight, and counts once. `GET /admin/metrics` counts the remote
-  tasks of its file the same way. The queue depth of
+  tasks the same way. The queue depth of
   `GET /admin/shards/health` and of `GET /admin/status` adds each remote
   task that waits and that a claim may start.
 - A driver with no task market and a queue list from the code claims each
-  queue, also a queue that the code does not declare. Its registry
-  row names the declared queues and the queue of each activity. A queue of
-  no activity is not in the row. So the report can name such a queue as
-  uncovered while the driver runs its tasks (#2948).
+  queue, also a queue that the code does not declare. Its registry row
+  names the declared queues and the queue of each activity, and sets
+  `every_queue`. The report counts such a live row as a cover of each
+  queue of the files that its process drives or may drive. Postgres has no
+  such worker: a Postgres worker polls only the queues that it lists.
 - `GET /admin/queues/scaling` adds the task counts of each file. Its
   `active_workers` counts the healthy `Active` registry rows that name the
-  queue, as on Postgres. `?format=prometheus` gives the text of
-  `GET /admin/metrics`, but `GET /admin/metrics` still reports a fixed `1`
-  for each queue.
+  queue, as on Postgres. A healthy `Active` row with `every_queue` counts
+  for each queue with tasks too. `?format=prometheus` gives the text of
+  `GET /admin/metrics`.
 - Each file keeps its own fairness weights, as each Postgres shard does. A
   weight write reaches each file, a slot of another host through the
   inbox. A write that misses a file is a `207`. A new key on a queue at the cap of 1,000 overrides is a `409`.
@@ -2229,8 +2257,8 @@ reads merge the files and name the diverged queues and pairs.
   publishes again once a slot frees. A pending row and a returned claim
   hold no slot, as a Postgres task in `PENDING` holds none. A restarted
   driver runs no keyed cycle before its first sync adopts the claimed rows
-  of its file. A decider of an older build does not wait for the
-  admission, so mix builds only while no run uses a concurrency key. A
+  of its file. A decider of a wire revision below that of the driver
+  never claims the row, see the decider revision rule below. A
   decision of an older driver asks for no admission, and its claim decides
   at once. So it holds its slot from the adoption to its settle. A dead
   claim that waits for its admission ran no decision. The sweep puts it
@@ -2257,7 +2285,10 @@ reads merge the files and name the diverged queues and pairs.
   of the run, and a `WorkflowTaskTimeout` dead letter at
   `poison_pill_threshold`. See
   [the backend guide](sqlite-backend.md#workflow-task-timeout-issue-494).
-- A verdict of an older decider carries no rate. A driver that does not
+- A verdict of a decider before wire revision 1 settles only when its
+  local body ran, see the decider revision rule below. The older decider
+  rules here apply to such a verdict. A verdict of an older decider
+  carries no rate. A driver that does not
   register the activity then adds no bucket. A start whose bucket is
   missing and whose rate is unknown fails closed, as on Postgres. It takes
   no token, and the task waits until a bucket exists or a deadline ends it.
@@ -2283,9 +2314,11 @@ reads merge the files and name the diverged queues and pairs.
   one to its own stream hub once, before it applies the result. A write
   holds the chunks of the write before it too, so a sync that misses one
   flush loses no chunk. A chunk arrives up to one flush interval late.
-- A local activity gets no progress sink, inline or on a remote decider,
-  as a Postgres local activity gets none. So its live chunks drop on each
-  path.
+- A local activity sends its live chunks on each path, as a Postgres local
+  activity does. An inline local activity hands them to the stream hub of
+  its driver. A remote decider writes them to the decision row at each
+  beat of its claim, and the driver relays them as it relays the chunks of
+  a remote activity, before it applies the verdict.
 - A completion trigger of a run that a remote verdict closes reads the
   target type of the decider. Each decision carries the triggers of its
   type. The decider plans each fire with its own schema, and freezes the
@@ -2302,11 +2335,34 @@ reads merge the files and name the diverged queues and pairs.
   keeps the other frozen values, and resolves the keys with the key
   expressions of the driver. A driver with no key expression waits in the
   outbox until it registers the type. A frozen target of an older decider
-  has no input digest, so its frozen keys apply to each input. The input
+  has no input digest. It matches no input, so the driver resolves its
+  keys in the same way. The input
   digest takes the codec rule of the input next to it. A verdict seals it
   under the event rule, and an outbox row under the column rule.
-- Gap: a session of a run that the driver may not run waits, because a
-  session task never leaves its file.
+- A session task never leaves its file, and its session lives on the
+  driver. So the inline claim takes it whatever the build of its run, as
+  a Postgres activity claim reads no build. A run of a build that the
+  driver may not decide gets its session, or its `SessionAcquireTimeout`.
+  The members of the session run on the driver too.
+- Each decision names the lowest decider wire revision whose verdict the
+  driver settles (`DECIDER_REVISION`, in the `revision` column of the
+  row). A decider of a lower revision skips the row at its claim. A
+  verdict of a lower revision, from a build that does not read the
+  column, does not settle. Neither does a verdict whose decider build a
+  compat pair no longer lets run the run, also when the operator revoked
+  the pair after the claim. The driver drops such a decision, and the
+  next drive publishes a fresh one for the builds of now. The rule does
+  not apply to a verdict whose local body ran: that body never runs
+  again, so the verdict settles. So in a rolling deploy no driver reads
+  its own registry for a value that the decider had to freeze, and no
+  decider of an older build runs a body that the driver did not admit.
+- An update runs its handler in the driver. A run of a build that the
+  driver may not run refuses the update with
+  `SqliteError::UpdateBuildIncompatible`, and the route answers `409`. No
+  event is written. A Postgres update runs in a workflow task, which only
+  a compatible worker claims, so it waits instead. Retry the update once
+  the driver runs a compatible build, or declare a compat pair for its
+  build.
 - `POST /admin/build-routing/retire` counts the open runs and the pending
   activity tasks of the build in each file. The worker counts come from the
   registry. SQLite has no decision task rows, so a pending decision is not
@@ -2455,16 +2511,27 @@ rows of each erased run, and a driver sync deletes each row that no live
 work names. The rotation sweep does not reach a market row. So do not
 retire a key while the market holds a row sealed under it. A row that does
 not open fails its attempt, and the next publish seals the work again.
-The inbox of the control database is not sealed yet. Its rows hold the
-payload of a cross-file signal, the body of a front op and the outcome of
-an awaited run in clear while they live. An erasure tombstones them.
+The rows of the inbox of the control database hold the same envelopes.
+The process that posts an op seals the payload of a cross-file signal,
+the input and the context headers of a child start, and the body of a
+front op. The driver that runs the op seals its outcome, and the outcome
+of an awaited run too. Each side opens a payload in memory only. Search
+attributes stay clear, as in the run row. So each process of the fleet
+needs the same codec keys. A front op that does not open answers `500`,
+and a relay op that does not open waits in the inbox until a driver with
+the key reads it. A row written in clear before this change still opens.
+The rotation sweep does not reach an inbox row, so do not retire a key
+while the inbox holds a row sealed under it. An erasure tombstones the
+fields of a row, sealed or not.
 
 ### Payload store
 
 The plugin opens each SQLite file with the `PayloadStore` of the builder,
 behind its `payload_offload_threshold`. Each payload field over the
 threshold then goes to the store when the runtime appends its event, as on
-Postgres. The history keeps a small reference, and a cap counts that
+Postgres. A local activity result goes to the store too, but a Postgres
+worker keeps a local result inline. A local result that the store does not
+take fails its run, so the local body never runs again. The history keeps a small reference, and a cap counts that
 reference. A fan-out with the result writer stores each result in the store
 too. Each reader of the plugin reads an offloaded payload back from the
 store, so the history routes that decode payloads also inflate them. The
@@ -2667,11 +2734,17 @@ misses it in the same way.
 
 In slot mode a keyed start goes to the file of its key or its id, never
 to the file of a debounce or a batch key. So a retry reaches the file of
-its claim after a deferral option is added. An empty `workflow_id` does
-not route by the key in slot mode. It goes to the control file, so a
-retry with an empty id misses a claim on a slot file and gets `400`. A
-Postgres deployment with more than one shard routes that retry by its
-empty id, so it can miss its claim in the same way.
+its claim after a deferral option is added. An empty `workflow_id` is no
+business id, so a keyed start with one reads the claim on the file of its
+key. A retry with an empty id then finds the claim of a first start that
+sent no id, as on a Postgres deployment with more than one shard. A
+fresh start with an empty id still gets `400`.
+
+In slot mode only a replay can serve a start whose body does not parse,
+or whose `workflow_id` is empty. So that start reads the slot file of its
+key only when the file exists, and it never creates a slot file. A start
+with no key, or a key with no slot file, gets its `400` from the control
+file.
 
 ### Activity routes
 
@@ -3022,6 +3095,16 @@ and the drain audit rows follow Postgres.
   its open slot and tenant files, and the sibling takes their locks. The
   row then reads `Stopped`. A drain with no deadline uses
   `WorkerConfig::shutdown_timeout`.
+- **The detail names the market claims.** `GET /workers/{id}` also names
+  each task market row that the worker holds, as a Postgres worker names
+  each row that it claimed. So a serving process names its remote tasks,
+  though it drives no file of them. The sweep returns the claims of a dead
+  worker, so a stale worker names them only until the sweep.
+- **The row records two more facts.** `every_queue` marks a driver with no
+  task market whose queue list comes from the code: it claims each queue.
+  `task_stats` holds the recent task outcomes of the process for the
+  outliers of `GET /admin/status`. The first open of a new build adds both
+  columns to an older table, also when two processes open at once.
 - **A drain stops the market claims.** The draining process claims no new
   activity or decision from the task market. `in_flight_count` counts its
   claims in flight. At the deadline each such claim stops its body and goes
@@ -3447,13 +3530,18 @@ SqliteAuthStore::open("app.harvest.db")?.insert_token(&NewToken {
 
 ### Where auth differs
 
-- **An audit row is best effort.** A start, a signal, a signal-with-start,
-  an update-with-start, a cancel, a terminate, a pause and the operator
-  routes write the Postgres rows. A failed write logs a warning, and the
-  call keeps its answer. On Postgres a start or a signal that cannot write
-  its succeeded row answers an error, although the write took effect.
-- **A webhook or connector start writes no audit row.** On Postgres the
-  trigger calls the start route, which writes one (#2947).
+- **The audit rows of the workflow writes match Postgres.** A start, a
+  signal, a signal-with-start, an update-with-start, a cancel and a
+  terminate answer `503` when their `succeeded` row cannot be written,
+  although the write took effect. A failed row, the row of a keyed replay,
+  a pause and the operator routes stay best effort: a failed write logs a
+  warning, and the call keeps its answer.
+- **A webhook or connector start writes the row of the route that it
+  stands in for.** On Postgres the trigger calls the start or the
+  signal-with-start route, which writes a `workflow.start` or a
+  `workflow.signal_with_start` row. The SQLite trigger writes the same row,
+  with the actor of the trigger and the shard of the file that took the
+  start, beside its `webhook.trigger` row.
 - The token, audit and audit export routes serve the control Harvest. No
   `/tenants/{key}/..` route serves them.
 

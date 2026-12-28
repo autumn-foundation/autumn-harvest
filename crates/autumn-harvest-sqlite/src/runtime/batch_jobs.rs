@@ -94,6 +94,24 @@ impl SqliteRuntime {
     ///   nested past the depth cap. This check comes first.
     /// - A persistence error.
     pub fn submit_batch_job(&mut self, submission: &BatchSubmission) -> SqliteResult<Uuid> {
+        self.submit_batch_job_as(submission, Uuid::new_v4())
+    }
+
+    /// Submit a batch job under the id `id`, and return the id of the job.
+    ///
+    /// Slot mode submits one job to each file under one id. So each file
+    /// runs the job on its own runs, as each Postgres shard does, and a
+    /// read merges the rows of one id. A file that holds `id` already, or
+    /// a job of the key, returns that id and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`submit_batch_job`](Self::submit_batch_job).
+    pub fn submit_batch_job_as(
+        &mut self,
+        submission: &BatchSubmission,
+        id: Uuid,
+    ) -> SqliteResult<Uuid> {
         // The filter is stored as JSON, and the serializer recurses.
         for pattern in &submission.filter.search_attrs {
             check_depth("search_attribute", pattern)?;
@@ -115,6 +133,9 @@ impl SqliteRuntime {
                 .parse()
                 .map_err(|_| SqliteError::corrupt("harvest_batch_jobs.id"));
         }
+        if batch::job(&self.conn, &id.to_string())?.is_some() {
+            return Ok(id);
+        }
         // Only a signal job reads the payload, as on Postgres.
         let payload = match (&submission.action, &submission.signal_payload) {
             (BatchAction::Signal, Some(payload)) => {
@@ -123,7 +144,6 @@ impl SqliteRuntime {
             }
             _ => None,
         };
-        let id = Uuid::new_v4();
         batch::insert_job(
             &self.conn,
             &NewJob {
@@ -374,7 +394,73 @@ fn target_samples(
         .collect())
 }
 
+/// The newest jobs of the file at `conn`, with no status filter and no
+/// clamp on `limit`.
+fn newest_job_views(
+    conn: &Connection,
+    action: Option<BatchAction>,
+    limit: i64,
+) -> SqliteResult<Vec<BatchJobView>> {
+    batch::list_jobs(conn, None, action.map(BatchAction::as_str), limit.max(1))?
+        .into_iter()
+        .map(JobRow::view)
+        .collect()
+}
+
+/// Whether the job `id` of the file at `conn` stores `submission`: the same
+/// action, filter, signal name and signal payload. A missing job does not.
+fn job_matches(conn: &Connection, id: Uuid, submission: &BatchSubmission) -> SqliteResult<bool> {
+    let Some(job) = batch::job(conn, &id.to_string())? else {
+        return Ok(false);
+    };
+    let filter: Value = serde_json::from_str(&job.filter_json)?;
+    if job.action != submission.action.as_str()
+        || filter != serde_json::to_value(&submission.filter)?
+        || job.signal_name != submission.signal_name
+    {
+        return Ok(false);
+    }
+    if submission.action != BatchAction::Signal {
+        return Ok(true);
+    }
+    let stored = job
+        .signal_payload_json
+        .as_deref()
+        .map(serde_json::from_str::<Value>)
+        .transpose()?
+        .map(|stored| crate::codec::decode_value(conn, &stored))
+        .transpose()?;
+    Ok(stored == submission.signal_payload)
+}
+
 impl crate::SqliteReader {
+    /// At most `limit` of the newest jobs, with no status filter. A slot
+    /// fleet merges the rows of one job from each file, and then filters
+    /// the merged status. So `limit` is not clamped.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or [`SqliteError::Corrupt`] for an
+    /// unreadable row.
+    pub fn newest_batch_jobs(
+        &self,
+        action: Option<BatchAction>,
+        limit: i64,
+    ) -> SqliteResult<Vec<BatchJobView>> {
+        newest_job_views(&self.conn, action, limit)
+    }
+
+    /// Whether the job `id` stores `submission`. A slot fleet repairs a
+    /// file that missed a job with the stored submission only.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or a decode error of the stored
+    /// payload.
+    pub fn batch_job_matches(&self, id: Uuid, submission: &BatchSubmission) -> SqliteResult<bool> {
+        job_matches(&self.conn, id, submission)
+    }
+
     /// The job `id`, as [`SqliteRuntime::batch_job`] reads it. A process
     /// that does not drive the file reads it here.
     ///

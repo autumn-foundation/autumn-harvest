@@ -494,6 +494,7 @@ async fn entry_of(handle: &HarvestSqlite, workflow_name: &str) -> Result<Json<Va
 }
 
 /// The parts of one audit row.
+#[derive(Clone, Copy)]
 pub(super) struct Audit<'a> {
     pub(super) operation: &'a str,
     pub(super) target_type: &'a str,
@@ -592,24 +593,65 @@ pub(super) async fn audit_outcome(
     row: &Audit<'_>,
     outcome: &AuditOutcome<'_>,
 ) {
-    let flags = &state.flags;
-    let Some(store) = flags.auth_store() else {
-        return;
-    };
-    let (header_actor, source, request_id) = crate::api::audit_context(headers, flags);
-    let actor = outcome.actor.map_or(header_actor, ToOwned::to_owned);
-    let source = outcome.source.map_or(source, ToOwned::to_owned);
+    if let Err(error) = try_audit_outcome(state, headers, row, outcome).await {
+        tracing::warn!(%error, operation = row.operation, "audit row not written");
+    }
+}
+
+/// Write one audit row with each outcome field, and return the error of a
+/// failed write.
+///
+/// A tenant route names its tenant in the route. An app with no auth store
+/// writes no row, and that is not an error.
+///
+/// # Errors
+///
+/// Returns the text of the store error when the row is not written.
+pub(super) async fn try_audit_outcome(
+    state: &ApiState,
+    headers: &HeaderMap,
+    row: &Audit<'_>,
+    outcome: &AuditOutcome<'_>,
+) -> Result<(), String> {
     let tenant = state
         .handle()
         .ok()
         .and_then(|handle| handle.tenant().map(ToString::to_string));
     let route = tenant_route(row.route, tenant.as_deref());
+    let row = Audit {
+        route: &route,
+        ..*row
+    };
+    insert_audit(&state.flags, headers, &row, outcome).await
+}
+
+/// Write one audit row to the control store, with the route of `row` as
+/// it is.
+///
+/// A webhook or connector start calls it with no request file. Its row
+/// names the Postgres route that the trigger calls.
+///
+/// # Errors
+///
+/// Returns the text of the store error when the row is not written.
+pub(super) async fn insert_audit(
+    flags: &HarvestApiState,
+    headers: &HeaderMap,
+    row: &Audit<'_>,
+    outcome: &AuditOutcome<'_>,
+) -> Result<(), String> {
+    let Some(store) = flags.auth_store() else {
+        return Ok(());
+    };
+    let (header_actor, source, request_id) = crate::api::audit_context(headers, flags);
+    let actor = outcome.actor.map_or(header_actor, ToOwned::to_owned);
+    let source = outcome.source.map_or(source, ToOwned::to_owned);
     let record = NewAuditRecord {
         actor: &actor,
         operation: row.operation,
         target_type: row.target_type,
         target_id: row.target_id,
-        route_or_command: &route,
+        route_or_command: row.route,
         request_id: request_id.as_deref(),
         idempotency_key: outcome.idempotency_key,
         status: outcome.status,
@@ -621,9 +663,14 @@ pub(super) async fn audit_outcome(
         Ok(mut session) => session.insert_audit(&record).await,
         Err(error) => Err(error),
     };
-    if let Err(error) = written {
-        tracing::warn!(%error, operation = row.operation, "audit row not written");
-    }
+    written.map_err(|error| error.to_string())
+}
+
+/// The Postgres answer of a write whose `succeeded` audit row failed: `503`
+/// with the store error. The write itself took effect.
+pub(super) fn audit_failure(operation: &str, error: &str) -> AutumnError {
+    tracing::error!(%error, operation, "audit insert failed");
+    AutumnError::service_unavailable_msg(format!("audit insert failed: {error}"))
 }
 
 // ── Schedule routes ──────────────────────────────────────────────────────────

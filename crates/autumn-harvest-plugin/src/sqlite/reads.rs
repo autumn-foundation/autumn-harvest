@@ -35,8 +35,8 @@ use autumn_harvest::models::ExecutionSummary;
 use autumn_harvest::retention::SummaryQuery;
 use autumn_harvest::store::{AwaitMode, LineageChildRow, WorkflowChildRow};
 use autumn_harvest_sqlite::{
-    ChildRun, CountFilter, ExecutionDescription, HistoryExportFilter, HistorySampleFilter,
-    LogFilter, SqliteError, SqliteReader, SummaryRow,
+    CountFilter, ExecutionDescription, HistoryExportFilter, HistorySampleFilter, LogFilter,
+    SqliteError, SqliteReader, SummaryRow,
 };
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
@@ -1038,6 +1038,18 @@ pub(super) async fn diagnose(
             }
             other => map_error(other),
         })?;
+    let mut facts = facts;
+    // A child can live in another slot file, so the read asks each file.
+    // A relay row of an awaited child that waits for its start counts too.
+    facts.children = super::lineage_reads::open_children(&state, exec)
+        .await
+        .into_iter()
+        .filter(|child| !child.detached)
+        .map(|child| autumn_harvest::stall_diagnosis::PendingChildFacts {
+            child_exec_id: child.exec_id.to_string(),
+            child_state: child.state,
+        })
+        .collect();
     let catalog = handle.catalog();
     let (claims, pollers) = market_view(&state, exec).await?;
     let key = super::market::claim_state::key_of(&handle);
@@ -1110,7 +1122,6 @@ struct StackRows {
     run: Run,
     work: autumn_harvest_sqlite::PendingWork,
     history: Vec<(Timestamp, autumn_harvest::WorkflowEvent)>,
-    children: Vec<ChildRun>,
 }
 
 /// The route template of the stack, for its decode audit row.
@@ -1242,7 +1253,6 @@ async fn stack_body(
             Ok(StackRows {
                 work: reader.pending_work(exec)?,
                 history: timed_rows(reader, exec, or_epoch(run.started_at))?,
-                children: reader.children(&[exec], None)?,
                 run,
             })
         })
@@ -1321,10 +1331,11 @@ async fn stack_body(
             oldest_received_at: signal.oldest_received_at,
         })
         .collect();
-    body.pending_child_workflows = read
-        .children
+    // A child can live in another slot file, so the read asks each file.
+    // A relay row that waits for its start counts too.
+    body.pending_child_workflows = super::lineage_reads::open_children(state, exec)
+        .await
         .into_iter()
-        .filter(|child| !api::is_terminal_state(&child.state))
         .map(|child| api::PendingChildWorkflow {
             child_exec_id: child.exec_id.to_string(),
             child_workflow_name: child.workflow_name,
