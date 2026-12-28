@@ -3,10 +3,13 @@
 //! Tests the full two-build rolling deploy scenario via the UI API surface:
 //! shift active policy → declare compat → observe reachability → retire.
 
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 use autumn_harvest::schema::harvest_workflow_executions_ext;
 use autumn_harvest::table_split::SetExt;
 use std::collections::HashMap;
 use std::sync::Arc;
+use test_postgres::TestPg;
 
 use autumn_harvest::build_routing::{declare_compat, list_build_compat, set_build_policy};
 use autumn_harvest::info::WorkflowInfo;
@@ -26,27 +29,12 @@ use diesel::ExpressionMethods;
 use diesel::QueryDsl;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use serde_json::{Value, json};
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
-}
-
-async fn setup_test_database_url() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+async fn setup_test_database_url() -> (String, TestPg) {
+    let db = TestPg::migrated("build_routing_ui_integration").await;
+    let url = db.url().to_owned();
+    (url, db)
 }
 
 fn build_test_pool(database_url: &str) -> DbPool {

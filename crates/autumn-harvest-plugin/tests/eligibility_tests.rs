@@ -1,8 +1,11 @@
 #![allow(clippy::too_many_lines)]
 
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
+use test_postgres::TestPg;
 
 use autumn_harvest::info::WorkflowInfo;
 use autumn_harvest::retention::RetentionConfig;
@@ -22,10 +25,6 @@ use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use serde_json::Value;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
 type HarvestApiApp = axum::Router;
@@ -38,23 +37,11 @@ fn build_test_pool(database_url: &str) -> DbPool {
         .expect("failed to build test pool")
 }
 
-async fn setup_database_url_with_migrations() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container
-        .get_host()
-        .await
-        .expect("failed to get container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get container port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+async fn setup_database_url_with_migrations() -> (String, TestPg) {
+    let container = TestPg::empty("eligibility").await;
+    let url = container.url().to_owned();
     autumn_web::migrate::run_pending(&url, autumn_harvest::MIGRATIONS)
-        .expect("failed to run Harvest migrations");
+        .expect("run the Harvest migrations");
     (url, container)
 }
 

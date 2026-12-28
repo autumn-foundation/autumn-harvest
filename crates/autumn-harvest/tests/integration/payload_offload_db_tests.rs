@@ -2,7 +2,7 @@
 
 //! DB-backed integration tests for large-payload offloading (issue #524).
 //!
-//! Verifies, against a real Postgres container:
+//! Verifies, against a real Postgres database:
 //! 1. `append_events_offloaded` writes a tiny reference envelope to
 //!    `harvest_events` (success metric: row < 4 KB). It records a
 //!    `harvest_payload_refs` row. `load_history_inflated` reconstructs the
@@ -11,8 +11,9 @@
 //!    drive orphan-safe blob deletion: a blob shared by two executions stays
 //!    referenced until the last execution's refs are gone.
 //!
-//! Requires Docker (testcontainers); skipped automatically where unavailable.
+//! Needs Docker, or a Postgres server in `HARVEST_TEST_DATABASE_URL`.
 
+use crate::test_postgres::TestPg;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -28,17 +29,9 @@ use autumn_harvest::telemetry::NoOpMetrics;
 use autumn_harvest::types::{ActivityExecId, ExecutionId};
 
 use diesel::prelude::*;
-use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use jiff::Timestamp;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
-
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
-}
 
 #[derive(Default)]
 struct MemStore {
@@ -75,20 +68,10 @@ impl PayloadStore for MemStore {
     }
 }
 
-async fn setup_test_db() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container.get_host().await.expect("get host");
-    let port = container.get_host_port_ipv4(5432).await.expect("get port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    let conn = <AsyncPgConnection as AsyncConnection>::establish(&url)
-        .await
-        .expect("connect");
-    (conn, container)
+async fn setup_test_db() -> (AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("payload_offload_db").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
 async fn insert_execution(conn: &mut AsyncPgConnection, name: &str) -> ExecutionId {

@@ -15,7 +15,7 @@
 //! Request-scoped start idempotency integration tests — issue #808.
 //!
 //! Verifies the core `start_or_load_workflow_execution_idempotent` primitive
-//! against a real Postgres container:
+//! against a real Postgres database:
 //! - **Success metric** — 100 same-key reserves converge on exactly ONE
 //!   execution with exactly ONE `WorkflowStarted` event; the rest dedup.
 //! - **Dedup returns the same exec id** — a second same-key start (even with a
@@ -28,6 +28,7 @@
 //! - **Defensive reclaim** — a claim pointing at a retention-deleted execution
 //!   is reclaimed rather than wedging.
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::StartWorkflowParams;
 use autumn_harvest::error::HarvestError;
 use autumn_harvest::execution::{
@@ -40,10 +41,6 @@ use autumn_harvest::start_idempotency::{
 use autumn_harvest::types::{ExecutionId, ShardId, WorkflowIdReusePolicy};
 use diesel_async::AsyncPgConnection;
 use diesel_async::SimpleAsyncConnection;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
 async fn connect(url: &str) -> AsyncPgConnection {
@@ -53,20 +50,10 @@ async fn connect(url: &str) -> AsyncPgConnection {
         .expect("connect to test db")
 }
 
-async fn setup_db() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-    let mut conn = connect(&url).await;
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migrations");
-    (conn, container)
+async fn setup_db() -> (AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("start_idempotency").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
 fn params<'a>(
@@ -743,9 +730,7 @@ async fn a_replaced_failed_run_still_reads_as_failed() {
     };
 
     let (mut conn, container) = setup_db().await;
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
+    let url = container.url().to_owned();
     let first = ExecutionId::new_for_shard(ShardId::new(0));
     start_or_load_workflow_execution(
         &mut conn,

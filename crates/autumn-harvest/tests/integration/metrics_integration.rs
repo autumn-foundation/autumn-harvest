@@ -6,6 +6,7 @@
 
 #![cfg(feature = "db")]
 
+use crate::test_postgres::TestPg;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,10 +14,6 @@ use std::time::Duration;
 use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 use autumn_harvest::dlq::{self, NewDeadLetterEntry};
 use autumn_harvest::event::WorkflowEvent;
@@ -316,7 +313,7 @@ impl MetricsRecorder for RecordingMetrics {
 /// set, run against that already-migrated Postgres directly (no container);
 /// otherwise fall back to a fresh testcontainers Postgres. Used by tests that
 /// must be runnable without Docker where a local migrated Postgres is available.
-async fn setup_db_env_or_container() -> (String, Option<ContainerAsync<Postgres>>) {
+async fn setup_db_env_or_container() -> (String, Option<TestPg>) {
     if let Ok(url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
         return (url, None);
     }
@@ -324,24 +321,10 @@ async fn setup_db_env_or_container() -> (String, Option<ContainerAsync<Postgres>
     (url, Some(container))
 }
 
-async fn setup_test_database_url() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container
-        .get_host()
-        .await
-        .expect("failed to get container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get container port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+async fn setup_test_database_url() -> (String, TestPg) {
+    let db = TestPg::migrated("metrics_integration").await;
+    let url = db.url().to_owned();
+    (url, db)
 }
 
 fn build_test_pool(database_url: &str) -> DbPool {

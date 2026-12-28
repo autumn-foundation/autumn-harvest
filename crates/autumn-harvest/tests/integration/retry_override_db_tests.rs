@@ -48,8 +48,6 @@ use jiff::Timestamp;
 use diesel::prelude::*;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use serde_json::Value;
-use testcontainers::ContainerAsync;
-use testcontainers_modules::postgres::Postgres;
 use uuid::Uuid;
 
 use crate::integration_e2e::{
@@ -147,7 +145,7 @@ fn wf_info(
 
 struct Db {
     url: String,
-    _container: Option<ContainerAsync<Postgres>>,
+    _container: Option<crate::test_postgres::TestPg>,
 }
 
 impl Db {

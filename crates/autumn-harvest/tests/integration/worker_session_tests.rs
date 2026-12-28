@@ -6,13 +6,10 @@
 //! lives behind `#[cfg(feature = "db")]`. So `#![cfg(feature = "db")]` gates
 //! the whole file, not just the `db_tests` submodule.
 //!
-//! **DB integration tests (testcontainers):** the `session_id` column
+//! **DB integration tests (`TestPg`):** the `session_id` column
 //! round-trips through `enqueue`. `claim_task` applies a hard-pin gate.
 //! Unlike ordinary sticky routing, only the pinned worker can claim a
 //! session-tagged row, even after the bookkeeping sticky lease has elapsed.
-//!
-//! Compile-checked only in this sandbox (no Docker/testcontainers available),
-//! matching the #543/#544/#601 precedent documented in docs/shipped-work.md.
 #![cfg(feature = "db")]
 
 use autumn_harvest::queue::{EnqueueParams, TaskType};
@@ -51,6 +48,7 @@ fn with_session_id_composes_with_with_sticky() {
 
 #[cfg(feature = "db")]
 mod db_tests {
+    use crate::test_postgres::TestPg;
     use autumn_harvest::models::NewWorkflowExecution;
     use autumn_harvest::queue::{self, EnqueueParams, TaskType};
     use autumn_harvest::schema::harvest_workflow_executions;
@@ -60,31 +58,15 @@ mod db_tests {
     use jiff_diesel::ToDiesel;
     use std::time::Duration;
 
-    use testcontainers::ContainerAsync;
-    use testcontainers::ImageExt;
-    use testcontainers_modules::postgres::Postgres;
-    use testcontainers_modules::testcontainers::runners::AsyncRunner;
     use uuid::Uuid;
 
     // build.rs regenerates `test_init_sql()` from the whole `migrations/`
     // directory, so the bundle cannot drift. A hand-rolled `include_str!`
     // list once drifted unseen, because CI never ran this suite.
-    fn init_sql() -> Vec<u8> {
-        autumn_harvest::test_init_sql().as_bytes().to_vec()
-    }
-
-    async fn setup() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
-        let container = Postgres::default()
-            .with_init_sql(init_sql())
-            .with_tag("16")
-            .start()
-            .await
-            .expect("failed to start Postgres container");
-        let host = container.get_host().await.expect("host");
-        let port = container.get_host_port_ipv4(5432).await.expect("port");
-        let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-        let conn = AsyncPgConnection::establish(&url).await.expect("connect");
-        (conn, container)
+    async fn setup() -> (AsyncPgConnection, TestPg) {
+        let db = TestPg::migrated("worker_session").await;
+        let conn = db.connect().await;
+        (conn, db)
     }
 
     async fn insert_execution(conn: &mut AsyncPgConnection) -> ExecutionId {
@@ -645,17 +627,10 @@ mod db_tests {
     use diesel_async::pooled_connection::AsyncDieselConnectionManager;
     use std::pin::Pin;
 
-    async fn setup_with_url() -> (String, ContainerAsync<Postgres>) {
-        let container = Postgres::default()
-            .with_init_sql(init_sql())
-            .with_tag("16")
-            .start()
-            .await
-            .expect("failed to start Postgres container");
-        let host = container.get_host().await.expect("host");
-        let port = container.get_host_port_ipv4(5432).await.expect("port");
-        let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-        (url, container)
+    async fn setup_with_url() -> (String, TestPg) {
+        let db = TestPg::migrated("worker_session").await;
+        let url = db.url().to_owned();
+        (url, db)
     }
 
     fn build_pool(database_url: &str) -> DbPool {
@@ -924,11 +899,9 @@ mod db_tests {
     const COMPLETE_RELEASE: &str = "__harvest_session_release";
 
     /// An engine pool on the test database, for the release handler.
-    async fn release_pool(container: &ContainerAsync<Postgres>) -> autumn_harvest::worker::DbPool {
-        let host = container.get_host().await.expect("host");
-        let port = container.get_host_port_ipv4(5432).await.expect("port");
+    fn release_pool(container: &TestPg) -> autumn_harvest::worker::DbPool {
         autumn_harvest::pool::engine_pool(
-            format!("postgres://postgres:postgres@{host}:{port}/postgres"),
+            container.url().to_owned(),
             2,
             autumn_harvest::pool::DbRole::Hot,
             &autumn_harvest::pool::EngineDbTimeouts::default(),
@@ -1067,7 +1040,7 @@ mod db_tests {
     #[tokio::test]
     async fn a_drop_release_waits_for_a_live_member_of_its_session() {
         let (mut conn, container) = setup().await;
-        let pool = release_pool(&container).await;
+        let pool = release_pool(&container);
         for member_state in ["PENDING", "RUNNING"] {
             let exec_id = insert_execution(&mut conn).await;
             let session_id = host_session(&mut conn, exec_id).await;
@@ -1098,7 +1071,7 @@ mod db_tests {
     #[tokio::test]
     async fn a_drop_release_proceeds_when_every_member_has_settled() {
         let (mut conn, container) = setup().await;
-        let pool = release_pool(&container).await;
+        let pool = release_pool(&container);
         let exec_id = insert_execution(&mut conn).await;
         let session_id = host_session(&mut conn, exec_id).await;
         for member_state in ["COMPLETED", "FAILED", "CANCELLED"] {
@@ -1122,7 +1095,7 @@ mod db_tests {
     #[tokio::test]
     async fn an_explicit_release_does_not_wait_for_a_live_member() {
         let (mut conn, container) = setup().await;
-        let pool = release_pool(&container).await;
+        let pool = release_pool(&container);
         let exec_id = insert_execution(&mut conn).await;
         let session_id = host_session(&mut conn, exec_id).await;
         seed_member(&mut conn, exec_id, session_id, "PENDING").await;

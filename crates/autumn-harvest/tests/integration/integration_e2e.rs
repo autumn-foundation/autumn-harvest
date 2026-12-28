@@ -7,8 +7,9 @@
 
 //! End-to-end integration tests using testcontainers for a real Postgres instance.
 //!
-//! Each test spins up a throwaway Postgres container and runs the harvest
-//! migration SQL via `with_init_sql`. It then exercises the full store/queue/DLQ
+//! Each test gets a throwaway Postgres database with the harvest migration SQL
+//! (`TestPg`, or the shared `HARVEST_TEST_DATABASE_URL` database for the
+//! `_or_env` helpers). It then exercises the full store/queue/DLQ
 //! stack against a real database.
 
 use autumn_harvest::dlq::{self, NewDeadLetterEntry};
@@ -32,6 +33,7 @@ use autumn_harvest::{
 };
 use jiff_diesel::ToDiesel;
 
+use crate::test_postgres::TestPg;
 use diesel::prelude::*;
 use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
@@ -47,10 +49,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
 /// The minimal "legacy" migration set used by the upgrade-path regression
@@ -206,104 +204,41 @@ const LEGACY_INIT_SQL: &str = concat!(
     "ALTER TABLE harvest_workflow_executions ADD COLUMN IF NOT EXISTS tenant TEXT NULL;\n"
 );
 
-/// Start a Postgres container with the harvest schema applied and return
-/// an `AsyncPgConnection` ready for use.
+/// A fresh migrated database, a connection to it, and its guard.
 ///
-/// Honours `HARVEST_TEST_DATABASE_URL` (a pre-migrated Postgres) so DB tests can
-/// run against a local instance when Docker/testcontainers is unavailable. In
-/// that mode the returned container `Option` is `None`; callers keep the
-/// returned value alive for the test's duration exactly as they would the
-/// container. When the env var is unset (the CI default), a throwaway container
-/// is started as before.
+/// With `HARVEST_TEST_DATABASE_URL` set, the database is a new one on that
+/// server. Otherwise it is a testcontainers Postgres. Hold the guard for the
+/// whole test: its drop removes the database.
+async fn setup_test_db() -> (AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("harvest_e2e").await;
+    let conn = db.connect().await;
+    (conn, db)
+}
+
+/// A fresh migrated database and its guard. Hold the guard for the test.
 ///
-/// CRITICAL: the returned `ContainerAsync` must be held alive for the duration
-/// of the test -- dropping it kills the container.
-async fn setup_test_db() -> (AsyncPgConnection, Option<ContainerAsync<Postgres>>) {
-    if let Ok(database_url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
-        let conn = <AsyncPgConnection as diesel_async::AsyncConnection>::establish(&database_url)
-            .await
-            .expect("failed to connect to HARVEST_TEST_DATABASE_URL");
-        return (conn, None);
-    }
-
-    let container = Postgres::default()
-        .with_init_sql(autumn_harvest::test_init_sql().into_bytes())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container
-        .get_host()
-        .await
-        .expect("failed to get container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get container port");
-    let database_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-
-    let conn = <AsyncPgConnection as diesel_async::AsyncConnection>::establish(&database_url)
-        .await
-        .expect("failed to connect to Postgres container");
-
-    (conn, Some(container))
+/// With `HARVEST_TEST_DATABASE_URL` set, the database is a new one on that
+/// server. Otherwise it is a testcontainers Postgres.
+pub(crate) async fn setup_test_database_url() -> (String, TestPg) {
+    let db = TestPg::migrated("harvest_e2e").await;
+    (db.url().to_owned(), db)
 }
 
-/// Start a Postgres container with the harvest schema applied and return
-/// the database URL plus the live container handle.
-pub(crate) async fn setup_test_database_url() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(autumn_harvest::test_init_sql().into_bytes())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container
-        .get_host()
-        .await
-        .expect("failed to get container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get container port");
-    let database_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-
-    (database_url, container)
+/// The same as [`setup_test_database_url`], with the guard in an `Option`.
+///
+/// The guard is always `Some`. Older suites keep it in an `Option` field,
+/// because this helper once shared the `HARVEST_TEST_DATABASE_URL` database
+/// and had no guard on that path. A shared database let one test claim the
+/// tasks of another, so each test now gets its own.
+pub(crate) async fn setup_test_database_url_or_env() -> (String, Option<TestPg>) {
+    let (url, db) = setup_test_database_url().await;
+    (url, Some(db))
 }
 
-/// Like [`setup_test_database_url`] but honours `HARVEST_TEST_DATABASE_URL` (a
-/// pre-migrated Postgres) so DB tests can run against a local instance when
-/// Docker/testcontainers is unavailable. Returns `None` for the container in
-/// that case; the caller keeps the returned `Option` alive for the test's
-/// duration exactly as it would the container.
-pub(crate) async fn setup_test_database_url_or_env() -> (String, Option<ContainerAsync<Postgres>>) {
-    if let Ok(url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
-        return (url, None);
-    }
-    let (url, container) = setup_test_database_url().await;
-    (url, Some(container))
-}
-
-async fn setup_blank_test_database_url() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container
-        .get_host()
-        .await
-        .expect("failed to get container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get container port");
-    let database_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-
-    (database_url, container)
+/// A fresh database with no schema, and its guard.
+async fn setup_blank_test_database_url() -> (String, TestPg) {
+    let db = TestPg::empty("harvest_e2e_blank").await;
+    (db.url().to_owned(), db)
 }
 
 /// The shared database plus the `harvest_dag_runs` table.
@@ -311,8 +246,7 @@ async fn setup_blank_test_database_url() -> (String, ContainerAsync<Postgres>) {
 /// The full migration bundle drops that table. The drop-migration tests seed
 /// legacy rows first, so they need the table back. Its definition comes from
 /// the initial migration, so it cannot drift.
-async fn setup_test_db_with_legacy_dag_runs()
--> (AsyncPgConnection, Option<ContainerAsync<Postgres>>) {
+async fn setup_test_db_with_legacy_dag_runs() -> (AsyncPgConnection, TestPg) {
     let (mut conn, container) = setup_test_db().await;
     let initial = include_str!("../../migrations/20260409000000_harvest_initial/up.sql");
     let start = initial

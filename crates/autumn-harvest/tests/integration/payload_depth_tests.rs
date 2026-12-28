@@ -383,7 +383,7 @@ fn registry(config: Config) -> Arc<HandlerRegistry> {
 struct Run {
     database_url: String,
     conn: AsyncPgConnection,
-    _container: Option<testcontainers::ContainerAsync<testcontainers_modules::postgres::Postgres>>,
+    _container: Option<crate::test_postgres::TestPg>,
 }
 
 impl Run {

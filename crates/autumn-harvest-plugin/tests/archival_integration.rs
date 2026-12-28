@@ -4,9 +4,12 @@
 // webhook_receiver_http_tests).
 #![allow(clippy::unused_async, clippy::used_underscore_binding)]
 
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use test_postgres::TestPg;
 
 use autumn_harvest::prelude::{WorkflowContext, workflow};
 use autumn_harvest::worker::DbPool;
@@ -28,10 +31,6 @@ use axum::http::{Request, StatusCode};
 use diesel::prelude::*;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use serde_json::{Value, json};
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
 type HarvestApiApp = axum::Router;
@@ -40,10 +39,6 @@ type HarvestApiApp = axum::Router;
 struct CountByName {
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     count: i64,
-}
-
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
 }
 
 struct TestArchiver {
@@ -72,20 +67,10 @@ impl HistoryArchiver for TestArchiver {
     }
 }
 
-async fn setup_test_database_url() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start postgres container");
-    let host = container.get_host().await.expect("failed to get host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+async fn setup_test_database_url() -> (String, TestPg) {
+    let db = TestPg::migrated("archival_integration").await;
+    let url = db.url().to_owned();
+    (url, db)
 }
 
 fn build_test_pool(database_url: &str) -> DbPool {
