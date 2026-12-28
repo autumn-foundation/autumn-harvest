@@ -1821,8 +1821,12 @@ impl Market {
             let candidates = self.claim_page(&mut conn, kind, names, offset).await?;
             for candidate in candidates.iter().filter(|candidate| fits(candidate)) {
                 if let Some(row) = self.take_candidate(&mut conn, candidate, claimant).await? {
-                    if self.fair {
-                        charge_key(&mut conn, candidate).await?;
+                    // The claim is committed. A failed charge only skews
+                    // the fair order, so it never drops the claimed row.
+                    if self.fair
+                        && let Err(error) = charge_key(&mut conn, candidate).await
+                    {
+                        tracing::warn!(%error, queue = %candidate.queue, "task market fair charge failed");
                     }
                     return Ok(Some(row));
                 }

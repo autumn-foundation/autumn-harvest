@@ -48,11 +48,20 @@ async fn co_parent(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Continues as a new run of [`co_flow`].
+#[workflow]
+async fn co_hop(ctx: &WorkflowContext, n: i64) -> Result<(), String> {
+    ctx.continue_as_new_as_type("co_flow", json!(n))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// A driver that serves only `default`, and the path of its file.
 fn driver(dir: &tempfile::TempDir) -> (SqliteRuntime, PathBuf) {
     let (mut rt, path) = file_runtime(dir);
     rt.register_workflow(&co_flow_info());
     rt.register_workflow(&co_parent_info());
+    rt.register_workflow(&co_hop_info());
     rt.register_activity(&co_far_info());
     rt.set_served_queues(Some(vec!["default".to_owned()]));
     (rt, path)
@@ -171,6 +180,32 @@ async fn a_child_keeps_the_key_and_starts_at_the_default_priority() {
         .unwrap();
     let child: ExecutionId = child.parse().unwrap();
     assert_eq!(run_order(&path, child), (0, Some("acme".to_owned())));
+}
+
+#[tokio::test]
+async fn a_cross_type_successor_keeps_the_key_and_starts_at_the_default_priority() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = driver(&dir);
+    let first = rt
+        .start_workflow_with_options(
+            "co_hop",
+            json!(1),
+            StartOptions::new()
+                .priority(Priority::High)
+                .fairness_key("acme"),
+        )
+        .unwrap()
+        .exec_id;
+    rt.run_until_blocked(first).await.unwrap();
+    let successor: String = file(&path)
+        .query_row(
+            "SELECT exec_id FROM harvest_executions WHERE workflow_name = 'co_flow'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let successor: ExecutionId = successor.parse().unwrap();
+    assert_eq!(run_order(&path, successor), (0, Some("acme".to_owned())));
 }
 
 #[tokio::test]

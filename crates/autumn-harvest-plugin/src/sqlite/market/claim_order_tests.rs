@@ -262,6 +262,25 @@ async fn a_republish_carries_a_new_priority() {
 }
 
 #[tokio::test]
+async fn a_failed_fair_charge_keeps_the_claimed_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = market(dir.path(), true);
+    market.ready().await.unwrap();
+    let mut conn = market.conn().await.unwrap();
+    diesel::sql_query(
+        "CREATE TRIGGER refuse_charge BEFORE INSERT ON harvest_fleet_fairness \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    drop(conn);
+    let row = task(order(0, Some("a"), 1.0));
+    publish(&market, &row).await;
+    assert_eq!(claim_next(&market).await.unwrap().task_id, row.task_id);
+}
+
+#[tokio::test]
 async fn the_sync_writes_the_task_priority_over_a_waiting_row() {
     // A priority update can land after the pass reads a task and before
     // its publish. The next sync then repairs the waiting row.
