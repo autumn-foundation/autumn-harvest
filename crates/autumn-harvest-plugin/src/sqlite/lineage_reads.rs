@@ -929,9 +929,15 @@ pub(super) async fn open_children(state: &ApiState, parent: ExecutionId) -> Vec<
     )
     .await;
     warn_failed(&reads, parent);
-    let mut children: Vec<OpenChild> = level
+    let all: Vec<ChildRun> = level
         .into_iter()
         .flat_map(|(_, level)| level.children)
+        .collect();
+    // A relay row can still wait when its child ended. Each child that a
+    // file holds hides its row, so the row of an ended child drops.
+    let mut shown: HashSet<ExecutionId> = all.iter().map(|child| child.exec_id).collect();
+    let mut children: Vec<OpenChild> = all
+        .into_iter()
         .filter(|child| !crate::api::is_terminal_state(&child.state))
         .map(|child| OpenChild {
             exec_id: child.exec_id,
@@ -940,7 +946,6 @@ pub(super) async fn open_children(state: &ApiState, parent: ExecutionId) -> Vec<
             state: child.state,
         })
         .collect();
-    let mut shown: HashSet<ExecutionId> = children.iter().map(|child| child.exec_id).collect();
     children.extend(
         relay
             .into_iter()

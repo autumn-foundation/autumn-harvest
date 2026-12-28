@@ -90,10 +90,29 @@ pub async fn open_children_on_shards(
     .await;
     let mut children: Vec<OpenChild> = rows_of(runs, parent);
     let mut shown: HashSet<uuid::Uuid> = children.iter().map(|child| child.exec_id).collect();
+    let unlisted: Vec<PendingStart> = rows_of(relay, parent)
+        .into_iter()
+        .filter(|start| !shown.contains(&start.child.as_uuid()))
+        .collect();
+    // The open read leaves out a child that ended. A relay row can still
+    // wait when its child ended, so the target shard tells which children
+    // exist. Such a child is not open, and its row drops.
+    let by_target = crate::lineage::children_by_target(&unlisted);
+    let existing: HashSet<uuid::Uuid> = rows_of(
+        futures::future::join_all(by_target.iter().map(|(shard_id, ids)| {
+            existing_runs_on_shard(*shard_id, pools.get(shard_id).cloned(), ids)
+        }))
+        .await,
+        parent,
+    )
+    .into_iter()
+    .collect();
     children.extend(
-        rows_of(relay, parent)
+        unlisted
             .into_iter()
-            .filter(|start| shown.insert(start.child.as_uuid()))
+            .filter(|start| {
+                !existing.contains(&start.child.as_uuid()) && shown.insert(start.child.as_uuid())
+            })
             .map(OpenChild::pending),
     );
     children.sort_by_key(|child| child.exec_id);
@@ -227,6 +246,26 @@ async fn open_runs_on_shard(
                 })
                 .collect()
         });
+    observed(shard_id, rows)
+}
+
+/// The ids of `children` that the shard `shard_id` holds, in any state.
+async fn existing_runs_on_shard(
+    shard_id: i32,
+    pool: Option<DbPool>,
+    children: &[ExecutionId],
+) -> ShardObservation<uuid::Uuid> {
+    let mut conn = match checkout(shard_id, pool).await {
+        Ok(conn) => conn,
+        Err(observation) => return observation,
+    };
+    let ids: Vec<uuid::Uuid> = children.iter().map(ExecutionId::as_uuid).collect();
+    let rows = harvest_workflow_executions::table
+        .filter(harvest_workflow_executions::id.eq_any(ids))
+        .select(harvest_workflow_executions::id)
+        .load::<uuid::Uuid>(&mut conn)
+        .await
+        .map_err(database_error);
     observed(shard_id, rows)
 }
 

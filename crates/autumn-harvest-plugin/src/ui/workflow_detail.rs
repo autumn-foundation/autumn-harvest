@@ -204,6 +204,13 @@ pub(super) async fn render_workflow_detail_page(
 ) -> Result<Markup, AutumnError> {
     let exec_id = parse_execution_id(id)?;
     let exec_uuid = exec_id.as_uuid();
+    // Load direct children (cap at 50 to avoid overwhelming the UI). A
+    // child can live on another shard than its parent, so the read asks
+    // every shard. The fan-out takes a connection of each shard. It runs
+    // before this handler takes its own, so the handler never holds one
+    // slot while it waits for a second slot of the same pool.
+    let children: Vec<WorkflowExecution> =
+        crate::api::open_children::direct_children_on_shards(api_state, exec_id, 50).await;
     let mut conn = db_conn_for_execution(api_state, exec_id).await?;
 
     // The newest event id (issue #1982). Only a live page needs it. It is read
@@ -297,12 +304,6 @@ pub(super) async fn render_workflow_detail_page(
         .take(SIGNAL_UPDATE_PANEL_LIMIT)
         .collect();
     signal_update_events.reverse();
-
-    // Load direct children (cap at 50 to avoid overwhelming the UI). A
-    // child can live on another shard than its parent, so the read asks
-    // every shard.
-    let children: Vec<WorkflowExecution> =
-        crate::api::open_children::direct_children_on_shards(api_state, exec_id, 50).await;
 
     // Load blocked-on data for non-terminal workflows. Reuse the #252
     // activity-result payload cap as the response-side guard for heartbeat

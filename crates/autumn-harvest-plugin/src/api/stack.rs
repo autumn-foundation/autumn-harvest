@@ -468,18 +468,6 @@ pub(super) async fn get_workflow_stack(
     // rows because parked workflow tasks represent several suspension causes (timers, activities,
     // children, etc.) and would over-report signal waits.
     let pending_signals = Vec::new();
-    // A child can live on another shard than its parent, so the read asks
-    // every shard. A relay row that waits for its start counts too.
-    let pending_child_workflows =
-        super::open_children::open_children_on_shards(&api_state, exec_id)
-            .await
-            .into_iter()
-            .map(|child| PendingChildWorkflow {
-                child_exec_id: child.exec_id.to_string(),
-                child_workflow_name: child.workflow_name,
-                state: child.state,
-            })
-            .collect::<Vec<_>>();
     if decoder.is_some() {
         // One best-effort audit row per stack read that decoded ≥1 envelope; audit_decoded_read
         // no-ops on an untouched outcome.
@@ -499,6 +487,22 @@ pub(super) async fn get_workflow_stack(
         )
         .await;
     }
+    // A child can live on another shard than its parent, so the read asks
+    // every shard. A relay row that waits for its start counts too. The
+    // fan-out takes a connection of each shard, so the handler gives its
+    // own back first. It never holds one slot while it waits for a second
+    // slot of the same pool.
+    drop(conn);
+    let pending_child_workflows =
+        super::open_children::open_children_on_shards(&api_state, exec_id)
+            .await
+            .into_iter()
+            .map(|child| PendingChildWorkflow {
+                child_exec_id: child.exec_id.to_string(),
+                child_workflow_name: child.workflow_name,
+                state: child.state,
+            })
+            .collect::<Vec<_>>();
     Ok(Json(WorkflowStackResponse {
         exec_id: exec_id.to_string(),
         workflow_id: execution.workflow_id,

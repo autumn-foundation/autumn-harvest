@@ -616,6 +616,29 @@ pub async fn build_diagnosis_report(
     decode_outcome: &mut LossyDecodeOutcome,
 ) -> Result<WorkflowDiagnoseResponse, AutumnError> {
     let exec_uuid = exec_id.as_uuid();
+    // AWAITED children only. A DETACHED child keeps `parent_id` but carries a non-null
+    // `parent_close_policy`. The engine uses exactly that discriminator (`worker.rs`'s
+    // `is_detached_child`): such a child does NOT wake its parent on completion or failure. So the
+    // parent is never waiting on a fire-and-forget child. Counting it would report a healthy
+    // `pending_child` for a parent genuinely parked elsewhere. That masks an awaited signal or
+    // condition, which only the replay drive, ranked BELOW children, can see. It even masks a lost
+    // workflow task as healthy for as long as the detached child runs.
+    // A child can live on another shard than its parent, so the read asks
+    // every shard. A relay row of an awaited child that waits for its start
+    // counts too: the parent waits on that child.
+    let awaited_children: Vec<PendingChildFacts> =
+        super::open_children::open_children_on_shards(api_state, exec_id)
+            .await
+            .into_iter()
+            .filter(|child| !child.detached)
+            .map(|child| PendingChildFacts {
+                child_exec_id: child.exec_id.to_string(),
+                child_state: child.state,
+            })
+            .collect();
+    // The fan-out takes a connection of each shard. It runs before this
+    // handler takes its own, so the handler never holds one slot while it
+    // waits for a second slot of the same pool.
     let mut conn = db_conn_for_execution(api_state, exec_id).await?;
     let execution = match load_execution(&mut conn, exec_id).await {
         Ok(execution) => execution,
@@ -980,25 +1003,7 @@ pub async fn build_diagnosis_report(
         })
         .collect();
 
-    // AWAITED children only. A DETACHED child keeps `parent_id` but carries a non-null
-    // `parent_close_policy`. The engine uses exactly that discriminator (`worker.rs`'s
-    // `is_detached_child`): such a child does NOT wake its parent on completion or failure. So the
-    // parent is never waiting on a fire-and-forget child. Counting it would report a healthy
-    // `pending_child` for a parent genuinely parked elsewhere. That masks an awaited signal or
-    // condition, which only the replay drive, ranked BELOW children, can see. It even masks a lost
-    // workflow task as healthy for as long as the detached child runs.
-    // A child can live on another shard than its parent, so the read asks
-    // every shard. A relay row of an awaited child that waits for its start
-    // counts too: the parent waits on that child.
-    snapshot.children = super::open_children::open_children_on_shards(api_state, exec_id)
-        .await
-        .into_iter()
-        .filter(|child| !child.detached)
-        .map(|child| PendingChildFacts {
-            child_exec_id: child.exec_id.to_string(),
-            child_state: child.state,
-        })
-        .collect();
+    snapshot.children = awaited_children;
 
     snapshot.timers = harvest_timers::table
         .filter(harvest_timers::workflow_exec_id.eq(exec_uuid))

@@ -1631,3 +1631,55 @@ async fn a_refused_cross_slot_start_counts_its_attempts() {
     }
     host.close_all().await;
 }
+
+/// A relay row can still wait when its child ended, for example when the
+/// relay created the child but could not mark its row. The stack lists open
+/// children only, so it leaves that child out. The row must not bring it
+/// back as `PENDING_START`. Twin of the Postgres
+/// `the_stack_leaves_out_an_ended_child_whose_relay_row_waits`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stack_leaves_out_an_ended_child_whose_relay_row_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let away = 8192;
+    // The parent waits for a signal, so it stays open and has a stack.
+    let id = id_on(2, "slot_flow", slot(0), "ended_parent");
+    let parent = start(&host.client, "slot_flow", &id, json!(true)).await;
+    finished_run_on(&host, away, "ended_warm").await;
+    let ended = autumn_harvest::types::ExecutionId::new().to_string();
+    open(&host.slot_file(slot(away)))
+        .execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state, \
+             started_at, parent_exec_id) \
+             VALUES (?1, 'xlineage_leaf', 'null', 'COMPLETED', ?2, ?3)",
+            rusqlite::params![
+                ended.as_str(),
+                jiff::Timestamp::now().as_microsecond(),
+                parent.as_str()
+            ],
+        )
+        .expect("add an ended child");
+    open(&host.slot_file(slot(0)))
+        .execute(
+            "INSERT INTO harvest_cross_shard_children (child_exec_id, parent_exec_id, \
+             target_shard, status, workflow_name, child_spec, created_at, attempts, \
+             last_attempt_at) \
+             VALUES (?1, ?2, ?3, 'PENDING_START', 'xlineage_leaf', '{}', ?4, 1, ?5)",
+            rusqlite::params![
+                ended.as_str(),
+                parent.as_str(),
+                away,
+                jiff::Timestamp::now().as_millisecond(),
+                i64::MAX / 2
+            ],
+        )
+        .expect("hold the relay row");
+
+    let stack = read(&host.client, &format!("/workflows/{parent}/stack")).await;
+    assert_eq!(
+        stack["pending_child_workflows"],
+        json!([]),
+        "the ended child is not open: {stack}"
+    );
+    host.close_all().await;
+}

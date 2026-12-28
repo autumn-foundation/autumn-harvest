@@ -2552,3 +2552,90 @@ async fn the_stack_diagnosis_and_detail_list_children_on_other_shards() {
         "the detail lists the child"
     );
 }
+
+/// A relay row can still wait when its child ended, for example when the
+/// relay created the child but could not mark its row. The stack and the
+/// diagnosis list open children only, so they leave that child out. The
+/// row must not bring it back as `PENDING_START`. Twin of the SQLite
+/// `the_stack_leaves_out_an_ended_child_whose_relay_row_waits`.
+#[tokio::test]
+async fn the_stack_leaves_out_an_ended_child_whose_relay_row_waits() {
+    let (admin, _guard) = setup_server().await;
+    let url0 = create_shard_db(&admin, &unique("lineage_e0")).await;
+    let url1 = create_shard_db(&admin, &unique("lineage_e1")).await;
+    let mut conn0 = AsyncPgConnection::establish(&url0).await.expect("shard 0");
+    let mut conn1 = AsyncPgConnection::establish(&url1).await.expect("shard 1");
+    let root = insert(&mut conn0, Spec::root("root")).await;
+    let ended = insert(
+        &mut conn1,
+        Spec::child(root, "ended", 1)
+            .on_shard(1)
+            .in_state("COMPLETED"),
+    )
+    .await;
+    insert_pending_start_on(&mut conn0, root, ended, 1).await;
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url0));
+    pools.insert(ShardId::new(1), build_pool(&url1));
+    let app = build_app(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0, 1]),
+    );
+
+    let (status, stack) = get_json(&app, &format!("/workflows/{root}/stack")).await;
+    assert_eq!(status, StatusCode::OK, "{stack}");
+    assert_eq!(
+        stack["pending_child_workflows"],
+        json!([]),
+        "the ended child is not open: {stack}"
+    );
+    let (status, diagnosis) = get_json(&app, &format!("/workflows/{root}/diagnose")).await;
+    assert_eq!(status, StatusCode::OK, "{diagnosis}");
+    assert_ne!(
+        diagnosis["blocked_on"]["type"], "pending_child",
+        "{diagnosis}"
+    );
+}
+
+/// The stack, the diagnosis and the UI detail each read the children of a
+/// run from every shard. Each such read takes a connection of each shard.
+/// With a pool of one connection, a handler that held its own connection
+/// over that read would wait for itself. Each read must answer.
+#[tokio::test]
+async fn the_child_reads_answer_with_a_pool_of_one_connection() {
+    let (admin, _guard) = setup_server().await;
+    let url0 = create_shard_db(&admin, &unique("lineage_p0")).await;
+    let mut conn0 = AsyncPgConnection::establish(&url0).await.expect("shard 0");
+    let root = insert(&mut conn0, Spec::root("root")).await;
+    let child = insert(&mut conn0, Spec::child(root, "child", 1)).await;
+
+    let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(&url0);
+    let pool = deadpool::managed::Pool::builder(manager)
+        .max_size(1)
+        .build()
+        .expect("pool should build");
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), pool);
+    let (app, ui) = build_app_with_ui(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0]),
+    );
+
+    let wait = std::time::Duration::from_secs(20);
+    for path in ["stack", "diagnose"] {
+        let (status, body) =
+            tokio::time::timeout(wait, get_json(&app, &format!("/workflows/{root}/{path}")))
+                .await
+                .unwrap_or_else(|_| panic!("the {path} read waited for its own connection"));
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+    let (status, page) = tokio::time::timeout(wait, get_text(&ui, &format!("/workflows/{root}")))
+        .await
+        .expect("the detail read waited for its own connection");
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(
+        page.contains(&child.to_string()),
+        "the detail lists the child"
+    );
+}
