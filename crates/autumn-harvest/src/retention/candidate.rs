@@ -470,6 +470,15 @@ pub(super) async fn delete_candidate_execution(
                     .await
                     .map_err(database_error)?;
                 summarized = inserted > 0;
+                // The purge removes the history, which names each started
+                // child. Keep the children on other shards with the summary,
+                // so an erasure of the summary still reaches them.
+                crate::summary_child_links::keep(
+                    conn,
+                    exec_id,
+                    crate::types::ShardId::new(shard_id),
+                )
+                .await?;
             }
         }
 

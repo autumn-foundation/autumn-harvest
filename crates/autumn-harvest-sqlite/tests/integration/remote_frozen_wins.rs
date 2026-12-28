@@ -618,3 +618,112 @@ async fn the_result_cap_of_the_serving_process_wins_over_the_row() {
         rt.load_history(exec).unwrap().last()
     );
 }
+
+/// The verdict that a decider before wire revision 1 posts for the same
+/// cycle. It has no revision and no build. It has none of the values that
+/// revision 1 freezes.
+fn pre_revision(
+    verdict: &autumn_harvest_sqlite::RemoteVerdict,
+) -> autumn_harvest_sqlite::RemoteVerdict {
+    let mut old = serde_json::to_value(verdict).unwrap();
+    let fields = old.as_object_mut().unwrap();
+    fields.remove("revision");
+    fields.remove("build");
+    let cycle = old["cycle"].as_object_mut().unwrap();
+    for field in ["runs", "targets", "target_types", "run_quota"] {
+        cycle.remove(field);
+    }
+    serde_json::from_value(old).unwrap()
+}
+
+// A decider before wire revision 1 sends no frozen successor type. Its
+// cross-type continue-as-new would read the registry of the driver, which
+// lacks the target, and `loaded_cycle` would fail the run. The driver
+// does not settle such a verdict. The run keeps its history, and a decider
+// of this build decides a fresh decision. Twin of the Postgres workflow
+// task, which only a worker that registers the type completes.
+#[tokio::test]
+async fn a_pre_revision_continue_as_new_verdict_does_not_settle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old-hop.db");
+    let mut rt = driver(&path);
+    let mut far = decider();
+    let exec = start_far(&mut rt, "fw_hop", json!(7));
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+    let decision = rt.take_remote_decisions().remove(0);
+    assert_eq!(
+        decision.min_revision,
+        autumn_harvest_sqlite::DECIDER_REVISION
+    );
+    let verdict = far.decide_remote(&decision).await;
+    let before = rt.load_history(exec).unwrap().len();
+    assert!(
+        !rt.apply_remote_decision(pre_revision(&verdict))
+            .await
+            .unwrap()
+    );
+    assert_eq!(rt.load_history(exec).unwrap().len(), before, "no event");
+    assert_eq!(run_state(&path, exec), "RUNNING", "the run does not fail");
+
+    drive_until_closed(&mut rt, &mut far, &path, exec).await;
+    assert_eq!(run_state(&path, exec), "CONTINUED_AS_NEW");
+    let history = rt.load_history(exec).unwrap();
+    assert_replays("fw_hop", fw_hop_info().handler, history).await;
+}
+
+// A decider before wire revision 1 sends no frozen child type. Its child
+// start would read the registry of the driver. The driver does not settle
+// such a verdict, and a decider of this build starts the child with its
+// frozen type.
+#[tokio::test]
+async fn a_pre_revision_child_start_verdict_does_not_settle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old-child.db");
+    let mut rt = driver(&path);
+    let mut far = decider();
+    let exec = start_far(&mut rt, "fw_parent", json!(4));
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::WaitingDelivery), "{state:?}");
+    let decision = rt.take_remote_decisions().remove(0);
+    let verdict = far.decide_remote(&decision).await;
+    let id = verdict.decision_id.clone();
+    assert!(
+        !rt.apply_remote_decision(pre_revision(&verdict))
+            .await
+            .unwrap()
+    );
+    assert!(!rt.remote_decision_waits(&id), "the decision goes");
+    assert!(
+        !rt.load_history(exec)
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, WorkflowEvent::ChildWorkflowStarted { .. })),
+        "no child starts from the registry of the driver"
+    );
+
+    drive_until_closed(&mut rt, &mut far, &path, exec).await;
+    assert_eq!(run_state(&path, exec), "COMPLETED");
+    let history = rt.load_history(exec).unwrap();
+    assert_replays("fw_parent", fw_parent_info().handler, history).await;
+}
+
+// The verdict of this build meets the revision of the decision and
+// settles. Its fields round-trip through JSON.
+#[tokio::test]
+async fn a_verdict_of_this_revision_names_its_revision_and_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rev.db");
+    let mut rt = driver(&path);
+    let mut far = decider();
+    far.set_worker_build("");
+    let exec = start_far(&mut rt, "fw_parent", json!(1));
+    rt.run_until_blocked(exec).await.unwrap();
+    let decision = rt.take_remote_decisions().remove(0);
+    let verdict = far.decide_remote(&decision).await;
+    assert_eq!(verdict.revision, autumn_harvest_sqlite::DECIDER_REVISION);
+    let text = serde_json::to_string(&verdict).unwrap();
+    let back: autumn_harvest_sqlite::RemoteVerdict = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, verdict);
+    assert!(rt.apply_remote_decision(back).await.unwrap());
+}

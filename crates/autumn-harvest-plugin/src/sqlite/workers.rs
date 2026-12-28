@@ -72,6 +72,7 @@ use autumn_harvest::audit::{OP_WORKER_DRAIN, STATUS_FAILED, STATUS_SUCCEEDED, TA
 use autumn_harvest::models::HarvestWorker;
 use autumn_harvest::payload_codec::{advertise_codec_capability, string_valued_labels};
 use autumn_harvest::types::ShardId;
+use autumn_harvest::worker_outlier::CohortEpoch;
 use autumn_harvest::workers::{
     DrainOutcome, DrainPreviewItem, DrainResponse, PinnedExecutionRow, WorkerFilters, WorkerHealth,
     WorkerRow, WorkerStatus, apply_worker_filters, drain_outcome_for, preview_item_from_row,
@@ -93,7 +94,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::api::ApiState;
 use super::fanout::{CONTROL_SHARD, FILE_SHARD};
-use super::registry::{Beat, Stored, WorkerRegistry};
+use super::registry::{Beat, PublishedStats, Stored, WorkerRegistry};
 use super::tenant_harvest_file;
 use crate::api::workers::{
     Capability, DrainWorkerRequest, capable_of, drain_deadline, fleet_health_json,
@@ -280,6 +281,9 @@ impl Workers {
             row.status != WorkerStatus::Stopped.as_str()
                 && self.health(row, threshold) == WorkerHealth::Healthy
         }) {
+            if row.serves_every_queue() {
+                return Ok(Vec::new());
+            }
             served.extend(serde_json::from_str::<Vec<String>>(&row.queues).unwrap_or_default());
         }
         Ok(declared
@@ -351,6 +355,8 @@ impl Workers {
                 owner: row.owner.clone(),
                 scheduler: row.fires_schedules(),
                 handlers: super::market::claim_state::Handlers::of_stored(row.handlers.as_deref()),
+                every_queue: row.serves_every_queue(),
+                stats: row.published_stats().map(|stats| (stats, row.beat)),
             })
             .collect())
     }
@@ -621,6 +627,11 @@ pub(super) struct OwnedRow {
     pub(super) scheduler: bool,
     /// The handler types of the process. `None` counts for each type.
     pub(super) handlers: Option<super::market::claim_state::Handlers>,
+    /// Whether the process claims each queue of the files that it drives.
+    pub(super) every_queue: bool,
+    /// The published task statistics of the process, with the beat that
+    /// wrote them. A row of an older build has none.
+    pub(super) stats: Option<(PublishedStats, i64)>,
 }
 
 /// How a claimant of the task market looks to this process.
@@ -768,6 +779,30 @@ pub(super) fn control_shard(state: &ApiState) -> i32 {
 
 // ── The heartbeat ────────────────────────────────────────────────────────────
 
+/// Snapshot `window` in the cohort that `cohort_key` reads, and read the
+/// key again after the snapshot.
+///
+/// The snapshot counts only when the second read gives the same key and
+/// epoch. Otherwise it can hold a task of a newer cohort. Returns `None`
+/// when the key changes after each snapshot.
+fn capture_stats(
+    window: &autumn_harvest::worker_outlier::TaskOutcomeWindow,
+    cohort_key: impl Fn() -> (String, CohortEpoch),
+) -> Option<(String, autumn_harvest::worker_outlier::WorkerTaskStats)> {
+    // Codec changes are operator actions, so a few reads settle.
+    const MAX_CAPTURES: usize = 5;
+    let (mut cohort, mut epoch) = cohort_key();
+    for _ in 0..MAX_CAPTURES {
+        let stats = window.snapshot_in_cohort_at(&cohort, epoch);
+        let (now, now_epoch) = cohort_key();
+        if now == cohort && now_epoch == epoch {
+            return Some((cohort, stats));
+        }
+        (cohort, epoch) = (now, now_epoch);
+    }
+    None
+}
+
 /// The heartbeat task of one process.
 pub struct Heartbeat {
     pub workers: Arc<Workers>,
@@ -780,6 +815,57 @@ pub struct Heartbeat {
     /// The task market of the process, if the fleet has one. A drain stops
     /// its claims.
     pub market: Option<Arc<super::market::Market>>,
+    /// The outlier window of the process. Each beat publishes a snapshot of
+    /// it with the cohort key of the process.
+    pub task_outcomes: Arc<autumn_harvest::worker_outlier::TaskOutcomeWindow>,
+    /// The engine metrics recorder. Each beat sets the
+    /// `harvest_worker_outlier` gauge of the process in it.
+    pub metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+}
+
+/// The task id of a held market row, as `GET /workers/{id}` lists it.
+///
+/// An activity row has a UUID id. The id of a decision row ends with the
+/// UUID of its publish, after its run and its tail. That UUID names the
+/// decision, as a Postgres workflow task row has its own UUID.
+fn claim_uuid(id: &str) -> Option<uuid::Uuid> {
+    id.parse()
+        .ok()
+        .or_else(|| id.rsplit(':').next().and_then(|tail| tail.parse().ok()))
+}
+
+/// The dimensions on which `worker_id` is an outlier against the live rows
+/// of its own cohort. A process with no live row is no outlier.
+pub(super) fn outlier_verdict(
+    worker_id: &str,
+    live: &[autumn_harvest::workers::LiveWorkerTaskStats],
+) -> Vec<autumn_harvest::worker_outlier::OutlierDimension> {
+    live.iter()
+        .find(|row| row.worker_id == worker_id)
+        .map(|me| {
+            let peers: Vec<autumn_harvest::worker_outlier::WorkerTaskStats> = live
+                .iter()
+                .filter(|row| row.worker_id != worker_id && row.cohort == me.cohort)
+                .map(|row| row.stats)
+                .collect();
+            autumn_harvest::worker_outlier::outlier_dimensions(
+                &me.stats,
+                &peers,
+                &autumn_harvest::worker_outlier::OutlierConfig::default(),
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// Write one value of the outlier gauge for each dimension: `1` when
+/// `flagged` names it, else `0`.
+fn emit_outliers(
+    metrics: &dyn autumn_harvest::telemetry::MetricsRecorder,
+    flagged: &[autumn_harvest::worker_outlier::OutlierDimension],
+) {
+    for dimension in autumn_harvest::worker_outlier::OutlierDimension::ALL {
+        metrics.record_worker_outlier(dimension, flagged.contains(&dimension));
+    }
 }
 
 /// What the loop does after one beat.
@@ -812,6 +898,8 @@ impl Heartbeat {
         {
             tracing::warn!(%error, "worker row not marked stopped");
         }
+        // A stopped process is no outlier. The gauge must not keep a 1.
+        emit_outliers(self.metrics.as_ref(), &[]);
     }
 
     /// The labels of the beat: the operator labels, with the codec
@@ -827,7 +915,104 @@ impl Heartbeat {
         advertise_codec_capability(&operator, &codecs.registered_key_ids()).to_string()
     }
 
+    /// The cohort key of the process: what decides which activity attempts
+    /// it runs, and in which mix.
+    ///
+    /// It holds the served queues, the queue rule, the build and the
+    /// operator labels. It also holds the handler types, the slots, the
+    /// window length and the codec keys. The Postgres key holds more of the claim policy. This
+    /// backend has no fairness key, no weights and no dispatch channel, so
+    /// those parts do not apply. Each beat reads the codec keys again, so a
+    /// key change starts a new cohort, as on Postgres.
+    ///
+    /// The key and the epoch of the last codec change come from one read of
+    /// the codec registry. The window then keeps a task dispatched after the
+    /// change, also when the beat sees the change later.
+    fn cohort_and_epoch(&self) -> (String, CohortEpoch) {
+        let mut queues: Vec<String> =
+            serde_json::from_str(&self.template.queues).unwrap_or_default();
+        queues.sort_unstable();
+        queues.dedup();
+        let labels: std::collections::BTreeMap<String, Value> =
+            serde_json::from_str(&self.template.labels).unwrap_or_default();
+        let handlers: Value = self
+            .template
+            .handlers
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or(Value::Null);
+        let state = self.state.flags.payload_codecs().key_state();
+        let mut codecs = state.registered;
+        codecs.sort_unstable();
+        let epoch = CohortEpoch {
+            generation: state.epoch.generation,
+            changed_at: state.epoch.changed_at,
+        };
+        let window = autumn_harvest::worker_outlier::window_max_age(self.interval);
+        let key = json!({
+            "queues": queues,
+            "every_queue": self.template.every_queue,
+            "build_id": self.template.build_id,
+            "labels": labels,
+            "handlers": handlers,
+            "slots": self.template.max_concurrency,
+            "sessions": self.template.max_concurrent_sessions,
+            "outcome_window_ms": u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
+            "codecs": codecs,
+            "active_codec": state.active,
+        })
+        .to_string();
+        (key, epoch)
+    }
+
+    /// Enter the window into the cohort of the process, before any task
+    /// runs. A codec change before the first beat then drops the samples
+    /// of the old policy.
+    pub fn seed_cohort(&self) {
+        let (cohort, epoch) = self.cohort_and_epoch();
+        self.task_outcomes.enter_cohort_at(&cohort, epoch);
+    }
+
+    /// The `task_stats` value of the next beat: the cohort key and a
+    /// snapshot of the window in that cohort.
+    ///
+    /// A codec change can land between the key read and the snapshot. A
+    /// task of the new policy would then go out under the old key. So the
+    /// beat reads the key again after each snapshot, as the Postgres
+    /// capture does. It publishes nothing when the key does not hold.
+    fn task_stats(&self) -> Option<String> {
+        let (cohort, stats) = capture_stats(&self.task_outcomes, || self.cohort_and_epoch())?;
+        serde_json::to_string(&PublishedStats { cohort, stats }).ok()
+    }
+
     /// Write one beat, and act on a drain of an operator.
+    /// Set the `harvest_worker_outlier` gauge of the process from the rows
+    /// that the beat reads, as the Postgres heartbeat does.
+    ///
+    /// Only an `Active` process is compared. A failed read clears the
+    /// gauge, so a stale verdict does not stay. With metrics off, the beat
+    /// reads nothing.
+    async fn publish_outliers(&self, active: bool) {
+        if !self.metrics.is_enabled() {
+            return;
+        }
+        let flagged = if active {
+            match self.workers.health_rows(&self.state).await {
+                Ok(rows) => outlier_verdict(
+                    &self.template.worker_id,
+                    &super::status::live_task_stats(&rows),
+                ),
+                Err(error) => {
+                    tracing::debug!(%error, "the outlier read of the registry failed");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        emit_outliers(self.metrics.as_ref(), &flagged);
+    }
+
     async fn tick(&self, drain_seen: &mut Option<i64>) -> Result<Flow, String> {
         let driven = driven(&self.state);
         let claims = self.market.as_ref().map_or(0, |market| {
@@ -847,9 +1032,15 @@ impl Heartbeat {
             driven_files: json!(files).to_string(),
             in_flight_count: in_flight,
             labels: self.labels(),
+            task_stats: self.task_stats(),
             ..self.template.clone()
         };
-        let Some(row) = self.workers.registry.beat(&beat).await? else {
+        let row = self.workers.registry.beat(&beat).await?;
+        let active = row
+            .as_ref()
+            .is_some_and(|row| row.status == WorkerStatus::Active.as_str());
+        self.publish_outliers(active).await;
+        let Some(row) = row else {
             return Ok(Flow::Beating);
         };
         if row.status != WorkerStatus::Draining.as_str() {
@@ -1070,7 +1261,10 @@ async fn stored_row(workers: &Workers, worker_id: &str) -> Result<Option<Stored>
 }
 
 /// `GET /workers/{worker_id}`. The row names the `RUNNING` tasks of each
-/// file that the worker still drives. A stale or stopped worker names none.
+/// file that the worker still drives. A stale or stopped worker names none
+/// of them. The row also names each market row that the worker holds, as a
+/// Postgres worker names each row that it claimed. The sweep returns the
+/// claims of a dead worker, so a stale worker names them only until then.
 async fn detail(
     State(state): State<ApiState>,
     UrlPath(worker_id): UrlPath<String>,
@@ -1092,6 +1286,10 @@ async fn detail(
     })
     .await
     .unwrap_or_default();
+    let held = super::market::claim_state::held_by(&workers, &worker_id, ACTIVE_TASK_LIMIT)
+        .await
+        .map_err(AutumnError::internal_server_error_msg)?;
+    ids.extend(held.iter().filter_map(|id| claim_uuid(id)));
     ids.sort_unstable();
     ids.dedup();
     row.active_task_ids = ids;
@@ -1313,6 +1511,8 @@ mod tests {
             driven_files: "[]".to_owned(),
             scheduler: 1,
             handlers: None,
+            every_queue: 0,
+            task_stats: None,
         }
     }
 
@@ -1545,5 +1745,102 @@ mod tests {
         );
         assert_eq!(driven_files_of(&text), files);
         assert_eq!(driven_files_of("nope"), [] as [DrivenFile; 0]);
+    }
+
+    fn live(
+        worker_id: &str,
+        cohort: &str,
+        failures: u32,
+    ) -> autumn_harvest::workers::LiveWorkerTaskStats {
+        autumn_harvest::workers::LiveWorkerTaskStats {
+            worker_id: worker_id.to_owned(),
+            cohort: cohort.to_owned(),
+            stats: autumn_harvest::worker_outlier::WorkerTaskStats {
+                tasks: 40,
+                failures,
+                p99_latency_ms: Some(20),
+            },
+            snapshot_seq: 1,
+        }
+    }
+
+    /// A process that fails far more often than its peers of one cohort is
+    /// an outlier on the failure ratio. A row of another cohort is no peer,
+    /// and a process with no live row is no outlier.
+    #[test]
+    fn the_outlier_verdict_compares_the_peers_of_one_cohort() {
+        use autumn_harvest::worker_outlier::OutlierDimension;
+        let rows = [
+            live("me", "c1", 30),
+            live("a", "c1", 0),
+            live("b", "c1", 0),
+            live("far", "c2", 40),
+        ];
+        assert_eq!(
+            outlier_verdict("me", &rows),
+            vec![OutlierDimension::FailureRatio]
+        );
+        assert_eq!(outlier_verdict("a", &rows), Vec::new());
+        assert_eq!(outlier_verdict("far", &rows), Vec::new());
+        assert_eq!(outlier_verdict("gone", &rows), Vec::new());
+    }
+
+    /// The capture takes the epoch of a codec change from the key read. A
+    /// task dispatched after the change and before the beat stays. A task
+    /// of the old policy goes. A change back to the same key still counts.
+    #[test]
+    fn the_capture_keeps_a_task_dispatched_after_a_codec_change() {
+        use autumn_harvest::worker_outlier::TaskOutcomeWindow;
+        let window = TaskOutcomeWindow::default();
+        let first = CohortEpoch::default();
+        assert!(capture_stats(&window, || ("k".to_owned(), first)).is_some());
+        let base = Instant::now();
+        window.record_at(base, true, Duration::from_millis(5));
+        window.record_at(
+            base + Duration::from_millis(200),
+            true,
+            Duration::from_millis(5),
+        );
+        let back = CohortEpoch {
+            generation: 2,
+            changed_at: Some(base + Duration::from_millis(100)),
+        };
+        let (cohort, stats) =
+            capture_stats(&window, || ("k".to_owned(), back)).expect("a settled key");
+        assert_eq!(cohort, "k");
+        assert_eq!((stats.tasks, stats.failures), (1, 1));
+    }
+
+    /// A key that changes after the snapshot sends the capture round again.
+    /// A key that never holds publishes nothing.
+    #[test]
+    fn the_capture_publishes_only_a_key_that_holds() {
+        use autumn_harvest::worker_outlier::TaskOutcomeWindow;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let window = TaskOutcomeWindow::default();
+        let reads = AtomicU64::new(0);
+        let settles = || {
+            let n = reads.fetch_add(1, Ordering::SeqCst).min(2);
+            (format!("k{n}"), CohortEpoch::default())
+        };
+        let (cohort, _) = capture_stats(&window, settles).expect("a settled key");
+        assert_eq!(cohort, "k2");
+        let moving = AtomicU64::new(0);
+        let never = || {
+            let n = moving.fetch_add(1, Ordering::SeqCst);
+            (format!("m{n}"), CohortEpoch::default())
+        };
+        assert!(capture_stats(&window, never).is_none());
+    }
+
+    /// An activity claim lists its own id. A decision claim lists the UUID
+    /// of its publish. Any other id lists nothing.
+    #[test]
+    fn a_held_claim_lists_its_uuid() {
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(claim_uuid(&id.to_string()), Some(id));
+        let exec = uuid::Uuid::new_v4();
+        assert_eq!(claim_uuid(&format!("decision:{exec}:7:{id}")), Some(id));
+        assert_eq!(claim_uuid("decision:broken"), None);
     }
 }

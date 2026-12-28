@@ -24,7 +24,6 @@ use autumn_harvest::payload_codec::{LossyDecodeOutcome, PayloadCodecs};
 use autumn_harvest::queue;
 use autumn_harvest::schema::{
     harvest_events, harvest_task_queue, harvest_task_queue_ext, harvest_timers,
-    harvest_workflow_executions,
 };
 use autumn_harvest::stall_diagnosis::{
     ExternalHandoffFacts, NdBlockFacts, PendingChildFacts, PendingTimerFacts,
@@ -617,6 +616,29 @@ pub async fn build_diagnosis_report(
     decode_outcome: &mut LossyDecodeOutcome,
 ) -> Result<WorkflowDiagnoseResponse, AutumnError> {
     let exec_uuid = exec_id.as_uuid();
+    // AWAITED children only. A DETACHED child keeps `parent_id` but carries a non-null
+    // `parent_close_policy`. The engine uses exactly that discriminator (`worker.rs`'s
+    // `is_detached_child`): such a child does NOT wake its parent on completion or failure. So the
+    // parent is never waiting on a fire-and-forget child. Counting it would report a healthy
+    // `pending_child` for a parent genuinely parked elsewhere. That masks an awaited signal or
+    // condition, which only the replay drive, ranked BELOW children, can see. It even masks a lost
+    // workflow task as healthy for as long as the detached child runs.
+    // A child can live on another shard than its parent, so the read asks
+    // every shard. A relay row of an awaited child that waits for its start
+    // counts too: the parent waits on that child.
+    let awaited_children: Vec<PendingChildFacts> =
+        super::open_children::open_children_on_shards(api_state, exec_id)
+            .await
+            .into_iter()
+            .filter(|child| !child.detached)
+            .map(|child| PendingChildFacts {
+                child_exec_id: child.exec_id.to_string(),
+                child_state: child.state,
+            })
+            .collect();
+    // The fan-out takes a connection of each shard. It runs before this
+    // handler takes its own. So the handler never holds one slot while it
+    // waits for a second slot of the same pool.
     let mut conn = db_conn_for_execution(api_state, exec_id).await?;
     let execution = match load_execution(&mut conn, exec_id).await {
         Ok(execution) => execution,
@@ -981,38 +1003,7 @@ pub async fn build_diagnosis_report(
         })
         .collect();
 
-    // AWAITED children only. A DETACHED child keeps `parent_id` but carries a non-null
-    // `parent_close_policy`. The engine uses exactly that discriminator (`worker.rs`'s
-    // `is_detached_child`): such a child does NOT wake its parent on completion or failure. So the
-    // parent is never waiting on a fire-and-forget child. Counting it would report a healthy
-    // `pending_child` for a parent genuinely parked elsewhere. That masks an awaited signal or
-    // condition, which only the replay drive, ranked BELOW children, can see. It even masks a lost
-    // workflow task as healthy for as long as the detached child runs.
-    snapshot.children = harvest_workflow_executions::table
-        .filter(harvest_workflow_executions::parent_id.eq(Some(exec_uuid)))
-        .filter(harvest_workflow_executions::parent_close_policy.is_null())
-        .filter(harvest_workflow_executions::state.ne_all([
-            "COMPLETED",
-            "FAILED",
-            "CANCELLED",
-            "TIMED_OUT",
-            "CONTINUED_AS_NEW",
-            "TERMINATED",
-        ]))
-        .order(harvest_workflow_executions::id.asc())
-        .select((
-            harvest_workflow_executions::id,
-            harvest_workflow_executions::state,
-        ))
-        .load::<(uuid::Uuid, String)>(&mut conn)
-        .await
-        .map_err(database_error)?
-        .into_iter()
-        .map(|(child_exec_id, child_state)| PendingChildFacts {
-            child_exec_id: child_exec_id.to_string(),
-            child_state,
-        })
-        .collect();
+    snapshot.children = awaited_children;
 
     snapshot.timers = harvest_timers::table
         .filter(harvest_timers::workflow_exec_id.eq(exec_uuid))

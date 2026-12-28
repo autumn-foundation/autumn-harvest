@@ -12,7 +12,10 @@
 //! for it from the live rows of the worker registry:
 //!
 //! - Work that waits in the market is `PENDING`. A live process that serves
-//!   its queue and registers its type is its worker.
+//!   its queue, registers its type and runs a build that may claim the row
+//!   is its worker. The market row names those builds: the build of the
+//!   run and each build of a compat pair. So a run of a build that no live
+//!   process runs has no worker, as on Postgres.
 //! - Held work is `RUNNING`. The registry row of its claimant says whether
 //!   the claimant lives. A dead claimant makes the row an orphan.
 //! - A posted outcome waits for the driver. It is `RUNNING` and live.
@@ -66,6 +69,9 @@ pub struct MarketLiveness {
     pub(super) decides_elsewhere: bool,
     /// The workflow type of the run.
     pub(super) workflow_name: String,
+    /// The builds that may claim each market row of the run, by the build
+    /// that the row requires.
+    pub(super) allowed_builds: HashMap<String, Vec<String>>,
 }
 
 impl MarketLiveness {
@@ -77,7 +83,14 @@ impl MarketLiveness {
             claimants: claims.claimants(),
             decides_elsewhere: claims.decision().is_some(),
             workflow_name,
+            allowed_builds: claims.allowed_builds(),
         }
+    }
+
+    /// The builds that may claim a row that requires `required`. A row
+    /// whose builds the read lost gets no build, so no process claims it.
+    fn builds(&self, required: &str) -> &[String] {
+        self.allowed_builds.get(required).map_or(&[], Vec::as_slice)
     }
 
     /// Whether the claimant of a held row lives. A row with no claimant
@@ -135,6 +148,9 @@ impl Liveness for SqliteLiveness {
                             task.required_capabilities
                                 .as_ref()
                                 .and_then(serde_json::Value::as_str),
+                            task.required_build_id
+                                .as_deref()
+                                .map(|build| market.builds(build)),
                         )
                     }),
                 claimant_is_live: (task.state == "RUNNING")
@@ -167,9 +183,13 @@ impl Liveness for SqliteLiveness {
         let market = &self.market;
         if market.decides_elsewhere {
             return WorkflowTaskLiveness {
-                has_live_worker: market
-                    .pollers
-                    .decide(&task.queue_name, &market.workflow_name),
+                has_live_worker: market.pollers.decide(
+                    &task.queue_name,
+                    &market.workflow_name,
+                    task.required_build_id
+                        .as_deref()
+                        .map(|build| market.builds(build)),
+                ),
                 claimant_is_live: (task.state == "RUNNING")
                     .then(|| market.claimant_is_live(task.worker_id.as_deref())),
             };
@@ -261,11 +281,13 @@ pub(super) fn snapshot_in_market(
     snapshot.tasks = tasks
         .into_iter()
         .map(|row| {
-            let state = row
-                .remote
-                .as_ref()
-                .map(|key| market.claims.of_task(market.key, key));
-            task(row, registered, state.as_ref())
+            let claim = row.remote.as_ref().map(|key| {
+                (
+                    market.claims.of_task(market.key, key),
+                    market.claims.builds_of_task(market.key, key),
+                )
+            });
+            task(row, registered, claim.as_ref())
         })
         .collect();
     snapshot.workflow_task = market
@@ -297,12 +319,18 @@ const ACTIVITY_TASK: &str = "activity";
 /// requirement. Its first claim freezes the registered `requires` and then
 /// gates on them. So the row takes them here, as the Postgres report falls
 /// back to the registry for a row with no snapshot. A frozen row keeps the
-/// value that it froze. `market` is the claim state of a remote row.
+/// value that it froze. `market` is the claim state of a remote row, with
+/// the builds that may claim its market row. The first of them is the build
+/// that the run requires.
 fn task(
     row: DiagnoseTaskRow,
     registered: &HashMap<String, String>,
-    market: Option<&ClaimState>,
+    claim: Option<&(ClaimState, Option<Vec<String>>)>,
 ) -> DiagnoseTask {
+    let market = claim.map(|(state, _)| state);
+    let required_build_id = claim
+        .and_then(|(_, builds)| builds.as_ref())
+        .map(|builds| builds.first().cloned().unwrap_or_default());
     let required_capabilities = row.required_capabilities.or_else(|| {
         (!row.defaults_frozen)
             .then(|| registered.get(&row.activity_name).cloned())
@@ -326,7 +354,7 @@ fn task(
         concurrency_key: row.concurrency_key,
         concurrency_cap: row.concurrency_cap,
         task_type: ACTIVITY_TASK.to_owned(),
-        required_build_id: None,
+        required_build_id,
         required_capabilities: required_capabilities.map(serde_json::Value::String),
         session_id: row.session_id.map(|session| session.as_uuid()),
         sticky_worker_id: row.session_worker_id,
@@ -340,6 +368,9 @@ fn task(
 
 /// The workflow task of a decision that the task market holds.
 fn market_workflow_task(decision: MarketDecision) -> DiagnoseWorkflowTask {
+    let required_build_id = decision
+        .builds
+        .map(|builds| builds.first().cloned().unwrap_or_default());
     let (state, worker_id) = match decision.state {
         ClaimState::Waiting => ("PENDING", None),
         ClaimState::Held { claimant, .. } => ("RUNNING", Some(claimant)),
@@ -350,7 +381,7 @@ fn market_workflow_task(decision: MarketDecision) -> DiagnoseWorkflowTask {
         worker_id,
         queue_name: decision.queue,
         scheduled_at: decision.posted_at,
-        required_build_id: None,
+        required_build_id,
         required_capabilities: None,
         session_id: None,
         sticky_worker_id: None,

@@ -185,6 +185,7 @@ async fn serving(market: &Arc<Market>, dir: &std::path::Path) -> Serving {
         breakers: Arc::new(autumn_harvest::circuit_breaker::CircuitBreakerRegistry::empty()),
         metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
         worker_build: String::new(),
+        task_outcomes: Arc::default(),
         write_ledger: None,
         result_caps: HashMap::new(),
     }

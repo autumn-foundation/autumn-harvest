@@ -95,8 +95,8 @@ use autumn_harvest::payload_codec::PayloadCodecs;
 use autumn_harvest::poison_pill::{OrphanClaim, OrphanWitness, ReclaimAction, quarantine_decision};
 use autumn_harvest_sqlite::remote_wire;
 use autumn_harvest_sqlite::{
-    ContextFn, DecisionAdmit, RemoteAdmission, RemoteAdmit, RemoteDecision, RemoteKey,
-    RemoteResult, RemoteRunning, RemoteTask, RemoteVerdict, SqliteError, SqliteRuntime,
+    ContextFn, DECIDER_REVISION, DecisionAdmit, RemoteAdmission, RemoteAdmit, RemoteDecision,
+    RemoteKey, RemoteResult, RemoteRunning, RemoteTask, RemoteVerdict, SqliteError, SqliteRuntime,
 };
 use autumn_web::db::RuntimeConnection;
 use diesel::sql_types::{BigInt, Integer, Nullable, Text};
@@ -128,7 +128,10 @@ use super::workers::{Sighting, Workers};
 /// serving process claims the row only when its labels meet it.
 /// `claimant_build` is the build of the claimant. `admission` holds the
 /// start that the file of the task admitted, as JSON. A claimed activity
-/// row with no admission runs no body yet.
+/// row with no admission runs no body yet. `revision` is the lowest wire
+/// revision of a decider that may claim a decision row, see
+/// `autumn_harvest_sqlite::DECIDER_REVISION`. A row of an older build has
+/// none, so each decider may claim it.
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     target_key    TEXT    NOT NULL,
@@ -156,6 +159,7 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     claimant_build TEXT,
     admission     TEXT,
     progress      TEXT,
+    revision      BIGINT,
     PRIMARY KEY (target_key, task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks_state
@@ -167,7 +171,7 @@ const HAS_COLUMN_SQL: &str = "SELECT COUNT(*) AS n FROM pragma_table_info('harve
      WHERE name = ?";
 
 /// The columns that a later build added, with the DDL of each add.
-const ADDED_COLUMNS: [(&str, &str); 6] = [
+const ADDED_COLUMNS: [(&str, &str); 7] = [
     (
         "builds",
         "ALTER TABLE harvest_fleet_tasks ADD COLUMN builds TEXT",
@@ -192,6 +196,10 @@ const ADDED_COLUMNS: [(&str, &str); 6] = [
         "progress",
         "ALTER TABLE harvest_fleet_tasks ADD COLUMN progress TEXT",
     ),
+    (
+        "revision",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN revision BIGINT",
+    ),
 ];
 
 /// The index of the erasure delete. It names `exec_id`, so it follows the
@@ -203,8 +211,8 @@ const EXEC_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks
 /// its crash strikes. A new attempt starts at none.
 const PUBLISH_SQL: &str = "INSERT INTO harvest_fleet_tasks \
      (target_key, task_id, attempt, reclaims, name, queue, kind, task, builds, exec_id, requires, \
-      admission, state, posted_at, updated_at) \
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
+      admission, revision, state, posted_at, updated_at) \
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
      ON CONFLICT (target_key, task_id) DO UPDATE SET \
       crash_strikes = CASE WHEN harvest_fleet_tasks.attempt = excluded.attempt \
                       THEN harvest_fleet_tasks.crash_strikes ELSE 0 END, \
@@ -212,6 +220,7 @@ const PUBLISH_SQL: &str = "INSERT INTO harvest_fleet_tasks \
       queue = excluded.queue, kind = excluded.kind, task = excluded.task, state = 'PENDING', \
       builds = excluded.builds, exec_id = excluded.exec_id, requires = excluded.requires, \
       claimant = NULL, claimed_at = NULL, claimant_build = NULL, admission = excluded.admission, \
+      revision = excluded.revision, \
       heartbeat = NULL, result = NULL, error = NULL, progress = NULL, \
       posted_at = excluded.posted_at, updated_at = excluded.updated_at";
 
@@ -257,9 +266,10 @@ const PUBLISH_BATCH: usize = 64;
 const CLAIM_PAGE: i64 = 32;
 
 /// The build rule of a claim: a row with builds needs the build of the
-/// claimant among them.
-const ELIGIBLE: &str =
-    "(builds IS NULL OR EXISTS (SELECT 1 FROM json_each(builds) WHERE value = ?))";
+/// claimant among them. A decision row also needs a decider of its wire
+/// revision. The second parameter is the revision of the claimant.
+const ELIGIBLE: &str = "(builds IS NULL OR EXISTS (SELECT 1 FROM json_each(builds) WHERE value = ?)) \
+     AND COALESCE(revision, 0) <= ?";
 
 /// The poll interval of a serving process, when no commit wakes it.
 const POLL: Duration = Duration::from_secs(1);
@@ -520,6 +530,9 @@ struct Published<'a> {
     /// The admission at the publish. Only a decision with no concurrency
     /// key has one.
     admission: Option<&'static str>,
+    /// The lowest wire revision of a decider that may claim the row. An
+    /// activity row has 0.
+    revision: u32,
 }
 
 /// The builds of a published row as a JSON array. `None` lets each build
@@ -1042,13 +1055,15 @@ impl Market {
         Ok(())
     }
 
-    /// Hand the new live chunks of the activity `row` to its driver `own`.
+    /// Hand the new live chunks of the claimed `row` to its driver `own`.
+    /// An activity row holds the chunks of its body. A decision row holds
+    /// the chunks of the local activity of its cycle.
     ///
     /// A chunk is best-effort, as on Postgres. A batch that does not parse,
     /// or a driver that is gone, hands over nothing and keeps the cursor.
     async fn relay(&self, row: &Row, own: &mpsc::WeakSender<Command>) {
         // A row that waits for a claim holds no live attempt.
-        if row.kind != ACTIVITY || !matches!(row.state.as_str(), "RUNNING" | "DONE") {
+        if !matches!(row.state.as_str(), "RUNNING" | "DONE") {
             return;
         }
         let Some(sealed) = row
@@ -1504,6 +1519,7 @@ impl Market {
             exec: task.exec_id.to_string(),
             requires: task.required_capabilities.clone(),
             admission: None,
+            revision: 0,
         };
         self.publish_row(row).await
     }
@@ -1523,6 +1539,7 @@ impl Market {
             exec: decision.exec_id.to_string(),
             requires: None,
             admission: (!decision.needs_admission()).then_some(DECISION_ADMITTED),
+            revision: decision.min_revision,
         };
         self.publish_row(row).await
     }
@@ -1545,6 +1562,7 @@ impl Market {
             .bind::<Text, _>(row.exec)
             .bind::<Nullable<Text>, _>(row.requires)
             .bind::<Nullable<Text>, _>(row.admission)
+            .bind::<BigInt, _>(i64::from(row.revision))
             .bind::<BigInt, _>(now)
             .bind::<BigInt, _>(now)
             .execute(&mut conn)
@@ -1743,7 +1761,9 @@ impl Market {
         for name in names {
             query = query.bind::<Text, _>(name.clone());
         }
-        query = query.bind::<Text, _>(self.build.clone());
+        query = query
+            .bind::<Text, _>(self.build.clone())
+            .bind::<BigInt, _>(i64::from(DECIDER_REVISION));
         if let Some((posted_at, target_key, task_id)) = after {
             query = query
                 .bind::<BigInt, _>(*posted_at)
@@ -1781,6 +1801,7 @@ impl Market {
         .bind::<Text, _>(candidate.target_key.clone())
         .bind::<Text, _>(candidate.task_id.clone())
         .bind::<Text, _>(self.build.clone())
+        .bind::<BigInt, _>(i64::from(DECIDER_REVISION))
         .load(conn)
         .await
         .map_err(|error| format!("task market claim: {error}"))?;
@@ -1851,11 +1872,14 @@ impl Market {
         Ok(changed > 0)
     }
 
-    /// Write the live chunks `batch` of `claim`, sealed with `codecs`.
-    /// Returns `false` when the claim is no longer current.
+    /// Write the live chunks `batch` of the claim `fence`, sealed with
+    /// `codecs`. Returns `false` when the claim is no longer current.
+    ///
+    /// An activity claim writes the chunks of its body. A decision claim
+    /// writes the chunks of the local activity of its cycle.
     async fn relay_progress(
         &self,
-        claim: &Claim,
+        fence: &ClaimFence<'_>,
         batch: &[autumn_harvest::activity_progress::ActivityProgress],
         codecs: &PayloadCodecs,
     ) -> Result<bool, String> {
@@ -1868,7 +1892,7 @@ impl Market {
             .bind::<Text, _>(sealed.to_string())
             .bind::<BigInt, _>(now_ms());
         let mut conn = self.conn().await?;
-        let changed = fenced(query, &claim.fence())
+        let changed = fenced(query, fence)
             .execute(&mut conn)
             .await
             .map_err(|error| format!("task market progress: {error}"))?;
@@ -2297,7 +2321,10 @@ async fn apply_decision_on(
     let sender = own.upgrade()?;
     let (reply, answer) = oneshot::channel();
     sender
-        .send(Command::ApplyRemoteDecision { verdict, reply })
+        .send(Command::ApplyRemoteDecision {
+            verdict: Box::new(verdict),
+            reply,
+        })
         .await
         .ok()?;
     match answer.await.ok()? {
@@ -2311,18 +2338,19 @@ async fn apply_decision_on(
     }
 }
 
-/// Write the waiting live chunks of `claim` to its row on `market`, if any
-/// came since the last write. A failed write keeps them for the next flush.
+/// Write the waiting live chunks of the claim `fence` to its row on
+/// `market`, if any came since the last write. A failed write keeps them for
+/// the next flush.
 async fn flush_progress(
     market: &Market,
-    claim: &Claim,
+    fence: &ClaimFence<'_>,
     relay: &ProgressRelay,
     codecs: &PayloadCodecs,
 ) {
     let Some(batch) = relay.pending() else {
         return;
     };
-    match market.relay_progress(claim, &batch, codecs).await {
+    match market.relay_progress(fence, &batch, codecs).await {
         Ok(_) => relay.sent(&batch),
         Err(error) => {
             tracing::warn!(%error, "harvest-sqlite task market progress write failed");
@@ -2426,6 +2454,9 @@ pub struct Serving {
     pub metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
     /// The build of this process, the `build_id` label of each attempt.
     pub worker_build: String,
+    /// The outlier window of this process. Each remote attempt counts in
+    /// it, as a Postgres worker counts each task that it runs.
+    pub task_outcomes: Arc<autumn_harvest::worker_outlier::TaskOutcomeWindow>,
     /// `HarvestBuilder::write_ledger`. A body stages its entries under it,
     /// and the driver stores them with the completion.
     pub write_ledger: Option<Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
@@ -2471,7 +2502,17 @@ impl Serving {
                         continue;
                     }
                     let claim = Arc::new(claim);
-                    let verdict = self.decide_beating(&mut decider, &claim, stop).await;
+                    // The decider runtime runs with no build, because the
+                    // claim already matched the build of this process. The
+                    // verdict names that build, so the settle can check it
+                    // against the compat pairs of now.
+                    let verdict =
+                        self.decide_beating(&mut decider, &claim, stop)
+                            .await
+                            .map(|verdict| RemoteVerdict {
+                                build: self.market.build.clone(),
+                                ..verdict
+                            });
                     let posted = match &verdict {
                         Some(verdict) => {
                             self.post_until_settled(stop, || {
@@ -2508,18 +2549,34 @@ impl Serving {
     /// The beat runs in the task that polls the decision. So a body that
     /// blocks its thread stops the beat too, and the driver cuts the claim.
     /// `None` at a stop, at the drain deadline, or when the claim is gone.
+    ///
+    /// The stream hub of the run lives on the driver of its file. So the
+    /// live chunks of the local activity of the cycle wait in a relay. Each
+    /// beat writes them to the row, and the last chunks go before the
+    /// verdict, as the chunks of a remote activity go.
     async fn decide_beating(
         &self,
         decider: &mut SqliteRuntime,
         claim: &Arc<DecisionClaim>,
         stop: &CancellationToken,
     ) -> Option<RemoteVerdict> {
-        let decide = self.scoped_to(&claim.target_key, decider.decide_remote(&claim.decision));
+        let relay = Arc::new(ProgressRelay::default());
+        let decide = self.scoped_to(
+            &claim.target_key,
+            decider.decide_remote_relaying(
+                &claim.decision,
+                Some(Arc::clone(&relay) as Arc<dyn ActivityProgressSink>),
+            ),
+        );
         let halt = self.halted(stop);
-        beat_beside(decide, halt, self.market.decision_beat, || {
+        let codecs = Arc::new(self.codecs.clone());
+        let beside = beat_beside(decide, halt, self.market.decision_beat, || {
             let market = Arc::clone(&self.market);
             let claim = Arc::clone(claim);
+            let relay = Arc::clone(&relay);
+            let codecs = Arc::clone(&codecs);
             async move {
+                flush_progress(&market, &claim.fence(), &relay, &codecs).await;
                 match market.beat_decision(&claim).await {
                     Ok(true) => true,
                     Ok(false) => {
@@ -2536,8 +2593,15 @@ impl Serving {
                 }
             }
         })
-        .await
-        .out
+        .await;
+        let verdict = beside.out?;
+        // A beat in flight ends first. Its older chunks then never land
+        // after the last chunks.
+        if let Some(write) = beside.writing {
+            let _ = write.await;
+        }
+        flush_progress(&self.market, &claim.fence(), &relay, &self.codecs).await;
+        Some(verdict)
     }
 
     /// End at `stop` or at the drain deadline.
@@ -2825,6 +2889,7 @@ impl Serving {
             admission,
             metrics: &self.metrics,
             worker_build: &self.worker_build,
+            task_outcomes: Some(&self.task_outcomes),
             write_ledger: self.write_ledger.as_ref(),
             progress: Some(Arc::clone(&relay) as Arc<dyn ActivityProgressSink>),
             max_result_bytes: self.result_caps.get(&claim.task.name).copied(),
@@ -2847,7 +2912,7 @@ impl Serving {
             let latest = Arc::clone(&latest);
             let codecs = Arc::clone(&codecs);
             async move {
-                flush_progress(&market, &claim, &relay, &codecs).await;
+                flush_progress(&market, &claim.fence(), &relay, &codecs).await;
                 let details = latest
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -2886,7 +2951,7 @@ impl Serving {
         }
         // The last chunks go before the result, so the driver relays them
         // before it applies the result.
-        flush_progress(&self.market, claim, &relay, &self.codecs).await;
+        flush_progress(&self.market, &claim.fence(), &relay, &self.codecs).await;
         let posted = self
             .post_until_settled(stop, || self.market.post(claim, &result, &self.codecs))
             .await;
@@ -3046,6 +3111,9 @@ mod admit_race_tests;
 
 #[cfg(test)]
 mod decision_hold_tests;
+
+#[cfg(test)]
+mod decision_revision_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3340,7 +3408,7 @@ mod tests {
         let codecs = PayloadCodecs::default();
         assert!(
             market
-                .relay_progress(&claim, std::slice::from_ref(&chunk), &codecs)
+                .relay_progress(&claim.fence(), std::slice::from_ref(&chunk), &codecs)
                 .await
                 .unwrap()
         );
@@ -3357,7 +3425,7 @@ mod tests {
         };
         assert!(
             !market
-                .relay_progress(&stale, &[chunk], &codecs)
+                .relay_progress(&stale.fence(), &[chunk], &codecs)
                 .await
                 .unwrap()
         );

@@ -1,8 +1,9 @@
-//! The Vantage schedule page over the slot files.
+//! The Vantage schedule and DAG pages over the slot files.
 //!
 //! A Postgres schedule page reads every shard. Slot mode keeps that rule
 //! over its files: the page reads each slot file and the control file, as
-//! each shard.
+//! each shard. The dead-letter page is in `dlq_parity`, and the workers
+//! page in `workers_parity`.
 
 use super::*;
 
@@ -118,5 +119,98 @@ async fn each_run_list_page_reads_every_slot_file() {
         let html = String::from_utf8(response.body.clone()).unwrap();
         assert!(html.contains(exec.as_str()), "the detail page of {exec}");
     }
+}
+
+/// The `Yes` cells of a Vantage page.
+fn yes_cells(html: &str) -> usize {
+    html.matches("<td>Yes</td>").count()
+}
+
+/// The DAG list reads the schedule of each DAG from its home slot, and the
+/// detail page lists a run of the home slot. A pause of the schedule in the
+/// home slot shows on the list. No file reads as unavailable. Twin of the
+/// Postgres DAG pages, which read each shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_dags_read_the_home_slot_of_each_dag() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("a.harvest.db");
+    let host = boot_plugin(
+        dir.path(),
+        "a",
+        plugin(N, &control).workflow_schedule(dag_schedule(Duration::from_secs(3600))),
+    );
+    let home = router(N).pick_for_dag("slot_dag");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while schedule_names(&host.slot_file(home)).is_empty() {
+        assert!(Instant::now() < deadline, "the home slot holds no schedule");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let page = host.client.get("/harvest/ui/dags").send().await;
+    page.assert_ok();
+    let before = String::from_utf8(page.body.clone()).unwrap();
+    assert!(before.contains("slot_dag"), "the DAG row: {before}");
+    assert!(
+        !before.contains("class=\"shard-error\""),
+        "each file reads: {before}"
+    );
+
+    let list = host.client.get("/harvest/admin/schedules").send().await;
+    list.assert_ok();
+    let list: Value = list.json();
+    let id = list
+        .as_array()
+        .expect("a complete list is a bare array")
+        .iter()
+        .find(|row| row["name"] == "slot_dag")
+        .and_then(|row| row["id"].as_str())
+        .expect("the DAG schedule id")
+        .to_owned();
+    host.client
+        .post(&format!("/harvest/admin/schedules/{id}/pause"))
+        .json(&json!({}))
+        .send()
+        .await
+        .assert_ok();
+    let page = host.client.get("/harvest/ui/dags").send().await;
+    page.assert_ok();
+    let after = String::from_utf8(page.body.clone()).unwrap();
+    assert_eq!(
+        yes_cells(&after),
+        yes_cells(&before) + 1,
+        "the pause in the home slot shows: {after}"
+    );
+    assert!(
+        !after.contains("class=\"shard-error\""),
+        "each file reads: {after}"
+    );
+
+    // A paused DAG schedule refuses a trigger, so the run waits for the
+    // resume.
+    host.client
+        .post(&format!("/harvest/admin/schedules/{id}/resume"))
+        .json(&json!({}))
+        .send()
+        .await
+        .assert_ok();
+    let triggered = host
+        .client
+        .post("/harvest/dags/slot_dag/trigger")
+        .json(&json!({}))
+        .send()
+        .await;
+    triggered.assert_status(201);
+    let triggered: Value = triggered.json();
+    let exec = triggered["execution_id"]
+        .as_str()
+        .expect("a run")
+        .to_owned();
+    let parsed: ExecutionId = exec.parse().unwrap();
+    assert_eq!(parsed.shard(), home, "the run lives on the home slot");
+    let page = host.client.get("/harvest/ui/dags/slot_dag").send().await;
+    page.assert_ok();
+    let detail = String::from_utf8(page.body.clone()).unwrap();
+    assert!(detail.contains(&exec), "the detail lists the run: {detail}");
     host.close_all().await;
 }
