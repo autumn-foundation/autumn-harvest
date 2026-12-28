@@ -372,6 +372,12 @@ pub(super) struct OwnerWatch {
     sent: Vec<(u16, OwnerHost)>,
 }
 
+impl Default for OwnerWatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OwnerWatch {
     /// A watch that begins now.
     pub(super) fn new() -> Self {
