@@ -754,11 +754,14 @@ async fn count_listeners(db: &TestPg) -> i64 {
         n: i64,
     }
     let mut conn = db.pool.get().await.expect("pool connection");
-    diesel::sql_query("SELECT COUNT(*) AS n FROM pg_stat_activity WHERE query LIKE 'LISTEN %'")
-        .get_result::<Count>(&mut conn)
-        .await
-        .expect("count LISTEN sessions")
-        .n
+    diesel::sql_query(
+        "SELECT COUNT(*) AS n FROM pg_stat_activity \
+         WHERE datname = current_database() AND query LIKE 'LISTEN %'",
+    )
+    .get_result::<Count>(&mut conn)
+    .await
+    .expect("count LISTEN sessions")
+    .n
 }
 
 /// Counts the `UpdateAdmitted` events of one execution.
