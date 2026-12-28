@@ -857,3 +857,28 @@ async fn retry_empty_from_nodes_is_bad_request() {
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+// ── a run of another type -> 404 ────────────────────────────────────────────
+
+/// Twin of the SQLite test of the same name. A run of another type is not a
+/// run of the DAG, so the retry answers `404` and names both.
+#[tokio::test]
+async fn a_run_of_another_type_does_not_retry() {
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let app = build_app(&pool);
+    let mut conn = establish(&url).await;
+
+    let exec_id = seed_run(&mut conn, "not_a_dag_wf", "other-1", Vec::new(), "RUNNING").await;
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/dags/linear_retry_dag/runs/{exec_id}/retry"),
+        json!({ "from_nodes": ["step_c"], "reason": "x", "operator_id": "oncall" }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let message = format!("execution {exec_id} is not a run of DAG 'linear_retry_dag'");
+    assert!(body.to_string().contains(&message), "{body}");
+}

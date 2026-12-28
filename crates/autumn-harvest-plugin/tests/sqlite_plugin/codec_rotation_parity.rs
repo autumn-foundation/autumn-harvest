@@ -59,6 +59,7 @@ async fn an_unrotated_deployment_reports_a_clean_zero_state() {
     let (status, body) = get(&client, "/admin/codec/rotation").await;
 
     assert_eq!(status, 200, "{body}");
+    super::wire_contract::codec_rotation_shape(&body);
     assert_eq!(body["active_key_id"], "legacy");
     assert_eq!(body["registered_key_ids"], json!([]));
     assert_eq!(body["rows_remaining_total"], json!(0));

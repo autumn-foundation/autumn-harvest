@@ -71,3 +71,17 @@ kind = ["write", "read"]
 tables = ["harvest_activity_default_overrides", "harvest_tasks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/run_defaults.md"
+
+["adopt_into_fleet_store"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl", "read", "write"]
+tables = ["harvest_activity_default_overrides", "harvest_fleet_store_adoptions", "harvest_run_default_overrides"]
+measured = "unmeasured"
+
+["open_fleet_store"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = []
+tables = []
+measured = "unmeasured"

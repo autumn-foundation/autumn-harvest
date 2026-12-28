@@ -1131,6 +1131,7 @@ pub async fn acquires_beside_timer(ctx: &WorkflowContext, _n: i64) -> Result<(),
 /// A mutex acquire that shares its batch with a timer.
 ///
 /// `ctx.timer` emits `StartTimer`. Postgres refuses an acquire beside it too.
+/// The suite checks both refusals.
 pub fn rejects_acquire_beside_timer() -> Scenario {
     Scenario::new(
         "rejects_acquire_beside_timer",
@@ -1139,6 +1140,7 @@ pub fn rejects_acquire_beside_timer() -> Scenario {
         &[],
     )
     .rejected("AcquireMutex")
+    .refused_on_postgres(&["unsupported commands", "AcquireMutex", "StartTimer"])
 }
 
 #[workflow]

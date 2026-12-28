@@ -77,6 +77,50 @@ async fn ui_schedules_multi_shard() {
     host.close_all().await;
 }
 
+/// A Vantage page that lists runs reads each slot file, as the Postgres page
+/// reads each shard. A page that reads only one file answers `200` too, so
+/// the status guard of `sqlite_plugin::ui_parity` cannot see it. This guard
+/// puts one run on each slot and looks for each run on each list page. The
+/// detail page of each run answers too.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_run_list_page_reads_every_slot_file() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("a.harvest.db");
+    let host = boot_plugin(dir.path(), "a", plugin(N, &control));
+    let slots = fleet_slot_shards(N).expect("a slot count");
+    let mut runs = Vec::new();
+    for (n, slot) in slots.iter().enumerate() {
+        let id = id_on(N, "slot_flow", *slot, &format!("page-{n}"));
+        runs.push(start(&host.client, "slot_flow", &id, json!(true)).await);
+    }
+
+    for page in [
+        "/harvest/ui/workflows",
+        "/harvest/ui/workflows?workflow_name=slot_flow",
+    ] {
+        let response = host.client.get(page).send().await;
+        response.assert_ok();
+        let html = String::from_utf8(response.body.clone()).unwrap();
+        for (slot, exec) in slots.iter().zip(&runs) {
+            assert!(
+                html.contains(exec.as_str()),
+                "{page} leaves out the run {exec} of slot {slot:?}"
+            );
+        }
+    }
+    for exec in &runs {
+        let response = host
+            .client
+            .get(&format!("/harvest/ui/workflows/{exec}"))
+            .send()
+            .await;
+        response.assert_ok();
+        let html = String::from_utf8(response.body.clone()).unwrap();
+        assert!(html.contains(exec.as_str()), "the detail page of {exec}");
+    }
+}
+
 /// The `Yes` cells of a Vantage page.
 fn yes_cells(html: &str) -> usize {
     html.matches("<td>Yes</td>").count()

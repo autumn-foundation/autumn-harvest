@@ -642,6 +642,7 @@ async fn bulk_replay_dry_run_previews_without_writing() {
     )
     .await;
     assert_eq!(preview.status, 200, "{preview:?}");
+    super::wire_contract::dead_letter_bulk_shape(&preview.body);
     assert_eq!(preview.body["matched"], 3);
     assert_eq!(preview.body["acted_on"], 0);
     assert_eq!(preview.body["dry_run"], true);
@@ -669,6 +670,7 @@ async fn bulk_replay_drains_the_rows_and_audits_once() {
     )
     .await;
     assert_eq!(replay.status, 200, "{replay:?}");
+    super::wire_contract::dead_letter_bulk_shape(&replay.body);
     assert_eq!(replay.body["matched"], 3);
     assert_eq!(replay.body["acted_on"], 3);
     assert_eq!(replay.body["skipped"], 0);
@@ -1006,6 +1008,7 @@ async fn a_single_replay_of_a_running_run_is_accepted() {
 
     let replay = post(&client, &format!("/dead-letters/{id}/replay"), &json!({})).await;
     assert_eq!(replay.status, 202, "{replay:?}");
+    super::wire_contract::dead_letter_replay_shape(&replay.body);
     assert_eq!(
         replay.body,
         json!({ "ok": true, "dead_letter_id": id, "task_id": exec })
@@ -1136,6 +1139,7 @@ async fn redrive_dry_run_previews_without_mutation() {
         &json!({ "queue": "dryq", "dry_run": true }),
     )
     .await;
+    super::wire_contract::dlq_redrive_shape(&preview.body);
     assert_eq!(preview.status, 200, "{preview:?}");
     assert_eq!(preview.body["dry_run"], true);
     assert_eq!(preview.body["matched"], 1);

@@ -38,8 +38,9 @@ you need:
 
 - **Crash recovery across hosts with no data loss.** A process on the same
   volume takes over the files of a process that exits. A slot fleet host
-  takes over the slot files of a failed host from their replica. It loses
-  up to `rpo_secs` of acknowledged writes, and Postgres loses none. Without
+  takes over the slot files of a failed host from their replica. By
+  default it loses up to `rpo_secs` of acknowledged writes, and Postgres
+  loses none. The plugin option `ship_before_ack` loses none. Without
   a replica, the new owner starts from its own copy of each file, or from
   none. The control Harvest file does not move to another host (#2948).
 - **High throughput** — a single writer with `BEGIN IMMEDIATE` is not built for

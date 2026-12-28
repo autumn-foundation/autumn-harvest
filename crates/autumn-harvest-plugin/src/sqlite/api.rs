@@ -427,6 +427,29 @@ async fn probe_start(
     ))
 }
 
+/// The home slot file of the DAG `dag_name`.
+///
+/// A trigger forwards to the owner of the home slot. A patch reads the
+/// schedules of the file for its answer, and a read does not cross hosts.
+/// So a patch keeps the ownership refusal.
+async fn dag_home_file(
+    fleet: &HarvestFleet,
+    control: &HarvestSqlite,
+    dag_name: &str,
+    trigger: bool,
+) -> Result<HarvestSqlite, AutumnError> {
+    super::slots::dag_file(fleet, control, dag_name)
+        .await
+        .or_else(|refusal| {
+            if trigger {
+                fleet.forward_to_owner(refusal)
+            } else {
+                Err(refusal)
+            }
+        })
+        .map_err(map_error)
+}
+
 /// Serves a start that can only replay a claim.
 ///
 /// Only the file of a claim can serve the start, so the read creates no
@@ -526,9 +549,8 @@ async fn slot_scope(
                 Ok(control) => control,
                 Err(error) => return error.into_response(),
             };
-            let handle = super::slots::dag_file(fleet, &control, &dag_name)
-                .await
-                .map_err(map_error);
+            let trigger = request.method() == axum::http::Method::POST;
+            let handle = dag_home_file(fleet, &control, &dag_name, trigger).await;
             (request, handle)
         }
         SlotRoute::ById {
@@ -594,7 +616,17 @@ async fn start_route_file(
         Some(control) => Some(super::slots::start_file(fleet, control, workflow_name, route).await),
         None => super::slots::start_slot_file(fleet, workflow_name, route).await,
     };
-    opened.map_or_else(|| Err(no_control()), |opened| opened.map_err(map_error))
+    // A slot of another host takes the start through the inbox, and its
+    // owner applies it, as a webhook start does. The client gets the answer
+    // of the owner, so it needs no retry on another host.
+    opened.map_or_else(
+        || Err(no_control()),
+        |opened| {
+            opened
+                .or_else(|refusal| fleet.forward_to_owner(refusal))
+                .map_err(map_error)
+        },
+    )
 }
 
 /// The core routes, on the control Harvest or on one tenant.
@@ -695,6 +727,8 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::admin_reads::routes(flags))
         .merge(super::shards::routes(flags))
         .merge(super::queues::routes(flags))
+        .merge(super::task_priority::routes(flags))
+        .merge(super::eligibility::routes(flags))
         .merge(super::build_routing::routes(flags))
         .merge(super::status::routes(flags))
         .merge(super::version_reads::routes(flags))
@@ -843,7 +877,10 @@ fn sqlite_error(error: HarvestSqliteError) -> Result<SqliteError, AutumnError> {
         }
         // No driver answered a front write in time, or the file is between
         // two drivers. The client retries.
+        // A write that waits for the replica committed here, but the replica
+        // does not hold it yet. The client retries.
         HarvestSqliteError::FrontTimeout { .. }
+        | HarvestSqliteError::NotDurable { .. }
         | HarvestSqliteError::DrivenElsewhere { retry: true, .. } => {
             let _ = RETRY_AFTER.try_with(|retry| retry.set(Some(super::front::RETRY_AFTER_SECS)));
             AutumnError::service_unavailable_msg(error.to_string())
@@ -897,6 +934,7 @@ fn map_sqlite_error(error: SqliteError) -> AutumnError {
         // A handler error and a replay that diverges are `400` on Postgres.
         SqliteError::BlankWorkflowId
         | SqliteError::InvalidTenant(_)
+        | SqliteError::InvalidFairnessKey(_)
         | SqliteError::InvalidSignal(_)
         | SqliteError::InvalidSearchAttribute(_)
         | SqliteError::InvalidFilter(_)
@@ -2073,7 +2111,7 @@ struct SqliteStartBody {
     completion_callbacks: Option<Value>,
     /// The ambient headers of the run, as the Postgres body takes them.
     context_headers: Option<std::collections::HashMap<String, String>>,
-    priority: Option<Value>,
+    priority: Option<autumn_harvest::types::Priority>,
     fairness_key: Option<String>,
     idempotency_key: Option<String>,
     shard_id: Option<i32>,
@@ -2094,8 +2132,6 @@ impl SqliteStartBody {
             ("batch_key", self.batch_key.is_some()),
             ("batch_max_size", self.batch_max_size.is_some()),
             ("batch_max_wait", self.batch_max_wait.is_some()),
-            ("priority", self.priority.is_some()),
-            ("fairness_key", self.fairness_key.is_some()),
             ("shard_id", self.shard_id.is_some()),
             ("residency_key", self.residency_key.is_some()),
         ])
@@ -2367,6 +2403,11 @@ pub(super) async fn start(
     // `default`. A Postgres start takes the first declared queue, which is
     // `default` unless the code declares another queue first.
     options.queue = request.queue;
+    // The run stores its priority and fairness key, as on Postgres. Each
+    // activity task copies the priority, and the task market claims by
+    // both. The runtime checks the key with the Postgres rules.
+    options.priority = request.priority;
+    options.fairness_key = request.fairness_key;
     // The binding layer sets the verified tenant, and the new run keeps it.
     // The body cannot set a tenant (issue #1977).
     options.tenant = tenant;
@@ -3540,18 +3581,27 @@ mod tests {
     #[test]
     fn an_unsupported_start_option_is_refused_by_name() {
         let request = SqliteStartBody {
-            priority: Some(json!("high")),
-            fairness_key: Some("k".into()),
+            sla_secs: Some(5),
+            shard_id: Some(1),
             ..SqliteStartBody::default()
         };
         let error = request.refuse_unsupported().unwrap_err();
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
         let message = error.to_string();
         assert!(
-            message.contains("priority") && message.contains("fairness_key"),
+            message.contains("sla_secs") && message.contains("shard_id"),
             "{message}"
         );
         assert!(SqliteStartBody::default().refuse_unsupported().is_ok());
+        let ordered = SqliteStartBody {
+            priority: Some(autumn_harvest::types::Priority::High),
+            fairness_key: Some("k".into()),
+            ..SqliteStartBody::default()
+        };
+        assert!(
+            ordered.refuse_unsupported().is_ok(),
+            "a priority and a fairness key are honored"
+        );
         let queued = SqliteStartBody {
             queue: Some("q".into()),
             ..SqliteStartBody::default()

@@ -76,6 +76,7 @@ backend = ["sqlite"]
 kind = ["write"]
 tables = ["harvest_completion_trigger_fires"]
 measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"
 
 ["load_fire"]
 driver = "per_request"
@@ -132,3 +133,24 @@ kind = ["write"]
 tables = ["harvest_completion_trigger_outbox"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/completion_trigger.md"
+
+["fleet_triggers_since"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_completion_triggers"]
+measured = "unmeasured"
+
+["open_fleet_triggers"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_fleet_completion_triggers"]
+measured = "unmeasured"
+
+["put_fleet_trigger"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_fleet_completion_triggers"]
+measured = "unmeasured"

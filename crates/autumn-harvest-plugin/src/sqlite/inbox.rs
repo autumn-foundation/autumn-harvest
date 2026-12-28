@@ -356,6 +356,9 @@ pub struct Inbox {
     /// deadline. A fan-out reads it to skip the other slots of a silent
     /// owner host.
     silent: std::sync::Mutex<HashMap<i64, std::time::Instant>>,
+    /// The inbox key of the control file of this volume. See
+    /// [`CONTROL_KEY`].
+    control_key: String,
     /// The codecs that seal and open the payload fields of each row, as the
     /// task market seals its rows. See [`Inbox::with_codecs`].
     codecs: PayloadCodecs,
@@ -422,8 +425,21 @@ impl Inbox {
             cursors: std::sync::Mutex::default(),
             reading: Arc::default(),
             silent: std::sync::Mutex::default(),
+            control_key: CONTROL_KEY.to_owned(),
             codecs: PayloadCodecs::default(),
         })
+    }
+
+    /// The inbox with `key` as the key of the control file of this volume.
+    #[must_use]
+    pub fn for_control(mut self, key: String) -> Self {
+        self.control_key = key;
+        self
+    }
+
+    /// The inbox key of the control file of this volume.
+    pub fn control_key(&self) -> &str {
+        &self.control_key
     }
 
     /// This inbox, with the payload codecs `codecs` of the app.
@@ -483,7 +499,7 @@ impl Inbox {
     /// Post `op` for the file of the inbox key `name`, whose routing slot is
     /// `slot`, under the delivery id `id`. A row of the id that exists stays
     /// as it is. The relay posts an op for the control file with
-    /// [`CONTROL_KEY`] and the slot -1.
+    /// [`Inbox::control_key`] and the slot -1.
     ///
     /// # Errors
     ///
@@ -1752,8 +1768,15 @@ impl ControlInbox {
             let mut wake = self.inbox.wake();
             loop {
                 self.inbox.prune_logged().await;
-                if let Err(error) = self.inbox.drain_named(&self.control, CONTROL_KEY).await {
+                let key = self.inbox.control_key().to_owned();
+                if let Err(error) = self.inbox.drain_named(&self.control, &key).await {
                     tracing::warn!(%error, "cannot apply the inbox of the control file");
+                }
+                // A process of an older build posts with the shared key.
+                if key != CONTROL_KEY
+                    && let Err(error) = self.inbox.drain_named(&self.control, CONTROL_KEY).await
+                {
+                    tracing::warn!(%error, "cannot apply the older inbox rows of the control file");
                 }
                 tokio::select! {
                     () = stop.cancelled() => break,

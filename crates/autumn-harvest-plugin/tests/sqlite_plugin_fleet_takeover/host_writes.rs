@@ -129,6 +129,156 @@ async fn a_recompute_of_one_host_moves_a_run_of_another() {
     b.close_all().await;
 }
 
+/// A run-defaults change on host `a` is the change of every host. Host `b`
+/// reads it on its route at once, and its next start takes it within one
+/// cache TTL. Postgres keeps one override on the default shard, which each
+/// process reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_defaults_change_on_one_host_applies_on_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_hosts(dir.path());
+    let (_, key) = slot_key();
+    let (status, body) = send(
+        &a.client,
+        "PATCH",
+        "/harvest/admin/workflow-types/host_sla_flow/run-defaults",
+        &json!({ "sla_secs": 60 }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let read = b
+        .client
+        .get("/harvest/admin/workflow-types/host_sla_flow/run-defaults")
+        .send()
+        .await;
+    read.assert_ok();
+    let view: Value = read.json();
+    assert_eq!(view["override"]["sla_secs"], 60, "{view}");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut n = 0;
+    loop {
+        n += 1;
+        let exec = start_on_b(
+            &b.client,
+            "host_sla_flow",
+            &format!("defaults-{n}"),
+            Value::Null,
+        )
+        .await;
+        let sla: Option<i64> = open(&b.slot_file(&key))
+            .query_row(
+                "SELECT sla_ms FROM harvest_executions WHERE exec_id = ?1",
+                [&exec],
+                |row| row.get(0),
+            )
+            .expect("the run row");
+        if sla == Some(60_000) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a start on host b never took the override of host a: {sla:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// A completion trigger that host `a` creates reaches the control file of
+/// host `b`. Each host keeps its own control file, so the shared control
+/// database carries the row, and the list of host `b` shows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completion_trigger_of_one_host_reaches_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_hosts(dir.path());
+    let id = uuid::Uuid::new_v4();
+    let (status, body) = send(
+        &a.client,
+        "POST",
+        "/harvest/admin/completion-triggers",
+        &json!({
+            "id": id,
+            "source_workflow_name": "host_sla_flow",
+            "target_workflow_name": "host_throttled",
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let read = b
+            .client
+            .get("/harvest/admin/completion-triggers")
+            .send()
+            .await;
+        read.assert_ok();
+        let list: Value = read.json();
+        let rows = list.as_array().cloned().unwrap_or_default();
+        if rows.iter().any(|row| row["id"] == json!(id)) {
+            assert!(
+                rows.iter()
+                    .any(|row| row["id"] == json!(id)
+                        && row["target_workflow_name"] == "host_throttled"),
+                "{list}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the trigger of host a never reached host b: {list}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// A recompute on host `a` reads the override that host `a` stored, also
+/// in the slot file of host `b`. So it moves the run and reports nothing
+/// superseded, even when host `b` sees only its own control file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recompute_on_another_host_reads_the_shared_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_hosts(dir.path());
+    let (_, key) = slot_key();
+    let exec = start_on_b(&b.client, "host_sla_flow", "shared", Value::Null).await;
+    // Host `b` serves a change first, so its own control file holds an
+    // older value than the change of host `a` below.
+    let (status, body) = send(
+        &b.client,
+        "PATCH",
+        "/harvest/admin/workflow-types/host_sla_flow/run-defaults",
+        &json!({ "sla_secs": 30 }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = send(
+        &a.client,
+        "PATCH",
+        "/harvest/admin/workflow-types/host_sla_flow/run-defaults",
+        &json!({ "sla_secs": 90, "recompute_in_flight": true }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let report = &body["recompute"];
+    assert_eq!(report["superseded"], false, "{report}");
+    assert_eq!(report["unavailable_shards"], json!([]), "{report}");
+    let sla: Option<i64> = open(&b.slot_file(&key))
+        .query_row(
+            "SELECT sla_ms FROM harvest_executions WHERE exec_id = ?1",
+            [&exec],
+            |row| row.get(0),
+        )
+        .expect("the run row");
+    assert_eq!(sla, Some(90_000));
+    a.close_all().await;
+    b.close_all().await;
+}
+
 /// The override refill rate of the bucket `key` in `table` of the file at
 /// `path`. The bucket row must exist.
 fn override_of(path: &Path, table: &str, key: &str) -> Option<f64> {

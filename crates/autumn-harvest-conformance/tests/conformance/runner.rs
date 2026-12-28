@@ -191,4 +191,26 @@ async fn check_rejected(scenario: &Scenario, feature: &str) {
         scenario.name,
         run.outcome
     );
+    if !scenario.postgres_refusal.is_empty() {
+        check_postgres_refusal(scenario).await;
+    }
+}
+
+/// Postgres refuses the scenario too. The run ends `FAILED`, and the error
+/// holds each text of [`Scenario::postgres_refusal`].
+async fn check_postgres_refusal(scenario: &Scenario) {
+    let run = pg::run(scenario).await;
+    let Outcome::Failed(error) = &run.outcome else {
+        panic!(
+            "scenario `{}`: postgres must refuse the run, but it ended {:?}",
+            scenario.name, run.outcome
+        );
+    };
+    for text in scenario.postgres_refusal {
+        assert!(
+            error.contains(text),
+            "scenario `{}`: the postgres failure must name `{text}`: {error}",
+            scenario.name
+        );
+    }
 }

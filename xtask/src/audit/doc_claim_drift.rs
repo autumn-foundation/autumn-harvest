@@ -162,6 +162,56 @@ pub const STALE_CLAIMS: &[(&str, &str, &str)] = &[
         r"PR\s+#2052,\s+merged\s+to\s+`trunk-dev`,\s+not\s+yet\s+released",
         "the #1971 claim fix (PR #2052) shipped in 0.8.0, see docs/upgrading/0.8.0.md",
     ),
+    (
+        "docs/comparison.md",
+        r"live\s+tokens\s+reach\s+only\s+an\s+in-process",
+        "under HarvestPlugin, GET /workflows/{id}/stream serves live tokens on SQLite, see docs/streaming-progress.md",
+    ),
+    (
+        "docs/durable-promises.md",
+        r"`SQLite`\s+backend\s+has\s+no\s+idempotency\s+key",
+        "SqliteRuntime::send_signal_idempotent takes a key (issue #2028)",
+    ),
+    (
+        "docs/operations/schedule-overrides.md",
+        r"except\s+`queue_name`\s+\(#2948\)",
+        "a SQLite schedule override sets queue_name, see docs/sqlite-backend.md",
+    ),
+    (
+        "docs/operations/process-roles.md",
+        r"SQLite\s+backend\s+refuses\s+a\s+list",
+        "the SQLite boot resolves [harvest.worker] queues as Postgres does (issue #2479)",
+    ),
+    (
+        "docs/runbooks/nondeterminism-block.md",
+        r"refuses\s+`no_progress_minutes=`\s+with\s+a\s+`400`",
+        "the SQLite run list serves no_progress_minutes, see docs/sqlite-plugin.md",
+    ),
+    (
+        "docs/streaming-progress.md",
+        r"remote\s+SQLite\s+attempt\s+sends\s+no\s+live\s+chunk",
+        "the task market relays the live chunks of a remote attempt, see docs/sqlite-backend.md",
+    ),
+    (
+        "docs/agent-adapter.md",
+        r"yes\s+\(Postgres\s+only\)",
+        "the SQLite backend stores durable stream chunks, see docs/sqlite-backend.md",
+    ),
+    (
+        "docs/agent-adapter.md",
+        r"'waiting_approval'`,\s+Postgres\s+only",
+        "the SQLite run list serves the `filter` key, see docs/sqlite-plugin.md",
+    ),
+    (
+        "docs/agent-adapter.md",
+        r"SQLite\s+has\s+no\s+run\s+budget",
+        "the SQLite backend enforces the LLM caps of a quota policy, see docs/sqlite-backend.md",
+    ),
+    (
+        "examples/autoresearch/README.md",
+        r"SQLite\s+backend\s+refuses\s+a\s+quota\s+policy",
+        "the SQLite backend enforces a quota policy, see docs/sqlite-backend.md",
+    ),
 ];
 
 /// The compiled patterns of the audit.
@@ -845,6 +895,7 @@ fn self_test() -> std::result::Result<(), String> {
                 "- **No cross-shard workflows.** A single workflow's state.\n",
                 "No cell on this page\n  claims a throughput or latency comparison.\n",
                 "| default, with the #1971 claim fix (PR #2052, merged to `trunk-dev`, not yet released) |\n",
+                "- On SQLite, live tokens reach only an in-process `LiveSink`. No HTTP\n",
             ),
         ),
         (
@@ -876,7 +927,7 @@ fn self_test() -> std::result::Result<(), String> {
         .filter(|c| old_claims.iter().any(|(p, _)| *p == c.0))
         .collect();
     let found = stale_claim_findings(lookup(old_claims), &claims).map_err(|e| format!("{e:#}"))?;
-    check!(found.len() == 13, "{found:?}");
+    check!(found.len() == 14, "{found:?}");
 
     // True statements that a pin must not match.
     let current: &'static [(&'static str, &'static str)] = &[
@@ -889,6 +940,7 @@ fn self_test() -> std::result::Result<(), String> {
                 "There is no automatic regional failover.\n",
                 "Cross-shard composition is limited.\n",
                 "| default, with the #1971 claim fix (PR #2052, shipped in 0.8.0) |\n",
+                "- On SQLite, live tokens stay in the process that drives the run.\n",
             ),
         ),
         (

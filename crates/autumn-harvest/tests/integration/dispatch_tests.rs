@@ -2117,3 +2117,134 @@ async fn a_saturated_reference_returns_when_a_slot_frees() {
         "ten capped runs took {elapsed:?}"
     );
 }
+
+/// A held activity reference returns at the recheck time of the hold, not at
+/// the next poll. When the signal falls, the next delivery runs the task.
+/// Twin: `cost_hold::a_held_task_wakes_at_the_recheck_not_now` on SQLite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_task_wakes_at_the_recheck_not_now() {
+    let _serial = DISPATCH_SERIAL.lock().await;
+    let (url, _c) = setup_test_database_url_or_env().await;
+    let channel = Arc::new(MemoryDispatch::new());
+    // A long reconcile interval and a large backoff cap leave the recheck as
+    // the only thing that sets the release delay.
+    let _guard = install_with(
+        &channel,
+        DispatchSettings {
+            poll_interval: Duration::from_millis(20),
+            reconcile_interval: Duration::from_mins(1),
+            reconcile_batch: 100,
+            release_backoff_cap: Duration::from_secs(30),
+        },
+    );
+    let queue = format!("cost-recheck-{}", uuid::Uuid::new_v4().simple());
+    let mut conn = connect(&url).await;
+    let exec_id = start_on(&mut conn, "dispatch_cost_hold", &queue).await;
+
+    let high = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let signal = Arc::clone(&high);
+    let recheck = Duration::from_secs(3);
+    let registry = HandlerRegistry::with_state_and_telemetry(
+        vec![wf_info("dispatch_cost_hold", two_activity_workflow)],
+        vec![act_info("echo", echo_activity, None)],
+        empty_shared_state(),
+        Arc::new(TelemetryConfig::builder().build()),
+    )
+    .with_cost_hold(Some(
+        autumn_harvest::cost_hold::CostHold::new(move || signal.load(Ordering::SeqCst), ["echo"])
+            .with_recheck(recheck),
+    ));
+    let worker = Arc::new(
+        Worker::new(
+            worker_config(&queue, vec![ShardId::new(0)]),
+            Arc::new(registry),
+        )
+        .expect("worker should build"),
+    );
+
+    let pool = build_pool(&url);
+    let mut check = connect(&url).await;
+    with_worker(worker, pool.clone(), async {
+        let activity = wait_for_activity_row(&mut check, exec_id).await;
+        let releases = |channel: &MemoryDispatch| {
+            channel
+                .released_ids()
+                .iter()
+                .filter(|id| **id == activity)
+                .count()
+        };
+        let first = wait_for_releases(&channel, &releases, 1, Duration::from_secs(10)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            releases(&channel),
+            1,
+            "a held reference must not come back before the recheck"
+        );
+        wait_for_releases(&channel, &releases, 2, Duration::from_secs(10)).await;
+        assert!(
+            first.elapsed() >= Duration::from_millis(2500),
+            "the second release came after {:?}, before the recheck",
+            first.elapsed()
+        );
+        let held = tasks_for(&mut check, exec_id).await;
+        assert!(
+            held.iter()
+                .any(|row| row.id == activity && row.state == "PENDING"),
+            "a held task stays PENDING, got {held:?}"
+        );
+
+        high.store(false, Ordering::SeqCst);
+        wait_for_state(&mut check, exec_id, &["COMPLETED"], Duration::from_secs(30)).await;
+    })
+    .await;
+}
+
+/// Poll until the run has an activity task, and return its id.
+async fn wait_for_activity_row(conn: &mut AsyncPgConnection, exec_id: ExecutionId) -> uuid::Uuid {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let row: Option<uuid::Uuid> = diesel::sql_query(
+            "SELECT id FROM harvest_task_queue \
+             WHERE workflow_exec_id = $1 AND task_type = 'activity' LIMIT 1",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .get_result::<IdRow>(conn)
+        .await
+        .optional()
+        .expect("activity row")
+        .map(|row| row.id);
+        if let Some(id) = row {
+            return id;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "run {exec_id} scheduled no activity"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[derive(diesel::QueryableByName)]
+struct IdRow {
+    #[diesel(sql_type = diesel::sql_types::Uuid)]
+    id: uuid::Uuid,
+}
+
+/// Wait until `releases` counts `want`, and return the time it did.
+async fn wait_for_releases(
+    channel: &MemoryDispatch,
+    releases: &(impl Fn(&MemoryDispatch) -> usize + Sync),
+    want: usize,
+    timeout: Duration,
+) -> std::time::Instant {
+    let deadline = std::time::Instant::now() + timeout;
+    while releases(channel) < want {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the held reference was released {} times, want {want}",
+            releases(channel)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::time::Instant::now()
+}

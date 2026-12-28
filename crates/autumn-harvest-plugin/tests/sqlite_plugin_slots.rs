@@ -876,7 +876,8 @@ async fn a_by_id_lookup_with_an_uninspected_slot_answers_503_not_404() {
 }
 
 /// A route to a run on a slot that another host owns answers `421`, the
-/// status of the fleet fence.
+/// status of the fleet fence. A start on that slot goes to its owner
+/// through the inbox instead, as a webhook start does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slot_that_another_host_owns_answers_421() {
     let dir = tempfile::tempdir().unwrap();
@@ -891,13 +892,48 @@ async fn a_slot_that_another_host_owns_answers_421() {
         .send()
         .await
         .assert_status(421);
-    // A start of an id that hashes to the slot of host b is refused here.
-    a.client
-        .post("/harvest/workflows/slot_flow/start")
-        .json(&json!({ "workflow_id": id_on(2, "slot_flow", slot(8192), "again"), "input": false }))
-        .send()
-        .await
-        .assert_status(421);
+    // A start of an id that hashes to the slot of host b goes to host b.
+    let again = id_on(2, "slot_flow", slot(8192), "again");
+    let forwarded = start(&a.client, "slot_flow", &again, json!(false)).await;
+    assert_eq!(
+        forwarded.parse::<ExecutionId>().unwrap().shard(),
+        slot(8192)
+    );
+    wait_for(
+        &b.client,
+        &format!("/harvest/workflows/{forwarded}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// An HTTP start on a slot of another host reaches the owner through the
+/// inbox. It answers as on the owner, and a retry with the same idempotency
+/// key starts no second run. Postgres starts on any shard from any process.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_for_a_slot_of_another_host_goes_to_its_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), "a", 2, Some(("host-a", "0-8191")));
+    let b = boot(dir.path(), "b", 2, Some(("host-b", "8192-16383")));
+    let on_b = id_on(2, "slot_flow", slot(8192), "keyed");
+    let send = || {
+        a.client
+            .post("/harvest/workflows/slot_flow/start")
+            .header("Idempotency-Key", "forwarded-once")
+            .json(&json!({ "workflow_id": on_b, "input": true }))
+            .send()
+    };
+    let first = send().await;
+    first.assert_status(201);
+    let first: Value = first.json();
+    let exec = first["execution_id"].as_str().unwrap().to_owned();
+    assert_eq!(exec.parse::<ExecutionId>().unwrap().shard(), slot(8192));
+    assert_eq!(state_of(&b.client, &exec).await, "RUNNING");
+    let retry: Value = send().await.json();
+    assert_eq!(retry["execution_id"], exec.as_str(), "{retry}");
+
     a.close_all().await;
     b.close_all().await;
 }
@@ -959,13 +995,11 @@ async fn harvest_slots_spread_over_two_ownership_ranges() {
             let exec = start(&host.client, "slot_flow", &workflow_id, json!(false)).await;
             assert_eq!(exec.parse::<ExecutionId>().unwrap().shard(), slot(raw));
         }
+        // A start on a slot of the other host goes to that host.
         for raw in other {
-            host.client
-                .post("/harvest/workflows/slot_flow/start")
-                .json(&json!({ "workflow_id": id_on(4, "slot_flow", slot(raw), "spread"), "input": false }))
-                .send()
-                .await
-                .assert_status(421);
+            let workflow_id = id_on(4, "slot_flow", slot(raw), "spread-far");
+            let exec = start(&host.client, "slot_flow", &workflow_id, json!(false)).await;
+            assert_eq!(exec.parse::<ExecutionId>().unwrap().shard(), slot(raw));
         }
     }
     a.close_all().await;
@@ -1865,6 +1899,38 @@ async fn a_signal_with_start_attaches_to_a_live_run_off_its_hash_slot() {
     )
     .await;
     host.close_all().await;
+}
+
+/// A DAG trigger for a home slot of another host goes to its owner. A DAG
+/// patch reads the schedules of the home file for its answer, and a read
+/// does not cross hosts. So a patch there keeps the `421` of the fence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dag_of_another_host_triggers_there_and_refuses_a_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), "a", 2, Some(("host-a", "0-8191")));
+    let b = boot(dir.path(), "b", 2, Some(("host-b", "8192-16383")));
+    let home = router(2).pick_for_dag("slot_dag");
+    let (near, far) = if home == slot(8192) {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    let (status, body) = post(&near.client, "/harvest/dags/slot_dag/trigger", &json!({})).await;
+    assert_eq!(status, 201, "{body}");
+    let exec = body["execution_id"].as_str().unwrap().to_owned();
+    assert_eq!(exec.parse::<ExecutionId>().unwrap().shard(), home);
+    wait_for(&far.client, &format!("/harvest/workflows/{exec}"), |body| {
+        body["execution"]["state"] == "COMPLETED"
+    })
+    .await;
+    near.client
+        .patch("/harvest/dags/slot_dag")
+        .json(&json!({ "schedule_expr": "interval:60", "reason": "drill" }))
+        .send()
+        .await
+        .assert_status(421);
+    a.close_all().await;
+    b.close_all().await;
 }
 
 /// A DAG run lands on the home slot of the DAG, the slot of `pick_for_dag`.

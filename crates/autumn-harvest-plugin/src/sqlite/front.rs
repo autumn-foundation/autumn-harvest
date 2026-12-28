@@ -96,7 +96,75 @@ use super::inbox::Inbox;
 
 /// The inbox key of the control file. A fleet key name holds a colon, so
 /// no fleet file shares it.
+///
+/// Each volume has its own control file, but each host drains the shared
+/// control database. So a control file with a file path takes the key of
+/// [`control_key_of`]. A driver also drains this key, for the rows of a
+/// process that runs an older build.
 pub const CONTROL_KEY: &str = "control";
+
+/// The inbox key of the control file at `path`: `control/` and the volume
+/// id of that file.
+///
+/// The id lives in the file `<path>.inbox-key` beside the control file,
+/// at its canonical path. So two paths of one file share the id.
+/// The first process of the volume writes it. Each later process of that
+/// volume reads the same id. Another volume writes its own id, so no host
+/// applies a row of the control file of another host.
+///
+/// # Errors
+///
+/// Returns a message when the file cannot be read or written.
+pub fn control_key_of(path: &std::path::Path) -> Result<String, String> {
+    let path = canonical_file(path);
+    let mut name = path.as_os_str().to_owned();
+    name.push(".inbox-key");
+    let key_file = std::path::PathBuf::from(name);
+    let read = |file: &std::path::Path| {
+        std::fs::read_to_string(file)
+            .map(|text| text.trim().to_owned())
+            .map_err(|error| format!("cannot read {}: {error}", file.display()))
+    };
+    if key_file.exists() {
+        return read(&key_file);
+    }
+    let key = format!("{CONTROL_KEY}/{}", uuid::Uuid::new_v4());
+    let mut staged = key_file.as_os_str().to_owned();
+    staged.push(format!(".{}", uuid::Uuid::new_v4()));
+    let staged = std::path::PathBuf::from(staged);
+    std::fs::write(&staged, &key)
+        .map_err(|error| format!("cannot write {}: {error}", staged.display()))?;
+    // A hard link never replaces a file. So when two processes start at
+    // once, the first link wins, and both read its id.
+    let linked = std::fs::hard_link(&staged, &key_file);
+    let _ = std::fs::remove_file(&staged);
+    match linked {
+        Ok(()) => Ok(key),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read(&key_file),
+        Err(error) => Err(format!("cannot write {}: {error}", key_file.display())),
+    }
+}
+
+/// The canonical path of `path`, as the writer lock reads it. Two paths of
+/// one file then name one key file. A file that does not exist yet
+/// resolves through its directory. A path that does not resolve stays as
+/// it is.
+fn canonical_file(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                parent
+            };
+            std::fs::canonicalize(parent).map_or_else(|_| path.to_path_buf(), |dir| dir.join(name))
+        }
+        _ => path.to_path_buf(),
+    }
+}
 
 /// How long a front waits for the answer of the driver.
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -150,6 +218,14 @@ pub struct WireStartOptions {
     /// the keyless start that the older build ran.
     #[serde(default)]
     idempotency_key: Option<String>,
+    /// A row of an older build has no priority. It reads as `None`, the
+    /// default priority that the older build ran.
+    #[serde(default)]
+    priority: Option<autumn_harvest::types::Priority>,
+    /// A row of an older build has no key. It reads as `None`, so the run
+    /// reads its quota key, as the older build did.
+    #[serde(default)]
+    fairness_key: Option<String>,
 }
 
 impl From<StartOptions> for WireStartOptions {
@@ -166,6 +242,8 @@ impl From<StartOptions> for WireStartOptions {
             start_source,
             start_source_ref,
             idempotency_key,
+            priority,
+            fairness_key,
         } = options;
         Self {
             workflow_id,
@@ -179,6 +257,8 @@ impl From<StartOptions> for WireStartOptions {
             start_source,
             start_source_ref,
             idempotency_key,
+            priority,
+            fairness_key,
         }
     }
 }
@@ -197,6 +277,8 @@ impl From<WireStartOptions> for StartOptions {
             start_source,
             start_source_ref,
             idempotency_key,
+            priority,
+            fairness_key,
         } = wire;
         Self {
             workflow_id,
@@ -210,6 +292,8 @@ impl From<WireStartOptions> for StartOptions {
             start_source,
             start_source_ref,
             idempotency_key,
+            priority,
+            fairness_key,
         }
     }
 }
@@ -533,6 +617,8 @@ front_writes! {
     SetFairnessWeight(forwarded::SetFairnessWeight),
     /// `DELETE /admin/queues/{queue_name}/fairness/{fairness_key}`.
     ClearFairnessWeight(forwarded::ClearFairnessWeight),
+    /// `PATCH /tasks/{id}`, for each file.
+    SetTaskPriority(forwarded::SetTaskPriority),
     /// `POST /admin/build-routing/policies`, for each file.
     SetBuildPolicy(forwarded::SetBuildPolicy),
     /// `POST /admin/build-routing/ramp`, for each file.
@@ -836,10 +922,15 @@ pub struct ReplaceCompletionTrigger {
 
 /// The answer of a [`ReplaceCompletionTrigger`]: the stored row, and the
 /// row that the write replaced. `None` is a new row.
+///
+/// `not_durable` is the reason when the write committed but did not reach
+/// the replica (`ship_before_ack`). The fan-out then undoes it too.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplacedTrigger {
     pub stored: CompletionTriggerView,
     pub prior: Option<CompletionTriggerView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_durable: Option<String>,
 }
 
 impl Forward for ReplaceCompletionTrigger {
@@ -850,10 +941,18 @@ impl Forward for ReplaceCompletionTrigger {
 
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self { trigger } = self;
-        file.run(move |runtime| runtime.replace_completion_trigger(&trigger))
-            .await?
-            .map(|(stored, prior)| ReplacedTrigger { stored, prior })
-            .map_err(HarvestSqliteError::Sqlite)
+        let (replaced, durable) = file
+            .run_keeping(move |runtime| runtime.replace_completion_trigger(&trigger))
+            .await?;
+        let (stored, prior) = replaced.map_err(HarvestSqliteError::Sqlite)?;
+        Ok(ReplacedTrigger {
+            stored,
+            prior,
+            not_durable: durable.err().map(|error| match error {
+                HarvestSqliteError::NotDurable { reason, .. } => reason,
+                other => other.to_string(),
+            }),
+        })
     }
 }
 
@@ -2298,6 +2397,47 @@ mod tests {
     use super::super::inbox::ControlInbox;
     use super::*;
 
+    // Each process of one volume reads one key. Another volume has its own.
+    #[test]
+    fn each_volume_has_its_own_control_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("one.harvest.db");
+        let two = dir.path().join("two.harvest.db");
+        let first = control_key_of(&one).unwrap();
+        assert!(first.starts_with("control/"), "{first}");
+        assert!(!first.contains(':'), "no fleet key name shares it: {first}");
+        assert_eq!(control_key_of(&one).unwrap(), first);
+        assert_ne!(control_key_of(&two).unwrap(), first);
+        let leftovers = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(leftovers, 2, "one key file per volume, no staged file");
+    }
+
+    /// Two paths of one control file share its key, as they share its
+    /// writer lock. So a front that names a symlink reaches the driver.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_of_the_control_file_shares_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.harvest.db");
+        std::fs::write(&real, b"").unwrap();
+        let alias = dir.path().join("alias.harvest.db");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(dir.path(), &linked).unwrap();
+        let key = control_key_of(&real).unwrap();
+        assert_eq!(control_key_of(&alias).unwrap(), key);
+        assert_eq!(
+            control_key_of(&linked.join("real.harvest.db")).unwrap(),
+            key
+        );
+        let missing = dir.path().join("new.harvest.db");
+        assert_eq!(
+            control_key_of(&linked.join("new.harvest.db")).unwrap(),
+            control_key_of(&missing).unwrap(),
+            "a file that does not exist yet resolves through its directory"
+        );
+    }
+
     /// Answers the query `stage`, echoes the args of `echo`, and parks.
     #[workflow]
     async fn queried(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
@@ -2780,7 +2920,9 @@ mod tests {
             .queue("bulk")
             .start_source(autumn_harvest::StartSource::Api)
             .start_source_ref("ref-1")
-            .idempotency_key("key-1");
+            .idempotency_key("key-1")
+            .priority(autumn_harvest::types::Priority::High)
+            .fairness_key("acme");
         let op = FrontOp::Start {
             workflow_name: "flow".to_owned(),
             input: Value::Null,
@@ -2803,6 +2945,8 @@ mod tests {
             start_source,
             start_source_ref,
             idempotency_key,
+            priority,
+            fairness_key,
         } = options.into();
         assert_eq!(workflow_id, sent.workflow_id);
         assert_eq!(reuse_policy, sent.reuse_policy);
@@ -2815,6 +2959,8 @@ mod tests {
         assert_eq!(start_source, sent.start_source);
         assert_eq!(start_source_ref, sent.start_source_ref);
         assert_eq!(idempotency_key, sent.idempotency_key);
+        assert_eq!(priority, sent.priority);
+        assert_eq!(fairness_key, sent.fairness_key);
     }
 
     /// Stands in for the durable agent: it takes one entity op and ends.

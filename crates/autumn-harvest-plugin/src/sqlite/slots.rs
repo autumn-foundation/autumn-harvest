@@ -939,6 +939,7 @@ pub async fn with_start_file(
         StartRoute::by_id(Some(workflow_id)),
     )
     .await
+    .or_else(|refusal| fleet.forward_to_owner(refusal))
     .map_err(super::api::map_error)
 }
 

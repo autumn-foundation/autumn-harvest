@@ -318,6 +318,7 @@ async fn version_usage_report_groups_active_and_terminal_version_markers() {
     assert_replays(&client, &refunded, refund_info()).await;
 
     let usage = get(&client, "/admin/version-gates/usage").await;
+    super::wire_contract::version_usage_shape(&usage.body);
 
     assert_eq!(usage.status, 200, "{usage:?}");
     assert_eq!(usage.body["status"], "complete", "{}", usage.body);
@@ -362,6 +363,7 @@ async fn retirement_check_blocked_while_v1_running_safe_after_terminal() {
     let path = "/admin/version-gates/retirement-check?change_id=pricing&min_safe_version=2";
 
     let blocked = get(&client, path).await;
+    super::wire_contract::retirement_check_shape(&blocked.body);
 
     assert_eq!(blocked.status, 200, "{blocked:?}");
     assert_eq!(blocked.body["status"], "blocked");

@@ -28,7 +28,7 @@
 //! #2471). So it is one more writer turn, never a second writer.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -212,6 +212,12 @@ pub struct Registry {
     /// at each start. The control driver reloads them from the control file,
     /// so one change reaches each tenant within one TTL.
     pub run_defaults: Arc<autumn_harvest::run_defaults::RunDefaultsCache>,
+    /// The control database path that holds the run-default and activity
+    /// overrides and the route completion triggers, when the fleet has
+    /// ownership on. Each host keeps its own control file, so the one
+    /// database that every host shares holds them, as the default shard of
+    /// Postgres does. `None` keeps them in the control file.
+    pub fleet_store: Option<PathBuf>,
     /// The worker id that hosts each worker session.
     ///
     /// One id serves each open of each file in this process. So a fleet that
@@ -316,6 +322,7 @@ impl Registry {
             start_idempotency_window:
                 autumn_harvest::start_idempotency::DEFAULT_START_IDEMPOTENCY_WINDOW,
             run_defaults: Arc::default(),
+            fleet_store: None,
             worker_id: uuid::Uuid::new_v4().to_string(),
             retention: RetentionConfig::default(),
             effective_config: None,
@@ -1285,6 +1292,7 @@ impl Driver {
         runtime.set_run_ceilings(registry.run_ceilings);
         runtime.set_start_idempotency_window(registry.start_idempotency_window);
         runtime.set_run_defaults(Arc::clone(&registry.run_defaults));
+        runtime.set_run_default_store(registry.fleet_store.clone());
         runtime
             .set_payload_codecs(registry.codecs.clone())
             .map_err(|error| format!("cannot install the payload codecs: {error}"))?;

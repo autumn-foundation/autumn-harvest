@@ -129,6 +129,29 @@ pub fn missing_schema_tables(conn: &Connection) -> SqliteResult<Vec<String>> {
     Ok(missing)
 }
 
+/// Prove that `conn` can write the Harvest file.
+///
+/// The probe creates a table inside a savepoint, then rolls it back. So it
+/// takes the write lock of the file and changes nothing. A read-only file,
+/// a read-only mount or a read-only connection refuses it. It is the SQLite
+/// twin of the Postgres write privilege probe of the preflight.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
+/// file refuses the write.
+pub fn probe_write(conn: &Connection) -> SqliteResult<()> {
+    conn.execute_batch("SAVEPOINT harvest_write_probe")?;
+    let wrote = conn.execute_batch("CREATE TABLE harvest_write_probe (probe INTEGER)");
+    // Roll back on each path, so a failed probe leaves no open savepoint.
+    let undone = conn.execute_batch(
+        "ROLLBACK TO SAVEPOINT harvest_write_probe; RELEASE SAVEPOINT harvest_write_probe",
+    );
+    wrote?;
+    undone?;
+    Ok(())
+}
+
 /// The name of each table that the schema creates, in schema order.
 #[must_use]
 pub fn schema_tables() -> Vec<&'static str> {
@@ -400,6 +423,45 @@ mod tests {
 
     use super::CANARY_ROWS_SQL;
     use crate::schema;
+
+    /// The write probe passes on a writable file and leaves no trace.
+    #[test]
+    fn the_write_probe_passes_and_changes_nothing() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema::SCHEMA).unwrap();
+        super::probe_write(&conn).unwrap();
+        let probe: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'harvest_write_probe')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!probe, "the probe table must roll back");
+        assert!(conn.is_autocommit(), "the probe must close its savepoint");
+        super::probe_write(&conn).unwrap();
+    }
+
+    /// A connection that cannot write fails the probe and keeps no open
+    /// savepoint. A file mode does not stop root, so the test opens the
+    /// file read-only.
+    #[test]
+    fn the_write_probe_fails_on_a_read_only_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probe.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(schema::SCHEMA)
+            .unwrap();
+        let conn =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let error = super::probe_write(&conn).expect_err("a read-only file refuses the probe");
+        assert!(error.to_string().contains("readonly"), "{error}");
+        assert!(
+            conn.is_autocommit(),
+            "a failed probe must close its savepoint"
+        );
+    }
 
     /// The read names the core prefix as a literal, so a renamed prefix
     /// fails here and not on a silent empty report.

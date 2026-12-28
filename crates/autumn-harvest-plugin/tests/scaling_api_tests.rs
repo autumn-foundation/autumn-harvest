@@ -27,6 +27,9 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 type HarvestApiApp = axum::Router;
 
 fn build_test_pool(database_url: &str) -> DbPool {
@@ -366,6 +369,7 @@ async fn single_shard_scaling_signals_endpoint_correctly_categorizes_tasks_and_w
     assert!(text_prom_q.contains("harvest_queue_active_workers{queue=\"queue\\\"\\\\\\\\a\"} 1"));
 
     let (status_metrics, text_metrics) = get_text(&app, "/admin/metrics").await;
+    wire_contract::prometheus_text_shape(&text_metrics);
     assert_eq!(status_metrics, StatusCode::OK);
     assert!(text_metrics.contains("harvest_queue_backlog{queue=\"queue-a\"} 1"));
     assert!(text_metrics.contains("harvest_queue_in_flight{queue=\"queue-a\"} 2"));
@@ -444,6 +448,7 @@ async fn multi_shard_scaling_signals_are_correctly_aggregated_across_shards() {
     let app = harvest_api_router(state);
 
     let (status, body) = get_json(&app, "/admin/queues/scaling").await;
+    wire_contract::scaling_shape(&body);
     assert_eq!(status, StatusCode::OK);
     assert!(body.is_array());
     let arr = body.as_array().unwrap();
@@ -455,4 +460,50 @@ async fn multi_shard_scaling_signals_are_correctly_aggregated_across_shards() {
     assert_eq!(qa["in_flight"], 1); // 1 from shard 1
     assert_eq!(qa["scheduled"], 0);
     assert_eq!(qa["active_workers"], 2); // 1 worker-shard-0 + 1 worker-shard-1
+}
+
+/// Twin of the SQLite `scaling_signals_count_tasks_and_live_workers`: the
+/// counts of each queue and the healthy `Active` workers that poll it, in
+/// JSON and in the Prometheus form.
+#[tokio::test]
+async fn scaling_signals_count_tasks_and_live_workers() {
+    let (database_url, _container) = setup_database_url_with_migrations().await;
+    let pool = build_test_pool(&database_url);
+    seed_task(&pool, "queue-a", "PENDING", "NOW() - INTERVAL '1 second'").await;
+    seed_task(&pool, "queue-a", "PENDING", "NOW() - INTERVAL '1 second'").await;
+    seed_task(&pool, "queue-a", "RUNNING", "NOW()").await;
+    register_active_worker(&pool, "worker-own", &["default"], &[0]).await;
+    register_active_worker(&pool, "worker-a", &["queue-a"], &[0]).await;
+    register_active_worker(&pool, "worker-drain", &["queue-a"], &[0]).await;
+    mark_worker_draining(&pool, "worker-drain").await;
+
+    let state = api_state(
+        HarvestDbPool::from(pool),
+        runtime_for(&["default", "queue-a"], ShardRouter::single()),
+    );
+    let app = harvest_api_router(state);
+
+    let (status, body) = get_json(&app, "/admin/queues/scaling").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!([
+            { "queue": "default", "backlog": 0, "in_flight": 0, "scheduled": 0,
+              "active_workers": 1 },
+            { "queue": "queue-a", "backlog": 2, "in_flight": 1, "scheduled": 0,
+              "active_workers": 1 },
+        ]),
+        "{body}"
+    );
+
+    let (status, text) = get_text(&app, "/admin/queues/scaling?format=prometheus").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        text.contains("harvest_queue_backlog{queue=\"queue-a\"} 2"),
+        "{text}"
+    );
+    assert!(
+        text.contains("harvest_queue_active_workers{queue=\"queue-a\"} 1"),
+        "{text}"
+    );
 }

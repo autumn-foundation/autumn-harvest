@@ -39,6 +39,9 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 type HarvestApiApp = axum::Router;
 
 fn init_sql() -> Vec<u8> {
@@ -224,6 +227,7 @@ async fn set_describe_and_release_round_trip() {
     .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["held"], json!(true));
+    wire_contract::legal_hold_shape(&body);
     assert_eq!(body["newly_held"], json!(true));
     assert_eq!(
         body["legal_hold_reason"],
