@@ -821,7 +821,7 @@ pub fn plan_backfill_with_calendar(
 
 /// Load all exclusion dates for a named calendar from the database.
 ///
-/// Returns an empty vec when the calendar name is not found or has no
+/// The dates are in ascending order. Returns an empty vec when the calendar name is not found or has no
 /// exclusions. This is intentionally lenient: a misconfigured `calendar_name`
 /// silently disables filtering rather than halting the scheduler.
 ///
@@ -845,7 +845,10 @@ pub async fn load_exclusions_for_calendar(
         .await
         .map_err(crate::error::database_error)?;
 
-    Ok(rows.into_iter().filter_map(|date| date.0).collect())
+    // The dates come back in ascending order, as on SQLite.
+    let mut dates: Vec<jiff::civil::Date> = rows.into_iter().filter_map(|date| date.0).collect();
+    dates.sort_unstable();
+    Ok(dates)
 }
 
 /// Batched form of [`load_exclusions_for_calendar`] for many calendar names at once.
@@ -892,6 +895,9 @@ pub async fn load_exclusions_for_calendars(
         // A stored date past the jiff range can match no fire date.
         let Some(date) = date.0 else { continue };
         map.entry(name).or_default().push(date);
+    }
+    for dates in map.values_mut() {
+        dates.sort_unstable();
     }
     Ok(map)
 }

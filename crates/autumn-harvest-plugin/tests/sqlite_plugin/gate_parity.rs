@@ -90,6 +90,7 @@ async fn admin_gates_exposes_producer_contract() {
     let dir = tempfile::tempdir().unwrap();
     let client = app_in(dir.path(), "dev");
     let listed = get(&client, "/admin/gates").await;
+    super::wire_contract::gate_list_shape(&listed.body);
     assert_eq!(listed.status, 200, "{listed:?}");
     assert_eq!(listed.body["gates"], json!([]));
     let producers = listed.body["producers"].as_array().expect("producers");
@@ -117,6 +118,8 @@ async fn admin_gates_exposes_producer_contract() {
 
 /// The create, list and lift path of `api/gates.rs`, with its refusals and
 /// its audit rows.
+/// The Postgres twin of the same name is in
+/// `admin_route_twins_integration.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gate_round_trips_through_the_admin_routes() {
     let dir = tempfile::tempdir().unwrap();
@@ -169,6 +172,7 @@ async fn a_gate_round_trips_through_the_admin_routes() {
     )
     .await;
     assert_eq!(created.status, 201, "{created:?}");
+    super::wire_contract::gate_shape(&created.body);
     let view = &created.body;
     let id = view["id"].as_str().unwrap().to_owned();
     assert_eq!(view["scope_kind"], "workflow_name");
@@ -184,6 +188,7 @@ async fn a_gate_round_trips_through_the_admin_routes() {
     assert_eq!(listed.body["gates"], json!([view]));
 
     let first_lift = delete(&client, &format!("/admin/gates/{id}")).await;
+    super::wire_contract::gate_lift_shape(&first_lift.body);
     assert_eq!(
         (first_lift.status, &first_lift.body),
         (200, &json!({ "lifted": true }))

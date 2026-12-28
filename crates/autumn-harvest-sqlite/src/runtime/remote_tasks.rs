@@ -794,6 +794,8 @@ impl Publisher<'_> {
             }
         }
         remote_task::mark_remote(tx, &task.task_id, now)?;
+        let claim_order =
+            crate::fairness::task_claim_order(tx, &exec.to_string(), &task.task_id, &task.queue)?;
         Ok(Some(RemoteTask {
             task_id: task.task_id,
             exec_id: exec,
@@ -818,6 +820,7 @@ impl Publisher<'_> {
             published_at: now,
             builds: crate::build_routing::allowed_builds_of_run(tx, exec)?,
             required_capabilities: task.dispatch.required_capabilities,
+            claim_order,
         }))
     }
 }

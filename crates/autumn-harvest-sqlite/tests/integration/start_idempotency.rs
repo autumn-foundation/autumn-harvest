@@ -506,6 +506,27 @@ async fn a_keyed_admission_dedups_and_a_keyed_deferral_is_refused() {
     }
 }
 
+/// Twin of `fairness_key_on_a_throttled_start_is_a_400`. A held start fires
+/// later with the quota key of its run, so an explicit fairness key is
+/// refused before the start is held.
+#[tokio::test]
+async fn a_fairness_key_on_a_deferred_start_is_refused() {
+    let mut f = Fixture::new();
+    let deferred = f.rt.admit_start(
+        "si_debounced",
+        json!({ "k": "a" }),
+        StartOptions::new().fairness_key("acme"),
+    );
+    match deferred {
+        Err(SqliteError::InvalidAdmission(message)) => assert_eq!(
+            message,
+            "fairness_key cannot be combined with throttle/debounce/batch start"
+        ),
+        other => panic!("a keyed deferral is refused: {other:?}"),
+    }
+    assert_eq!(f.rt.pending_starts().unwrap().len(), 0);
+}
+
 /// A committed key replays its run after the type tightens. A lower input
 /// cap, a new debounce and a new schema govern a fresh start only. So each
 /// keyed entry returns the first run, as the Postgres committed-replay

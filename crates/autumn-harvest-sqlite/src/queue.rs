@@ -380,6 +380,9 @@ struct ActivityRow<'a> {
 
 /// Insert the activity task `row`. Returns the id of the task.
 ///
+/// The task copies the priority of its run, as a Postgres activity task
+/// copies the priority of its workflow task.
+///
 /// `CASE` evaluates only the branch that it takes. So a stored input never
 /// reaches the encode function.
 fn insert_activity(conn: &Connection, row: &ActivityRow<'_>) -> SqliteResult<String> {
@@ -389,10 +392,11 @@ fn insert_activity(conn: &Connection, row: &ActivityRow<'_>) -> SqliteResult<Str
         "INSERT INTO harvest_tasks \
          (task_id, exec_id, activity_id, name, input_json, queue, state, attempt, run_at, seq, \
           max_attempts, retry_policy_json, start_to_close_ms, scheduled_at, \
-          schedule_to_close_at, defaults_frozen) \
+          schedule_to_close_at, defaults_frozen, priority) \
          VALUES (?1, ?2, ?3, ?4, \
                  CASE WHEN ?14 THEN ?5 ELSE harvest_encode_column(?5) END, \
-                 ?6, 'PENDING', 0, ?7, ?8, ?9, ?10, ?11, ?7, ?12, ?13)",
+                 ?6, 'PENDING', 0, ?7, ?8, ?9, ?10, ?11, ?7, ?12, ?13, \
+                 COALESCE((SELECT priority FROM harvest_executions WHERE exec_id = ?2), 0))",
     )?
     .execute(params![
         task_id,

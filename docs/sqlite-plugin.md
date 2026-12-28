@@ -1559,7 +1559,7 @@ stores, so it can be a subset of the Postgres body.
 | `POST /workflows/{id}/signal/{signal_name}` | `Idempotency-Key` header or `idempotency_key` query. Each call adds one audit row on the run that took the signal. A malformed id or an unknown run adds one failed row |
 | `POST /workflows/{id}/cancel`, `/terminate` | optional `reason`. Each call adds one audit row on the run that it stopped. A malformed id or an unknown run adds one failed row |
 | `GET`/`POST /workflows/{id}/query/{query_name}` | |
-| `POST /workflows/{id}/update/{update_name}` | runs in the request and answers `200` with `update_id` and `output` |
+| `POST /workflows/{id}/update/{update_name}` | runs in the request and answers `200` with `update_id` and `output`. An unknown update name answers the Postgres `409` with `update_id` and `error`, but writes no event. Postgres admits the update first, then its replay fails it, so its history keeps both events. The UI update form refuses an unknown name here, and Postgres shows it as admitted |
 | `GET /workflows/{id}/update/{update_id}/result` | searches the retry chain, deepest first. `200`, `409`, `202` or `404`, as on Postgres |
 | `POST /workflows/{workflow_name}/update-with-start` | starts or attaches, and runs the update in the request. Each call adds the Postgres audit row. See [Update-with-start](#update-with-start) |
 | `GET /workflows/{id}/queries` | the sorted names of the query handlers of the run |
@@ -1675,14 +1675,9 @@ write drops the lines of that cycle and never fails the cycle.
 
 The sections below list more served routes: the admin reads, the
 schedules and calendars, erasure, the codec rotation, the metrics and the
-agent routes. A route that the plugin does not serve yet answers `501` and
-links the epic. These are the routes of these groups:
-
-- the task eligibility routes and `PATCH /tasks/{id}` (#2948).
-
-The test `route_parity` in the SQLite plugin suite holds this list. It fails
-when a listed route is served, or when a route answers `501` and is not
-listed.
+agent routes. The plugin serves each route of the Postgres router. The
+test `route_parity` in the SQLite plugin suite fails when a route answers
+`501`.
 
 ### Progress streams
 
@@ -1881,17 +1876,20 @@ steps. Each body names the shard of each file that it reads.
   `unavailable_shards`, and `GET /admin/config` counts it. The activity default overrides live
   in the control file too, and each schedule applies them. See
   [Activity defaults](#activity-defaults).
-- `GET /admin/preflight` runs `api_reachability`, `migrations`,
-  `shard_availability`, `writer_lock`, `worker_coverage`,
-  `dlq_read_access`, `admin_auth_boundary` and `scanner_liveness`. The
-  checks that read the file share the Postgres budget. `dlq_read_access`
-  reads the dead-letter table and reports its row count, as on Postgres.
-  The Postgres checks of the catalog, the schedules, the retention
-  visibility and the history ceiling do not run here yet. The Postgres
-  write privilege probe, which covers `harvest_tls_policy`, has no SQLite
-  twin. A SQLite file has no grants. This is a gap. Issue
-  [#3195](https://github.com/autumn-foundation/autumn-harvest/issues/3195)
-  ports the missing checks.
+- `GET /admin/preflight` runs the Postgres checks: `api_reachability`,
+  `migrations`, `shard_availability`, `writer_lock`,
+  `catalog_consistency`, `schedule_resolvability`, `worker_coverage`,
+  `dlq_read_access`, `retention_visibility`, `admin_auth_boundary`,
+  `history_ceiling_config` and `scanner_liveness`. The checks that read the
+  file share the Postgres budget. `dlq_read_access` reads the dead-letter
+  table and reports its row count, as on Postgres. The catalog, retention
+  and history ceiling checks use the Postgres rules. The schedule check
+  reads the stored schedules of the file. A file has no grants, so the
+  write probe makes and drops a table in a savepoint that it rolls back.
+  `writer_lock` fails when that probe fails, for example on a read-only
+  mount. A front runs no probe, because it writes through the driver of
+  its sibling. A front does not know the scheduler state of that driver,
+  so the schedule check fails only on a local driver with no scheduler.
 
 ### Synthetic liveness canary
 
@@ -2126,9 +2124,22 @@ cannot drift on a field.
 - Each file keeps its own fairness weights, as each Postgres shard does. A
   weight write reaches each file, a slot of another host through the
   inbox. A write that misses a file is a `207`. A new key on a queue at the cap of 1,000 overrides is a `409`.
-- A run on SQLite takes no fairness key, so the claim reads no weight.
-  `state` in the answer of `GET /admin/queues/{queue_name}/fairness` is
-  always empty. The fair claim of a key is a gap (#2948).
+- A file resolves the weight of a key when it publishes a task to the
+  task market, and the market row carries it. A weight write reaches a
+  waiting row at its next publish. With `fairness_keys` on, a market
+  claim orders by priority, then by the fair lag of the key. `state` in
+  the answer of `GET /admin/queues/{queue_name}/fairness` reads the fair
+  state of the market. Its rows name the control shard.
+- `PATCH /tasks/{id}` writes each file, with the Postgres body, status
+  codes and audit row. A task that waits in the task market takes the new
+  priority there too.
+- `GET /admin/queues/{queue_name}/eligibility` and
+  `GET /admin/tasks/{id}/eligibility` call the reason rule of the Postgres
+  routes. They read the worker registry, so they need the control
+  database. A task that waits in the task market is pending. This backend
+  has no sticky worker, and in one file each process may drive the file.
+  So no row reports `sticky_owned_by_other_worker`, and one file reports
+  no `wrong_shard_assignment`.
 
 The plugin serves the eight `/admin/build-routing` routes with the Postgres
 bodies, status codes and audit rows. Each write needs an admin, as on
@@ -2817,8 +2828,11 @@ reaches every file and names the shard of each one. See
   still runs, as on Postgres.
 - `held_task_count` and `released_task_count` count the held activity
   tasks and the held decision cycles. A run counts when its next drive has
-  work: a first drive or a staged signal. Postgres counts the `PENDING`
-  workflow tasks of the queue in the same place.
+  work: a first drive, a staged signal, a due timer, an unread cancel
+  request, or a result as the newest event. Postgres counts the `PENDING`
+  workflow tasks of the queue in the same place. A run whose drive read a
+  result and added no command still counts here until its next event. See
+  [the held count](sqlite-backend.md#pause-an-activity-type-or-a-queue-issue-2938).
 
 The rules of each hold are in
 [the backend guide](sqlite-backend.md#pause-an-activity-type-or-a-queue-issue-2938).
@@ -3398,7 +3412,7 @@ JSON route behind the page.
 - A route refuses a query parameter that it does not read with a `400`.
   Postgres ignores it. `/history` ignores it, as on Postgres. `/result`
   refuses it on both backends. A start option this backend cannot honour, such as
-  `priority` or `start_at`, is a `400`
+  `start_at`, is a `400`
   that names it. Neither is ever an empty `200`.
 - An empty request body is the default body. Postgres needs a JSON body.
 - A signal idempotency key dedupes across the whole run chain. Postgres

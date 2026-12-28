@@ -236,8 +236,9 @@ async fn a_best_effort_batch_starts_each_item_and_reports_a_duplicate() {
 async fn pre_validation_rejects_each_bad_item_and_starts_the_rest() {
     let (_dir, path) = temp_db();
     let mut rt = runtime(&path);
-    let mut prioritized = item("echo", Some("p"), json!(0));
-    prioritized.priority = Some(Priority::High);
+    let mut bad_key = item("echo", Some("p"), json!(0));
+    bad_key.priority = Some(Priority::High);
+    bad_key.fairness_key = Some(" padded".to_string());
 
     let report = rt
         .batch_start(&request(
@@ -246,7 +247,7 @@ async fn pre_validation_rejects_each_bad_item_and_starts_the_rest() {
                 item("batch_start_dag", None, json!(0)),
                 item("echo", Some(""), json!(0)),
                 item("debounced", None, json!({"k": "a"})),
-                prioritized,
+                bad_key,
                 item("echo", Some("ok"), json!(0)),
             ],
             false,
@@ -265,7 +266,7 @@ async fn pre_validation_rejects_each_bad_item_and_starts_the_rest() {
                 "workflow 'debounced' has a debounce policy and no workflow_id; a fresh \
                  debounced start must use POST /workflows/debounced/start"
             ),
-            Some("not supported on the SQLite backend: priority"),
+            Some("invalid configuration: fairness key must not start or end with whitespace"),
             None,
         ]
     );
@@ -595,4 +596,41 @@ fn the_request_reads_the_route_body() {
     .unwrap();
     assert!(request.atomic);
     assert_eq!(request.items[0].workflow_name, "echo");
+}
+
+// Mirrors the Postgres batch item fields `priority` and `fairness_key`. Each
+// started run stores them. A key on a throttled item is refused, as the
+// Postgres route refuses it.
+#[tokio::test]
+async fn an_item_priority_and_fairness_key_reach_its_run() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    let mut keyed = item("echo", Some("k"), json!(0));
+    keyed.priority = Some(Priority::Critical);
+    keyed.fairness_key = Some("tenant-a".to_string());
+    let mut throttled = item("hourly", Some("h"), json!(0));
+    throttled.fairness_key = Some("tenant-a".to_string());
+
+    let report = rt
+        .batch_start(&request(vec![keyed, throttled], false))
+        .unwrap();
+    let results = results(report);
+
+    assert_eq!(results[0].status, BatchStartItemStatus::Started);
+    let exec = results[0].execution_id.as_deref().unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let (priority, key): (i64, Option<String>) = raw
+        .query_row(
+            "SELECT priority, fairness_key FROM harvest_executions WHERE exec_id = ?1",
+            [exec],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(priority, i64::from(Priority::Critical.as_i32()));
+    assert_eq!(key.as_deref(), Some("tenant-a"));
+    assert_eq!(results[1].status, BatchStartItemStatus::Rejected);
+    assert_eq!(
+        results[1].error.as_deref(),
+        Some("fairness_key cannot be combined with a throttled start")
+    );
 }

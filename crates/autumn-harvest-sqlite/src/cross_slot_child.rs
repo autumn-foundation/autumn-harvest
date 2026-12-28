@@ -108,6 +108,10 @@ pub struct CrossSlotChildSpec {
     /// `frozen_or`. `None` only in a row of an older build.
     #[serde(default)]
     pub frozen: Option<crate::remote_decision::FrozenAdmission>,
+    /// The fairness key that the parent resolves. `None` lets the child
+    /// read its own quota key. A row of an older build has none.
+    #[serde(default)]
+    pub fairness_key: Option<String>,
 }
 
 impl CrossSlotChildSpec {
@@ -131,6 +135,7 @@ impl CrossSlotChildSpec {
             retry_policy_json: config.retry_policy_json.clone(),
             attempt: config.attempt,
             frozen: None,
+            fairness_key: config.fairness_key.clone(),
         }
     }
 
@@ -151,6 +156,7 @@ impl CrossSlotChildSpec {
                 .and_then(|ms| crate::runtime::chain_deadline_at(now, ms)),
             queue_name: self.queue_name.clone(),
             build: store::RunBuild::Kept(self.assigned_build_id.clone()),
+            fairness_key: self.fairness_key.clone(),
             ..store::RunConfig::default()
         }
     }

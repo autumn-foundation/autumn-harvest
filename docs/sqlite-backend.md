@@ -1067,9 +1067,25 @@ task claimed before the hold also completes.
 **The held count.** A held Postgres workflow task is a `PENDING` row of the
 queue, so the held count, the paused-queue list and the resume count it. A
 run here has no such row. So a queue hold counts a run when its next drive
-has work: a first drive, which a retry in its backoff also waits for, or a
-staged signal. The diagnosis reports the same drive as a `PENDING` workflow
-task. A run that only waits for a timer or an activity counts no task.
+has work, at the events that make a Postgres workflow task:
+
+- a first drive, which a retry in its backoff also waits for;
+- a staged signal;
+- a timer that is due;
+- a cancel request that no drive has read yet;
+- an activity, child, external or update result, or a fired timer, as the
+  newest event of the history. An update here appends its result at once
+  and does not drive the run, so the drive that reads it is still held.
+
+The diagnosis reports the same drive as a `PENDING` workflow task. A run
+that only waits for a timer that is not due or an open activity counts no
+task.
+
+**A known difference in the count.** A Postgres workflow task completes
+when a drive reads a result. A drive here that reads a result and adds no
+command, for example a run that waits for a signal after the result, leaves
+the result as the newest event. That run counts until its next event. The
+count is an operator figure, so this changes no run.
 
 **One difference from Postgres.** This backend has one shard, so every hold
 is fleet-wide and `scope_shard_id` is `None`.
@@ -1083,8 +1099,19 @@ queue that already holds 1,000 overrides is
 `SqliteError::FairnessCapReached`. A change of a stored key always
 succeeds. `SqliteReader::list_fairness_weights` reads them.
 
-A run on this backend takes no fairness key, so the claim reads no weight.
-The fair claim of a key is a gap (#2948).
+A run takes a `priority` and a `fairness_key` from `StartOptions`, with
+the checks and the refusal texts of Postgres. A key on a throttled,
+debounced or batched start is refused. Each activity task copies the
+priority of its run. A child and a successor keep the key and start at
+the default priority, as on Postgres. A workflow retry keeps the key and
+the priority. With no explicit key, the quota key
+of the run is its key. `SqliteRuntime::set_task_priority` changes the
+priority of a `PENDING` or a `RUNNING` task.
+
+The driver claims its own tasks in FIFO order. A task that goes to the
+task market carries its priority, its key and the weight of that key in
+the file. With `fairness_keys` on, a market claim orders by priority,
+then by the fair lag of the key, as the Postgres fair claim does.
 
 ### Build routing
 
@@ -1556,8 +1583,8 @@ creates records `batch` as its start source.
 
 An atomic batch starts its items in one transaction, so a failure starts
 nothing. Postgres commits the items before the failure, and reports them.
-An item that sets `priority` or `fairness_key` is rejected, as the start
-route refuses the same fields. The run of an item keeps its
+An item `priority` and `fairness_key` go to its run. A bad key, or a key
+on a throttled item, rejects the item with the Postgres text. The run of an item keeps its
 `context_headers`, as on Postgres.
 
 The plugin serves the management routes of the three operations, with the
@@ -4962,9 +4989,9 @@ implementation does not ship. The silent gaps follow the list.
   The activity tasks and the decisions of a queue go to the processes
   that serve it, through the task market of slot mode. The worker registry records no
   task statistics, so the workers block of `GET /admin/status` lists no
-  outliers. A run takes no fairness key and no priority, so the claim
-  reads no fairness weight and `PATCH /tasks/{id}` answers `501`. The
-  eligibility routes answer `501` too.
+  outliers. The driver claims its own
+  tasks in FIFO order. Only the task market claims by priority and
+  fairness key.
 - Sharding: #2949. Each Vantage page serves. The schedule, schedule run
   history, backfill, DAG, timeline, dead-letter, workers, admission gate
   and build routing pages serve, with the cancel, terminate, pause,
@@ -4997,10 +5024,6 @@ The silent gaps have issues too. Each one has a port issue, #3195:
 - **A start-to-close timeout is terminal.** Postgres retries a
   start-to-close timeout per the retry policy. This backend seals the
   activity with `ActivityTimedOut { StartToClose }` and makes no retry.
-- **`GET /admin/preflight` runs a subset of the Postgres checks.** The
-  checks of the catalog, the schedules, the retention visibility and the
-  history ceiling do not run. The write privilege probe has no twin. See
-  [Admin reads](sqlite-plugin.md#admin-reads).
 
 ### The parity guard (issue #2942)
 

@@ -358,7 +358,8 @@ analyzer solves that cycle as a fixpoint.
   there. Its exclusion matters on a Postgres fleet.
 - **A taint covers one session.** Rows in `results.tsv` stay visible to
   later sessions in the lab.
-- **LLM budgets need Postgres.** The SQLite backend refuses a quota policy.
+- **LLM budgets need Postgres here.** The SQLite registration of this
+  example uses `sqlite::register`, whose model turns check no budget.
   `runtime::postgres` builds the Postgres registration, with a budget on
   `agent_loop`. The cost ledger works on both backends. On SQLite, a
   completed model turn writes one `harvest_llm_ledger` row per model call

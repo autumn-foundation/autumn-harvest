@@ -32,6 +32,9 @@ use testcontainers::ImageExt;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
+
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
 use uuid::Uuid;
 
 fn init_sql() -> Vec<u8> {
@@ -364,6 +367,7 @@ async fn empty_fleet_returns_complete_zero_groups() {
         ),
     )
     .await;
+    wire_contract::usage_shape(&body);
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "complete");
     assert_eq!(body["groups"].as_array().unwrap().len(), 0);

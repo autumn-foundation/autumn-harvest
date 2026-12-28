@@ -109,7 +109,7 @@ use autumn_harvest_sqlite::{
     RemoteKey, RemoteResult, RemoteRunning, RemoteTask, RemoteVerdict, SqliteError, SqliteRuntime,
 };
 use autumn_web::db::RuntimeConnection;
-use diesel::sql_types::{BigInt, Integer, Nullable, Text};
+use diesel::sql_types::{BigInt, Double, Integer, Nullable, Text};
 use diesel_async::pooled_connection::deadpool::Pool;
 use diesel_async::{RunQueryDsl as _, SimpleAsyncConnection as _};
 use serde_json::Value;
@@ -141,7 +141,14 @@ use super::workers::{Sighting, Workers};
 /// row with no admission runs no body yet. `revision` is the lowest wire
 /// revision of a decider that may claim a decision row, see
 /// `autumn_harvest_sqlite::DECIDER_REVISION`. A row of an older build has
-/// none, so each decider may claim it.
+/// none, so each decider may claim it. `priority`, `fairness_key` and
+/// `weight` hold the claim order that the file of the task resolved. A row
+/// of an older build has priority 0, no key and the default weight.
+///
+/// `harvest_fleet_fairness` holds the fair claim state of each key of a
+/// queue, as the Postgres `harvest_fairness_state` does. `pass` is the
+/// virtual time at which the key may start next. `last_start` is the start
+/// tag of its last claim.
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     target_key    TEXT    NOT NULL,
@@ -169,12 +176,23 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     claimant_build TEXT,
     admission     TEXT,
     progress      TEXT,
+    priority      BIGINT  NOT NULL DEFAULT 0,
+    fairness_key  TEXT,
+    weight        DOUBLE PRECISION,
     revision      BIGINT,
     return_reason TEXT,
     PRIMARY KEY (target_key, task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks_state
-    ON harvest_fleet_tasks (state, kind, queue, posted_at);";
+    ON harvest_fleet_tasks (state, kind, queue, posted_at);
+CREATE TABLE IF NOT EXISTS harvest_fleet_fairness (
+    queue         TEXT    NOT NULL,
+    fairness_key  TEXT    NOT NULL,
+    pass          DOUBLE PRECISION NOT NULL,
+    last_start    DOUBLE PRECISION NOT NULL,
+    updated_at    BIGINT  NOT NULL,
+    PRIMARY KEY (queue, fairness_key)
+);";
 
 /// Whether the market table has the column `?`. A table of an older build
 /// lacks the later columns.
@@ -182,7 +200,7 @@ const HAS_COLUMN_SQL: &str = "SELECT COUNT(*) AS n FROM pragma_table_info('harve
      WHERE name = ?";
 
 /// The columns that a later build added, with the DDL of each add.
-const ADDED_COLUMNS: [(&str, &str); 8] = [
+const ADDED_COLUMNS: [(&str, &str); 11] = [
     (
         "builds",
         "ALTER TABLE harvest_fleet_tasks ADD COLUMN builds TEXT",
@@ -208,6 +226,18 @@ const ADDED_COLUMNS: [(&str, &str); 8] = [
         "ALTER TABLE harvest_fleet_tasks ADD COLUMN progress TEXT",
     ),
     (
+        "priority",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN priority BIGINT NOT NULL DEFAULT 0",
+    ),
+    (
+        "fairness_key",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN fairness_key TEXT",
+    ),
+    (
+        "weight",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN weight DOUBLE PRECISION",
+    ),
+    (
         "revision",
         "ALTER TABLE harvest_fleet_tasks ADD COLUMN revision BIGINT",
     ),
@@ -220,14 +250,16 @@ const ADDED_COLUMNS: [(&str, &str); 8] = [
 /// The index of the erasure delete. It names `exec_id`, so it follows the
 /// adds of an older table.
 const EXEC_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks_exec \
-     ON harvest_fleet_tasks (exec_id)";
+     ON harvest_fleet_tasks (exec_id); \
+     CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks_claim \
+     ON harvest_fleet_tasks (state, kind, queue, priority DESC, posted_at, target_key, task_id)";
 
 /// Upsert a published task as `PENDING`. A row of the same attempt keeps
 /// its crash strikes. A new attempt starts at none.
 const PUBLISH_SQL: &str = "INSERT INTO harvest_fleet_tasks \
      (target_key, task_id, attempt, reclaims, name, queue, kind, task, builds, exec_id, requires, \
-      admission, revision, state, posted_at, updated_at) \
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
+      admission, priority, fairness_key, weight, revision, state, posted_at, updated_at) \
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
      ON CONFLICT (target_key, task_id) DO UPDATE SET \
       crash_strikes = CASE WHEN harvest_fleet_tasks.attempt = excluded.attempt \
                       THEN harvest_fleet_tasks.crash_strikes ELSE 0 END, \
@@ -237,17 +269,19 @@ const PUBLISH_SQL: &str = "INSERT INTO harvest_fleet_tasks \
       claimant = NULL, claimed_at = NULL, claimant_build = NULL, admission = excluded.admission, \
       revision = excluded.revision, \
       heartbeat = NULL, result = NULL, error = NULL, progress = NULL, return_reason = NULL, \
+      priority = excluded.priority, fairness_key = excluded.fairness_key, \
+      weight = excluded.weight, \
       posted_at = excluded.posted_at, updated_at = excluded.updated_at";
 
 /// The rows of one file.
 const ROWS_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, state, claimant, \
      claimed_at, crash_strikes, heartbeat, result, error, updated_at, builds, claimant_build, \
-     admission, progress, return_reason FROM harvest_fleet_tasks WHERE target_key = ?";
+     admission, progress, priority, return_reason FROM harvest_fleet_tasks WHERE target_key = ?";
 
 /// The claimed rows, for the sweep.
 const RUNNING_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, state, claimant, \
      claimed_at, crash_strikes, heartbeat, result, error, updated_at, builds, claimant_build, \
-     admission, progress, return_reason FROM harvest_fleet_tasks WHERE state = 'RUNNING'";
+     admission, progress, priority, return_reason FROM harvest_fleet_tasks WHERE state = 'RUNNING'";
 
 /// The decision rows of one file that a driver can adopt: pending, claimed
 /// or posted. A claim can take a pending row at any time.
@@ -283,6 +317,68 @@ const PUBLISH_BATCH: usize = 64;
 /// filters them by the labels and the cost hold of the process, then takes
 /// the first fit. A page with no fit makes the claim read the next page.
 const CLAIM_PAGE: i64 = 32;
+
+/// The lag of the key of a candidate row: `max(pass - V, 0)`, where `V`
+/// is the largest `last_start` of its queue. A key with no state has lag
+/// 0. This is `queue_fairness::fair_lag`, as the Postgres
+/// `queue::fairness::FAIR_LAG_SQL` computes it.
+const FAIR_LAG_SQL: &str = "COALESCE((SELECT max(s.pass - c.v, 0.0) \
+     FROM harvest_fleet_fairness s, \
+          (SELECT MAX(last_start) AS v FROM harvest_fleet_fairness \
+           WHERE queue = harvest_fleet_tasks.queue) c \
+     WHERE s.queue = harvest_fleet_tasks.queue \
+       AND s.fairness_key = COALESCE(harvest_fleet_tasks.fairness_key, '')), 0.0)";
+
+/// Charge one claim to a key: `?1` queue, `?2` key, `?3` weight, `?4` now.
+///
+/// A key with no row starts at the clock `V` of its queue. A key with a row
+/// starts at `max(pass, V)`. The new `pass` is the start plus
+/// `1 / weight`. This is `queue_fairness::FairClock::charge`, as the
+/// Postgres `queue::fairness::FAIR_CHARGE_SQL` writes it. The `WHERE` makes
+/// the upsert of a `SELECT` parse on SQLite.
+const FAIR_CHARGE_SQL: &str = "INSERT INTO harvest_fleet_fairness \
+     (queue, fairness_key, pass, last_start, updated_at) \
+     SELECT ?1, ?2, c.v + 1.0 / ?3, c.v, ?4 \
+     FROM (SELECT COALESCE(MAX(last_start), 0.0) AS v FROM harvest_fleet_fairness \
+           WHERE queue = ?1) c WHERE 1 = 1 \
+     ON CONFLICT (queue, fairness_key) DO UPDATE \
+     SET last_start = max(harvest_fleet_fairness.pass, excluded.last_start), \
+         pass = max(harvest_fleet_fairness.pass, excluded.last_start) + 1.0 / ?3, \
+         updated_at = excluded.updated_at";
+
+/// Forget the fair claim state of each queue with no `PENDING` row. This is
+/// the idle rule of `queue_fairness::FairClock::reset_if_idle`: with no
+/// backlog, no key is behind another.
+const FAIR_IDLE_SQL: &str = "DELETE FROM harvest_fleet_fairness \
+     WHERE NOT EXISTS (SELECT 1 FROM harvest_fleet_tasks t \
+                       WHERE t.state = 'PENDING' AND t.queue = harvest_fleet_fairness.queue)";
+
+/// The weight that a row stores. It is the weight that the file resolved.
+/// A weight out of the range of an override gives the default weight.
+fn claim_weight(weight: f64) -> f64 {
+    use autumn_harvest::queue_fairness::{
+        DEFAULT_FAIRNESS_WEIGHT, MAX_FAIRNESS_WEIGHT, MIN_FAIRNESS_WEIGHT,
+    };
+    if weight.is_finite() && (MIN_FAIRNESS_WEIGHT..=MAX_FAIRNESS_WEIGHT).contains(&weight) {
+        weight
+    } else {
+        DEFAULT_FAIRNESS_WEIGHT
+    }
+}
+
+/// Charge the claim of `candidate` to its key. See [`FAIR_CHARGE_SQL`].
+async fn charge_key(conn: &mut RuntimeConnection, candidate: &Candidate) -> Result<(), String> {
+    diesel::sql_query(FAIR_CHARGE_SQL)
+        .into_boxed::<autumn_web::db::RuntimeBackend>()
+        .bind::<Text, _>(candidate.queue.clone())
+        .bind::<Text, _>(candidate.fairness_key.clone())
+        .bind::<Double, _>(claim_weight(candidate.weight))
+        .bind::<BigInt, _>(now_ms())
+        .execute(conn)
+        .await
+        .map_err(|error| format!("task market fair charge: {error}"))?;
+    Ok(())
+}
 
 /// The build rule of a claim: a row with builds needs the build of the
 /// claimant among them. A decision row also needs a decider of its wire
@@ -379,6 +475,9 @@ struct Row {
     /// [`progress_relay`](super::progress_relay).
     #[diesel(sql_type = Nullable<Text>)]
     progress: Option<String>,
+    /// The claim priority of the row.
+    #[diesel(sql_type = BigInt)]
+    priority: i64,
     /// Why a `RETURNED` row went back, see [`ReturnReason`]. `None` on a
     /// row that the sweep returned, or on a row of an older build.
     #[diesel(sql_type = Nullable<Text>)]
@@ -464,7 +563,22 @@ struct Candidate {
     name: String,
     #[diesel(sql_type = Nullable<Text>)]
     requires: Option<String>,
-    /// The publish time of the row, the first key of the claim order.
+    /// The queue of the row. The fair charge names it.
+    #[diesel(sql_type = Text)]
+    queue: String,
+    /// The fairness key of the row. The empty key holds the rows with no
+    /// key.
+    #[diesel(sql_type = Text)]
+    fairness_key: String,
+    /// The weight of the key, from the file of the row.
+    #[diesel(sql_type = Double)]
+    weight: f64,
+    /// The claim priority of the row.
+    #[diesel(sql_type = BigInt)]
+    priority: i64,
+    /// The fair lag of the key at the read. An unfair claim reads 0.
+    #[diesel(sql_type = Double)]
+    lag: f64,
     #[diesel(sql_type = BigInt)]
     posted_at: i64,
 }
@@ -482,6 +596,16 @@ struct ClaimOfRow {
     state: String,
     #[diesel(sql_type = Nullable<Text>)]
     return_reason: Option<String>,
+}
+
+/// The claim order of the last candidate of a page. The next page starts
+/// after it, so a claim never sorts the rows of an earlier page again.
+struct ClaimCursor {
+    priority: i64,
+    lag: f64,
+    posted_at: i64,
+    target_key: String,
+    task_id: String,
 }
 
 /// The admission column of a claim.
@@ -629,6 +753,8 @@ struct Published<'a> {
     /// The admission at the publish. Only a decision with no concurrency
     /// key has one.
     admission: Option<&'static str>,
+    /// The claim order that the file resolved.
+    order: &'a autumn_harvest_sqlite::ClaimOrder,
     /// The lowest wire revision of a decider that may claim the row. An
     /// activity row has 0.
     revision: u32,
@@ -739,6 +865,9 @@ pub struct Market {
     /// `WorkerConfig::build_id`. A claim takes only a row that this build
     /// may run.
     build: String,
+    /// `WorkerConfig::fairness_keys`: the claim turns between the fairness
+    /// keys of a queue, and charges the key of each row that it takes.
+    fair: bool,
     /// `WorkerConfig::poison_pill_threshold`.
     poison_threshold: i32,
     /// The stale window of a worker: twice the heartbeat interval.
@@ -840,6 +969,7 @@ impl Market {
             ready: tokio::sync::OnceCell::new(),
             served,
             build: config.build_id.clone(),
+            fair: config.fairness_keys,
             poison_threshold: config.poison_pill_threshold,
             stale,
             grace: stale.saturating_mul(2).max(MIN_GRACE),
@@ -1404,21 +1534,24 @@ impl Market {
         Ok(changed > 0)
     }
 
-    /// Write the builds that may claim the `PENDING` `row` now over its
-    /// snapshot. A compat pair that an operator adds or removes after the
-    /// publish then applies to the next claim.
+    /// Write the builds that may claim the `PENDING` `row` now, and the
+    /// priority of its task row, over its snapshot. A compat pair that an
+    /// operator adds or removes after the publish then applies to the next
+    /// claim. A priority update that races the publish applies too.
     async fn refresh_builds(&self, row: &Row, remote: &RemoteRunning) -> Result<(), String> {
         let builds = builds_json(remote.builds.as_deref())?;
-        if builds == row.builds {
+        let priority = remote.priority.map_or(row.priority, i64::from);
+        if builds == row.builds && priority == row.priority {
             return Ok(());
         }
         let mut conn = self.conn().await?;
         diesel::sql_query(
-            "UPDATE harvest_fleet_tasks SET builds = ? WHERE target_key = ? AND task_id = ? \
-             AND attempt = ? AND reclaims = ? AND state = 'PENDING'",
+            "UPDATE harvest_fleet_tasks SET builds = ?, priority = ? WHERE target_key = ? \
+             AND task_id = ? AND attempt = ? AND reclaims = ? AND state = 'PENDING'",
         )
         .into_boxed::<autumn_web::db::RuntimeBackend>()
         .bind::<Nullable<Text>, _>(builds)
+        .bind::<BigInt, _>(priority)
         .bind::<Text, _>(row.target_key.clone())
         .bind::<Text, _>(row.task_id.clone())
         .bind::<BigInt, _>(row.attempt)
@@ -1652,6 +1785,7 @@ impl Market {
             exec: task.exec_id.to_string(),
             requires: task.required_capabilities.clone(),
             admission: None,
+            order: &task.claim_order,
             revision: 0,
         };
         self.publish_row(row).await
@@ -1672,6 +1806,7 @@ impl Market {
             exec: decision.exec_id.to_string(),
             requires: None,
             admission: (!decision.needs_admission()).then_some(DECISION_ADMITTED),
+            order: &decision.claim_order,
             revision: decision.min_revision,
         };
         self.publish_row(row).await
@@ -1695,6 +1830,9 @@ impl Market {
             .bind::<Text, _>(row.exec)
             .bind::<Nullable<Text>, _>(row.requires)
             .bind::<Nullable<Text>, _>(row.admission)
+            .bind::<BigInt, _>(i64::from(row.order.priority))
+            .bind::<Nullable<Text>, _>(row.order.fairness_key.clone())
+            .bind::<Double, _>(claim_weight(row.order.weight))
             .bind::<BigInt, _>(i64::from(row.revision))
             .bind::<BigInt, _>(now)
             .bind::<BigInt, _>(now)
@@ -1820,18 +1958,24 @@ impl Market {
         }))
     }
 
-    /// Claim the oldest `PENDING` row of `kind` of a served queue whose name
+    /// Claim the first `PENDING` row of `kind` of a served queue whose name
     /// is in `names` and that `fits`, for `claimant`. A row with builds
     /// needs the build of this process among them, as a Postgres claim
     /// needs an eligible build.
     ///
-    /// The claim reads pages of candidates in publish order, and takes the
+    /// The claim order is the Postgres order: the higher priority first.
+    /// With `WorkerConfig::fairness_keys`, the key with the smaller lag
+    /// comes next, as [`FAIR_LAG_SQL`] computes it. The publish time breaks
+    /// a tie. A fair claim charges the key of the row that it takes.
+    ///
+    /// The claim reads pages of candidates in claim order, and takes the
     /// first fit by a compare-and-swap on its state. A lost swap tries the
     /// next fit. A page with no fit moves the cursor past its last row. So
     /// rows that this process cannot take never hide a later row that it
-    /// can take. The inline claim gets the same result from its query. The
-    /// claim records the build of this process, so the admission of the
-    /// file checks it against the compat pairs of now.
+    /// can take.
+    /// The inline claim gets the same result from its query. The claim
+    /// records the build of this process, so the admission of the file
+    /// checks it against the compat pairs of now.
     async fn claim_row(
         &self,
         kind: &str,
@@ -1844,20 +1988,33 @@ impl Market {
         }
         self.ready().await?;
         let mut conn = self.conn().await?;
-        let mut after: Option<(i64, String, String)> = None;
+        let mut after: Option<ClaimCursor> = None;
         loop {
             let mut candidates = self
                 .claim_page(&mut conn, kind, names, after.as_ref())
                 .await?;
             for candidate in candidates.iter().filter(|candidate| fits(candidate)) {
                 if let Some(row) = self.take_candidate(&mut conn, candidate, claimant).await? {
+                    // The claim is committed. A failed charge only skews
+                    // the fair order, so it never drops the claimed row.
+                    if self.fair
+                        && let Err(error) = charge_key(&mut conn, candidate).await
+                    {
+                        tracing::warn!(%error, queue = %candidate.queue, "task market fair charge failed");
+                    }
                     return Ok(Some(row));
                 }
             }
             let full = i64::try_from(candidates.len()).is_ok_and(|len| len >= CLAIM_PAGE);
             match candidates.pop() {
                 Some(last) if full => {
-                    after = Some((last.posted_at, last.target_key, last.task_id));
+                    after = Some(ClaimCursor {
+                        priority: last.priority,
+                        lag: last.lag,
+                        posted_at: last.posted_at,
+                        target_key: last.target_key,
+                        task_id: last.task_id,
+                    });
                 }
                 _ => return Ok(None),
             }
@@ -1865,23 +2022,35 @@ impl Market {
     }
 
     /// One page of `PENDING` rows of `kind` that a claim may take, in
-    /// publish order, after the cursor `after`.
+    /// claim order, after the cursor `after`.
+    ///
+    /// The fair state changes only at a charge, and a charge ends the
+    /// claim. So the lag of each row stays the same over the pages of one
+    /// claim, and the cursor can hold it.
     async fn claim_page(
         &self,
         conn: &mut RuntimeConnection,
         kind: &str,
         names: &[String],
-        after: Option<&(i64, String, String)>,
+        after: Option<&ClaimCursor>,
     ) -> Result<Vec<Candidate>, String> {
+        let lag = if self.fair { FAIR_LAG_SQL } else { "0.0" };
         let cursor = if after.is_some() {
-            "AND (posted_at, target_key, task_id) > (?, ?, ?) "
+            format!(
+                "AND (priority < ? OR (priority = ? AND ({lag} > ? OR ({lag} = ? \
+                 AND (posted_at, target_key, task_id) > (?, ?, ?))))) "
+            )
         } else {
-            ""
+            String::new()
         };
         let sql = format!(
-            "SELECT target_key, task_id, name, requires, posted_at FROM harvest_fleet_tasks \
+            "SELECT target_key, task_id, name, requires, queue, \
+             COALESCE(fairness_key, '') AS fairness_key, COALESCE(weight, 1.0) AS weight, \
+             priority, posted_at, {lag} AS lag \
+             FROM harvest_fleet_tasks \
              WHERE state = 'PENDING' AND kind = ? AND queue IN ({}) AND name IN ({}) \
-             AND {ELIGIBLE} {cursor}ORDER BY posted_at, target_key, task_id LIMIT ?",
+             AND {ELIGIBLE} {cursor}\
+             ORDER BY priority DESC, lag ASC, posted_at, target_key, task_id LIMIT ?",
             placeholders(self.served.len()),
             placeholders(names.len()),
         );
@@ -1897,11 +2066,15 @@ impl Market {
         query = query
             .bind::<Text, _>(self.build.clone())
             .bind::<BigInt, _>(i64::from(DECIDER_REVISION));
-        if let Some((posted_at, target_key, task_id)) = after {
+        if let Some(cursor) = after {
             query = query
-                .bind::<BigInt, _>(*posted_at)
-                .bind::<Text, _>(target_key.clone())
-                .bind::<Text, _>(task_id.clone());
+                .bind::<BigInt, _>(cursor.priority)
+                .bind::<BigInt, _>(cursor.priority)
+                .bind::<Double, _>(cursor.lag)
+                .bind::<Double, _>(cursor.lag)
+                .bind::<BigInt, _>(cursor.posted_at)
+                .bind::<Text, _>(cursor.target_key.clone())
+                .bind::<Text, _>(cursor.task_id.clone());
         }
         query
             .bind::<BigInt, _>(CLAIM_PAGE)
@@ -2308,6 +2481,7 @@ impl Market {
     /// Read each claim, and return or quarantine each claim of a dead
     /// claimant. `workers` judges each claimant.
     async fn sweep(&self, workers: &Workers) -> Result<(), String> {
+        self.forget_idle_keys().await?;
         let rows = self.running_rows().await?;
         let ids: HashSet<String> = rows.iter().filter_map(|row| row.claimant.clone()).collect();
         let sightings = if ids.is_empty() {
@@ -2316,6 +2490,17 @@ impl Market {
             workers.sightings(&ids, self.stale).await?
         };
         self.sweep_rows(rows, &sightings, Instant::now()).await
+    }
+
+    /// Forget the fair claim state of each idle queue. See [`FAIR_IDLE_SQL`].
+    async fn forget_idle_keys(&self) -> Result<(), String> {
+        self.ready().await?;
+        let mut conn = self.conn().await?;
+        diesel::sql_query(FAIR_IDLE_SQL)
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market fair state: {error}"))?;
+        Ok(())
     }
 
     /// The sweep over `rows`, with the claimants judged in `sightings`.
@@ -3418,6 +3603,9 @@ mod admit_race_tests;
 mod decision_hold_tests;
 
 #[cfg(test)]
+mod claim_order_tests;
+
+#[cfg(test)]
 mod decision_revision_tests;
 
 #[cfg(test)]
@@ -3466,6 +3654,7 @@ mod tests {
             published_at: 0,
             builds: None,
             required_capabilities: None,
+            claim_order: autumn_harvest_sqlite::ClaimOrder::default(),
         }
     }
 

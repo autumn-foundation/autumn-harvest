@@ -33,6 +33,9 @@ use testcontainers::ImageExt;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
+
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
 use uuid::Uuid;
 
 fn init_sql() -> Vec<u8> {
@@ -301,6 +304,7 @@ async fn redrive_dry_run_previews_without_mutation() {
         json!({"queue": "dryq", "dry_run": true}),
     )
     .await;
+    wire_contract::dlq_redrive_shape(&body);
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["dry_run"], true);
     assert_eq!(body["matched"], 1);
