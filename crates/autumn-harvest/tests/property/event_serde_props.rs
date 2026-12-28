@@ -118,6 +118,7 @@ fn workflow_event() -> impl Strategy<Value = WorkflowEvent> {
                 name,
                 input,
                 queue,
+                result_cap: None,
             }
         }),
         (uuid(), json_value()).prop_map(|(id, output)| WorkflowEvent::ActivityCompleted {

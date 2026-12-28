@@ -122,6 +122,7 @@ fn write_activity_result(history: &mut Vec<WorkflowEvent>, outcome: &WorkflowOut
                 name: name.clone(),
                 input: input.clone(),
                 queue: queue.clone(),
+                result_cap: None,
             });
             history.push(WorkflowEvent::ActivityCompleted {
                 activity_id: *activity_id,

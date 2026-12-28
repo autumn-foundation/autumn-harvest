@@ -119,6 +119,7 @@ fn agent_loop_history(filler: Filler) -> Vec<WorkflowEvent> {
             name: "agent_model_turn".into(),
             input: serde_json::to_value(&request).unwrap(),
             queue: "agent".into(),
+            result_cap: None,
         });
         let reply = ModelTurn {
             cost_usd_micros: None,
@@ -155,6 +156,7 @@ fn agent_loop_history(filler: Filler) -> Vec<WorkflowEvent> {
             name: "agent_tool_call".into(),
             input: serde_json::json!({"run_id": "run-2009", "step": turn, "call": call}),
             queue: "agent".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id: tool_id,

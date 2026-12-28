@@ -267,6 +267,7 @@ mod replay_tests {
                 name: "do_work".into(),
                 input: Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
             // Fields introduced in #227; both carry their serde-default values,
             // matching what legacy stored events produce after deserialization.

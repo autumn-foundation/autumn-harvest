@@ -759,6 +759,7 @@ mod tests {
                 name: "send".to_string(),
                 input: json!({}),
                 queue: "default".to_string(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id,

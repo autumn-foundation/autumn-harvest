@@ -1301,6 +1301,7 @@ fn mirror_fan_out(
                 name,
                 input,
                 queue,
+                ..
             } if open && group.children.is_empty() => {
                 group
                     .activities
@@ -2076,6 +2077,7 @@ fn mirror_saga(
                     name,
                     input,
                     queue,
+                    result_cap: None,
                 },
                 _,
             ) => {

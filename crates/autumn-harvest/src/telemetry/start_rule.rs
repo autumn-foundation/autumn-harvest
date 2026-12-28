@@ -74,6 +74,7 @@ mod tests {
             name: "step".to_owned(),
             input: json!(1),
             queue: "default".to_owned(),
+            result_cap: None,
         }
     }
 

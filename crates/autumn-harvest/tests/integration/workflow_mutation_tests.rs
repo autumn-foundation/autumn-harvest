@@ -508,6 +508,7 @@ fn update_events_do_not_break_activity_replay() {
             name: "send_email".to_string(),
             input: serde_json::json!({}),
             queue: "default".to_string(),
+            result_cap: None,
         },
         // An update was admitted and completed while the activity was running
         WorkflowEvent::UpdateAdmitted {

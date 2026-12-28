@@ -549,6 +549,7 @@ async fn reset_rejects_unresolved_side_effect_boundary_with_hint() {
             name: "charge_card".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         }],
         history.next_event_id,
     )

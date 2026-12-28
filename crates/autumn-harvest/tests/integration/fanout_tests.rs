@@ -181,18 +181,21 @@ async fn fan_out_raw_three_parallel_all_succeed() {
             name: "task_a".into(),
             input: json!("input_a"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: id_b,
             name: "task_b".into(),
             input: json!("input_b"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: id_c,
             name: "task_c".into(),
             input: json!("input_c"),
             queue: "default".into(),
+            result_cap: None,
         },
         // Completions out-of-order: C finishes first, then A, then B
         WorkflowEvent::ActivityCompleted {
@@ -249,18 +252,21 @@ async fn fan_out_raw_fail_fast_on_first_failure() {
             name: "task_ok".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: id_fail,
             name: "task_fail".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: id_ok2,
             name: "task_ok2".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_ok,
@@ -319,18 +325,21 @@ async fn fan_out_collect_all_returns_per_slot_results() {
             name: "task_ok".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: id_fail,
             name: "task_fail".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: id_ok2,
             name: "task_ok2".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_ok,
@@ -477,18 +486,21 @@ async fn fan_out_count_mismatch_returns_non_deterministic_error() {
             name: "task_0".into(),
             input: json!(0u64),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: id_b,
             name: "task_1".into(),
             input: json!(1u64),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: id_c,
             name: "task_2".into(),
             input: json!(2u64),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_a,
@@ -542,6 +554,7 @@ async fn fan_out_dynamic_from_prior_activity_replays_correctly() {
             name: "list_items".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: list_id,
@@ -557,18 +570,21 @@ async fn fan_out_dynamic_from_prior_activity_replays_correctly() {
             name: "process_item".into(),
             input: json!(1),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: item_ids[1],
             name: "process_item".into(),
             input: json!(2),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: item_ids[2],
             name: "process_item".into(),
             input: json!(3),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: item_ids[0],
@@ -685,12 +701,14 @@ async fn fan_out_typed_single_activity_type_replays_correctly() {
             name: "echo".into(),
             input: json!("hello"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: id_2,
             name: "echo".into(),
             input: json!("world"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_1,
@@ -762,12 +780,14 @@ async fn fan_out_typed_collect_all_returns_per_slot_results() {
             name: "maybe_fail".into(),
             input: json!("ok_input"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: id_2,
             name: "maybe_fail".into(),
             input: json!("fail_input"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_1,
@@ -852,12 +872,14 @@ async fn fan_out_two_groups_in_same_workflow() {
             name: "a1".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: a2,
             name: "a2".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: a1,
@@ -877,6 +899,7 @@ async fn fan_out_two_groups_in_same_workflow() {
             name: "b1".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: b1,
@@ -1011,6 +1034,7 @@ where
                                 name: name.clone(),
                                 input: input.clone(),
                                 queue: queue.clone(),
+                                result_cap: None,
                             });
                             total_scheduled += 1;
                             match output_fn(name, input) {
@@ -1423,6 +1447,7 @@ async fn windowed_fan_out_count_mismatch_non_deterministic() {
             name: format!("task_{i}"),
             input: json!(i),
             queue: "default".into(),
+            result_cap: None,
         });
     }
     for (i, id) in ids.iter().enumerate() {
@@ -1574,6 +1599,7 @@ where
                                 name: name.clone(),
                                 input: input.clone(),
                                 queue: queue.clone(),
+                                result_cap: None,
                             });
                             complete_activity(&mut history, *activity_id, &output_fn);
                         }
@@ -1629,6 +1655,7 @@ async fn windowed_fan_out_resumes_under_increased_window() {
             name: "task_0".into(),
             input: json!(0),
             queue: "default".into(),
+            result_cap: None,
         },
     ];
 
@@ -1762,6 +1789,7 @@ async fn windowed_fan_out_resumes_under_decreased_window() {
             name: format!("task_{i}"),
             input: json!(i),
             queue: "default".into(),
+            result_cap: None,
         });
     }
 
@@ -1845,6 +1873,7 @@ where
             name: activity_name.into(),
             input: json!(i),
             queue: "default".into(),
+            result_cap: None,
         });
     }
     for (i, id) in ids.iter().enumerate() {
@@ -1979,12 +2008,14 @@ async fn windowed_fan_out_mid_wave_cancellation_does_not_dispatch_next_wave() {
             name: "task_0".into(),
             input: json!(0),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: id1,
             name: "task_1".into(),
             input: json!(1),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id0,

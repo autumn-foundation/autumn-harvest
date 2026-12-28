@@ -472,6 +472,7 @@ async fn decision_body(
         name: "fence_bench_step".to_string(),
         input: serde_json::Value::Null,
         queue: QUEUE.to_string(),
+        result_cap: None,
     };
     per_append.send(conn).await?;
     autumn_harvest::store::append_events(conn, exec_id, &[scheduled], next).await?;

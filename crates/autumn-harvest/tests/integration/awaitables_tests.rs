@@ -298,6 +298,7 @@ fn pending_activity_reports_name_id_and_since() {
                 name: "charge_card".into(),
                 input: json!({"amount": 42}),
                 queue: "payments".into(),
+                result_cap: None,
             },
         ),
         // Trailing benign event: last_event_at (ts 99) != scheduled-at (ts 30),
@@ -606,6 +607,7 @@ fn history_only_mode_covers_scannable_categories() {
                 name: "charge_card".into(),
                 input: Value::Null,
                 queue: "payments".into(),
+                result_cap: None,
             },
         ),
         (
@@ -667,6 +669,7 @@ fn history_only_mode_skips_resolved_waits() {
                 name: "charge_card".into(),
                 input: Value::Null,
                 queue: "payments".into(),
+                result_cap: None,
             },
         ),
         (
@@ -826,6 +829,7 @@ fn terminal_history_projection_is_empty() {
                 name: "charge_card".into(),
                 input: Value::Null,
                 queue: "payments".into(),
+                result_cap: None,
             },
         ),
         (
@@ -911,6 +915,7 @@ fn ten_thousand_event_history_projects() {
                 name: "process_item".into(),
                 input: Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
         ));
         rows.push((
@@ -929,6 +934,7 @@ fn ten_thousand_event_history_projects() {
             name: "final_step".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ));
 
@@ -2050,6 +2056,7 @@ fn truncation_is_per_category_not_global() {
                 name: "charge_card".into(),
                 input: Value::Null,
                 queue: "payments".into(),
+                result_cap: None,
             },
         ),
     ];
@@ -2113,6 +2120,7 @@ fn history_only_dormant_timer_arm_is_filtered_when_not_fire_eligible() {
                 name: "charge_card".into(),
                 input: Value::Null,
                 queue: "payments".into(),
+                result_cap: None,
             },
         ),
         (

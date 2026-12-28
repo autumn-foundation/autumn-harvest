@@ -420,6 +420,7 @@ fn scheduled_start(id: ActivityExecId) -> WorkflowEvent {
         name: START_ACTIVITY.into(),
         input: serde_json::to_value(request(RemoteProtocol::Mcp)).expect("encode"),
         queue: "default".into(),
+        result_cap: None,
     }
 }
 

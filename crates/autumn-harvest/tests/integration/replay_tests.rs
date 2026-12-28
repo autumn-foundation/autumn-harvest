@@ -128,6 +128,7 @@ async fn replay_two_sequential_activities() {
             name: "step_1".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id1,
@@ -138,6 +139,7 @@ async fn replay_two_sequential_activities() {
             name: "step_2".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id2,
@@ -179,6 +181,7 @@ async fn replay_detects_non_determinism() {
             name: "step_1".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id1,
@@ -274,6 +277,7 @@ async fn workflow_suspends_mid_execution() {
             name: "step_1".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id1,
@@ -321,6 +325,7 @@ async fn replay_handles_failed_activity() {
             name: "flaky_step".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityFailed {
             activity_id: id1,
@@ -420,6 +425,7 @@ async fn local_activity_completes_from_full_history() {
             name: "send_email".into(),
             input: local_out.clone(),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: regular_id,

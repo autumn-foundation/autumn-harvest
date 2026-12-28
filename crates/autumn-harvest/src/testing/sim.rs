@@ -1524,6 +1524,7 @@ impl<'a, 'env> SimRun<'a, 'env> {
                     name: name.clone(),
                     input: input.clone(),
                     queue,
+                    result_cap: None,
                 });
                 let max_attempts = retry_policy_override
                     .map_or(DEFAULT_MAX_ATTEMPTS, |policy| policy.max_attempts.max(1));
@@ -2225,6 +2226,7 @@ mod tests {
             name: "a".into(),
             input: Value::Null,
             queue: "q".into(),
+            result_cap: None,
         }
     }
 

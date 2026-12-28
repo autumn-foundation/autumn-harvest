@@ -242,6 +242,7 @@ async fn seed_fixture(conn: &mut AsyncPgConnection, n: i64) {
                     name: "transcode_chunk".to_string(),
                     input: serde_json::Value::Null,
                     queue: "gpu-workers".to_string(),
+                    result_cap: None,
                 }],
                 next_event_id,
             )

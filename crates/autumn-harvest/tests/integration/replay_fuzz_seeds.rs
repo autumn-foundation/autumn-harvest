@@ -646,6 +646,7 @@ fn the_mirror_skips_a_drop_release() {
         name: name.to_string(),
         input: serde_json::Value::Null,
         queue: "default".to_string(),
+        result_cap: None,
     };
     let without = vec![
         started.clone(),

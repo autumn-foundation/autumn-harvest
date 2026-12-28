@@ -140,6 +140,7 @@ fn activity_fan_out(n: usize) -> Vec<WorkflowEvent> {
             name: "charge".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         })
         .collect();
     events.extend(
@@ -231,6 +232,7 @@ fn replay_external_loop(first: Option<Call>, body: Call, n: usize, commands: boo
                 name: "charge".into(),
                 input: Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             });
             events.push(WorkflowEvent::ActivityCompleted {
                 activity_id,
@@ -278,6 +280,7 @@ fn replay_external_fan_out(call: Call, n: usize, past_command: bool) -> u64 {
             name: "charge".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         });
     }
     events.extend(pairs.into_iter().map(|[_, terminal]| terminal));
@@ -332,6 +335,7 @@ fn replay_fan_out_after_middle_remove(n: usize) -> u64 {
             name: "charge".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -624,6 +628,7 @@ fn replay_signals(shape: Shape, n: usize) -> u64 {
                         name: "charge".into(),
                         input: Value::Null,
                         queue: "default".into(),
+                        result_cap: None,
                     })
                     .collect()
             } else {
@@ -680,6 +685,7 @@ fn replay_signals(shape: Shape, n: usize) -> u64 {
                     name: "charge".into(),
                     input: Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
                 WorkflowEvent::TimerStarted {
                     timer_id: TimerId::new(timer),
@@ -906,6 +912,7 @@ fn the_external_scan_keeps_the_order_of_one_key_across_a_restore() {
                 name: "charge".into(),
                 input: Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
             WorkflowEvent::ExternalSignalRequested {
                 signal_id,
@@ -1371,6 +1378,7 @@ fn a_rewind_keeps_the_order_of_one_key() {
         name: "charge".into(),
         input: Value::Null,
         queue: "default".into(),
+        result_cap: None,
     });
     events.push(WorkflowEvent::ExternalSignalRequested {
         signal_id,
@@ -1495,6 +1503,7 @@ fn scheduled(activity_id: ActivityExecId) -> WorkflowEvent {
         name: "charge".into(),
         input: Value::Null,
         queue: "default".into(),
+        result_cap: None,
     }
 }
 

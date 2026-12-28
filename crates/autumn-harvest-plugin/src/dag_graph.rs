@@ -938,6 +938,7 @@ mod tests {
             name: name.to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         }
     }
 
@@ -960,6 +961,7 @@ mod tests {
                 "output": Value::Null,
             }),
             queue: "default".to_string(),
+            result_cap: None,
         }
     }
 

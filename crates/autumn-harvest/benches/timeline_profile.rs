@@ -124,6 +124,7 @@ fn build_workload(n: usize, start: Timestamp) -> (Vec<TimelineEventRow>, Timesta
                 name: name.clone(),
                 input: payload(i),
                 queue,
+                result_cap: None,
             },
         ));
         if i % 10 != 9 {

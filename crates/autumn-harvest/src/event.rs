@@ -210,6 +210,14 @@ pub enum WorkflowEvent {
         input: serde_json::Value,
         /// Target worker queue.
         queue: String,
+        /// The result byte cap of the activity when the run scheduled it.
+        ///
+        /// The scheduling process writes it when it registers the activity.
+        /// A fork override of this occurrence reads it, so a fork on another
+        /// build checks the cap that the source run used. Old events have no
+        /// field and read `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_cap: Option<u64>,
     },
     /// A worker picked up the activity and began executing it.
     ActivityStarted {
@@ -1734,6 +1742,7 @@ mod tests {
             name: "send_email".into(),
             input: serde_json::Value::Null,
             queue: "default".into(),
+            result_cap: None,
         };
         let json = serde_json::to_string(&event)?;
         let back: WorkflowEvent = serde_json::from_str(&json)?;
@@ -1914,6 +1923,7 @@ mod tests {
                 name: "a".into(),
                 input: serde_json::Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityStarted {
                 activity_id: ActivityExecId::new(),
@@ -2591,6 +2601,7 @@ mod tests {
                 name: "a".into(),
                 input: serde_json::Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id: id,

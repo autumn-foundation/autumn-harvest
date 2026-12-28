@@ -40,6 +40,7 @@ fn base_events() -> Vec<WorkflowEvent> {
             name: "charge".to_string(),
             input: serde_json::json!({"amount": 100}),
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -669,6 +670,7 @@ fn activity_breakpoint_does_not_match_a_name_prefix() {
                 name: "step_ab".to_string(),
                 input: serde_json::json!({}),
                 queue: "default".to_string(),
+                result_cap: None,
             },
         ],
     );

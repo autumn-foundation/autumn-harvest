@@ -148,6 +148,7 @@ fn completions(outcome: &WorkflowOutcome, output: &dyn Fn(&str) -> Value) -> Vec
                 name: name.clone(),
                 input: input.clone(),
                 queue: queue.clone(),
+                result_cap: None,
             });
             done.push(WorkflowEvent::ActivityCompleted {
                 activity_id: *activity_id,

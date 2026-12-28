@@ -84,6 +84,7 @@ fn canonical_snapshot_json(workflow_name: &str) -> String {
             name: "step_one".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id1,
@@ -94,6 +95,7 @@ fn canonical_snapshot_json(workflow_name: &str) -> String {
             name: "step_two".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id2,

@@ -63,6 +63,7 @@ fn scheduled(i: usize, id: ActivityExecId) -> WorkflowEvent {
         name: "charge".into(),
         input: payload(i),
         queue: "default".into(),
+        result_cap: None,
     }
 }
 

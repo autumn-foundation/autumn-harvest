@@ -740,6 +740,7 @@ mod activity_override_tests {
                 name: SESSION_ACQUIRE_ACTIVITY_NAME.to_string(),
                 input: Value::Null,
                 queue: "gpu-workers".to_string(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id: host_activity_id,

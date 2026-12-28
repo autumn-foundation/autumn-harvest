@@ -666,6 +666,7 @@ async fn child_fan_out_dynamic_from_prior_activity_replays_correctly() {
             name: "list_items".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: list_id,
@@ -806,12 +807,14 @@ async fn child_fan_out_shares_seq_counter_with_activity_fan_out() {
             name: "a1".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: a2,
             name: "a2".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: a1,

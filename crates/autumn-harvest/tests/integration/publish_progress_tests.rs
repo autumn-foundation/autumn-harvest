@@ -96,6 +96,7 @@ fn two_activity_history() -> (ExecutionId, Vec<WorkflowEvent>) {
             name: "step_one".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id1,
@@ -106,6 +107,7 @@ fn two_activity_history() -> (ExecutionId, Vec<WorkflowEvent>) {
             name: "step_two".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id2,

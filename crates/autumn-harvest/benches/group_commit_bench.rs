@@ -523,6 +523,7 @@ async fn decision_body(
             name: "group_bench_step".to_string(),
             input: serde_json::Value::Null,
             queue: QUEUE.to_string(),
+            result_cap: None,
         };
         let boundary = WorkflowEvent::SignalReceived {
             signal_name: "group_bench".to_string(),

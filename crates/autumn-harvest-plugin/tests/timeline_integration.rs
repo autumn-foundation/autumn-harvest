@@ -499,6 +499,7 @@ async fn timeline_completed_reconstructs_steps_with_split_and_slowest() {
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         t0 + SignedDuration::from_secs(10),
     )
@@ -621,6 +622,7 @@ async fn timeline_running_open_step_is_pending() {
             name: "long_task".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         t0 + SignedDuration::from_secs(5),
     )
@@ -719,6 +721,7 @@ async fn timeline_unified_dag_run_reconstructs_like_a_workflow() {
             name: "extract".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         t0 + SignedDuration::from_secs(2),
     )

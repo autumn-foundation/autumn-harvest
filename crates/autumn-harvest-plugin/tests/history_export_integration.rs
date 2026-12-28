@@ -368,6 +368,7 @@ async fn single_full_history_export_returns_replay_fixture_shape() {
                 name: "charge_card".to_string(),
                 input: json!({ "amount": 42 }),
                 queue: "payments".to_string(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id,
@@ -627,6 +628,7 @@ async fn batch_export_carries_deadline_metadata_for_replay() {
             name: "checkpoint_now".to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,

@@ -153,6 +153,7 @@ async fn persist_canonical_history(
             name: "step_one".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id1,
@@ -163,6 +164,7 @@ async fn persist_canonical_history(
             name: "step_two".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id2,
@@ -386,6 +388,7 @@ async fn persist_deadline_probe_history(
             name: "step_one".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id1,

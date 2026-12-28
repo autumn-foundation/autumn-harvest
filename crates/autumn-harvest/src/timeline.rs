@@ -885,6 +885,7 @@ mod tests {
                     name: "send_email".into(),
                     input: serde_json::Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
             ),
             row(
@@ -1007,6 +1008,7 @@ mod tests {
                     name: "x".into(),
                     input: serde_json::Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
             ),
             row(
@@ -1045,6 +1047,7 @@ mod tests {
                     name: "x".into(),
                     input: serde_json::Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
             ),
         ];
@@ -1071,6 +1074,7 @@ mod tests {
                     name: "flaky".into(),
                     input: serde_json::Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
             ),
             row(
@@ -1148,6 +1152,7 @@ mod tests {
                     name: "x".into(),
                     input: serde_json::Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
             ),
             row(
@@ -1236,6 +1241,7 @@ mod tests {
                     name: "x".into(),
                     input: serde_json::Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
             ),
             row(
@@ -1361,6 +1367,7 @@ mod tests {
                     name: "slow".into(),
                     input: serde_json::Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
             ),
             row(
@@ -1392,6 +1399,7 @@ mod tests {
                     name: "slow".into(),
                     input: serde_json::Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
             ),
         ];
@@ -1429,6 +1437,7 @@ mod tests {
                     name: "slow".into(),
                     input: serde_json::Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
             ),
         ];
@@ -1643,6 +1652,7 @@ mod tests {
                     name: "poll_once".into(),
                     input: serde_json::Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
             ),
             row(
@@ -1988,6 +1998,7 @@ mod tests {
                     name: "first".into(),
                     input: serde_json::Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
             ),
             row(
@@ -1997,6 +2008,7 @@ mod tests {
                     name: "second".into(),
                     input: serde_json::Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
             ),
             row(
@@ -2083,6 +2095,7 @@ mod tests {
                     name: "never_finished".into(),
                     input: serde_json::Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
             ),
         ];
@@ -2121,6 +2134,7 @@ mod tests {
                     name: "queued_forever".into(),
                     input: serde_json::Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
             ),
         ];
@@ -2151,6 +2165,7 @@ mod tests {
                     name: "never_claimed".into(),
                     input: serde_json::Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
             ),
             row(
@@ -2186,6 +2201,7 @@ mod tests {
                     name: "normal".into(),
                     input: serde_json::Value::Null,
                     queue: "default".into(),
+                    result_cap: None,
                 },
             ),
             row(

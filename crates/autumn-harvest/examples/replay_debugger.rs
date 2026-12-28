@@ -118,6 +118,7 @@ fn recorded_history() -> Vec<WorkflowEvent> {
             name: "reserve_stock".to_string(),
             input: json!({}),
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: reserve,
@@ -128,6 +129,7 @@ fn recorded_history() -> Vec<WorkflowEvent> {
             name: "charge_card".to_string(),
             input: json!({}),
             queue: "payments".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: charge,

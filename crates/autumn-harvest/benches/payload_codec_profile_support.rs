@@ -78,6 +78,7 @@ pub fn build_history(n: usize) -> Vec<WorkflowEvent> {
             name,
             input: payload(i),
             queue,
+            result_cap: None,
         });
         if i % 10 != 9 {
             let retries = closed_count % 5 == 4;

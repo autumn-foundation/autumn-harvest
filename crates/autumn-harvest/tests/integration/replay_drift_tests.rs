@@ -120,6 +120,7 @@ fn in_flight_snapshot_json(workflow_name: &str) -> String {
             name: "step_one".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     snapshot_json(workflow_name, exec_id, events)
@@ -137,6 +138,7 @@ fn in_flight_second_step_snapshot_json(workflow_name: &str) -> (String, Executio
             name: "step_one".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id1,
@@ -147,6 +149,7 @@ fn in_flight_second_step_snapshot_json(workflow_name: &str) -> (String, Executio
             name: "step_two".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     (snapshot_json(workflow_name, exec_id, events), exec_id)
@@ -1097,6 +1100,7 @@ fn checkpointed_snapshot_json(workflow_name: &str) -> String {
             name: "checkpoint".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     snapshot_json(workflow_name, exec_id, events)
@@ -1191,6 +1195,7 @@ fn workflow_id_snapshot_json(workflow_name: &str) -> String {
             name: "step_one".into(),
             input: serde_json::json!({"wf_id": "order-42"}),
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     snapshot_json(workflow_name, ExecutionId::new(), events)
@@ -1277,6 +1282,7 @@ fn queue_snapshot_json(workflow_name: &str, queue: Option<&str>) -> String {
             name: "step_one".into(),
             input: serde_json::json!({"queue": "priority-queue"}),
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     let snapshot = HistorySnapshot {
@@ -1592,6 +1598,7 @@ fn payload_snapshot_json(workflow_name: &str, offloaded: bool) -> String {
             name: "step_one".into(),
             input,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     snapshot_json(workflow_name, ExecutionId::new(), events)
@@ -1693,6 +1700,7 @@ async fn the_envelope_key_appearing_as_plain_data_does_not_block() {
             // The key is present as a *string value*, not an envelope object.
             input: serde_json::json!({"note": "we set _harvest_offload_envelope upstream"}),
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     write(
@@ -1732,6 +1740,7 @@ fn codec_snapshot_json(workflow_name: &str) -> String {
                 "data": "Y2lwaGVydGV4dA==",
             }),
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     snapshot_json(workflow_name, ExecutionId::new(), events)
@@ -1976,6 +1985,7 @@ fn erased_snapshot_json(workflow_name: &str) -> String {
             name: "step_one".into(),
             input: autumn_harvest::erase::erasure_tombstone(),
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     snapshot_json(workflow_name, ExecutionId::new(), events)
@@ -2051,6 +2061,7 @@ async fn a_payload_that_merely_mentions_the_tombstone_key_still_replays() {
             // would carry.
             input: serde_json::json!({ "note": "_harvest_erased is set by #495" }),
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     write(
@@ -2088,6 +2099,7 @@ async fn an_undecodable_fixture_blocks_the_gate_instead_of_reporting_drift() {
                 "_harvest_undecodable": {"codec_id": "aes-gcm", "reason": "unknown_codec"},
             }),
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     write(
@@ -2127,6 +2139,7 @@ async fn the_codec_key_appearing_as_plain_data_does_not_block() {
             // The key is present as a *string value*, not an envelope object.
             input: serde_json::json!({"note": "we set _harvest_codec_envelope upstream"}),
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     write(
@@ -2246,6 +2259,7 @@ fn build_id_snapshot_json(workflow_name: &str, recorded_input: Value, activity: 
             name: activity.into(),
             input: recorded_input,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     let snapshot = HistorySnapshot {
@@ -2709,6 +2723,7 @@ async fn candidate_declarative_query_handlers_are_registered_during_replay() {
             name: "step_one".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     write(dir.path(), "a.json", &snapshot_json("wf", exec_id, events));
@@ -2745,6 +2760,7 @@ async fn removing_a_declarative_handler_is_still_reported_as_drift() {
             name: "step_one".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     write(dir.path(), "a.json", &snapshot_json("wf", exec_id, events));
@@ -2816,6 +2832,7 @@ async fn foreign_workflow_declarative_handler_is_not_registered_during_replay() 
             name: "step_two".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     write(dir.path(), "a.json", &snapshot_json("wf", exec_id, events));
@@ -2856,6 +2873,7 @@ async fn dropping_a_handler_is_still_drift_when_another_workflow_keeps_the_name(
             name: "step_one".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     write(dir.path(), "a.json", &snapshot_json("wf", exec_id, events));
@@ -3009,6 +3027,7 @@ fn in_flight_snapshot_with_id(workflow_name: &str, exec_id: ExecutionId) -> Stri
             name: "step_one".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     snapshot_json(workflow_name, exec_id, events)
@@ -3531,6 +3550,7 @@ fn in_flight_at_frontier_snapshot_json(workflow_name: &str) -> String {
             name: "step_one".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id1,

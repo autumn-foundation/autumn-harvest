@@ -63,6 +63,10 @@ pub(super) const fn is_dispatch(cmd: &WorkflowCommand) -> bool {
 /// worker freezes them at first claim. `run_at` is recorded as the stable
 /// `scheduled_at` anchor (see [`queue::enqueue_activity`]). So the frozen
 /// deadline is measured from when the activity was first scheduled.
+///
+/// `result_cap` is the result byte cap that the event records. A fork
+/// override of this occurrence reads it. `None` for an activity that this
+/// process does not know at schedule time.
 #[allow(clippy::too_many_arguments)]
 pub fn persist_scheduled_activity(
     conn: &Connection,
@@ -77,6 +81,7 @@ pub fn persist_scheduled_activity(
     start_to_close_ms: Option<i64>,
     schedule_to_close_at: Option<i64>,
     defaults_frozen: bool,
+    result_cap: Option<u64>,
 ) -> SqliteResult<String> {
     store::append_event(
         conn,
@@ -86,6 +91,7 @@ pub fn persist_scheduled_activity(
             name: name.to_string(),
             input: input.clone(),
             queue: queue_name.to_string(),
+            result_cap,
         },
     )?;
     queue::enqueue_activity(

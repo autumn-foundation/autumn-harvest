@@ -452,6 +452,7 @@ fn progress_history(items: &[&str], should_fail: bool) -> (Value, Vec<WorkflowEv
             name: "process_item".into(),
             input: json!(item),
             queue: "default".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id: id,
@@ -480,6 +481,7 @@ fn diverging_history() -> (Value, Vec<WorkflowEvent>) {
             name: "renamed_activity".into(),
             input: json!("a"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id,
@@ -510,6 +512,7 @@ fn diverging_history_with_clean_prefix() -> (Value, Vec<WorkflowEvent>) {
             name: "process_item".into(),
             input: json!("a"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: a,
@@ -520,6 +523,7 @@ fn diverging_history_with_clean_prefix() -> (Value, Vec<WorkflowEvent>) {
             name: "renamed_activity".into(),
             input: json!("b"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: b,
@@ -775,6 +779,7 @@ async fn terminal_run_with_truncated_history_returns_410() {
             name: "process_item".into(),
             input: json!("a"),
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     let exec = seed_execution(&pool, "progress_wf", "TIMED_OUT", input, events, false).await;
@@ -889,6 +894,7 @@ async fn running_healthy_run_parked_mid_activity_is_clean() {
             name: "process_item".into(),
             input: json!("a"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: a,
@@ -933,6 +939,7 @@ async fn timed_out_run_sealed_mid_activity() {
             name: "process_item".into(),
             input: json!("a"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::WorkflowExecutionTimedOut {
             deadline: Timestamp::now(),
@@ -979,6 +986,7 @@ async fn timed_out_run_sealed_awaiting_second_activity_is_clean() {
             name: "process_item".into(),
             input: json!("a"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: a,
@@ -1080,6 +1088,7 @@ async fn policy_branching_workflow_diagnoses_clean_with_registry_history_policy(
             name: "checkpoint".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,

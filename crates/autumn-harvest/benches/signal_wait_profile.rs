@@ -68,6 +68,7 @@ fn scheduled(activity_id: ActivityExecId, i: usize) -> WorkflowEvent {
         name: "work".into(),
         input: json!({ "i": i }),
         queue: "default".into(),
+        result_cap: None,
     }
 }
 

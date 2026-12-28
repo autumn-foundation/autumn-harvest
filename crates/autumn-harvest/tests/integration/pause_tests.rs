@@ -1107,6 +1107,7 @@ async fn activity_schedule_to_close_enforcement_yields_to_a_pause_committed_afte
             name: "deadline_activity".to_string(),
             input: serde_json::json!({}),
             queue: "default".to_string(),
+            result_cap: None,
         },
     )
     .await
@@ -1386,6 +1387,7 @@ async fn retry_path_requeues_when_a_concurrent_resume_shifted_the_deadline() {
                 name: "deadline_shifting_activity".to_string(),
                 input: serde_json::json!({"db_url": url}),
                 queue: "default".to_string(),
+                result_cap: None,
             },
         ],
         0,
@@ -1642,6 +1644,7 @@ async fn a_result_in_a_pause_past_the_total_deadline_is_kept() {
                 name: "pausing_success_activity".to_string(),
                 input: input.clone(),
                 queue: "default".to_string(),
+                result_cap: None,
             },
         ],
         0,
@@ -2489,6 +2492,7 @@ async fn retry_path_requeues_when_a_concurrent_pause_committed_after_the_gate() 
                 name: "self_pausing_activity".to_string(),
                 input: activity_input.clone(),
                 queue: "default".to_string(),
+                result_cap: None,
             },
         ],
         0,

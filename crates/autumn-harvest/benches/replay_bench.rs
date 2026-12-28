@@ -197,6 +197,7 @@ fn completion_delta(outcome: &WorkflowOutcome) -> Vec<WorkflowEvent> {
                     name: name.clone(),
                     input: input.clone(),
                     queue: queue.clone(),
+                    result_cap: None,
                 },
                 WorkflowEvent::ActivityCompleted {
                     activity_id: *activity_id,

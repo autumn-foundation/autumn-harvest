@@ -1864,6 +1864,7 @@ pub fn build_history(n: usize) -> (ExecutionId, Vec<WorkflowEvent>) {
             name: format!("activity_{i}"),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id,

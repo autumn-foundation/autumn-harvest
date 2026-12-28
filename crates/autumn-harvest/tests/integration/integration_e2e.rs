@@ -1919,6 +1919,7 @@ async fn full_workflow_lifecycle() {
             name: "send_email".into(),
             input: serde_json::json!({"to": "bob@example.com"}),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -3251,6 +3252,7 @@ async fn timeout_enforcement_fails_pending_activity_and_wakes_workflow() {
                 name: "send_email".into(),
                 input: serde_json::json!({"to": "alice@example.com"}),
                 queue: "stuck-queue".into(),
+                result_cap: None,
             },
         ],
         0,
@@ -5525,6 +5527,7 @@ async fn event_store_round_trip() {
             name: "step_1".into(),
             input: serde_json::json!(1),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: activity_id_1,
@@ -5576,6 +5579,7 @@ async fn event_store_round_trip() {
             name: "step_2".into(),
             input: serde_json::json!(2),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: activity_id_2,

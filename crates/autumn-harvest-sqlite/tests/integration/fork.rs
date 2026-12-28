@@ -460,9 +460,9 @@ async fn fork_capped(_ctx: &ActivityContext, input: Value) -> Result<Value, Stri
 /// Mirrors `fork::tests::an_override_output_passes_the_declared_result_cap`.
 ///
 /// The `max_result_bytes` of an activity raises the cap of its override
-/// output, as it raises the cap of a real result. An activity that this
-/// process does not register gets the default cap, also when another build
-/// declares a larger one.
+/// output, as it raises the cap of a real result. The source run never
+/// schedules `fork_capped`, so the registry of this process gives its cap.
+/// Activities with no declared cap get the default cap.
 #[tokio::test]
 async fn an_override_output_passes_the_declared_result_cap() {
     let (_dir, path) = temp_db();
@@ -499,6 +499,72 @@ async fn an_override_output_passes_the_declared_result_cap() {
             "{name}: {message}"
         );
     }
+}
+
+/// A workflow that runs [`fork_capped`] once.
+#[workflow]
+async fn fork_capped_wf(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.execute_activity(&fork_capped_info(), input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Mirrors `fork_tests::an_override_reads_the_cap_that_the_source_recorded`.
+///
+/// The source run records the result cap of each activity that it
+/// schedules. A fork on a process that does not register the activity
+/// checks an override output against that cap, not the default cap.
+#[tokio::test]
+async fn an_override_reads_the_cap_that_the_source_recorded() {
+    let (_dir, path) = temp_db();
+    let source = {
+        let mut rt = SqliteRuntime::open(&path).unwrap();
+        rt.register_workflow(&fork_capped_wf_info());
+        rt.register_activity(&fork_capped_info());
+        let source = rt.start_workflow("fork_capped_wf", json!("small")).unwrap();
+        let state = rt.run_until_blocked(source).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        source
+    };
+    let recorded = rt_events_cap(&path, source);
+    assert_eq!(
+        recorded,
+        Some(3 * 1024 * 1024),
+        "the schedule records the cap"
+    );
+
+    // A process of another build: it runs the workflow, not the activity.
+    let mut rt = SqliteRuntime::open(&path).unwrap();
+    rt.register_workflow(&fork_capped_wf_info());
+    let with = |bytes: usize| {
+        let mut capped = request(ForkEffects::Recorded);
+        capped.activity_overrides = vec![ForkActivityOverride {
+            activity_name: "fork_capped".to_string(),
+            occurrence: 1,
+            output: json!("X".repeat(bytes)),
+        }];
+        capped
+    };
+    rt.fork(source, with(2_500_000))
+        .expect("an output under the recorded cap passes");
+    let refused = rt.fork(source, with(3_200_000)).map(|_| ());
+    let message = match refused {
+        Err(error) => match fork_error(error) {
+            WorkflowForkError::InvalidOverride { message } => message,
+            other => panic!("expected an override refusal, got {other:?}"),
+        },
+        Ok(()) => panic!("expected an override refusal"),
+    };
+    assert!(message.contains("over the cap of 3145728"), "{message}");
+}
+
+/// The `result_cap` of the first `ActivityScheduled` event of `exec`.
+fn rt_events_cap(path: &std::path::Path, exec: ExecutionId) -> Option<u64> {
+    event_rows(path, exec).into_iter().find_map(|(_, json)| {
+        let event: Value = serde_json::from_str(&json).unwrap();
+        (event["type"] == json!("ActivityScheduled"))
+            .then(|| event["data"]["result_cap"].as_u64())?
+    })
 }
 
 // ── Refusals ─────────────────────────────────────────────────────────────────

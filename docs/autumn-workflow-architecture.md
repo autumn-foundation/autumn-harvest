@@ -458,7 +458,7 @@ pub enum WorkflowEvent {
     WorkflowCancelled { reason: String },
 
     // Activities
-    ActivityScheduled { activity_id: ActivityExecId, name: String, input: serde_json::Value, queue: String },
+    ActivityScheduled { activity_id: ActivityExecId, name: String, input: serde_json::Value, queue: String, result_cap: Option<u64> },
     ActivityStarted { activity_id: ActivityExecId, worker_id: WorkerId },
     ActivityCompleted { activity_id: ActivityExecId, output: serde_json::Value },
     ActivityFailed { activity_id: ActivityExecId, error: String, attempt: u32 },

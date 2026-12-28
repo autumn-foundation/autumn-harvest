@@ -55,6 +55,7 @@ fn history(n: usize) -> (Vec<WorkflowEvent>, Vec<UpdateId>) {
             name: "work".into(),
             input: json!({ "i": i }),
             queue: "default".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id,

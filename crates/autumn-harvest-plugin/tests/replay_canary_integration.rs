@@ -216,6 +216,7 @@ fn scheduled_with(name: &str, input: Value) -> WorkflowEvent {
         name: name.to_string(),
         input,
         queue: "default".to_string(),
+        result_cap: None,
     }
 }
 

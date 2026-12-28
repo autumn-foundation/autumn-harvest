@@ -225,6 +225,7 @@ mod tests {
                 name: "provision_tenant_resources".to_string(),
                 input: json!({ "tenant_id": tenant_id }),
                 queue: "default".to_string(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id: act1,
@@ -239,6 +240,7 @@ mod tests {
                 name: "cleanup_tenant_resources".to_string(),
                 input: json!({ "tenant_id": tenant_id }),
                 queue: "default".to_string(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id: act2,

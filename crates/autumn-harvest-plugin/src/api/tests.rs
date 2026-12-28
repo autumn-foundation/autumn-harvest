@@ -7129,6 +7129,7 @@ fn compensation_dispatch_event() -> autumn_harvest::WorkflowEvent {
             "output": serde_json::Value::Null,
         }),
         queue: "default".to_string(),
+        result_cap: None,
     }
 }
 
@@ -7140,6 +7141,7 @@ fn forward_dispatch_event(name: &str) -> autumn_harvest::WorkflowEvent {
         name: name.to_string(),
         input: serde_json::json!({"payload": "ordinary user input"}),
         queue: "default".to_string(),
+        result_cap: None,
     }
 }
 

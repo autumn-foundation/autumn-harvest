@@ -193,6 +193,13 @@ pub(super) fn apply_schedule_activity(
         start_to_close_ms,
         schedule_to_close_at,
         defaults_frozen,
+        // The effective cap of a known activity, as a real result meets it.
+        frozen.as_ref().filter(|_| !reserved).map(|frozen| {
+            autumn_harvest::builder::raised_payload_cap(
+                frozen.max_result_bytes,
+                autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
+            )
+        }),
     )?;
     if session_id.is_some() || session_worker_id.is_some() {
         queue::set_session_fields(conn, &task_id, *session_id, session_worker_id.as_deref())?;

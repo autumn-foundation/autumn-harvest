@@ -431,6 +431,7 @@ async fn the_awaitables_replay_reads_the_context_headers() {
                 name: "gold_step".into(),
                 input: Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id,
@@ -479,6 +480,7 @@ async fn parked_activity_reports_name_id_since_and_task_row_deadline() {
                 name: "charge_card".into(),
                 input: json!({"amount": 42}),
                 queue: "payments".into(),
+                result_cap: None,
             },
         ],
     )
@@ -813,6 +815,7 @@ async fn report_is_read_only_zero_writes() {
                 name: "charge_card".into(),
                 input: json!({"amount": 42}),
                 queue: "payments".into(),
+                result_cap: None,
             },
         ],
     )

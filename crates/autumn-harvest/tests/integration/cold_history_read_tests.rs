@@ -88,6 +88,7 @@ async fn seed_run(conn: &mut AsyncPgConnection, codecs: &PayloadCodecs) -> Execu
             name: "cold_history_read_activity".to_string(),
             input: serde_json::json!({ "step": step }),
             queue: "cold-history-read".to_string(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id,

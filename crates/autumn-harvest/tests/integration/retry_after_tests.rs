@@ -99,6 +99,7 @@ mod replay_tests {
                 name: "call_api".into(),
                 input: Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
             // The one and only recorded terminal event -- no trace of the
             // retry_after hint that governed the attempt-1 -> attempt-2 delay.

@@ -409,6 +409,7 @@ mod db_tests {
                 name: "transcode_chunk".to_string(),
                 input: serde_json::Value::Null,
                 queue: "gpu-workers".to_string(),
+                result_cap: None,
             }],
             1,
         )
@@ -994,6 +995,7 @@ mod db_tests {
                     name: name.to_owned(),
                     input: serde_json::json!(session_id.to_string()),
                     queue: "default".to_owned(),
+                    result_cap: None,
                 },
                 WorkflowEvent::ActivityStarted {
                     activity_id,

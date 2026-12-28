@@ -417,6 +417,9 @@ pub(super) fn build_activity_enqueue_plan(
             name: scheduled.name.clone(),
             input: scheduled.input.clone(),
             queue: queue_name.clone(),
+            // The cap that a real result of this occurrence meets. A fork
+            // override of it reads this value.
+            result_cap: Some(registry.activity_result_cap(&scheduled.name)),
         });
 
         params.trace_context = tracing::info_span!(

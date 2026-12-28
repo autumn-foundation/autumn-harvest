@@ -513,6 +513,7 @@ fn sealed_mid_activity_history(
             name: "process_item".into(),
             input: json!(item),
             queue: "default".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id: id,
@@ -524,6 +525,7 @@ fn sealed_mid_activity_history(
         name: "process_item".into(),
         input: json!(pending),
         queue: "default".into(),
+        result_cap: None,
     });
     events.push(seal);
     (input, events)
@@ -547,6 +549,7 @@ fn progress_history(items: &[&str], should_fail: bool) -> (Value, Vec<WorkflowEv
             name: "process_item".into(),
             input: json!(item),
             queue: "default".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id: id,
@@ -740,6 +743,7 @@ async fn running_partial_history_serves_query_with_partial_state() {
             name: "process_item".into(),
             input: json!(item),
             queue: "default".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id: id,
@@ -961,6 +965,7 @@ fn deadline_probe_history(
             name: "process_item".into(),
             input: json!(item),
             queue: "default".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id: id,

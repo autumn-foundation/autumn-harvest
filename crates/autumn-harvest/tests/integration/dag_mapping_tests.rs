@@ -106,6 +106,7 @@ async fn happy_path_mapped_dag_execution() {
             name: "list_items".into(),
             input: dag_task_input("list_items"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_list,
@@ -117,12 +118,14 @@ async fn happy_path_mapped_dag_execution() {
             name: "process_item".into(),
             input: json!(10),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: id_p2,
             name: "process_item".into(),
             input: json!(20),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_p1,
@@ -138,6 +141,7 @@ async fn happy_path_mapped_dag_execution() {
             name: "aggregate_items".into(),
             input: json!([100, 400]),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_agg,
@@ -177,6 +181,7 @@ async fn empty_upstream_collection_mapping() {
             name: "list_items".into(),
             input: dag_task_input("list_items"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_list,
@@ -188,6 +193,7 @@ async fn empty_upstream_collection_mapping() {
             name: "aggregate_items".into(),
             input: json!([]),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_agg,
@@ -228,6 +234,7 @@ async fn fail_fast_mapped_dag_execution() {
             name: "list_items".into(),
             input: dag_task_input("list_items"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_list,
@@ -239,12 +246,14 @@ async fn fail_fast_mapped_dag_execution() {
             name: "process_item".into(),
             input: json!(10),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: id_p2,
             name: "process_item".into(),
             input: json!(-5),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_p1,
@@ -298,6 +307,7 @@ async fn collect_all_mapped_dag_execution() {
             name: "list_items".into(),
             input: dag_task_input("list_items"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_list,
@@ -308,12 +318,14 @@ async fn collect_all_mapped_dag_execution() {
             name: "process_item".into(),
             input: json!(10),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: id_p2,
             name: "process_item".into(),
             input: json!(-5),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_p1,
@@ -337,6 +349,7 @@ async fn collect_all_mapped_dag_execution() {
                 {"status": "failed", "error": "negative item error"}
             ]),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_agg,
@@ -377,6 +390,7 @@ async fn replay_detects_width_n_mismatch() {
             name: "list_items".into(),
             input: dag_task_input("list_items"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_list,
@@ -387,6 +401,7 @@ async fn replay_detects_width_n_mismatch() {
             name: "process_item".into(),
             input: json!(10),
             queue: "default".into(),
+            result_cap: None,
         },
     ];
 

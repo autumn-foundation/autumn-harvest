@@ -1633,6 +1633,7 @@ async fn a_pause_committed_while_enforcement_waits_on_the_row_lock_suppresses_th
             name: activity.clone(),
             input: serde_json::json!({}),
             queue: queue.clone(),
+            result_cap: None,
         },
     )
     .await

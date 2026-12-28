@@ -108,6 +108,7 @@ async fn seed_scheduled_activity_history(
                 name: "hung_activity".to_string(),
                 input: serde_json::json!({}),
                 queue: "default".to_string(),
+                result_cap: None,
             },
         ],
         0,

@@ -321,6 +321,7 @@ async fn test_replay_canary_suspended_workflow() {
         name: "my_activity".to_string(),
         input: json!("hi"),
         queue: "default".to_string(),
+        result_cap: None,
     };
     let act_json = serde_json::to_value(&act_event).unwrap();
 
@@ -414,6 +415,7 @@ async fn test_replay_canary_divergent_workflow() {
         name: "different_activity".to_string(),
         input: json!("hi"),
         queue: "default".to_string(),
+        result_cap: None,
     };
     let act_json = serde_json::to_value(&act_event).unwrap();
 
@@ -482,6 +484,7 @@ fn scheduled(name: &str) -> WorkflowEvent {
         name: name.to_string(),
         input: json!("hi"),
         queue: "default".to_string(),
+        result_cap: None,
     }
 }
 

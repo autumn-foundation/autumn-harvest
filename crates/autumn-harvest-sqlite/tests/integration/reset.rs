@@ -485,6 +485,7 @@ async fn a_reset_at_an_open_side_effect_names_the_nearest_boundaries() {
             name: "charge_card".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     );
     let executions = execution_count(&path);

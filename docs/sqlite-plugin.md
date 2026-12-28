@@ -2320,7 +2320,9 @@ reads merge the files and name the diverged queues and pairs.
   no token, and the task waits until a bucket exists or a deadline ends it.
 - A cancel seal counts a task row with frozen defaults as a registered
   activity, so it records `CancelSealed`. A fork override reads the
-  result cap from the registry of the process that serves the fork. The
+  result cap that the source run recorded on the `ActivityScheduled` of
+  that occurrence, as on Postgres. A source event with no recorded cap
+  falls back to the registry of the process that serves the fork. The
   pacing override routes of `/admin/rate-limits/{activity_name}` read the
   registry of the process that serves the route. So an activity that only
   a process of another build registers is a `404`, as on Postgres.

@@ -73,6 +73,7 @@ pub fn reserve_done(output: Value) -> Vec<WorkflowEvent> {
             name: "reserve".into(),
             input: json!({}),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id,
@@ -101,6 +102,7 @@ fn reserving() -> Vec<WorkflowEvent> {
             name: "reserve".into(),
             input: json!({}),
             queue: "default".into(),
+            result_cap: None,
         },
     ]
 }
@@ -209,6 +211,7 @@ async fn a_nondeterministic_change_is_pinned() {
         name: "charge".into(),
         input: json!(5),
         queue: "default".into(),
+        result_cap: None,
     });
     let run = unchanged_check().check_snapshot(snapshot(events)).await;
     assert_eq!(run.verdict, Verdict::Pin, "{run:#?}");
@@ -375,6 +378,7 @@ async fn a_pending_step_is_not_passed() {
         name: "ship".into(),
         input: json!(5),
         queue: "default".into(),
+        result_cap: None,
     });
     let run = check.check_snapshot(snapshot(events)).await;
     assert_eq!(run.verdict, Verdict::Review, "{run:#?}");

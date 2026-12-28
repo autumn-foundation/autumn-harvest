@@ -597,6 +597,7 @@ fn facts_from_events_number_activities_by_first_appearance() {
         name: "add".to_string(),
         input: serde_json::json!({}),
         queue: "q".to_string(),
+        result_cap: None,
     };
     let events = vec![
         scheduled(second),

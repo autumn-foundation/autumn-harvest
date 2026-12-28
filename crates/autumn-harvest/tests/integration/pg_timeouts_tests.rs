@@ -1467,6 +1467,7 @@ async fn a_lost_start_is_found_only_when_this_claim_wrote_it() {
                 name: "act".to_owned(),
                 input: serde_json::json!({}),
                 queue: queue_name.clone(),
+                result_cap: None,
             },
             // An earlier attempt by the same worker.
             started("w-1"),
@@ -1572,6 +1573,7 @@ async fn a_lost_start_check_waits_for_a_busy_pool() {
             name: "act".to_owned(),
             input: serde_json::json!({}),
             queue: queue_name.clone(),
+            result_cap: None,
         }],
         1,
     )
@@ -1755,6 +1757,7 @@ async fn seed_claimed_activity(
                 name: "act".to_owned(),
                 input: serde_json::json!({}),
                 queue: queue_name.clone(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityStarted {
                 activity_id,

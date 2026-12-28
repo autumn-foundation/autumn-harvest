@@ -31,6 +31,7 @@ pub fn history(events: usize, payload_bytes: usize) -> Vec<WorkflowEvent> {
                 name: "step".to_owned(),
                 input: payload(&pad, step),
                 queue: "default".to_owned(),
+                result_cap: None,
             }
         } else {
             WorkflowEvent::ActivityCompleted {

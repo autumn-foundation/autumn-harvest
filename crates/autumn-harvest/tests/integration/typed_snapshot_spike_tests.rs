@@ -670,6 +670,7 @@ async fn drive(handler: WorkflowHandlerFn, input: Value) -> (Vec<WorkflowEvent>,
                     name: name.clone(),
                     input: input.clone(),
                     queue: queue.clone(),
+                    result_cap: None,
                 });
                 history.push(WorkflowEvent::ActivityCompleted {
                     activity_id: *activity_id,
@@ -702,6 +703,7 @@ fn activity_events(name: &str, completed: bool) -> Vec<WorkflowEvent> {
         name: name.into(),
         input: Value::Null,
         queue: "default".into(),
+        result_cap: None,
     }];
     if completed {
         events.push(WorkflowEvent::ActivityCompleted {

@@ -199,6 +199,7 @@ async fn append_activity_events(
             name: format!("act{i}"),
             input: json!(null),
             queue: "default".to_string(),
+            result_cap: None,
         });
     }
     store::append_events(conn, exec_id, &events, history.next_event_id)

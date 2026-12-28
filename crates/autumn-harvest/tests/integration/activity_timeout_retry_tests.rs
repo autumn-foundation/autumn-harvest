@@ -186,6 +186,7 @@ async fn seed_activity(
             name: activity.to_string(),
             input: serde_json::json!({}),
             queue: queue.to_string(),
+            result_cap: None,
         }],
         1,
     )

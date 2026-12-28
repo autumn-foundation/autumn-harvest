@@ -371,6 +371,7 @@ impl WorkflowSimulator {
                         name: name.clone(),
                         input: activity_input.clone(),
                         queue,
+                        result_cap: None,
                     });
                     history.push(WorkflowEvent::ActivityStarted {
                         activity_id,

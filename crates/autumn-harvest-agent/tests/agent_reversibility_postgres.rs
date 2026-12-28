@@ -1489,6 +1489,7 @@ async fn a_postgres_erasure_discards_the_remote_image() {
             name: EFFECT.to_owned(),
             input: json!({"x": 1}),
             queue: ACTIVITY_QUEUE.to_owned(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: broken,

@@ -3743,6 +3743,7 @@ mod tests {
                 name: "send_email".into(),
                 input: serde_json::Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
         ];
 
@@ -4054,6 +4055,7 @@ mod tests {
                 name: "send_email".into(),
                 input: serde_json::json!({"to": "bob@example.com"}),
                 queue: "default".into(),
+                result_cap: None,
             },
             WorkflowEvent::WorkflowCompleted {
                 output: serde_json::json!({"status": "ok"}),
