@@ -12456,18 +12456,10 @@ async fn shared_test_database_schema_matches_full_migrations() {
     let mut shared = <AsyncPgConnection as diesel_async::AsyncConnection>::establish(&shared_url)
         .await
         .expect("connect to the shared test database");
-    diesel::sql_query("CREATE DATABASE harvest_full_reference")
-        .execute(&mut shared)
-        .await
-        .expect("create the reference database");
-    let (server_url, _) = shared_url
-        .rsplit_once('/')
-        .expect("database url has a database name");
-    let mut reference = <AsyncPgConnection as diesel_async::AsyncConnection>::establish(&format!(
-        "{server_url}/harvest_full_reference"
-    ))
-    .await
-    .expect("connect to the reference database");
+    // The reference database has its own guard, so each run gets a fresh
+    // one and the guard drops it, also when the test fails.
+    let reference_db = TestPg::empty("harvest_full_reference").await;
+    let mut reference = reference_db.connect().await;
     let migrations_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     let mut migration_names: Vec<String> = std::fs::read_dir(&migrations_dir)
         .expect("read the migrations directory")
