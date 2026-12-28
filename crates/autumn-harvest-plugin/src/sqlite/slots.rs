@@ -978,6 +978,39 @@ pub async fn dag_home(
     }
 }
 
+/// The existing slot file of the start key `idempotency_key`, for a start
+/// that only a replay can serve.
+///
+/// A start body that does not parse, or that names an empty workflow id,
+/// gets a `400` unless its key replays a claim. A keyed start with no
+/// usable workflow id claims its key on the slot of the key. So a retry
+/// reads that slot, as the Postgres committed-replay probe reads the shard
+/// of the key. A slot with no file holds no claim, so `None` sends the
+/// start to the control file, which answers the `400`. The read never
+/// creates a slot file.
+///
+/// # Errors
+///
+/// Returns the refusal of the open, such as `NotOwner`.
+pub async fn claim_file(
+    fleet: &HarvestFleet,
+    workflow_name: &str,
+    idempotency_key: &str,
+) -> Result<Option<HarvestSqlite>, HarvestSqliteError> {
+    let Some((router, slots)) = fleet.slot_placement() else {
+        return Ok(None);
+    };
+    let shard = router.pick_for_idempotency_key(workflow_name, idempotency_key);
+    let Some(key) = key_of(slots, shard) else {
+        return Ok(None);
+    };
+    match fleet.open_existing(&key).await {
+        Ok(handle) => Ok(Some(handle)),
+        Err(HarvestSqliteError::Fleet(FleetError::NotFound { .. })) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// The file of the run `exec`, with a background open.
 ///
 /// # Errors
@@ -1145,6 +1178,13 @@ impl StartFiles {
             Some(fleet) => with_start_file(fleet, &self.control, workflow_name, workflow_id).await,
             None => Ok(self.control.clone()),
         }
+    }
+
+    /// The shard that the audit row of a start on `handle` names, as the
+    /// start route names the shard of its file.
+    #[cfg(any(feature = "webhooks", feature = "connectors"))]
+    pub(super) fn shard_of(&self, handle: &HarvestSqlite) -> i32 {
+        super::fanout::shard_of_file(handle, self.fleet.is_some())
     }
 
     /// The home file of a DAG trigger. See [`dag_file`].

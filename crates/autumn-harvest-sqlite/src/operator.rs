@@ -630,6 +630,26 @@ pub fn parents_with_pending_child_starts(
     .collect()
 }
 
+/// See [`SqliteReader::parents_with_summary_children`](crate::SqliteReader::parents_with_summary_children).
+pub fn parents_with_summary_children(
+    conn: &Connection,
+    parents: &[ExecutionId],
+) -> SqliteResult<Vec<ExecutionId>> {
+    if parents.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT DISTINCT parent_exec_id FROM harvest_execution_summaries \
+         WHERE parent_exec_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let rows = statement.query_map([id_array(parents)?], |row| row.get::<_, String>(0))?;
+    rows.map(|row| {
+        row?.parse()
+            .map_err(|_| SqliteError::corrupt("harvest_execution_summaries.parent_exec_id"))
+    })
+    .collect()
+}
+
 /// See [`SqliteReader::parents_with_children`](crate::SqliteReader::parents_with_children).
 pub fn parents_with_children(
     conn: &Connection,

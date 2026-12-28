@@ -2906,12 +2906,13 @@ now keep the frozen owner, timeouts, retry policy, caps and limits, and
 resolve the keys of the new input with the key expressions of the driver.
 A driver with no key expression for a keyed target defers the start to
 the outbox, so a target never starts unkeyed. A frozen target with no
-input digest, from a decider of an older build, keeps its frozen keys.
+input digest, from a decider of an older build, matches no input. The
+driver resolves its keys too.
 The SQLite tests are
 `a_mapping_change_keeps_the_frozen_values_that_do_not_depend_on_the_input`,
 `a_mapping_change_on_a_driver_without_the_type_waits_in_the_outbox`,
 `an_owner_gate_blocks_the_target_of_a_changed_mapping` and
-`a_frozen_target_with_no_input_digest_keeps_its_keys`. Postgres has no
+`a_frozen_target_with_no_input_digest_never_keys_a_changed_mapping`. Postgres has no
 frozen path. The twins are named on each test.
 
 A bounded read of another host on a current-thread runtime now ends at

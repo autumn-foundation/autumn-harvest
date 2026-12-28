@@ -1094,9 +1094,9 @@ async fn an_erasure_scrubs_a_grandchild_relay_row_in_the_control_file() {
     completed(&host.client, &middle.to_string()).await;
     assert_eq!(cross_slot_rows(&host.control), Vec::new());
 
-    // No placement puts a child in the control file, and a control run
-    // places no child in a slot. So the test links the runs by hand. The
-    // grandchild is a relay row whose run the retention of its file purged.
+    // No placement puts a child in the control file. So the test links the
+    // runs by hand. The grandchild is a relay row whose run the retention
+    // of its file purged.
     let control = rusqlite::Connection::open(&host.control).unwrap();
     control.busy_timeout(Duration::from_secs(5)).unwrap();
     control
@@ -1132,5 +1132,59 @@ async fn an_erasure_scrubs_a_grandchild_relay_row_in_the_control_file() {
             file.display()
         );
     }
+    host.close_all().await;
+}
+
+/// A run in the control file places its children on the slot files, as a
+/// slot run does. The control file has no slot, so the router picks the
+/// slot of each child, and the relay starts each child there. Without a
+/// router in the control runtime, the spawn fails because the runtime
+/// has no `ShardRouter`. Twin of the Postgres
+/// `a_distributed_fan_out_places_children_on_other_shards`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_run_places_its_children_on_the_slot_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let parent = host
+        .control_harvest()
+        .start(
+            "xdistributed_parent",
+            json!(null),
+            StartOptions::new().workflow_id("control-spread"),
+        )
+        .await
+        .expect("a control start")
+        .exec_id;
+    assert_eq!(parent.shard(), ShardId::UNENCODED);
+    let parent = parent.to_string();
+
+    let output = completed(&host.client, &parent).await;
+    assert_eq!(output, json!({ "children": FAN_OUT }), "the spawn succeeds");
+    let children = started_children(&host.client, &parent).await;
+    assert_eq!(children.len(), FAN_OUT, "one start event for each child");
+    for child in &children {
+        assert_ne!(
+            child.shard(),
+            ShardId::UNENCODED,
+            "{child} lives on a slot file"
+        );
+    }
+    assert!(
+        runs_in(&host.control, "xchild_echo").is_empty(),
+        "the control file holds no child"
+    );
+    for owner in [HOME, AWAY] {
+        let held = runs_in(&host.slot_file(slot(owner)), "xchild_echo");
+        let expected = children
+            .iter()
+            .filter(|child| child.shard() == slot(owner))
+            .count();
+        assert_eq!(held.len(), expected, "slot {owner} holds its children");
+    }
+    assert!(
+        cross_slot_rows(&host.control).is_empty(),
+        "each relay row goes once its terminal is delivered"
+    );
+    assert_replays(&host.control_harvest(), &parent, xdistributed_parent_info()).await;
     host.close_all().await;
 }

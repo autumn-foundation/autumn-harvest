@@ -11,15 +11,46 @@
 //!
 //! Each caller names the [`Provenance`] of its runs. A new run records it,
 //! as the Postgres delegation records its source override.
+//!
+//! Each call writes the audit row of the route it stands in for: the
+//! `workflow.start` or the `workflow.signal_with_start` row. The row names
+//! the actor of the [`Trigger`] headers. A `succeeded` row that fails to
+//! write answers `503`, as on Postgres.
 
 use autumn_harvest::{StartSource, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::StartOptions;
+use autumn_web::reexports::axum::http::HeaderMap;
 use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use serde_json::Value;
 
 use super::api::{signal_with_start_reply, start_reply};
-use super::{SignalWithStartParams, StartFiles};
-use crate::api::{AnswerRouteForm, ReservedSignal, ReservedWorkflowType};
+use super::write_audit::TriggerAudit;
+use super::{HarvestSqlite, SignalWithStartParams, StartFiles};
+use crate::api::{AnswerRouteForm, HarvestApiState, ReservedSignal, ReservedWorkflowType};
+
+/// Where a trigger call goes, and who makes it.
+#[derive(Clone, Copy)]
+pub struct Trigger<'a> {
+    /// The files of the app. In slot mode a call goes to the file that the
+    /// HTTP route of the same call picks.
+    pub files: &'a StartFiles,
+    /// The flags of the app. They hold the auth store of the audit rows.
+    pub flags: &'a HarvestApiState,
+    /// The headers that the trigger sends to the Postgres route. A webhook
+    /// sends the headers of its request. A connector sends none.
+    pub headers: &'a HeaderMap,
+}
+
+impl Trigger<'_> {
+    /// The audit fields of a call on `handle`.
+    fn audit(&self, handle: &HarvestSqlite) -> TriggerAudit<'_> {
+        TriggerAudit {
+            flags: self.flags,
+            headers: self.headers,
+            shard: self.files.shard_of(handle),
+        }
+    }
+}
 
 /// How a trigger run started: the source and the reference that a new run
 /// records in `start_source` and `start_source_ref`.
@@ -47,7 +78,7 @@ pub struct Provenance {
 ///
 /// A new run records `provenance`. A held start keeps it until its fire.
 pub async fn start(
-    files: &StartFiles,
+    trigger: Trigger<'_>,
     workflow_name: &str,
     workflow_id: Option<String>,
     input: Value,
@@ -63,7 +94,7 @@ pub async fn start(
         idempotency_key: idempotency_key.as_deref(),
         input: Some(&input),
     };
-    let handle = match files.start(workflow_name, route).await {
+    let handle = match trigger.files.start(workflow_name, route).await {
         Ok(handle) => handle,
         Err(error) => return error.into_response(),
     };
@@ -73,7 +104,8 @@ pub async fn start(
     options.start_source = Some(provenance.source);
     options.start_source_ref = provenance.source_ref;
     options.idempotency_key = idempotency_key;
-    start_reply(&handle, workflow_name, input, options).await
+    let audit = trigger.audit(&handle);
+    start_reply(&handle, workflow_name, input, options, &audit).await
 }
 
 /// Signal the run of `(workflow_name, workflow_id)`, or start it first. It
@@ -91,7 +123,7 @@ pub async fn start(
 /// A new run records `provenance`. An attach records nothing.
 #[allow(clippy::too_many_arguments)]
 pub async fn signal_with_start(
-    files: &StartFiles,
+    trigger: Trigger<'_>,
     workflow_name: &str,
     workflow_id: String,
     signal_name: String,
@@ -106,7 +138,7 @@ pub async fn signal_with_start(
     if let Some(refusal) = ReservedWorkflowType::check(workflow_name) {
         return refusal.response();
     }
-    let handle = match files.with_start(workflow_name, &workflow_id).await {
+    let handle = match trigger.files.with_start(workflow_name, &workflow_id).await {
         Ok(handle) => handle,
         Err(error) => return error.into_response(),
     };
@@ -122,5 +154,6 @@ pub async fn signal_with_start(
         start_source: Some(provenance.source),
         start_source_ref: provenance.source_ref,
     };
-    signal_with_start_reply(&handle, request).await
+    let audit = trigger.audit(&handle);
+    signal_with_start_reply(&handle, request, &audit).await
 }

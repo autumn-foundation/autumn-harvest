@@ -117,6 +117,12 @@ fn stop_own_row(dir: &Path, worker_id: &str) {
         .expect("stop the own row");
 }
 
+/// Mark the worker row of this process `Stopped` once it exists.
+async fn stop_own(client: &TestClient, dir: &Path) {
+    let own = own_worker_id(client).await;
+    stop_own_row(dir, &own);
+}
+
 /// Add one task row on `queue` in `state` to the Harvest file. Its run
 /// does not exist, so no driver claims it. Returns the task id and the run
 /// id.
@@ -235,7 +241,11 @@ async fn fully_covered_queue_reports_no_uncovered_items() {
 async fn a_queue_with_no_worker_is_reported_uncovered() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path());
-    own_worker_id(&client).await;
+    // The driver of this app claims each queue, so it would cover each
+    // queue. The twin counts only the seeded rows, as the Postgres test does.
+    stop_own(&client, dir.path()).await;
+    // A row of another process polls the declared queue in its place.
+    seed_worker(dir.path(), "default-tier", &["default"], &[0], "Active");
     let (task_id, exec_id) = seed_task(dir.path(), "typo_queue", "PENDING");
 
     let (status, report) = get(&client, "/admin/queue-coverage").await;
@@ -252,7 +262,7 @@ async fn a_queue_with_no_worker_is_reported_uncovered() {
         json!([{ "shard_id": 0, "pending_count": 1 }]),
         "{report}"
     );
-    // The declared queue has the poller of this process.
+    // The declared queue has the seeded poller.
     assert_eq!(report["unpolled_declared_queues"], json!([]), "{report}");
     assert_eq!(report["excluded_paused_queues"], json!([]), "{report}");
 
@@ -299,7 +309,9 @@ async fn a_declared_queue_with_no_poller_is_named_unpolled() {
 async fn draining_worker_still_covers_the_queue() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path());
-    own_worker_id(&client).await;
+    // The driver of this app claims each queue, so it would cover each
+    // queue. The twin counts only the seeded rows, as the Postgres test does.
+    stop_own(&client, dir.path()).await;
     seed_task(dir.path(), "email-workers", "PENDING");
     seed_task(dir.path(), "bulk-workers", "PENDING");
     seed_worker(dir.path(), "worker-1", &["email-workers"], &[0], "Draining");
@@ -322,7 +334,9 @@ async fn draining_worker_still_covers_the_queue() {
 async fn a_paused_queue_is_excluded_and_named() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path());
-    own_worker_id(&client).await;
+    // The driver of this app claims each queue, so it would cover each
+    // queue. The twin counts only the seeded rows, as the Postgres test does.
+    stop_own(&client, dir.path()).await;
     seed_task(dir.path(), "payments", "PENDING");
     let (status, body) = send(
         &client,
@@ -342,6 +356,51 @@ async fn a_paused_queue_is_excluded_and_named() {
     );
 }
 
+/// A driver with no task market and a queue list from the code claims each
+/// queue of its files. Its row lists only the declared queues, so the report
+/// counts its flag as a cover of an undeclared queue. Postgres has no such
+/// driver: each Postgres worker polls only the queues that it lists.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_driver_that_claims_each_queue_covers_an_undeclared_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    own_worker_id(&client).await;
+    seed_task(dir.path(), "typo_queue", "PENDING");
+
+    let (status, report) = get(&client, "/admin/queue-coverage").await;
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["uncovered"], false, "{report}");
+    assert_eq!(report["items"], json!([]), "{report}");
+
+    let (status, body) = get(&client, "/admin/queues/scaling").await;
+    assert_eq!(status, 200, "{body}");
+    let typo = body
+        .as_array()
+        .expect("signals")
+        .iter()
+        .find(|signal| signal["queue"] == "typo_queue")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(typo["backlog"], 1, "{body}");
+    assert_eq!(typo["active_workers"], 1, "{body}");
+}
+
+/// A stopped driver that claims each queue covers nothing, so the queue of
+/// no worker is uncovered again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_driver_that_claims_each_queue_covers_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    stop_own(&client, dir.path()).await;
+    seed_task(dir.path(), "typo_queue", "PENDING");
+
+    let report = wait_for(&client, "/admin/queue-coverage", |report| {
+        report["uncovered"] == true
+    })
+    .await;
+    assert_eq!(report["items"][0]["queue_name"], "typo_queue", "{report}");
+}
+
 // ── Scaling signals ──────────────────────────────────────────────────────────
 
 /// Twin of `scaling_api_tests`: the counts of each queue and the healthy
@@ -350,7 +409,11 @@ async fn a_paused_queue_is_excluded_and_named() {
 async fn scaling_signals_count_tasks_and_live_workers() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path());
-    own_worker_id(&client).await;
+    // The driver of this app claims each queue, so it would cover each
+    // queue. The twin counts only the seeded rows, as the Postgres test does.
+    stop_own(&client, dir.path()).await;
+    // A row of another process polls the declared queue in its place.
+    seed_worker(dir.path(), "default-tier", &["default"], &[0], "Active");
     seed_task(dir.path(), "queue-a", "PENDING");
     seed_task(dir.path(), "queue-a", "PENDING");
     seed_task(dir.path(), "queue-a", "RUNNING");
@@ -384,6 +447,31 @@ async fn scaling_signals_count_tasks_and_live_workers() {
         text.contains("harvest_queue_active_workers{queue=\"queue-a\"} 1"),
         "{text}"
     );
+}
+
+/// `GET /admin/metrics` reads the worker registry, as the scaling route
+/// does. A queue with tasks and no live worker has no active worker.
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_metrics_count_the_workers_of_the_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    stop_own(&client, dir.path()).await;
+    seed_task(dir.path(), "queue-a", "PENDING");
+    seed_task(dir.path(), "queue-b", "PENDING");
+    seed_worker(dir.path(), "worker-a", &["queue-a"], &[0], "Active");
+    seed_worker(dir.path(), "worker-b", &["queue-a"], &[0], "Active");
+
+    let response = client.get("/harvest/admin/metrics").send().await;
+    assert_eq!(response.status.as_u16(), 200);
+    let text = String::from_utf8_lossy(&response.body);
+    for expected in [
+        "harvest_queue_backlog{queue=\"queue-a\"} 1",
+        "harvest_queue_active_workers{queue=\"queue-a\"} 2",
+        "harvest_queue_backlog{queue=\"queue-b\"} 1",
+        "harvest_queue_active_workers{queue=\"queue-b\"} 0",
+    ] {
+        assert!(text.contains(expected), "missing `{expected}` in:\n{text}");
+    }
 }
 
 // ── Fairness weights ─────────────────────────────────────────────────────────
