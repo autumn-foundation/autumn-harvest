@@ -1259,7 +1259,7 @@ fn overrun_copy(task: &RemoteTask) -> RemoteTask {
 
 /// The held records of a body record nothing and count no breaker failure
 /// until the commit. A discard records nothing. This is the serving side
-/// of the expiry race: the market commits only when the post took the
+/// of the expiry race. The market commits only when the post took the
 /// result, or when no expiry took the claim. Twin of the Postgres
 /// `settle_attempt`, whose worker records nothing for a claim that a
 /// timeout took
