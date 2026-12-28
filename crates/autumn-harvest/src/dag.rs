@@ -172,9 +172,9 @@ pub enum DagInputBinding {
 /// A single keyed source in a [`DagInputBinding::Merged`] binding (issue #702).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DagMergeSource {
-    /// The JSON object key this source's output is inserted under — either an
-    /// explicit alias (from [`DagTaskRef::input_from_aliased`]) or the
-    /// upstream's node name (from [`DagTaskRef::input_from_all`]): the
+    /// The JSON object key of the output of this source. It is an explicit
+    /// alias (from [`DagTaskRef::input_from_aliased`]), or the node name of
+    /// the upstream (from [`DagTaskRef::input_from_all`]). A node name is the
     /// part after [`NODE_ID_MARK`], or the whole activity name.
     pub key: String,
     /// The global task index of the upstream node whose output supplies the
