@@ -1146,6 +1146,13 @@ impl StartFiles {
         }
     }
 
+    /// The shard that the audit row of a start on `handle` names, as the
+    /// start route names the shard of its file.
+    #[cfg(any(feature = "webhooks", feature = "connectors"))]
+    pub(super) fn shard_of(&self, handle: &HarvestSqlite) -> i32 {
+        super::fanout::shard_of_file(handle, self.fleet.is_some())
+    }
+
     /// The home file of a DAG trigger. See [`dag_file`].
     ///
     /// # Errors

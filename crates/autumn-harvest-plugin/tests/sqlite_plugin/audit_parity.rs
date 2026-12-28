@@ -543,3 +543,173 @@ async fn an_update_with_start_writes_its_rows() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     failed("update validator rejected", Some(0)).check(&rows[0]);
 }
+
+// ── A succeeded row that fails to write ──────────────────────────────────────
+//
+// These tests mirror the Postgres handlers. Each workflow write below answers
+// `503` when its `succeeded` row fails to write. The write still took
+// effect. A refusal row and the row of a keyed replay stay best effort.
+
+/// Make the Harvest file refuse each `succeeded` row of `operation`.
+fn refuse_succeeded_rows(dir: &std::path::Path, operation: &str) {
+    let conn = rusqlite::Connection::open(dir.join("app.harvest.db")).expect("open the file");
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .expect("busy timeout");
+    let name = operation.replace('.', "_");
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER refuse_{name} BEFORE INSERT ON harvest_audit_log \
+         WHEN NEW.operation = '{operation}' AND NEW.status = 'succeeded' \
+         BEGIN SELECT RAISE(ABORT, 'the audit insert is refused'); END;"
+    ))
+    .expect("install the refusing trigger");
+}
+
+/// Assert that `body` is the Postgres answer of a failed audit write.
+fn assert_audit_failure(status: u16, body: &Value) {
+    assert_eq!(status, 503, "{body}");
+    assert!(
+        body.to_string().contains("audit insert failed"),
+        "the answer names the audit write: {body}"
+    );
+}
+
+/// The runs of `workflow` with the business id `workflow_id`.
+async fn runs_with_id(client: &TestClient, workflow: &str, workflow_id: &str) -> Vec<Value> {
+    let response = client
+        .get(&format!("/harvest/workflows?workflow_name={workflow}"))
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    body.as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|run| run["workflow_id"] == workflow_id)
+        .collect()
+}
+
+/// A start whose succeeded row fails answers `503`, and the run exists. A
+/// keyed replay of a committed start keeps its `200`, and a refused start
+/// keeps its own answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_whose_succeeded_row_fails_answers_503() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = super::app(dir.path(), "dev");
+    let keyed = json!({ "input": "yak", "workflow_id": "strict-keyed", "idempotency_key": "k-1" });
+    let (status, first) = send(&client, "/workflows/greet/start", &keyed).await;
+    assert_eq!(status, 201, "{first}");
+    refuse_succeeded_rows(dir.path(), OP_WORKFLOW_START);
+
+    let body = json!({ "input": "yak", "workflow_id": "strict-start" });
+    let (status, answer) = send(&client, "/workflows/greet/start", &body).await;
+    assert_audit_failure(status, &answer);
+    let runs = runs_with_id(&client, "greet", "strict-start").await;
+    assert_eq!(runs.len(), 1, "the start took effect: {runs:?}");
+
+    let (status, replay) = send(&client, "/workflows/greet/start", &keyed).await;
+    assert_eq!(status, 200, "a replay row is best effort: {replay}");
+    assert_eq!(replay["execution_id"], first["execution_id"]);
+
+    let (status, _) = send(&client, "/workflows/nope/start", &json!({})).await;
+    assert_eq!(status, 404);
+    let row = only_row(&client, OP_WORKFLOW_START, "nope").await;
+    assert_eq!(row["status"], "failed", "{row}");
+}
+
+/// A signal whose succeeded row fails answers `503`. The run takes the
+/// signal and completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_whose_succeeded_row_fails_answers_503() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = super::app(dir.path(), "dev");
+    let exec = super::start(
+        &client,
+        &json!({ "input": "yak", "workflow_id": "strict-signal" }),
+    )
+    .await;
+    refuse_succeeded_rows(dir.path(), OP_WORKFLOW_SIGNAL);
+    let (status, answer) = send(&client, &format!("/workflows/{exec}/signal/go"), &json!(1)).await;
+    assert_audit_failure(status, &answer);
+    super::wait_completed(&client, &exec).await;
+    let rows = rows_on(&client, OP_WORKFLOW_SIGNAL, &exec).await;
+    assert_eq!(rows.len(), 0, "the refused row is not stored: {rows:?}");
+}
+
+/// A signal-with-start whose succeeded row fails answers `503`, and the
+/// run exists.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_with_start_whose_succeeded_row_fails_answers_503() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = super::app(dir.path(), "dev");
+    // The boot makes the audit table. A start waits for the boot.
+    super::start(&client, &json!({ "input": "yak", "workflow_id": "boot" })).await;
+    refuse_succeeded_rows(dir.path(), OP_WORKFLOW_SIGNAL_WITH_START);
+    let body = json!({
+        "workflow_id": "strict-sws",
+        "start_input": "yak",
+        "signal_name": "go",
+        "signal_payload": 1,
+    });
+    let (status, answer) = send(&client, "/workflows/greet/signal-with-start", &body).await;
+    assert_audit_failure(status, &answer);
+    let runs = runs_with_id(&client, "greet", "strict-sws").await;
+    assert_eq!(runs.len(), 1, "the call took effect: {runs:?}");
+}
+
+/// An update-with-start whose succeeded row fails answers `503`, and the
+/// run exists.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_with_start_whose_succeeded_row_fails_answers_503() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = super::handler_parity::app(dir.path(), "dev");
+    let path = "/workflows/shop/update-with-start";
+    let warm =
+        json!({ "workflow_id": "boot", "start_input": 0, "update_name": "add", "update_args": 1 });
+    let (status, _) = send(&client, path, &warm).await;
+    assert_eq!(status, 201);
+    refuse_succeeded_rows(dir.path(), OP_WORKFLOW_UPDATE_WITH_START);
+    let body = json!({
+        "workflow_id": "strict-uws",
+        "start_input": 0,
+        "update_name": "add",
+        "update_args": 1,
+    });
+    let (status, answer) = send(&client, path, &body).await;
+    assert_audit_failure(status, &answer);
+    let runs = runs_with_id(&client, "shop", "strict-uws").await;
+    assert_eq!(runs.len(), 1, "the call took effect: {runs:?}");
+}
+
+/// A cancel or a terminate whose succeeded row fails answers `503`. The
+/// stop took effect. A refused stop keeps its own answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_whose_succeeded_row_fails_answers_503() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = super::app(dir.path(), "dev");
+    for (verb, operation, _) in VERBS {
+        let exec = super::start(
+            &client,
+            &json!({ "input": "yak", "workflow_id": format!("strict-{verb}") }),
+        )
+        .await;
+        refuse_succeeded_rows(dir.path(), operation);
+        let (status, answer) = send(
+            &client,
+            &format!("/workflows/{exec}/{verb}"),
+            &json!({ "reason": "operator kill" }),
+        )
+        .await;
+        assert_audit_failure(status, &answer);
+        let (status, again) = send(&client, &format!("/workflows/{exec}/{verb}"), &json!({})).await;
+        assert_audit_failure(status, &again);
+        let unknown = ExecutionId::new().to_string();
+        let status = post(&client, &format!("/workflows/{unknown}/{verb}"), &json!({})).await;
+        assert_eq!(status, 404, "{verb}");
+    }
+    let runs = runs_with_id(&client, "greet", "strict-terminate").await;
+    assert_eq!(
+        runs[0]["state"], "TERMINATED",
+        "the stop took effect: {runs:?}"
+    );
+}

@@ -618,12 +618,21 @@ pub const CLAIM_COLUMNS: usize = 30;
 
 /// The filter that keeps a claim to the runs that the worker build `?5`
 /// may run. It reads the build of the run `?1` once.
+///
+/// A session task and a reserved session step always pass, as they pass
+/// [`served_task_sql`]. Their session lives on this worker, and the task
+/// market never takes them. A Postgres activity claim reads no build. So
+/// a run of a build that this worker may not decide still gets its
+/// session, or its `SessionAcquireTimeout`.
 macro_rules! built_run_sql {
     () => {
         concat!(
-            "NOT EXISTS (SELECT 1 FROM harvest_executions e WHERE e.exec_id = ?1 AND NOT ",
+            "(session_id IS NOT NULL \
+             OR name IN ('__harvest_session_acquire', '__harvest_session_release', \
+                         '__harvest_session_drop_release') \
+             OR NOT EXISTS (SELECT 1 FROM harvest_executions e WHERE e.exec_id = ?1 AND NOT ",
             crate::build_routing::eligible_build_sql!("?5", "e.assigned_build_id"),
-            ")"
+            "))"
         )
     };
 }

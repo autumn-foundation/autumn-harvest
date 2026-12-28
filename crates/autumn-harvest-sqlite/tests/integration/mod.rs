@@ -96,6 +96,7 @@ mod race_buffered_signal;
 mod race_fairness;
 mod relay_docs;
 mod remote_attempt_parity;
+mod remote_build_routing;
 mod remote_close_pause;
 mod remote_decision_caps;
 mod remote_decision_concurrency;

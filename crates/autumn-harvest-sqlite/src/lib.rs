@@ -1223,7 +1223,8 @@ pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeF
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
 pub use crate::remote_decision::{
-    AdmittedLocal, DECISION_BEAT_INTERVAL, DecisionAdmit, RemoteDecision, RemoteVerdict,
+    AdmittedLocal, DECIDER_REVISION, DECISION_BEAT_INTERVAL, DecisionAdmit, RemoteDecision,
+    RemoteVerdict,
 };
 pub use crate::remote_task::{
     REMOTE_PUBLISH_HOLD_MS, RemoteAdmission, RemoteAdmit, RemoteKey, RemoteLlmBudget,
