@@ -414,6 +414,29 @@ async fn probe_start(
     ))
 }
 
+/// The home slot file of the DAG `dag_name`.
+///
+/// A trigger forwards to the owner of the home slot. A patch reads the
+/// schedules of the file for its answer, and a read does not cross hosts.
+/// So a patch keeps the ownership refusal.
+async fn dag_home_file(
+    fleet: &HarvestFleet,
+    control: &HarvestSqlite,
+    dag_name: &str,
+    trigger: bool,
+) -> Result<HarvestSqlite, AutumnError> {
+    super::slots::dag_file(fleet, control, dag_name)
+        .await
+        .or_else(|refusal| {
+            if trigger {
+                fleet.forward_to_owner(refusal)
+            } else {
+                Err(refusal)
+            }
+        })
+        .map_err(map_error)
+}
+
 /// Serve one request of slot mode on the file that holds its run. See
 /// [`super::slots`].
 ///
@@ -488,20 +511,8 @@ async fn slot_scope(
                 Ok(control) => control,
                 Err(error) => return error.into_response(),
             };
-            // A trigger forwards to the owner. A patch reads the schedules
-            // of the file for its answer, and a read does not cross hosts,
-            // so a patch keeps the ownership refusal.
             let trigger = request.method() == axum::http::Method::POST;
-            let handle = super::slots::dag_file(fleet, &control, &dag_name)
-                .await
-                .or_else(|refusal| {
-                    if trigger {
-                        fleet.forward_to_owner(refusal)
-                    } else {
-                        Err(refusal)
-                    }
-                })
-                .map_err(map_error);
+            let handle = dag_home_file(fleet, &control, &dag_name, trigger).await;
             (request, handle)
         }
         SlotRoute::ById {
