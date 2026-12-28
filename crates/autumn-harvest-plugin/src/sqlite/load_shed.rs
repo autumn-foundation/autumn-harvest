@@ -154,6 +154,21 @@ fn tenant_files(state: &ApiState) -> Vec<(FleetDbKey, HarvestSqlite)> {
         .collect()
 }
 
+/// The answer to a failed read of the tenant file `key`. A tenant that
+/// closed during the sample drops out of it. A tenant that still `running`
+/// fails the sample.
+fn tenant_failure(
+    key: &FleetDbKey,
+    error: &HarvestSqliteError,
+    running: bool,
+) -> Result<(), String> {
+    if running {
+        return Err(format!("tenant {key}: {error}"));
+    }
+    tracing::debug!(tenant = %key, %error, "load shed sample skips a closed tenant");
+    Ok(())
+}
+
 /// The Harvest files of one app, read through their handles.
 struct StateFiles {
     state: ApiState,
@@ -185,7 +200,8 @@ impl AgeFiles for StateFiles {
         // Per-tenant Harvest: each tenant file that this process drives.
         // The fan-out above covers the control file only. A tenant file can
         // close during the sample. Its driver then stops, so the sample
-        // leaves it out and does not fail.
+        // leaves it out. A failed read of a tenant that still runs fails
+        // the sample, so no state changes.
         for (key, handle) in tenant_files(&self.state) {
             let read = ReadOldestPendingAges {
                 queues: queues.to_vec(),
@@ -194,7 +210,10 @@ impl AgeFiles for StateFiles {
             match handle.forward(read).await {
                 Ok(rows) => merge_ages(&mut ages, rows),
                 Err(error) => {
-                    tracing::debug!(tenant = %key, %error, "load shed sample skips a closed tenant");
+                    let running = tenant_files(&self.state)
+                        .iter()
+                        .any(|(open, _)| *open == key);
+                    tenant_failure(&key, &error, running)?;
                 }
             }
         }
@@ -279,6 +298,16 @@ async fn run(
 
 #[cfg(test)]
 mod tests {
+    /// A failed read of a tenant that still runs fails the sample. A
+    /// tenant that closed during the sample drops out of it.
+    #[test]
+    fn only_a_closed_tenant_drops_out_of_a_sample() {
+        let key = autumn_web::fleet_layout::FleetDbKey::slot(3).expect("a key");
+        let error = super::HarvestSqliteError::Tenant("the read failed".to_owned());
+        assert!(super::tenant_failure(&key, &error, true).is_err());
+        assert!(super::tenant_failure(&key, &error, false).is_ok());
+    }
+
     use std::sync::Mutex;
     use std::time::Duration;
 
