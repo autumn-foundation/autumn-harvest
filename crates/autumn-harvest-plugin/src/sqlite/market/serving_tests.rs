@@ -153,6 +153,7 @@ fn task(name: &str) -> RemoteTask {
         published_at: 0,
         builds: None,
         required_capabilities: None,
+        result_offload_bytes: None,
     }
 }
 

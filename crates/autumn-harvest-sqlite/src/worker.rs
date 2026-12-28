@@ -334,9 +334,10 @@ pub async fn drain_ready_tasks(
             continue;
         }
 
-        record_attempt(owner.recorder(), &task, elapsed, &result, before_body);
         ticket.finish_and_record(breaker_outcome(&task, &result), owner.metrics.as_ref());
-        let settled = finalize_body_result(
+        // The attempt counts after the finalize, which can refuse a result.
+        let body = result.as_ref().map(|_| Value::Null).map_err(Clone::clone);
+        let finalized = finalize_body_result(
             conn,
             exec_id,
             owner.result_store,
@@ -348,6 +349,9 @@ pub async fn drain_ready_tasks(
             (staged_writes, Opening::Inline),
         )
         .await?;
+        let counted = finalized.counted(&body);
+        record_attempt(owner.recorder(), &task, elapsed, &counted, before_body);
+        let settled = finalized.settled;
         record_retry(owner.metrics.as_ref(), &task, settled);
         if settled.produced() {
             produced = true;
@@ -531,6 +535,7 @@ pub async fn run_remote_task(
     // Each attempt that ran counts a contained panic once, as inline.
     emit_activity_panic(serve.metrics.as_ref(), &task.name, &task.queue, &run.result);
     let outcome = autumn_harvest::payload_depth::refuse_deep_result(&task.name, run.result);
+    let counted = remote_counted_outcome(task, serve, &outcome);
     let timed_out = post_body_timeout(elapsed, &claimed, Timestamp::now().as_millisecond());
     // The total deadline of the task is the copy of the publish. The serving
     // process cannot see a workflow pause or the move of a resume. So an
@@ -544,11 +549,10 @@ pub async fn run_remote_task(
     let past_publish_close = !attempt_overrun && timed_out == Some(TimeoutType::ScheduleToClose);
     if run.silent {
         record_timed_out_attempt(recorder, &claimed, elapsed, TimeoutType::Heartbeat);
+    } else if let Some(timeout) = timed_out.filter(|_| !past_publish_close) {
+        record_timed_out_attempt(recorder, &claimed, elapsed, timeout);
     } else if !past_publish_close {
-        match timed_out {
-            Some(timeout) => record_timed_out_attempt(recorder, &claimed, elapsed, timeout),
-            None => record_attempt(recorder, &claimed, elapsed, &outcome, false),
-        }
+        record_attempt(recorder, &claimed, elapsed, &counted, false);
     }
     if past_publish_close {
         // The driver records the attempt metric by the deadline in force.
@@ -556,7 +560,7 @@ pub async fn run_remote_task(
         // process ran it. A slow body past its deadline then still counts
         // against this process.
         if let Some(window) = serve.task_outcomes {
-            window.record(outcome.is_err(), elapsed);
+            window.record(counted.is_err(), elapsed);
         }
         ticket.cancel();
     } else {
@@ -590,6 +594,29 @@ pub async fn run_remote_task(
         past_publish_close,
         served_build: serve.worker_build.to_owned(),
         ..RemoteResult::without_body(task, serve.worker_id, outcome)
+    }
+}
+
+/// The outcome that the attempt metric and the outlier window of a serving
+/// process count for the body `outcome` of `task`.
+///
+/// The driver refuses a result past its caps. The serving process counts
+/// that refusal, as inline. The result still carries the body outcome, and
+/// the driver decides with its own facts.
+fn remote_counted_outcome(
+    task: &crate::remote_task::RemoteTask,
+    serve: &RemoteServe<'_>,
+    outcome: &Result<Value, String>,
+) -> Result<Value, String> {
+    match outcome {
+        Ok(output) => size_refusal(
+            &task.name,
+            serve.max_result_bytes,
+            task.result_offload_bytes,
+            output,
+        )
+        .map_or(Ok(Value::Null), Err),
+        Err(error) => Err(error.clone()),
     }
 }
 
@@ -786,7 +813,7 @@ pub async fn apply_remote(
         ),
         &result.staged_writes,
     );
-    let settled = finalize_body_result(
+    let finalized = finalize_body_result(
         conn,
         exec_id,
         store,
@@ -798,6 +825,7 @@ pub async fn apply_remote(
         (staged_writes, opening),
     )
     .await?;
+    let settled = finalized.settled;
     // A pause moved the deadline, and the result lands. A retryable failure
     // still counts once, as the breaker of a Postgres worker counts it. The
     // count follows the commit, so a failed settle counts nothing, and its
@@ -810,7 +838,7 @@ pub async fn apply_remote(
         local.metrics,
         (&task, opened.load(std::sync::atomic::Ordering::Relaxed)),
         result,
-        Ok(&result.outcome),
+        Ok(&finalized.counted(&result.outcome)),
     )?;
     record_retry(local.metrics, &task, settled);
     Ok(Some(exec_id))
@@ -2969,6 +2997,7 @@ pub fn finalize_activity_result(
     llm_calls: &[LlmCall],
     staged_writes: Option<StagedWrites>,
 ) -> SqliteResult<bool> {
+    let result = refuse_oversized_result(conn, task, result)?;
     finalize_attempt(
         conn,
         exec_id,
@@ -3018,13 +3047,12 @@ fn finalize_attempt(
     if !opening.open(&tx, task)? {
         return Ok(Finalized::Quiet);
     }
-    let settled = finalize_within_tx_with_writes(
+    let settled = finalize_checked_within_tx(
         &tx,
         exec_id,
         task,
         max_attempts,
-        now,
-        failure_now,
+        (now, failure_now),
         result,
         llm_calls,
         staged_writes,
@@ -3135,8 +3163,9 @@ async fn finalize_body_result(
     result: Result<Value, String>,
     llm_calls: &[LlmCall],
     (staged_writes, opening): (Option<StagedWrites>, Opening<'_>),
-) -> SqliteResult<Finalized> {
+) -> SqliteResult<BodyFinalized> {
     let (now, mut finalize_now, elapsed, failure_now) = clock;
+    let succeeded = result.is_ok();
     let uploads = store.is_some() && task.result_writer && result.is_ok();
     let upload_started = std::time::Instant::now();
     let (result, stored) = store_writer_result(store, task, result).await;
@@ -3145,10 +3174,21 @@ async fn finalize_body_result(
         let attempt = elapsed.saturating_add(upload_started.elapsed());
         if let Some(timeout) = post_body_timeout(attempt, task, finalize_now) {
             finalize_timeout_opened(conn, exec_id, task, timeout, opening)?;
-            return Ok(Finalized::Terminal);
+            return Ok(BodyFinalized {
+                settled: Finalized::Terminal,
+                refused: None,
+            });
         }
     }
-    match stored {
+    let result = match stored {
+        Some(_) => result,
+        None => refuse_oversized_result(conn, task, result)?,
+    };
+    let refused = match &result {
+        Err(error) if succeeded => Some(error.clone()),
+        _ => None,
+    };
+    let settled = match stored {
         Some(stored) => finalize_stored_result(
             conn,
             exec_id,
@@ -3169,6 +3209,30 @@ async fn finalize_body_result(
             llm_calls,
             (staged_writes, opening),
         ),
+    }?;
+    Ok(BodyFinalized { settled, refused })
+}
+
+/// How the finalize of a body result left its task, and the failure that
+/// took the place of a successful body result, if any.
+///
+/// The finalize refuses a successful result that it cannot store: a failed
+/// upload, a reserved key, or a result past its caps. The attempt then
+/// counts as that failure, as a Postgres worker counts it after its result
+/// write.
+struct BodyFinalized {
+    settled: Finalized,
+    refused: Option<String>,
+}
+
+impl BodyFinalized {
+    /// The outcome that the attempt metrics and the outlier window count:
+    /// `body` with the refusal in place of its success.
+    fn counted(&self, body: &Result<Value, String>) -> Result<Value, String> {
+        self.refused
+            .as_ref()
+            .or_else(|| body.as_ref().err())
+            .map_or(Ok(Value::Null), |error| Err(error.clone()))
     }
 }
 
@@ -3373,47 +3437,111 @@ fn finalize_within_tx_with_writes(
     llm_calls: &[LlmCall],
     staged_writes: Option<StagedWrites>,
 ) -> SqliteResult<Finalized> {
-    // Enforce the activity-result cap (issue #252, #1069), as
-    // `handle_activity_result` of the Postgres worker does. An oversized
-    // SUCCESSFUL result is NOT stored as `ActivityCompleted`. That would bloat
-    // history and show a success that other backends refuse. It becomes a
-    // non-retryable `PayloadTooLarge` envelope on the terminal-failure path
-    // below, so it fails on the first attempt. This runs BEFORE
-    // `record_attempt`, so the audit row, the terminal decision and the event
-    // all show the same outcome. The core context enforces the INPUT cap at
-    // schedule time. The executor leaves the result cap to the worker
-    // (`with_payload_caps(.., 0 /*result*/, ..)`). The cap is the larger of
-    // the declared `max_result_bytes` and the global
-    // `DEFAULT_MAX_ACTIVITY_RESULT_BYTES` (2 MiB), as on Postgres. So a
-    // declared cap raises the global cap and never lowers it. The cap is
-    // never zero, so the check always runs.
-    //
-    // A result nested past the depth cap fails the same way (issue #2216).
-    // Check the depth first, because the size check serializes the whole value.
-    //
-    // A result over the offload threshold goes to the payload store, and
-    // history keeps its reference. So the cap counts the reference and does
-    // not apply, as on Postgres.
-    let cap = autumn_harvest::builder::raised_payload_cap(
+    let result = refuse_oversized_result(conn, task, result)?;
+    finalize_checked_within_tx(
+        conn,
+        exec_id,
+        task,
+        max_attempts,
+        (now, failure_now),
+        result,
+        llm_calls,
+        staged_writes,
+    )
+}
+
+/// The result of `task` after the result caps of its finalize.
+///
+/// This enforces the activity-result cap (issue #252, #1069), as
+/// `handle_activity_result` of the Postgres worker does. An oversized
+/// SUCCESSFUL result is NOT stored as `ActivityCompleted`. That would bloat
+/// history and show a success that other backends refuse. It becomes a
+/// non-retryable `PayloadTooLarge` envelope on the terminal-failure path
+/// of the finalize, so it fails on the first attempt. This runs BEFORE
+/// `store::record_attempt`, so the audit row, the terminal decision and the event
+/// all show the same outcome. The core context enforces the INPUT cap at
+/// schedule time. The executor leaves the result cap to the worker
+/// (`with_payload_caps(.., 0 /*result*/, ..)`). The cap is the larger of
+/// the declared `max_result_bytes` and the global
+/// `DEFAULT_MAX_ACTIVITY_RESULT_BYTES` (2 MiB), as on Postgres. So a
+/// declared cap raises the global cap and never lowers it. The cap is
+/// never zero, so the check always runs.
+///
+/// A result nested past the depth cap fails the same way (issue #2216).
+/// Check the depth first, because the size check serializes the whole value.
+///
+/// A result over the offload threshold goes to the payload store, and
+/// history keeps its reference. So the cap counts the reference and does
+/// not apply, as on Postgres.
+fn refuse_oversized_result(
+    conn: &Connection,
+    task: &ClaimedTask,
+    result: Result<serde_json::Value, String>,
+) -> SqliteResult<Result<serde_json::Value, String>> {
+    let offload = crate::codec::offload_threshold(conn)?;
+    Ok(refuse_result_over_cap(
+        &task.name,
         task.dispatch.max_result_bytes,
-        DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
-    );
-    let result = match autumn_harvest::payload_depth::refuse_deep_result(&task.name, result) {
-        Ok(output) if cap > 0 => {
-            let observed = serde_json::to_string(&output).map_or(0, |s| s.len() as u64);
-            if observed > cap
-                && crate::codec::offload_threshold(conn)?.is_none_or(|bytes| observed <= bytes)
-            {
-                Err(payload_too_large_activity_envelope(
-                    &task.name, observed, cap,
-                ))
-            } else {
-                Ok(output)
-            }
+        offload,
+        result,
+    ))
+}
+
+/// Refuse a successful `result` of the activity `name` that nests past the
+/// depth cap, or that passes its result cap and stays inline. See
+/// [`size_refusal`].
+fn refuse_result_over_cap(
+    name: &str,
+    max_result_bytes: Option<u64>,
+    offload: Option<u64>,
+    result: Result<serde_json::Value, String>,
+) -> Result<serde_json::Value, String> {
+    match autumn_harvest::payload_depth::refuse_deep_result(name, result) {
+        Ok(output) => {
+            size_refusal(name, max_result_bytes, offload, &output).map_or(Ok(output), Err)
         }
         other => other,
-    };
+    }
+}
 
+/// The `PayloadTooLarge` failure of a successful `output` of the activity
+/// `name` that passes its result cap and stays inline, if any.
+///
+/// `max_result_bytes` raises the default cap. A result over `offload` goes
+/// out of line, so the cap counts its reference and does not apply. A
+/// serving process runs the same rule with the facts of the publish, so its
+/// outlier window counts what the driver records.
+fn size_refusal(
+    name: &str,
+    max_result_bytes: Option<u64>,
+    offload: Option<u64>,
+    output: &serde_json::Value,
+) -> Option<String> {
+    let cap = autumn_harvest::builder::raised_payload_cap(
+        max_result_bytes,
+        DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
+    );
+    if cap == 0 {
+        return None;
+    }
+    let observed = serde_json::to_string(output).map_or(0, |s| s.len() as u64);
+    (observed > cap && offload.is_none_or(|bytes| observed <= bytes))
+        .then(|| payload_too_large_activity_envelope(name, observed, cap))
+}
+
+/// [`finalize_within_tx_with_writes`] for a result that passed
+/// [`refuse_oversized_result`].
+#[allow(clippy::too_many_arguments)]
+fn finalize_checked_within_tx(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    task: &ClaimedTask,
+    max_attempts: u32,
+    (now, failure_now): (i64, i64),
+    result: Result<serde_json::Value, String>,
+    llm_calls: &[LlmCall],
+    staged_writes: Option<StagedWrites>,
+) -> SqliteResult<Finalized> {
     let attempt_num = task.attempt + 1;
     store::record_attempt(conn, exec_id, &task.name, attempt_num, &result)?;
 

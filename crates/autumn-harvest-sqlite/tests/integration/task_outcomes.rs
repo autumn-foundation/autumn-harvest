@@ -41,6 +41,39 @@ async fn to_remote_flaky(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n * 2)
 }
 
+/// A result past the default result cap of 2 MiB.
+fn huge() -> String {
+    "x".repeat(2 * 1024 * 1024 + 64)
+}
+
+/// Returns a result that the finalize refuses as `PayloadTooLarge`.
+#[activity]
+async fn to_huge(_ctx: &ActivityContext, n: i64) -> Result<String, String> {
+    Ok(format!("{n}{}", huge()))
+}
+
+/// [`to_huge`] on the queue that the driver does not serve.
+#[activity(queue = "remote")]
+async fn to_remote_huge(_ctx: &ActivityContext, n: i64) -> Result<String, String> {
+    Ok(format!("{n}{}", huge()))
+}
+
+/// Runs [`to_huge`] inline.
+#[workflow]
+async fn to_huge_inline(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
+    ctx.execute_activity(&to_huge_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Runs [`to_remote_huge`] through the task market.
+#[workflow]
+async fn to_huge_remote(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
+    ctx.execute_activity(&to_remote_huge_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Runs [`to_flaky`] inline.
 #[workflow]
 async fn to_inline(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
@@ -65,6 +98,10 @@ fn runtime(dir: &tempfile::TempDir, window: &Arc<TaskOutcomeWindow>) -> SqliteRu
     rt.register_workflow(&to_remote_info());
     rt.register_activity(&to_flaky_info());
     rt.register_activity(&to_remote_flaky_info());
+    rt.register_workflow(&to_huge_inline_info());
+    rt.register_workflow(&to_huge_remote_info());
+    rt.register_activity(&to_huge_info());
+    rt.register_activity(&to_remote_huge_info());
     rt.set_task_outcomes(Some(Arc::clone(window)));
     rt
 }
@@ -122,6 +159,15 @@ async fn serve(
     task: &RemoteTask,
     window: &TaskOutcomeWindow,
 ) -> autumn_harvest_sqlite::RemoteResult {
+    serve_with(task, window, to_remote_flaky_info().handler).await
+}
+
+/// Run `task` with `handler` as a serving process with the window `window`.
+async fn serve_with(
+    task: &RemoteTask,
+    window: &TaskOutcomeWindow,
+    handler: autumn_harvest::info::ActivityHandlerFn,
+) -> autumn_harvest_sqlite::RemoteResult {
     static ADMISSION: autumn_harvest_sqlite::RemoteAdmission =
         autumn_harvest_sqlite::RemoteAdmission {
             started_at: 0,
@@ -132,7 +178,6 @@ async fn serve(
     let breakers = autumn_harvest::circuit_breaker::CircuitBreakerRegistry::empty();
     let metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder> =
         Arc::new(autumn_harvest::telemetry::NoOpMetrics);
-    let handler = to_remote_flaky_info().handler;
     let serve = RemoteServe {
         codecs: &codecs,
         handler: &handler,
@@ -211,5 +256,65 @@ async fn a_remote_body_past_its_publish_deadline_still_counts_on_the_serving_pro
     assert!(late.past_publish_close, "{late:?}");
 
     assert_eq!(counts(&on_server), (1, 1), "the first attempt fails");
+    assert_eq!(counts(&on_driver), (0, 0), "the driver ran no body");
+}
+
+/// A successful result past its cap fails as `PayloadTooLarge`. The window
+/// counts the refused result as a failure, as the Postgres worker counts
+/// the attempt after its result write.
+#[tokio::test]
+async fn an_inline_result_refused_past_its_cap_counts_as_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let window = Arc::new(TaskOutcomeWindow::default());
+    let mut rt = runtime(&dir, &window);
+
+    let exec = rt.start_workflow("to_huge_inline", json!(1)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    assert_eq!(counts(&window), (1, 1), "the refused result is a failure");
+}
+
+/// A serving process refuses a result past its cap with the offload size
+/// of the publish. It counts the refusal as a failure, and the driver fails
+/// the attempt as `PayloadTooLarge`. A result that the driver takes out of
+/// line is no failure.
+#[tokio::test]
+async fn a_remote_result_refused_past_its_cap_counts_as_a_failure_on_the_serving_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let on_driver = Arc::new(TaskOutcomeWindow::default());
+    let on_server = TaskOutcomeWindow::default();
+    let mut rt = runtime(&dir, &on_driver);
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+
+    let exec = rt.start_workflow("to_huge_remote", json!(1)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let task = next_task(&mut rt);
+    assert_eq!(
+        task.result_offload_bytes, None,
+        "this file stores no result"
+    );
+
+    let offloaded = RemoteTask {
+        result_offload_bytes: Some(1024),
+        ..task.clone()
+    };
+    let out_of_line = TaskOutcomeWindow::default();
+    serve_with(&offloaded, &out_of_line, to_remote_huge_info().handler).await;
+    assert_eq!(
+        counts(&out_of_line),
+        (1, 0),
+        "an offloaded result is no failure"
+    );
+
+    let refused = serve_with(&task, &on_server, to_remote_huge_info().handler).await;
+    assert!(refused.outcome.is_ok(), "the driver refuses the result");
+    assert!(rt.apply_remote_result(&refused).await.unwrap());
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    assert_eq!(
+        counts(&on_server),
+        (1, 1),
+        "the refused result is a failure"
+    );
     assert_eq!(counts(&on_driver), (0, 0), "the driver ran no body");
 }
