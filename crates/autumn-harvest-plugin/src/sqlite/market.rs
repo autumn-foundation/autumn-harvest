@@ -105,8 +105,8 @@ use autumn_harvest::payload_codec::PayloadCodecs;
 use autumn_harvest::poison_pill::{OrphanClaim, OrphanWitness, ReclaimAction, quarantine_decision};
 use autumn_harvest_sqlite::remote_wire;
 use autumn_harvest_sqlite::{
-    ContextFn, DecisionAdmit, RemoteAdmission, RemoteAdmit, RemoteDecision, RemoteKey,
-    RemoteResult, RemoteRunning, RemoteTask, RemoteVerdict, SqliteError, SqliteRuntime,
+    ContextFn, DECIDER_REVISION, DecisionAdmit, RemoteAdmission, RemoteAdmit, RemoteDecision,
+    RemoteKey, RemoteResult, RemoteRunning, RemoteTask, RemoteVerdict, SqliteError, SqliteRuntime,
 };
 use autumn_web::db::RuntimeConnection;
 use diesel::sql_types::{BigInt, Integer, Nullable, Text};
@@ -138,7 +138,10 @@ use super::workers::{Sighting, Workers};
 /// serving process claims the row only when its labels meet it.
 /// `claimant_build` is the build of the claimant. `admission` holds the
 /// start that the file of the task admitted, as JSON. A claimed activity
-/// row with no admission runs no body yet.
+/// row with no admission runs no body yet. `revision` is the lowest wire
+/// revision of a decider that may claim a decision row, see
+/// `autumn_harvest_sqlite::DECIDER_REVISION`. A row of an older build has
+/// none, so each decider may claim it.
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     target_key    TEXT    NOT NULL,
@@ -166,6 +169,7 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     claimant_build TEXT,
     admission     TEXT,
     progress      TEXT,
+    revision      BIGINT,
     return_reason TEXT,
     PRIMARY KEY (target_key, task_id)
 );
@@ -178,7 +182,7 @@ const HAS_COLUMN_SQL: &str = "SELECT COUNT(*) AS n FROM pragma_table_info('harve
      WHERE name = ?";
 
 /// The columns that a later build added, with the DDL of each add.
-const ADDED_COLUMNS: [(&str, &str); 7] = [
+const ADDED_COLUMNS: [(&str, &str); 8] = [
     (
         "builds",
         "ALTER TABLE harvest_fleet_tasks ADD COLUMN builds TEXT",
@@ -204,6 +208,10 @@ const ADDED_COLUMNS: [(&str, &str); 7] = [
         "ALTER TABLE harvest_fleet_tasks ADD COLUMN progress TEXT",
     ),
     (
+        "revision",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN revision BIGINT",
+    ),
+    (
         "return_reason",
         "ALTER TABLE harvest_fleet_tasks ADD COLUMN return_reason TEXT",
     ),
@@ -218,8 +226,8 @@ const EXEC_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks
 /// its crash strikes. A new attempt starts at none.
 const PUBLISH_SQL: &str = "INSERT INTO harvest_fleet_tasks \
      (target_key, task_id, attempt, reclaims, name, queue, kind, task, builds, exec_id, requires, \
-      admission, state, posted_at, updated_at) \
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
+      admission, revision, state, posted_at, updated_at) \
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?) \
      ON CONFLICT (target_key, task_id) DO UPDATE SET \
       crash_strikes = CASE WHEN harvest_fleet_tasks.attempt = excluded.attempt \
                       THEN harvest_fleet_tasks.crash_strikes ELSE 0 END, \
@@ -227,6 +235,7 @@ const PUBLISH_SQL: &str = "INSERT INTO harvest_fleet_tasks \
       queue = excluded.queue, kind = excluded.kind, task = excluded.task, state = 'PENDING', \
       builds = excluded.builds, exec_id = excluded.exec_id, requires = excluded.requires, \
       claimant = NULL, claimed_at = NULL, claimant_build = NULL, admission = excluded.admission, \
+      revision = excluded.revision, \
       heartbeat = NULL, result = NULL, error = NULL, progress = NULL, return_reason = NULL, \
       posted_at = excluded.posted_at, updated_at = excluded.updated_at";
 
@@ -277,9 +286,10 @@ const PUBLISH_BATCH: usize = 64;
 const CLAIM_PAGE: i64 = 32;
 
 /// The build rule of a claim: a row with builds needs the build of the
-/// claimant among them.
-const ELIGIBLE: &str =
-    "(builds IS NULL OR EXISTS (SELECT 1 FROM json_each(builds) WHERE value = ?))";
+/// claimant among them. A decision row also needs a decider of its wire
+/// revision. The second parameter is the revision of the claimant.
+const ELIGIBLE: &str = "(builds IS NULL OR EXISTS (SELECT 1 FROM json_each(builds) WHERE value = ?)) \
+     AND COALESCE(revision, 0) <= ?";
 
 /// The poll interval of a serving process, when no commit wakes it.
 const POLL: Duration = Duration::from_secs(1);
@@ -578,6 +588,9 @@ struct Published<'a> {
     /// The admission at the publish. Only a decision with no concurrency
     /// key has one.
     admission: Option<&'static str>,
+    /// The lowest wire revision of a decider that may claim the row. An
+    /// activity row has 0.
+    revision: u32,
 }
 
 /// The builds of a published row as a JSON array. `None` lets each build
@@ -1596,6 +1609,7 @@ impl Market {
             exec: task.exec_id.to_string(),
             requires: task.required_capabilities.clone(),
             admission: None,
+            revision: 0,
         };
         self.publish_row(row).await
     }
@@ -1615,6 +1629,7 @@ impl Market {
             exec: decision.exec_id.to_string(),
             requires: None,
             admission: (!decision.needs_admission()).then_some(DECISION_ADMITTED),
+            revision: decision.min_revision,
         };
         self.publish_row(row).await
     }
@@ -1637,6 +1652,7 @@ impl Market {
             .bind::<Text, _>(row.exec)
             .bind::<Nullable<Text>, _>(row.requires)
             .bind::<Nullable<Text>, _>(row.admission)
+            .bind::<BigInt, _>(i64::from(row.revision))
             .bind::<BigInt, _>(now)
             .bind::<BigInt, _>(now)
             .execute(&mut conn)
@@ -1835,7 +1851,9 @@ impl Market {
         for name in names {
             query = query.bind::<Text, _>(name.clone());
         }
-        query = query.bind::<Text, _>(self.build.clone());
+        query = query
+            .bind::<Text, _>(self.build.clone())
+            .bind::<BigInt, _>(i64::from(DECIDER_REVISION));
         if let Some((posted_at, target_key, task_id)) = after {
             query = query
                 .bind::<BigInt, _>(*posted_at)
@@ -1873,6 +1891,7 @@ impl Market {
         .bind::<Text, _>(candidate.target_key.clone())
         .bind::<Text, _>(candidate.task_id.clone())
         .bind::<Text, _>(self.build.clone())
+        .bind::<BigInt, _>(i64::from(DECIDER_REVISION))
         .load(conn)
         .await
         .map_err(|error| format!("task market claim: {error}"))?;
@@ -2451,7 +2470,10 @@ async fn apply_decision_on(
     let sender = own.upgrade()?;
     let (reply, answer) = oneshot::channel();
     sender
-        .send(Command::ApplyRemoteDecision { verdict, reply })
+        .send(Command::ApplyRemoteDecision {
+            verdict: Box::new(verdict),
+            reply,
+        })
         .await
         .ok()?;
     match answer.await.ok()? {
@@ -2643,7 +2665,17 @@ impl Serving {
                         continue;
                     }
                     let claim = Arc::new(claim);
-                    let verdict = self.decide_beating(&mut decider, &claim, stop).await;
+                    // The decider runtime runs with no build, because the
+                    // claim already matched the build of this process. The
+                    // verdict names that build, so the settle can check it
+                    // against the compat pairs of now.
+                    let verdict =
+                        self.decide_beating(&mut decider, &claim, stop)
+                            .await
+                            .map(|verdict| RemoteVerdict {
+                                build: self.market.build.clone(),
+                                ..verdict
+                            });
                     let posted = match &verdict {
                         Some(verdict) => {
                             self.post_until_settled(stop, || {
@@ -3264,6 +3296,9 @@ mod admit_race_tests;
 
 #[cfg(test)]
 mod decision_hold_tests;
+
+#[cfg(test)]
+mod decision_revision_tests;
 
 #[cfg(test)]
 mod tests {

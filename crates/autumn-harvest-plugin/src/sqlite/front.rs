@@ -1357,6 +1357,11 @@ enum Refusal {
     WorkflowPaused {
         execution_id: ExecutionId,
     },
+    UpdateBuildIncompatible {
+        execution_id: ExecutionId,
+        assigned_build: String,
+        worker_build: String,
+    },
     DeferrableStart {
         workflow: String,
         feature: String,
@@ -1419,6 +1424,10 @@ const PAYLOAD_KINDS: [&str; 4] = ["workflow_input", "signal_payload", "memo", "q
 impl Refusal {
     /// The fields of `error`, or `None` for an error with no body of its
     /// own.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one flat arm for each refusal that crosses the wire"
+    )]
     fn of(error: &HarvestSqliteError) -> Option<Self> {
         let error = match error {
             HarvestSqliteError::InvalidInput(violations) => {
@@ -1478,6 +1487,15 @@ impl Refusal {
             },
             SqliteError::WorkflowPaused { execution_id } => Self::WorkflowPaused {
                 execution_id: *execution_id,
+            },
+            SqliteError::UpdateBuildIncompatible {
+                execution_id,
+                assigned_build,
+                worker_build,
+            } => Self::UpdateBuildIncompatible {
+                execution_id: *execution_id,
+                assigned_build: assigned_build.clone(),
+                worker_build: worker_build.clone(),
             },
             SqliteError::DeferrableStart { workflow, feature } => Self::DeferrableStart {
                 workflow: workflow.clone(),
@@ -1568,6 +1586,15 @@ impl Refusal {
                 SqliteError::UpdateTimedOut { execution_id, name }
             }
             Self::WorkflowPaused { execution_id } => SqliteError::WorkflowPaused { execution_id },
+            Self::UpdateBuildIncompatible {
+                execution_id,
+                assigned_build,
+                worker_build,
+            } => SqliteError::UpdateBuildIncompatible {
+                execution_id,
+                assigned_build,
+                worker_build,
+            },
             Self::DeferrableStart { workflow, feature } => SqliteError::DeferrableStart {
                 workflow,
                 feature: DEFERRING_FEATURES
