@@ -265,6 +265,7 @@ mod llm_budget_tests;
 mod llm_ledger_tests;
 #[cfg(feature = "db")]
 mod llm_spend_tenant_window_perf;
+mod local_attempt_settle_tests;
 mod lock_order_docs;
 mod lost_claim_attempt_metrics_tests;
 mod macros_activity;
