@@ -1381,8 +1381,8 @@ mod db {
     /// that names no shard of the pool was never placed by the relay, so the
     /// cascade passes over it. Without a pool, the cascade reads the
     /// installed router and pool instead. A deployment of one shard places
-    /// no child on another shard, and a legacy id names no shard of the
-    /// router, so the cascade passes over both. Each other child of another
+    /// no child on another shard. A legacy id names no shard of the router.
+    /// So the cascade passes over both. Each other child of another
     /// shard is a failure that names it.
     ///
     /// A purge removes the history of a parent. The purge keeps each child

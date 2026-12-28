@@ -395,8 +395,8 @@ impl Inbox {
     /// This inbox, with the payload codecs `codecs` of the app.
     ///
     /// Each payload field of a row takes the rule that the file of its run
-    /// uses for it: a signal payload, the input of a start or an update and
-    /// each output take the event rule, and a memo and the context headers
+    /// uses for it. A signal payload, the input of a start or an update and
+    /// each output take the event rule. A memo and the context headers
     /// take the column rule. So the control database holds no payload that
     /// the file encodes, as for a row of the task market. Every process of
     /// the fleet must hold the same codecs, as for the market. A row of an
