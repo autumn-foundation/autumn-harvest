@@ -142,28 +142,59 @@ const fn delete_sql(hold: Hold) -> &'static str {
     }
 }
 
-/// The count of the held decision cycles of the runs on the queue `$q`.
+/// The count of the held decision cycles of the runs on the queue `$q` at
+/// `$now` epoch milliseconds.
 ///
 /// A held Postgres workflow task is a `PENDING` row of the queue. A run of
 /// this backend has no such row. So a run counts when its next drive has
-/// work: a first drive or a staged signal. A retry in its backoff waits for
-/// its first drive too. The diagnosis reports the same drive as a `PENDING`
-/// workflow task. A run that only waits for a timer or an activity counts
-/// no task, as a Postgres run with no workflow task counts none.
+/// work, as a Postgres run has a `PENDING` workflow task then:
+///
+/// - A first drive that has not run. A retry in its backoff waits for its
+///   first drive too, as a Postgres retry waits in a scheduled task.
+/// - A local activity retry in its backoff.
+/// - A staged signal.
+/// - A timer that is due. A timer that is not due yet has no task on
+///   Postgres either.
+/// - A cancel request that no event follows. The request appends no event,
+///   so an event after it shows that a drive saw it.
+/// - A result that a foreign append left as the newest event, such as an
+///   activity, child, external or update result. A drive appends its
+///   commands after the results that it reads.
+///
+/// A run that only waits for a timer, an activity or a child counts no
+/// task, as a Postgres run with no workflow task counts none. One known
+/// difference stays: a drive that reads a result and adds no command leaves
+/// the result as the newest event. That run counts until its next result or
+/// command, while Postgres counts it no more.
 macro_rules! held_runs_sql {
-    ($q:literal) => {
+    ($q:literal, $now:literal) => {
         concat!(
             "(SELECT COUNT(*) FROM harvest_executions e WHERE e.queue_name = ",
             $q,
-            " AND e.state = 'RUNNING' AND (e.start_pending = 1 OR EXISTS (SELECT 1 \
-             FROM harvest_signals s WHERE s.exec_id = e.exec_id AND s.delivered = 0)))"
+            " AND e.state = 'RUNNING' AND (e.start_pending = 1 \
+             OR e.local_retry_at IS NOT NULL \
+             OR EXISTS (SELECT 1 FROM harvest_signals s \
+                        WHERE s.exec_id = e.exec_id AND s.delivered = 0) \
+             OR EXISTS (SELECT 1 FROM harvest_timers t \
+                        WHERE t.exec_id = e.exec_id AND t.fired = 0 AND t.fire_at <= ",
+            $now,
+            ") OR (e.cancel_reason IS NOT NULL AND NOT EXISTS (SELECT 1 FROM harvest_events v \
+                        WHERE v.exec_id = e.exec_id AND v.seq >= e.cancel_from_seq)) \
+             OR (SELECT json_extract(v.event_json, '$.type') FROM harvest_events v \
+                 WHERE v.exec_id = e.exec_id ORDER BY v.seq DESC LIMIT 1) IN (",
+            "'ActivityCompleted', 'ActivityFailed', 'ActivityTimedOut', ",
+            "'ActivityCompletedExternally', 'ActivityFailedExternally', 'TimerFired', ",
+            "'ChildWorkflowCompleted', 'ChildWorkflowFailed', 'ExternalSignalDelivered', ",
+            "'ExternalSignalFailed', 'ExternalCancelDelivered', 'ExternalCancelFailed', ",
+            "'ExternalAwaitResolved', 'ExternalAwaitFailed', 'UpdateAdmitted')))"
         )
     };
 }
 
 /// The count of what a hold of one name holds. That is the `PENDING` tasks
 /// of the name. A queue hold also counts the held decision cycles of its
-/// runs.
+/// runs. Binds: `?1` the name. A queue hold binds `?2`, the time in epoch
+/// milliseconds.
 const fn held_count_sql(hold: Hold) -> &'static str {
     match hold {
         Hold::Activity => {
@@ -171,15 +202,17 @@ const fn held_count_sql(hold: Hold) -> &'static str {
         }
         Hold::Queue => concat!(
             "SELECT (SELECT COUNT(*) FROM harvest_tasks WHERE queue = ?1 AND state = 'PENDING') + ",
-            held_runs_sql!("?1")
+            held_runs_sql!("?1", "?2")
         ),
     }
 }
 
-/// The count of the held decision cycles of the runs on the queue `?1`.
-const HELD_RUNS_SQL: &str = concat!("SELECT ", held_runs_sql!("?1"));
+/// The count of the held decision cycles of the runs on the queue `?1` at
+/// `?2` epoch milliseconds.
+const HELD_RUNS_SQL: &str = concat!("SELECT ", held_runs_sql!("?1", "?2"));
 
-/// Every hold with its held backlog, oldest first, as on Postgres.
+/// Every hold with its held backlog, oldest first, as on Postgres. A queue
+/// hold binds `?1`, the time in epoch milliseconds.
 ///
 /// The count is correlated, so it runs once per hold. A grouped count would
 /// read the whole `PENDING` backlog of the file. That backlog is largest in
@@ -196,7 +229,7 @@ const fn list_sql(hold: Hold) -> &'static str {
             "SELECT p.queue_name, p.reason, p.paused_by, p.paused_at, \
                     (SELECT COUNT(*) FROM harvest_tasks t \
                       WHERE t.queue = p.queue_name AND t.state = 'PENDING') + ",
-            held_runs_sql!("p.queue_name"),
+            held_runs_sql!("p.queue_name", "?1"),
             " FROM harvest_queue_pauses p ORDER BY p.paused_at, p.queue_name"
         ),
     }
@@ -272,13 +305,15 @@ fn hold_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HoldRow> {
     })
 }
 
-/// The count of the `PENDING` tasks that a hold on `name` holds. A queue
-/// hold also counts the held decision cycles of its runs, as a Postgres
-/// hold counts its `PENDING` workflow tasks.
-pub fn held_count(conn: &Connection, hold: Hold, name: &str) -> SqliteResult<i64> {
-    Ok(conn
-        .prepare_cached(held_count_sql(hold))?
-        .query_row(params![name], |row| row.get(0))?)
+/// The count of the `PENDING` tasks that a hold on `name` holds at `now`
+/// epoch milliseconds. A queue hold also counts the held decision cycles of
+/// its runs, as a Postgres hold counts its `PENDING` workflow tasks.
+pub fn held_count(conn: &Connection, hold: Hold, name: &str, now: i64) -> SqliteResult<i64> {
+    let mut statement = conn.prepare_cached(held_count_sql(hold))?;
+    Ok(match hold {
+        Hold::Activity => statement.query_row(params![name], |row| row.get(0))?,
+        Hold::Queue => statement.query_row(params![name, now], |row| row.get(0))?,
+    })
 }
 
 /// Place a hold on `name` at `paused_at` epoch microseconds. A held name
@@ -333,14 +368,21 @@ pub fn release(
         Hold::Activity => 0,
         Hold::Queue => conn
             .prepare_cached(HELD_RUNS_SQL)?
-            .query_row(params![name], |row| row.get(0))?,
+            .query_row(params![name, now], |row| row.get(0))?,
     };
     Ok(Some((row, credited.saturating_add(runs))))
 }
 
-/// Every hold with its held backlog, oldest first.
-pub fn list(conn: &Connection, hold: Hold) -> SqliteResult<Vec<(HoldRow, i64)>> {
+/// Every hold with its held backlog at `now` epoch milliseconds, oldest
+/// first.
+pub fn list(conn: &Connection, hold: Hold, now: i64) -> SqliteResult<Vec<(HoldRow, i64)>> {
     let mut stmt = conn.prepare_cached(list_sql(hold))?;
-    let rows = stmt.query_map([], |row| Ok((hold_row(row)?, row.get(4)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let read = |row: &rusqlite::Row<'_>| Ok((hold_row(row)?, row.get(4)?));
+    let rows = match hold {
+        Hold::Activity => stmt.query_map([], read)?.collect::<Result<_, _>>(),
+        Hold::Queue => stmt
+            .query_map(params![now], read)?
+            .collect::<Result<_, _>>(),
+    };
+    Ok(rows?)
 }

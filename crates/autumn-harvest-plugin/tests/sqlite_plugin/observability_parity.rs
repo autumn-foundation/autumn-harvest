@@ -179,6 +179,7 @@ async fn admin_metrics_renders_the_queue_families() {
     seed_task(&conn, "queue\"\\\\a", "PENDING", now - 5_000);
 
     let response = client.get("/harvest/admin/metrics").send().await;
+    super::wire_contract::prometheus_text_shape(&String::from_utf8_lossy(&response.body));
     assert_eq!(response.status.as_u16(), 200);
     assert_eq!(
         response.header("content-type"),

@@ -1555,6 +1555,7 @@ async fn rerun_completed_source_creates_new_execution() {
     assert_ne!(new_id, source, "a re-run must create a NEW execution");
     assert_eq!(body["ok"], json!(true));
     assert_eq!(body["reran_from"].as_str(), Some(source.as_str()));
+    wire_contract::rerun_shape(&body);
     assert_eq!(body["source_prior_state"], json!("COMPLETED"));
     assert_eq!(body["workflow_name"], json!(wf));
     assert_eq!(body["workflow_id"], json!(wf_id));

@@ -144,7 +144,7 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error if the read fails.
     pub fn list_paused_activities(&self) -> SqliteResult<Vec<PausedActivity>> {
-        paused_activities(&self.conn)
+        paused_activities(&self.conn, (self.now_fn)().as_millisecond())
     }
 
     /// Hold dispatch on the queue `queue_name`, as the Postgres
@@ -235,7 +235,7 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error if the read fails.
     pub fn list_paused_queues(&self) -> SqliteResult<Vec<PausedQueue>> {
-        paused_queues(&self.conn)
+        paused_queues(&self.conn, (self.now_fn)().as_millisecond())
     }
 
     /// Count the held backlog and place the hold in one transaction.
@@ -252,14 +252,15 @@ impl SqliteRuntime {
         reason: &str,
         paused_by: &str,
     ) -> SqliteResult<(HoldRow, i64, bool)> {
-        let paused_at = (self.now_fn)().as_microsecond();
+        let now = (self.now_fn)();
+        let paused_at = now.as_microsecond();
         let tx = self.conn.transaction()?;
         let scope = match hold {
             Hold::Activity => PauseScope::Activity(name),
             Hold::Queue => PauseScope::Queue(name),
         };
         remote_task::withdraw_unadmitted(&tx, scope)?;
-        let backlog = stored::held_count(&tx, hold, name)?;
+        let backlog = stored::held_count(&tx, hold, name, now.as_millisecond())?;
         let (row, added) = stored::place(&tx, hold, name, reason, paused_by, paused_at)?;
         tx.commit()?;
         Ok((row, backlog, added))
@@ -405,8 +406,8 @@ impl SqliteRuntime {
 }
 
 /// Every held activity type of the file at `conn`, oldest hold first.
-fn paused_activities(conn: &rusqlite::Connection) -> SqliteResult<Vec<PausedActivity>> {
-    stored::list(conn, Hold::Activity)?
+fn paused_activities(conn: &rusqlite::Connection, now: i64) -> SqliteResult<Vec<PausedActivity>> {
+    stored::list(conn, Hold::Activity, now)?
         .into_iter()
         .map(|(row, held_task_count)| {
             Ok(PausedActivity {
@@ -421,9 +422,10 @@ fn paused_activities(conn: &rusqlite::Connection) -> SqliteResult<Vec<PausedActi
         .collect()
 }
 
-/// Every held queue of the file at `conn`, oldest hold first.
-fn paused_queues(conn: &rusqlite::Connection) -> SqliteResult<Vec<PausedQueue>> {
-    stored::list(conn, Hold::Queue)?
+/// Every held queue of the file at `conn` at `now` epoch milliseconds,
+/// oldest hold first.
+fn paused_queues(conn: &rusqlite::Connection, now: i64) -> SqliteResult<Vec<PausedQueue>> {
+    stored::list(conn, Hold::Queue, now)?
         .into_iter()
         .map(|(row, held_task_count)| {
             Ok(PausedQueue {
@@ -447,7 +449,7 @@ impl crate::SqliteReader {
     ///
     /// Returns a persistence error if the read fails.
     pub fn list_paused_activities(&self) -> SqliteResult<Vec<PausedActivity>> {
-        paused_activities(&self.conn)
+        paused_activities(&self.conn, Timestamp::now().as_millisecond())
     }
 
     /// Every held queue with its held backlog, as
@@ -458,6 +460,6 @@ impl crate::SqliteReader {
     ///
     /// Returns a persistence error if the read fails.
     pub fn list_paused_queues(&self) -> SqliteResult<Vec<PausedQueue>> {
-        paused_queues(&self.conn)
+        paused_queues(&self.conn, Timestamp::now().as_millisecond())
     }
 }

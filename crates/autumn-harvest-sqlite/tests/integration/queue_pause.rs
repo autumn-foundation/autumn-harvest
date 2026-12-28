@@ -363,8 +363,8 @@ async fn a_queue_hold_runs_the_activity_tasks_of_another_queue() {
 }
 
 /// A queue hold counts the held decision cycles, as a Postgres hold counts
-/// its held workflow tasks. A run counts when its next drive has work: a
-/// first drive or a staged signal. A run that only waits counts no task.
+/// its held workflow tasks. A first drive and a staged signal each count.
+/// A run that only waits counts no task.
 /// Twin: `a_queue_pause_holds_the_workflow_tasks_of_the_queue`.
 #[tokio::test]
 async fn a_queue_pause_counts_the_held_decision_cycles() {
@@ -393,6 +393,67 @@ async fn a_queue_pause_counts_the_held_decision_cycles() {
         f.rt.run_until_blocked(fresh).await.unwrap(),
         RunState::WaitingSignal(_)
     ));
+}
+
+/// A held run counts when its next drive has work, as a Postgres run counts
+/// when it has a `PENDING` workflow task. An activity result, a timer that
+/// came due and a cancel request each give the next drive work. A run that
+/// only waits counts no task. Twin:
+/// `a_queue_pause_holds_the_workflow_tasks_of_the_queue`, which counts the
+/// `PENDING` workflow task that such work enqueues on Postgres.
+#[tokio::test]
+async fn a_queue_pause_counts_each_drive_that_has_work() {
+    let mut f = Fixture::new();
+    let napping = f.rt.start_workflow("naps", json!(0)).unwrap();
+    assert!(matches!(
+        f.rt.run_until_blocked(napping).await.unwrap(),
+        RunState::WaitingTimer
+    ));
+    // A hold of `payments` keeps the activity task `PENDING`, so the run
+    // waits for its result.
+    f.rt.pause_queue("payments", "outage", "oncall").unwrap();
+    let paying = f.rt.start_workflow("pays", json!(7)).unwrap();
+    assert_waiting(&f.rt.run_until_blocked(paying).await.unwrap(), "held");
+    let waiting = f.rt.start_workflow("waits", json!(0)).unwrap();
+    assert!(matches!(
+        f.rt.run_until_blocked(waiting).await.unwrap(),
+        RunState::WaitingSignal(_)
+    ));
+
+    let paused = f.rt.pause_queue("default", "hold", "oncall").unwrap();
+    assert_eq!(paused.held_task_count, 0, "each run only waits");
+
+    // The task of `payments` runs in the hold of `default`. Its result is
+    // work for the next drive.
+    f.rt.resume_queue("payments", "oncall").unwrap();
+    let state = f.rt.run_until_blocked(paying).await.unwrap();
+    assert!(matches!(state, RunState::QueueHeld(_)), "{state:?}");
+    assert_eq!(f.charges.load(Ordering::SeqCst), 1);
+    let held = |f: &Fixture| f.rt.list_paused_queues().unwrap()[0].held_task_count;
+    assert_eq!(held(&f), 1, "the activity result is held");
+
+    f.clock.advance(999);
+    assert_eq!(held(&f), 1, "a timer that is not due is no work");
+    f.clock.advance(1);
+    assert_eq!(held(&f), 2, "a due timer is held");
+
+    f.rt.cancel(waiting, "stop").unwrap();
+    assert_eq!(held(&f), 3, "a cancel request is held");
+
+    let resumed = f.rt.resume_queue("default", "oncall").unwrap();
+    assert_eq!(resumed.released_task_count, 3);
+    assert_completed(
+        &f.rt.run_until_blocked(paying).await.unwrap(),
+        &json!(7),
+        "the resume releases the result",
+    );
+    assert_completed(
+        &f.rt.run_until_blocked(napping).await.unwrap(),
+        &json!("rested"),
+        "the resume releases the timer",
+    );
+    let state = f.rt.run_until_blocked(waiting).await.unwrap();
+    assert!(matches!(state, RunState::Cancelled(_)), "{state:?}");
 }
 
 // ── Idempotency, provenance, validation and the read ─────────────────────────

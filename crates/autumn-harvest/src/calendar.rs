@@ -819,7 +819,8 @@ pub fn plan_backfill_with_calendar(
 
 // ── DB helpers (require `db` feature) ─────────────────────────────────────────
 
-/// Load all exclusion dates for a named calendar from the database.
+/// Load all exclusion dates for a named calendar from the database, in date
+/// order.
 ///
 /// Returns an empty vec when the calendar name is not found or has no
 /// exclusions. This is intentionally lenient: a misconfigured `calendar_name`
@@ -838,9 +839,11 @@ pub async fn load_exclusions_for_calendar(
     use diesel_async::RunQueryDsl;
 
     // `SqlDate` skips a stored date past the jiff range, so the load succeeds.
+    // The dates come in date order, as the SQLite store gives them.
     let rows: Vec<crate::time::sql::SqlDate> = harvest_calendar_exclusions::table
         .filter(harvest_calendar_exclusions::calendar_name.eq(calendar_name))
         .select(harvest_calendar_exclusions::excluded_date)
+        .order(harvest_calendar_exclusions::excluded_date.asc())
         .load(conn)
         .await
         .map_err(crate::error::database_error)?;

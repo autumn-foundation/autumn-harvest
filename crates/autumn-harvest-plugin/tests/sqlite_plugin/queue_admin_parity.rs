@@ -218,6 +218,7 @@ async fn fully_covered_queue_reports_no_uncovered_items() {
     seed_worker(dir.path(), "worker-1", &["email-workers"], &[0], "Active");
 
     let (status, report) = get(&client, "/admin/queue-coverage").await;
+    super::wire_contract::queue_coverage_shape(&report);
     assert_eq!(status, 200, "{report}");
     assert_eq!(report["status"], "complete", "{report}");
     assert_eq!(report["uncovered"], false, "{report}");
@@ -344,8 +345,9 @@ async fn a_paused_queue_is_excluded_and_named() {
 
 // ── Scaling signals ──────────────────────────────────────────────────────────
 
-/// Twin of `scaling_api_tests`: the counts of each queue and the healthy
-/// `Active` workers that poll it, in JSON and in the Prometheus form.
+/// Twin of `scaling_api_tests::scaling_signals_count_tasks_and_live_workers`:
+/// the counts of each queue and the healthy `Active` workers that poll it, in
+/// JSON and in the Prometheus form.
 #[tokio::test(flavor = "multi_thread")]
 async fn scaling_signals_count_tasks_and_live_workers() {
     let dir = tempfile::tempdir().unwrap();
@@ -358,6 +360,7 @@ async fn scaling_signals_count_tasks_and_live_workers() {
     seed_worker(dir.path(), "worker-drain", &["queue-a"], &[0], "Draining");
 
     let (status, body) = get(&client, "/admin/queues/scaling").await;
+    super::wire_contract::scaling_shape(&body);
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         body,
@@ -399,6 +402,7 @@ async fn set_show_clear_round_trip_with_audit() {
     let path = "/admin/queues/email-workers/fairness/tenant-a";
 
     let (status, body) = send(&client, "POST", path, Some(json!({ "weight": 4.0 }))).await;
+    super::wire_contract::fairness_set_shape(&body);
     assert_eq!(status, 200, "set body: {body}");
     assert_eq!(body["queue_name"], "email-workers");
     assert_eq!(body["fairness_key"], "tenant-a");
@@ -414,6 +418,7 @@ async fn set_show_clear_round_trip_with_audit() {
     assert_eq!(body["weight"], 2.5);
 
     let (status, body) = get(&client, "/admin/queues/email-workers/fairness").await;
+    super::wire_contract::fairness_view_shape(&body);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["queue_name"], "email-workers");
     assert_eq!(body["status"], "complete");
@@ -430,6 +435,7 @@ async fn set_show_clear_round_trip_with_audit() {
     assert_eq!(other["weights"], json!([]), "{other}");
 
     let (status, body) = send(&client, "DELETE", path, None).await;
+    super::wire_contract::fairness_clear_shape(&body);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["queue_name"], "email-workers");
     assert_eq!(body["fairness_key"], "tenant-a");

@@ -224,13 +224,15 @@ async fn state_after(client: &TestClient, exec: &str, budget: Duration) -> Strin
 // ── Circuits ─────────────────────────────────────────────────────────────────
 
 /// Mirrors `registry_builds_breakers_from_declared_policies`, through the
-/// list and get routes.
+/// list and get routes. The Postgres twin of the same name is in
+/// `admin_route_twins_integration.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_circuit_list_and_get_show_each_declared_breaker() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path());
     let listed = get(&client, "/admin/circuits").await;
     assert_eq!(listed.status, 200, "{listed:?}");
+    super::wire_contract::circuit_list_shape(&listed.body);
     let names: Vec<&str> = listed
         .body
         .as_array()
@@ -242,6 +244,7 @@ async fn the_circuit_list_and_get_show_each_declared_breaker() {
 
     let one = get(&client, "/admin/circuits/cb_downstream").await;
     assert_eq!(one.status, 200, "{one:?}");
+    super::wire_contract::circuit_shape(&one.body);
     assert_eq!(one.body["state"], "closed");
     assert_eq!(one.body["forced_open"], false);
     assert_eq!(one.body["failure_threshold"], 3);
@@ -273,6 +276,7 @@ async fn force_open_then_close_answers_the_snapshot_and_writes_audit_rows() {
     )
     .await;
     assert_eq!(opened.status, 200, "{opened:?}");
+    super::wire_contract::circuit_shape(&opened.body);
     assert_eq!(opened.body["state"], "open");
     assert_eq!(opened.body["forced_open"], true);
     let read = get(&client, "/admin/circuits/cb_downstream").await;
@@ -292,6 +296,7 @@ async fn force_open_then_close_answers_the_snapshot_and_writes_audit_rows() {
     )
     .await;
     assert_eq!(closed.status, 200, "{closed:?}");
+    super::wire_contract::circuit_shape(&closed.body);
     assert_eq!(closed.body["state"], "closed");
     assert_eq!(closed.body["forced_open"], false);
 
@@ -361,9 +366,9 @@ async fn the_circuit_and_rate_limit_routes_require_admin() {
 
 // ── Rate limits ──────────────────────────────────────────────────────────────
 
-/// Mirrors `rate_limit_override_activates_immediately_and_reverts_at_ttl_with_no_restart`.
+/// Twin of `pacing_override_integration`'s test of the same name.
 #[tokio::test(flavor = "multi_thread")]
-async fn rate_limit_override_activates_immediately_and_reverts_at_ttl() {
+async fn rate_limit_override_activates_immediately_and_reverts_at_ttl_with_no_restart() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path());
     let first = start(&client, "rl_send_wf", 1).await;
@@ -385,6 +390,7 @@ async fn rate_limit_override_activates_immediately_and_reverts_at_ttl() {
     )
     .await;
     assert_eq!(set.status, 200, "{set:?}");
+    super::wire_contract::pacing_override_shape(&set.body);
     assert_eq!(set.body["key"], "rl_send");
     assert_eq!(set.body["override_active"], true);
     assert_eq!(set.body["effective_refill_rate"], 1000.0);
@@ -413,6 +419,7 @@ async fn rate_limit_override_activates_immediately_and_reverts_at_ttl() {
 
     let listed = get(&client, "/admin/rate-limits").await;
     assert_eq!(listed.status, 200, "{listed:?}");
+    super::wire_contract::rate_limit_list_shape(&listed.body);
     let entry = listed
         .body
         .as_array()

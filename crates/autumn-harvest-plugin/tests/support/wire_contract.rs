@@ -2673,3 +2673,782 @@ pub fn admin_status_shape(body: &Value) {
         assert!(shard["shard_id"].is_i64(), "{shard}");
     }
 }
+
+// ── Activity list ────────────────────────────────────────────────────────────
+
+/// The fields of one entry of the activity list. A held entry and a free
+/// entry carry the same keys.
+const ACTIVITY_ENTRY_FIELDS: &[&str] = &[
+    "activity_name",
+    "registered",
+    "queue_name",
+    "is_local",
+    "paused",
+    "effective_scope",
+    "paused_at",
+    "paused_reason",
+    "paused_actor",
+    "scope_shard_id",
+    "held_task_count",
+    "provenance_uniform",
+    "shards",
+];
+
+/// One entry of the activity list. An unregistered entry has no queue and
+/// no local flag.
+pub fn activity_entry_shape(entry: &Value) {
+    has_exactly(entry, ACTIVITY_ENTRY_FIELDS);
+    assert!(entry["activity_name"].is_string(), "{entry}");
+    assert!(entry["paused"].is_boolean(), "{entry}");
+    assert!(entry["held_task_count"].is_i64(), "{entry}");
+    assert!(entry["shards"].is_array(), "{entry}");
+    if entry["registered"] == true {
+        assert!(entry["queue_name"].is_string(), "{entry}");
+        assert!(entry["is_local"].is_boolean(), "{entry}");
+    } else {
+        assert!(entry["queue_name"].is_null(), "{entry}");
+        assert!(entry["is_local"].is_null(), "{entry}");
+    }
+    if entry["paused"] == true {
+        assert!(entry["paused_at"].is_string(), "{entry}");
+        assert!(entry["effective_scope"].is_string(), "{entry}");
+    } else {
+        assert!(entry["paused_at"].is_null(), "{entry}");
+        assert_eq!(entry["shards"], serde_json::json!([]), "{entry}");
+    }
+}
+
+/// `GET /activities`: the entries in name order and the read status.
+/// Return the names.
+pub fn activity_list_shape(body: &Value) -> Vec<String> {
+    has_exactly(body, &["activities", "status", "unavailable_shards"]);
+    is_complete(body);
+    let names: Vec<String> = body["activities"]
+        .as_array()
+        .expect("activities")
+        .iter()
+        .map(|entry| {
+            activity_entry_shape(entry);
+            entry["activity_name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted, "the list is in name order: {body}");
+    names
+}
+
+/// `GET /activities/{activity_name}`: one entry and the read status.
+pub fn activity_read_shape(body: &Value) {
+    has_exactly(body, &["activity", "status", "unavailable_shards"]);
+    is_complete(body);
+    activity_entry_shape(&body["activity"]);
+}
+
+// ── External handoffs ────────────────────────────────────────────────────────
+
+/// One handoff: the token, its run and activity, its paths and the
+/// redacted payload summary. No raw payload is in it.
+pub fn external_handoff_shape(item: &Value) {
+    has_exactly(
+        item,
+        &[
+            "token",
+            "workflow",
+            "activity",
+            "state",
+            "created_at",
+            "updated_at",
+            "deadline_at",
+            "complete_path",
+            "fail_path",
+            "heartbeat_path",
+            "payloads",
+        ],
+    );
+    has_exactly(
+        &item["workflow"],
+        &["execution_id", "workflow_id", "workflow_name", "shard_id"],
+    );
+    has_exactly(&item["activity"], &["activity_id", "activity_name"]);
+    has_exactly(&item["payloads"], &["redacted", "summary"]);
+    assert_eq!(item["payloads"]["redacted"], true, "{item}");
+    for time in ["created_at", "updated_at", "deadline_at"] {
+        assert!(item[time].is_string(), "{time}: {item}");
+    }
+    let token = item["token"].as_str().expect("token");
+    for (path, verb) in [
+        ("complete_path", "complete"),
+        ("fail_path", "fail"),
+        ("heartbeat_path", "heartbeat"),
+    ] {
+        assert_eq!(
+            item[path],
+            format!("/activities/external/{token}/{verb}"),
+            "{item}"
+        );
+    }
+}
+
+/// The shard coverage of a handoff read.
+fn handoff_coverage_shape(body: &Value) {
+    has_exactly(
+        &body["shard_coverage"],
+        &["inspected_shards", "matched_shards", "unavailable_shards"],
+    );
+}
+
+/// `GET /admin/external-handoffs`: the status, the items and the coverage.
+pub fn external_handoff_list_shape(body: &Value) {
+    has_exactly(body, &["status", "items", "shard_coverage"]);
+    handoff_coverage_shape(body);
+    for item in body["items"].as_array().expect("items") {
+        external_handoff_shape(item);
+    }
+}
+
+/// `GET /admin/external-handoffs/{token}`: the status, the item and the
+/// coverage.
+pub fn external_handoff_detail_shape(body: &Value) {
+    has_exactly(body, &["status", "item", "shard_coverage"]);
+    handoff_coverage_shape(body);
+    external_handoff_shape(&body["item"]);
+}
+
+/// The answer of a token route: whether this call settled the handoff, the
+/// outcome and the stored state.
+pub fn external_ack_shape(body: &Value) {
+    has_exactly(body, &["ok", "newly_resolved", "status", "current_state"]);
+    assert_eq!(body["ok"], true, "{body}");
+    assert!(body["newly_resolved"].is_boolean(), "{body}");
+    assert!(body["status"].is_string(), "{body}");
+    assert!(body["current_state"].is_string(), "{body}");
+}
+
+// ── Circuits and rate limits ─────────────────────────────────────────────────
+
+/// The fields of one circuit breaker snapshot.
+const CIRCUIT_FIELDS: &[&str] = &[
+    "activity_name",
+    "state",
+    "forced_open",
+    "last_trip",
+    "rolling_failure_count",
+    "time_until_probe_secs",
+    "failure_threshold",
+    "window_secs",
+    "cooldown_secs",
+    "open_mode",
+];
+
+/// `GET /admin/circuits/{activity_name}` and the force routes.
+pub fn circuit_shape(body: &Value) {
+    has_exactly(body, CIRCUIT_FIELDS);
+    assert!(body["activity_name"].is_string(), "{body}");
+    assert!(body["forced_open"].is_boolean(), "{body}");
+    assert!(body["failure_threshold"].is_u64(), "{body}");
+}
+
+/// `GET /admin/circuits`: an array of snapshots.
+pub fn circuit_list_shape(body: &Value) {
+    for row in body.as_array().expect("an array of circuits") {
+        circuit_shape(row);
+    }
+}
+
+/// The fields of a pacing override answer. The rate-limit and the start
+/// throttle override routes answer the same fields.
+const PACING_OVERRIDE_FIELDS: &[&str] = &[
+    "key",
+    "declared_refill_rate",
+    "declared_burst",
+    "override_refill_rate",
+    "override_burst",
+    "override_active",
+    "effective_refill_rate",
+    "effective_burst",
+    "expires_at",
+];
+
+/// The override routes of `/admin/rate-limits` and `/admin/start-throttle`.
+pub fn pacing_override_shape(body: &Value) {
+    has_exactly(body, PACING_OVERRIDE_FIELDS);
+    assert!(body["key"].is_string(), "{body}");
+    assert!(body["override_active"].is_boolean(), "{body}");
+}
+
+/// `GET /admin/rate-limits`: one entry for each bucket.
+pub fn rate_limit_list_shape(body: &Value) {
+    for row in body.as_array().expect("an array of buckets") {
+        has_exactly(
+            row,
+            &[
+                "baseline_set_at",
+                "burst",
+                "created_at",
+                "effective_burst",
+                "effective_refill_rate",
+                "key",
+                "last_refilled_at",
+                "last_registered_at",
+                "override_active",
+                "override_burst",
+                "override_expires_at",
+                "override_refill_rate",
+                "refill_rate",
+                "shard_disagreement",
+                "tokens",
+                "updated_at",
+            ],
+        );
+    }
+}
+
+// ── Admission ────────────────────────────────────────────────────────────────
+
+/// The fields of one admission gate.
+const GATE_FIELDS: &[&str] = &[
+    "id",
+    "scope_kind",
+    "scope_value",
+    "reason",
+    "message",
+    "created_by",
+    "created_at",
+    "expires_at",
+    "is_active",
+];
+
+/// `POST /admin/gates`: the new gate.
+pub fn gate_shape(body: &Value) {
+    has_exactly(body, GATE_FIELDS);
+    assert!(body["id"].is_string(), "{body}");
+    assert!(body["is_active"].is_boolean(), "{body}");
+}
+
+/// `GET /admin/gates`: the gates and the producer contract.
+pub fn gate_list_shape(body: &Value) {
+    has_fields(body, &["gates", "producers"]);
+    for gate in body["gates"].as_array().expect("gates") {
+        gate_shape(gate);
+    }
+}
+
+/// `DELETE /admin/gates/{id}`.
+pub fn gate_lift_shape(body: &Value) {
+    has_exactly(body, &["lifted"]);
+    assert!(body["lifted"].is_boolean(), "{body}");
+}
+
+/// `GET /admin/debounce`: one entry for each held debounce.
+pub fn debounce_list_shape(body: &Value) {
+    for row in body.as_array().expect("an array of debounces") {
+        has_exactly(
+            row,
+            &[
+                "id",
+                "workflow_name",
+                "debounce_key",
+                "workflow_id",
+                "queue_name",
+                "effective_fire_at",
+                "max_fire_at",
+                "pending_count",
+                "shard_id",
+                "created_at",
+                "updated_at",
+            ],
+        );
+    }
+}
+
+/// `GET /batches/pending`: one entry for each open batch.
+pub fn pending_batch_list_shape(body: &Value) {
+    for row in body.as_array().expect("an array of batches") {
+        has_fields(
+            row,
+            &[
+                "workflow_name",
+                "batch_key",
+                "queue_name",
+                "current_size",
+                "max_size",
+                "fire_at",
+            ],
+        );
+        assert!(row["current_size"].is_u64(), "{row}");
+    }
+}
+
+// ── Queues ───────────────────────────────────────────────────────────────────
+
+/// `GET /admin/queues/scaling`: the counts of each queue.
+pub fn scaling_shape(body: &Value) {
+    for row in body.as_array().expect("an array of queues") {
+        has_exactly(
+            row,
+            &[
+                "queue",
+                "backlog",
+                "in_flight",
+                "scheduled",
+                "active_workers",
+            ],
+        );
+        for count in ["backlog", "in_flight", "scheduled", "active_workers"] {
+            assert!(row[count].is_u64(), "{count}: {row}");
+        }
+    }
+}
+
+/// `GET /admin/queue-coverage`: the queues that no worker polls.
+pub fn queue_coverage_shape(body: &Value) {
+    has_fields(
+        body,
+        &[
+            "status",
+            "uncovered",
+            "total_uncovered_queues",
+            "items",
+            "shards",
+            "unpolled_declared_queues",
+            "excluded_paused_queues",
+        ],
+    );
+    assert!(body["uncovered"].is_boolean(), "{body}");
+    for item in body["items"].as_array().expect("items") {
+        has_fields(
+            item,
+            &[
+                "queue_name",
+                "pending_count",
+                "sample_task_ids",
+                "sample_execution_ids",
+                "shard_breakdown",
+            ],
+        );
+    }
+    for shard in body["shards"].as_array().expect("shards") {
+        has_exactly(shard, &["shard_id", "status", "error"]);
+    }
+}
+
+/// `GET /admin/queues/{queue_name}/fairness`.
+pub fn fairness_view_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "queue_name",
+            "weights",
+            "weights_uniform",
+            "state",
+            "status",
+            "unavailable_shards",
+        ],
+    );
+}
+
+/// `POST /admin/queues/{queue_name}/fairness/{fairness_key}`. A complete
+/// write has no `partial_failures`.
+pub fn fairness_set_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "queue_name",
+            "fairness_key",
+            "weight",
+            "updated_by",
+            "updated_at",
+            "ok",
+            "status",
+        ],
+    );
+}
+
+/// `DELETE /admin/queues/{queue_name}/fairness/{fairness_key}`. A complete
+/// clear has no `partial_failures`.
+pub fn fairness_clear_shape(body: &Value) {
+    has_exactly(
+        body,
+        &["ok", "status", "queue_name", "fairness_key", "cleared"],
+    );
+}
+
+// ── Admin reads ──────────────────────────────────────────────────────────────
+
+/// `GET /admin/preflight`: the report and each check.
+pub fn preflight_shape(body: &Value) {
+    has_exactly(
+        body,
+        &["overall_status", "observed_at", "version", "checks"],
+    );
+    has_exactly(&body["version"], &["package", "version", "core_version"]);
+    for check in body["checks"].as_array().expect("checks") {
+        has_exactly(
+            check,
+            &[
+                "name",
+                "status",
+                "summary",
+                "remediation",
+                "affected_shards",
+                "details",
+            ],
+        );
+        assert!(check["affected_shards"].is_array(), "{check}");
+    }
+}
+
+/// `GET /admin/usage`.
+pub fn usage_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "status",
+            "from",
+            "to",
+            "group_by",
+            "groups",
+            "unavailable_shards",
+        ],
+    );
+    assert!(body["groups"].is_array(), "{body}");
+}
+
+/// `GET /admin/codec/rotation`.
+pub fn codec_rotation_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "active_key_id",
+            "registered_key_ids",
+            "shards",
+            "rows_remaining_total",
+            "status",
+            "unavailable_shards",
+        ],
+    );
+}
+
+/// `GET /admin/metrics` and the Prometheus form of a read: each line is a
+/// comment or one `harvest_` sample.
+pub fn prometheus_text_shape(text: &str) {
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        if line.starts_with('#') {
+            continue;
+        }
+        assert!(line.starts_with("harvest_"), "{line}");
+        let value = line.rsplit(' ').next().unwrap_or_default();
+        assert!(value.parse::<f64>().is_ok(), "{line}");
+    }
+}
+
+/// `GET /admin/version-gates/usage`.
+pub fn version_usage_shape(body: &Value) {
+    has_exactly(
+        body,
+        &["status", "observed_at", "filters", "items", "shards"],
+    );
+}
+
+/// `GET /admin/version-gates/retirement-check`.
+pub fn retirement_check_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "status",
+            "safe_to_retire",
+            "observed_at",
+            "filters",
+            "blockers",
+            "shards",
+        ],
+    );
+    assert!(body["safe_to_retire"].is_boolean(), "{body}");
+}
+
+// ── Build routing ────────────────────────────────────────────────────────────
+
+/// One build routing policy.
+pub fn build_policy_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "id",
+            "queue_name",
+            "build_id",
+            "deployment_name",
+            "created_at",
+            "updated_at",
+            "target_build_id",
+            "ramp_percent",
+        ],
+    );
+}
+
+/// `GET /admin/build-routing`: the policies and the reachability.
+pub fn build_routing_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "policies",
+            "reachability",
+            "diverged_queues",
+            "shard_errors",
+        ],
+    );
+    for policy in body["policies"].as_array().expect("policies") {
+        build_policy_shape(policy);
+    }
+    assert!(body["reachability"].is_array(), "{body}");
+}
+
+/// `GET /admin/build-routing/compat`.
+pub fn build_compat_shape(body: &Value) {
+    has_exactly(body, &["entries", "diverged_pairs", "shard_errors"]);
+}
+
+/// `POST /admin/build-routing/retire`.
+pub fn build_retire_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "build_id",
+            "safe_to_retire",
+            "open_executions",
+            "pending_tasks",
+        ],
+    );
+}
+
+// ── Dead letters ─────────────────────────────────────────────────────────────
+
+/// `POST /dead-letters/replay` and `/dead-letters/discard`.
+pub fn dead_letter_bulk_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "matched", "acted_on", "skipped", "ids", "dry_run", "failures",
+        ],
+    );
+}
+
+/// `POST /dead-letters/{id}/replay`.
+pub fn dead_letter_replay_shape(body: &Value) {
+    has_exactly(body, &["ok", "dead_letter_id", "task_id"]);
+}
+
+/// `POST /dlq/redrive`.
+pub fn dlq_redrive_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "matched", "redriven", "skipped", "failed", "ids", "dry_run", "failures",
+        ],
+    );
+}
+
+// ── Calendars ────────────────────────────────────────────────────────────────
+
+/// The fields of a calendar in the list and in the create answer.
+const CALENDAR_FIELDS: &[&str] = &[
+    "name",
+    "description",
+    "built_in",
+    "created_at",
+    "updated_at",
+];
+
+/// `GET /calendars` and `POST /calendars`.
+pub fn calendar_shape(body: &Value) {
+    has_exactly(body, CALENDAR_FIELDS);
+}
+
+/// `GET /calendars/{name}`: the calendar and its dates.
+pub fn calendar_detail_shape(body: &Value) {
+    let mut fields = CALENDAR_FIELDS.to_vec();
+    fields.push("exclusion_dates");
+    has_exactly(body, &fields);
+    assert!(body["exclusion_dates"].is_array(), "{body}");
+}
+
+// ── Run operations ───────────────────────────────────────────────────────────
+
+/// `POST /workflows/{id}/fork`.
+pub fn fork_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "new_exec_id",
+            "workflow_id",
+            "forked_from_exec_id",
+            "fork_event_id",
+            "events_carried_over",
+            "effects",
+        ],
+    );
+}
+
+/// `POST /workflows/{id}/rerun`.
+pub fn rerun_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "ok",
+            "execution_id",
+            "workflow_name",
+            "workflow_id",
+            "state",
+            "reran_from",
+            "source_prior_state",
+        ],
+    );
+}
+
+/// `body` has each of `required`, and each other field is in `optional`.
+/// The answer leaves out an optional field when it is empty or false.
+fn has_required_and_known(body: &Value, required: &[&str], optional: &[&str]) {
+    has_fields(body, required);
+    for key in keys(body) {
+        assert!(
+            required.contains(&key) || optional.contains(&key),
+            "'{key}' is not in the contract: {body}"
+        );
+    }
+}
+
+/// `POST /workflows/{id}/erase-payloads`. The outcome leaves out a list
+/// that is empty and a flag that is false.
+pub fn erase_shape(body: &Value) {
+    has_required_and_known(
+        body,
+        &[
+            "execution_id",
+            "events_scrubbed",
+            "fields_tombstoned",
+            "execution_row_scrubbed",
+            "signals_scrubbed",
+            "logs_deleted",
+            "stream_chunks_deleted",
+            "ledger_rows_deleted",
+            "entity_states_scrubbed",
+            "completion_deliveries_scrubbed",
+            "dead_letters_scrubbed",
+            "trigger_outbox_rows_deleted",
+        ],
+        &[
+            "summary_scrubbed",
+            "children",
+            "skipped_children",
+            "failures",
+            "trigger_targets",
+            "skipped_trigger_targets",
+            "prior_residences",
+            "retired_residences",
+        ],
+    );
+}
+
+/// `POST /workflows/{id}/legal-hold` and its release. The outcome leaves
+/// out an unset field and a flag that is false.
+pub fn legal_hold_shape(body: &Value) {
+    has_required_and_known(
+        body,
+        &["execution_id", "held"],
+        &[
+            "legal_hold_reason",
+            "legal_hold_actor",
+            "legal_hold_set_at",
+            "legal_hold_until",
+            "newly_held",
+            "released",
+        ],
+    );
+    assert!(body["held"].is_boolean(), "{body}");
+}
+
+/// `PATCH /workflows/{id}/triage`.
+pub fn triage_shape(body: &Value) {
+    has_exactly(
+        body,
+        &[
+            "execution_id",
+            "owner",
+            "severity",
+            "note",
+            "changed_fields",
+        ],
+    );
+    assert!(body["changed_fields"].is_array(), "{body}");
+}
+
+/// `POST /workflows/{workflow_name}/update-with-start`. An answer with no
+/// update result yet leaves out `result`.
+pub fn update_with_start_shape(body: &Value) {
+    has_required_and_known(
+        body,
+        &[
+            "execution_id",
+            "workflow_name",
+            "workflow_id",
+            "state",
+            "started_fresh",
+            "update_id",
+        ],
+        &["result"],
+    );
+    assert!(body["started_fresh"].is_boolean(), "{body}");
+}
+
+// ── Handlers ─────────────────────────────────────────────────────────────────
+
+/// `GET /workflows/{id}/queries`: the sorted query names.
+pub fn queries_shape(body: &Value) {
+    let names: Vec<&str> = body
+        .as_array()
+        .expect("an array of names")
+        .iter()
+        .map(|name| name.as_str().expect("a name"))
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted, "{body}");
+}
+
+/// `GET /workflows/types/{workflow_name}/handlers`.
+pub fn handlers_shape(body: &Value) {
+    has_exactly(body, &["workflow", "queries", "updates"]);
+    for query in body["queries"].as_array().expect("queries") {
+        has_exactly(query, &["name", "input_type_hint", "output_type_hint"]);
+    }
+    for update in body["updates"].as_array().expect("updates") {
+        has_exactly(
+            update,
+            &[
+                "name",
+                "input_type_hint",
+                "output_type_hint",
+                "has_validator",
+            ],
+        );
+    }
+}
+
+/// `GET /openapi.json`: an `OpenAPI` 3 document with paths.
+pub fn openapi_shape(body: &Value) {
+    has_fields(body, &["openapi", "info", "paths"]);
+    assert!(
+        body["openapi"].as_str().is_some_and(|v| v.starts_with('3')),
+        "{}",
+        body["openapi"]
+    );
+    assert!(
+        body["paths"]
+            .as_object()
+            .is_some_and(|paths| !paths.is_empty()),
+        "the document lists no path"
+    );
+}
