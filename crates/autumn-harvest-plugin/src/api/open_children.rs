@@ -96,9 +96,11 @@ pub async fn open_children_on_shards(
         .collect();
     // The open read leaves out a child that ended. A relay row can still
     // wait when its child ended, so the target shard tells which children
-    // exist. Such a child is not open, and its row drops.
+    // exist, in each state. The row of an ended child drops. The relay can
+    // create a child after the open read, so an open run that this probe
+    // finds shows in place of its row.
     let by_target = crate::lineage::children_by_target(&unlisted);
-    let existing: HashSet<uuid::Uuid> = rows_of(
+    let existing: BTreeMap<uuid::Uuid, OpenChild> = rows_of(
         futures::future::join_all(by_target.iter().map(|(shard_id, ids)| {
             existing_runs_on_shard(*shard_id, pools.get(shard_id).cloned(), ids)
         }))
@@ -106,16 +108,34 @@ pub async fn open_children_on_shards(
         parent,
     )
     .into_iter()
+    .map(|child| (child.exec_id, child))
     .collect();
-    children.extend(
-        unlisted
-            .into_iter()
-            .filter(|start| {
-                !existing.contains(&start.child.as_uuid()) && shown.insert(start.child.as_uuid())
-            })
-            .map(OpenChild::pending),
-    );
+    children.extend(probed_children(unlisted, &existing, &mut shown));
     children.sort_by_key(|child| child.exec_id);
+    children
+}
+
+/// The open children of the relay rows in `unlisted`, after the probe of
+/// their target shards gave `existing`. An ended run drops its row. An open
+/// run shows in place of its row. A row with no run shows as
+/// `PENDING_START`. Each child shows once, by `shown`.
+fn probed_children(
+    unlisted: Vec<PendingStart>,
+    existing: &BTreeMap<uuid::Uuid, OpenChild>,
+    shown: &mut HashSet<uuid::Uuid>,
+) -> Vec<OpenChild> {
+    let mut children = Vec::new();
+    for start in unlisted {
+        let id = start.child.as_uuid();
+        if !shown.insert(id) {
+            continue;
+        }
+        match existing.get(&id) {
+            Some(run) if TERMINAL_STATES.contains(&run.state.as_str()) => {}
+            Some(run) => children.push(run.clone()),
+            None => children.push(OpenChild::pending(start)),
+        }
+    }
     children
 }
 
@@ -236,25 +256,16 @@ async fn open_runs_on_shard(
         .load::<(uuid::Uuid, String, String, Option<String>)>(&mut conn)
         .await
         .map_err(database_error)
-        .map(|rows| {
-            rows.into_iter()
-                .map(|(exec_id, workflow_name, state, policy)| OpenChild {
-                    exec_id,
-                    workflow_name,
-                    state,
-                    detached: policy.is_some(),
-                })
-                .collect()
-        });
+        .map(open_children_of);
     observed(shard_id, rows)
 }
 
-/// The ids of `children` that the shard `shard_id` holds, in any state.
+/// The runs of `children` that the shard `shard_id` holds, in each state.
 async fn existing_runs_on_shard(
     shard_id: i32,
     pool: Option<DbPool>,
     children: &[ExecutionId],
-) -> ShardObservation<uuid::Uuid> {
+) -> ShardObservation<OpenChild> {
     let mut conn = match checkout(shard_id, pool).await {
         Ok(conn) => conn,
         Err(observation) => return observation,
@@ -262,11 +273,29 @@ async fn existing_runs_on_shard(
     let ids: Vec<uuid::Uuid> = children.iter().map(ExecutionId::as_uuid).collect();
     let rows = harvest_workflow_executions::table
         .filter(harvest_workflow_executions::id.eq_any(ids))
-        .select(harvest_workflow_executions::id)
-        .load::<uuid::Uuid>(&mut conn)
+        .select((
+            harvest_workflow_executions::id,
+            harvest_workflow_executions::workflow_name,
+            harvest_workflow_executions::state,
+            harvest_workflow_executions::parent_close_policy,
+        ))
+        .load::<(uuid::Uuid, String, String, Option<String>)>(&mut conn)
         .await
-        .map_err(database_error);
+        .map_err(database_error)
+        .map(open_children_of);
     observed(shard_id, rows)
+}
+
+/// The open children of the rows of a run read.
+fn open_children_of(rows: Vec<(uuid::Uuid, String, String, Option<String>)>) -> Vec<OpenChild> {
+    rows.into_iter()
+        .map(|(exec_id, workflow_name, state, policy)| OpenChild {
+            exec_id,
+            workflow_name,
+            state,
+            detached: policy.is_some(),
+        })
+        .collect()
 }
 
 /// The direct child runs of `parent` on one shard, oldest first, at most
@@ -294,3 +323,7 @@ async fn direct_runs_on_shard(
         .map_err(database_error);
     observed(shard_id, rows)
 }
+
+#[cfg(test)]
+#[path = "open_children/tests.rs"]
+mod tests;
