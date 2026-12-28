@@ -362,6 +362,19 @@ impl Forward for ReadFile {
     type Output = Vec<Value>;
     const READ: bool = true;
 
+    /// The whole answer. A read answer can hold the payloads of many runs,
+    /// such as a history or a dead letter. An erasure tombstones it, so no
+    /// copy of a payload stays in the inbox. See [`super::inbox`].
+    const OUTPUT_PAYLOAD: &'static [&'static str] = &["/output"];
+
+    /// The run of a history load, so an erasure of that run finds the row.
+    fn exec(&self) -> Option<autumn_harvest::ExecutionId> {
+        match &self.read {
+            FileRead::HistoryLoad { exec } => Some(*exec),
+            _ => None,
+        }
+    }
+
     /// A missing slot file holds no row.
     fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
         Ok(Vec::new())

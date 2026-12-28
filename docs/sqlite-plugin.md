@@ -855,6 +855,10 @@ Each file is one shard, and each row names the shard of its file:
   bounded. The default `max_bytes` of an export is 10 MiB, so a usual
   export never meets that bound. A host that does not answer fails the
   rest of its runs at once, so an export waits one deadline per host.
+- **An erasure reaches a read answer in the inbox.** A front removes the
+  row of a read once it holds the answer. A row can stay when the front
+  times out. A read answer can hold payloads of many runs, so an erasure
+  of any run tombstones each read answer that the inbox still holds.
 - **A fan-out write reaches a slot of another host through the inbox.**
   This covers each admin write over the slot files: a hold, a calendar
   write, a pacing write and its clear, a build routing write, a

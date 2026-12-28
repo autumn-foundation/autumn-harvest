@@ -37,6 +37,9 @@
 //! - A front process posts its writes here too, with a `front` op. The
 //!   driver claims each one before it applies it through its own handle. A
 //!   withdraw leaves a claimed row. See [`super::front`].
+//! - A front read answer can hold payloads of many runs, so no run names
+//!   its row. An erasure of any run tombstones each DONE read answer, and a
+//!   read DONE write after an erasure tombstones its own answer.
 //! - A drain answers a front read on its own task. So a slow replay never
 //!   holds a later row of the file.
 //! - Each commit on the control database wakes the sweep, the relay and
@@ -156,6 +159,19 @@ const ERASED_SQL: &str = "INSERT INTO harvest_fleet_inbox_erased (target_exec, e
 const OF_ERASED_SQL: &str = "SELECT delivery_id, op, outcome FROM harvest_fleet_inbox \
      WHERE delivery_id = ? \
      AND target_exec IN (SELECT target_exec FROM harvest_fleet_inbox_erased)";
+
+/// The DONE rows of front reads. A read answer can hold data of many runs,
+/// so no run names the row. An erasure tombstones each such answer.
+const READ_ROWS_SQL: &str = "SELECT delivery_id, op, outcome FROM harvest_fleet_inbox \
+     WHERE state = 'DONE' AND json_extract(op, '$.write.kind') = 'read_file'";
+
+/// The row `delivery_id` when it is a front read that an erasure can race.
+/// A read that the driver applied before an erasure can write its DONE
+/// answer after it. So an erasure at or after the post tombstones it.
+const OF_ERASED_READ_SQL: &str = "SELECT delivery_id, op, outcome FROM harvest_fleet_inbox \
+     WHERE delivery_id = ? AND json_extract(op, '$.write.kind') = 'read_file' \
+     AND EXISTS (SELECT 1 FROM harvest_fleet_inbox_erased AS erased \
+                 WHERE erased.erased_at >= harvest_fleet_inbox.posted_at)";
 
 /// Remove the erasure records older than a time.
 const PRUNE_ERASED_SQL: &str = "DELETE FROM harvest_fleet_inbox_erased WHERE erased_at < ?";
@@ -1044,6 +1060,13 @@ impl Inbox {
                         changed += erase_held(conn, row)?;
                     }
                 }
+                if !runs.is_empty() {
+                    let reads: Vec<Held> =
+                        diesel::RunQueryDsl::load(diesel::sql_query(READ_ROWS_SQL), conn)?;
+                    for row in reads {
+                        changed += erase_held(conn, row)?;
+                    }
+                }
                 Ok(changed)
             })
         })
@@ -1252,7 +1275,11 @@ async fn mark_done_in(
                 diesel::sql_query(OF_ERASED_SQL).bind::<Text, _>(&id),
                 conn,
             )?;
-            for row in erased {
+            let raced: Vec<Held> = diesel::RunQueryDsl::load(
+                diesel::sql_query(OF_ERASED_READ_SQL).bind::<Text, _>(&id),
+                conn,
+            )?;
+            for row in erased.into_iter().chain(raced) {
                 erase_held(conn, row)?;
             }
             Ok(true)
@@ -2386,6 +2413,60 @@ mod tests {
             .unwrap();
         let (op, _) = row_of(&inbox, "done").await;
         assert!(!op.contains("signal-payload"), "a second post: {op}");
+    }
+
+    /// The text that the read answer test looks for.
+    const READ_MARKER: &str = "read-answer-marker";
+
+    /// A front read answer names no run, and can hold payloads of many
+    /// runs. An erasure of any run tombstones each DONE read answer. A read
+    /// whose DONE write comes after the erasure loses its answer too.
+    #[tokio::test]
+    async fn an_erasure_tombstones_each_front_read_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = inbox(dir.path()).await;
+        let read = FrontOp::Write {
+            write: super::super::owned_reads::ReadFile::from(
+                super::super::owned_reads::FileRead::Ping,
+            )
+            .into(),
+            erase: Vec::new(),
+        };
+        let answer = InboxOutcome::Front(json!({
+            "answer": "wrote",
+            "exec": null,
+            "output": [{ "input": READ_MARKER }],
+            "erase": ["/output"],
+        }));
+        for id in ["front:done", "front:late"] {
+            inbox
+                .post_front(id, CONTROL_KEY, -1, &read)
+                .await
+                .expect("post");
+        }
+        assert!(
+            inbox
+                .mark_done("front:done", &answer, None, 1)
+                .await
+                .unwrap()
+        );
+
+        let erased = inbox
+            .erase_outcomes(&[ExecutionId::new().to_string()])
+            .await
+            .unwrap();
+        assert_eq!(erased, 1, "the DONE read answer");
+        assert!(
+            inbox
+                .mark_done("front:late", &answer, None, 1)
+                .await
+                .unwrap()
+        );
+        for id in ["front:done", "front:late"] {
+            let stored = serde_json::to_string(&inbox.outcome(id).await.unwrap()).unwrap();
+            assert!(!stored.contains(READ_MARKER), "{id}: {stored}");
+            assert!(stored.contains("_harvest_erased"), "{id}: {stored}");
+        }
     }
 
     /// A front op as the inbox holds it.
