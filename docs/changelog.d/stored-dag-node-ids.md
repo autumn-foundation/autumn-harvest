@@ -6,3 +6,11 @@
   under that name. History and replay do not change. A pause, a rate limit
   and a circuit breaker match the full dispatched name. See
   `docs/stored-dags.md`.
+- DAG input templates (issue #3235). `DagTaskRef::with_input` and the
+  stored DAG `with` field give a node a fixed JSON input. Strings in it read
+  the DAG input and upstream outputs with `{{ input.a }}` and
+  `{{ <node>.a }}` references. A template has no functions, so a render is
+  pure. New: `dag_template`, `DagInputBinding::Template`,
+  `DagBuildError::InvalidInputTemplate`.
+  A `match` on `DagInputBinding` or `DagBuildError` with no wildcard arm
+  needs an arm for each new variant.

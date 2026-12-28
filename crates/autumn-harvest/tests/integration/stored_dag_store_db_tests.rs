@@ -375,7 +375,8 @@ async fn a_worker_runs_one_activity_in_two_nodes_with_ids() {
         "tasks": [
             {"activity": "sdw_fetch"},
             {"id": "first", "activity": "sdw_echo", "input_from": "sdw_fetch"},
-            {"id": "second", "activity": "sdw_echo", "input_from": "first",
+            {"id": "second", "activity": "sdw_echo",
+             "with": {"n": "{{ first.echo.items.1 }}", "region": "{{ input.region }}"},
              "when": "first.echo.items.len() == 3"}
         ]
     });
@@ -393,7 +394,8 @@ async fn a_worker_runs_one_activity_in_two_nodes_with_ids() {
         build_test_pool(&url),
     );
 
-    let start = StoredDagStart::new(dag.document().clone(), json!({})).expect("start input");
+    let start =
+        StoredDagStart::new(dag.document().clone(), json!({"region": "eu"})).expect("start input");
     let mut conn = connect(&url).await;
     let exec_id = start_or_load_workflow_execution(
         &mut conn,
@@ -430,8 +432,5 @@ async fn a_worker_runs_one_activity_in_two_nodes_with_ids() {
         WorkflowEvent::ActivityCompleted { output, .. } => Some(output.clone()),
         _ => None,
     });
-    assert_eq!(
-        last,
-        Some(json!({ "echo": { "echo": { "items": [1, 2, 3] } } }))
-    );
+    assert_eq!(last, Some(json!({ "echo": { "n": 2, "region": "eu" } })));
 }

@@ -758,3 +758,91 @@ fn the_upload_check_reads_the_activity_of_a_node_with_an_id() {
         Err(StoredDagError::UnknownActivity { activity, .. }) if activity == "proxy"
     ));
 }
+
+fn templated() -> Value {
+    json!({
+        "harvest_dag": 1,
+        "name": "sweep",
+        "tasks": [
+            {"id": "list_stale", "activity": "proxy",
+             "with": {"method": "GET", "path": "/issues", "query": {"older_than": "{{ input.days }}d"}}},
+            {"id": "close_stale", "activity": "proxy",
+             "when": "list_stale.ids.len() > 0",
+             "with": {"method": "POST", "path": "/issues/close", "body": {"ids": "{{ list_stale.ids }}"}}}
+        ]
+    })
+}
+
+#[test]
+fn a_with_template_adds_its_nodes_as_upstreams() {
+    let def = compile(&templated()).unwrap();
+    let tasks = def.tasks();
+    assert!(
+        matches!(&tasks[0].input_from, Some(DagInputBinding::Template(t)) if t.sources.is_empty())
+    );
+    assert_eq!(tasks[1].upstreams, [0]);
+    let Some(DagInputBinding::Template(template)) = &tasks[1].input_from else {
+        panic!("expected a template");
+    };
+    assert_eq!(template.sources, [("list_stale".to_owned(), 0)]);
+    assert_eq!(
+        template.render(&json!({}), &[json!({"ids": [4, 5]}), Value::Null]),
+        json!({"method": "POST", "path": "/issues/close", "body": {"ids": [4, 5]}})
+    );
+    let Some(DagInputBinding::Template(first)) = &tasks[0].input_from else {
+        panic!("expected a template");
+    };
+    assert_eq!(
+        first.render(&json!({"days": 30}), &[]),
+        json!({"method": "GET", "path": "/issues", "query": {"older_than": "30d"}})
+    );
+}
+
+#[test]
+fn a_with_template_round_trips_through_an_export() {
+    let def = compile(&templated()).unwrap();
+    let exported = StoredDagDocument::from_definition("sweep", None, &def).unwrap();
+    assert_eq!(exported.tasks[1].with, doc(&templated()).tasks[1].with);
+    assert_eq!(exported.tasks[1].input_from, None);
+    assert_eq!(shape(&exported.compile().unwrap()), shape(&def));
+}
+
+#[test]
+fn bad_with_templates_are_refused() {
+    let build = |e: StoredDagError| match e {
+        StoredDagError::Build(DagBuildError::InvalidInputTemplate { message, .. }) => message,
+        other => panic!("unexpected {other:?}"),
+    };
+    let msg = build(refused(&one(
+        &json!({"activity": "a", "with": "{{ input.x"}),
+    )));
+    assert!(msg.contains("`{{`"), "{msg}");
+    assert!(matches!(
+        refused(&one(&json!({"activity": "a", "with": "{{ ghost.x }}"}))),
+        StoredDagError::UnknownNode { .. }
+    ));
+    let both = json!({
+        "harvest_dag": 1,
+        "name": "x",
+        "tasks": [
+            {"activity": "a"},
+            {"activity": "b", "input_from": "a", "with": {"k": 1}}
+        ]
+    });
+    assert!(build(refused(&both)).contains("whole input"));
+    assert!(matches!(
+        refused(&one(&json!({"signal_gate": {"signal": "go"}, "with": {}}))),
+        StoredDagError::GateField { field: "with", .. }
+    ));
+}
+
+#[test]
+fn the_builder_refuses_a_template_that_names_a_node_that_is_not_an_upstream() {
+    let mut dag = DagBuilder::new();
+    let _a = dag.activity_named("a");
+    let _b = dag.activity_named("b").with_input(json!("{{ a }}"));
+    assert!(matches!(
+        dag.build(),
+        Err(DagBuildError::InvalidInputTemplate { message, .. }) if message.contains("not an upstream")
+    ));
+}

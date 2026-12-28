@@ -97,6 +97,11 @@ pub struct StoredTask {
     /// the DAG input and its node name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_from: Option<StoredInput>,
+    /// A static input template (issue #3235). A string in it can hold
+    /// `{{ input.a }}` or `{{ <node>.a }}` references. Each named node is
+    /// also an upstream. See [`crate::dag_template`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<serde_json::Value>,
     /// How a failed activity retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<StoredRetry>,

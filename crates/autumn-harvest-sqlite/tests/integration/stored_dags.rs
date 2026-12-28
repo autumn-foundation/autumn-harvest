@@ -265,7 +265,8 @@ async fn a_stored_dag_branches_maps_and_waits_for_a_signal() {
     assert_replays(rt.load_history(exec).unwrap()).await;
 }
 
-/// Issue #3235: two nodes run one activity under their own ids.
+/// Issue #3235: two nodes run one activity under their own ids. The second
+/// takes a `with` template over the first output and the DAG input.
 #[tokio::test]
 async fn nodes_with_ids_run_one_activity_twice() {
     let mut rt = runtime();
@@ -275,13 +276,14 @@ async fn nodes_with_ids_run_one_activity_twice() {
         "tasks": [
             {"activity": "sd_fetch"},
             {"id": "first", "activity": "sd_echo", "input_from": "sd_fetch"},
-            {"id": "second", "activity": "sd_echo", "input_from": "first",
+            {"id": "second", "activity": "sd_echo",
+             "with": {"n": "{{ first.echo.items.1 }}", "region": "{{ input.region }}"},
              "when": "first.echo.items.len() == 3"},
             {"id": "skipped", "activity": "sd_echo", "upstream": ["first"],
              "when": "first.echo.items.len() == 0"}
         ]
     }));
-    let exec = start(&mut rt, &dag, json!({}));
+    let exec = start(&mut rt, &dag, json!({"region": "eu"}));
     let state = rt.run_until_blocked(exec).await.unwrap();
     assert!(matches!(&state, RunState::Completed(_)), "{state:?}");
 
@@ -297,7 +299,7 @@ async fn nodes_with_ids_run_one_activity_twice() {
     let outs = outputs(&rt, exec);
     assert_eq!(
         outs.last(),
-        Some(&json!({ "echo": { "echo": { "items": [1, 2, 3] } } }))
+        Some(&json!({ "echo": { "n": 2, "region": "eu" } }))
     );
     // The skip marker names the task index of `skipped`.
     assert_eq!(markers(&rt, exec), ["dag_skip:3"]);

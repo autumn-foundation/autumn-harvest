@@ -126,6 +126,18 @@ impl StoredDagDocument {
                     }
                 };
             }
+            if let Some(with) = &task.with {
+                let template = crate::dag_template::Template::parse(with).map_err(|e| {
+                    StoredDagError::Build(crate::dag::DagBuildError::InvalidInputTemplate {
+                        task: task.dispatch_name().unwrap_or_default(),
+                        message: e.to_string(),
+                    })
+                })?;
+                for source in template.node_names() {
+                    node = node.upstream(&lookup(name, source)?);
+                }
+                node = node.with_input(with.clone());
+            }
             if let (Handle::Mapped(mapped, _), Some(source)) = (handle, &task.map_over) {
                 let _ = mapped.clone().over(&lookup(name, source)?);
             }
@@ -217,6 +229,7 @@ fn check_task(index: usize, task: &StoredTask) -> Result<(), StoredDagError> {
         let misplaced = [
             ("map_over", task.map_over.is_some()),
             ("input_from", task.input_from.is_some()),
+            ("with", task.with.is_some()),
             ("retry", task.retry.is_some()),
             ("timeout", task.timeout.is_some()),
             ("queue", task.queue.is_some()),
@@ -338,20 +351,7 @@ impl StoredDagDocument {
                 });
                 continue;
             }
-            let input_from = task.input_from.as_ref().map(|binding| match binding {
-                DagInputBinding::Single(i) => StoredInput::One(name_of(*i)),
-                DagInputBinding::Merged(sources)
-                    if sources.iter().all(|s| s.key == name_of(s.upstream_index)) =>
-                {
-                    StoredInput::All(sources.iter().map(|s| name_of(s.upstream_index)).collect())
-                }
-                DagInputBinding::Merged(sources) => StoredInput::Aliased(
-                    sources
-                        .iter()
-                        .map(|s| (s.key.clone(), name_of(s.upstream_index)))
-                        .collect::<BTreeMap<_, _>>(),
-                ),
-            });
+            let (input_from, with) = stored_input(task.input_from.as_ref(), &name_of);
             let map_over = task.map_upstream.map(name_of);
             out.push(StoredTask {
                 id: (activity != node).then(|| node.to_string()),
@@ -364,6 +364,7 @@ impl StoredDagDocument {
                 trigger_rule,
                 when,
                 input_from,
+                with,
                 retry: task
                     .retry_policy
                     .as_ref()
@@ -402,5 +403,33 @@ impl StoredDagDocument {
         (info.builder)(&mut builder);
         let definition = builder.build().map_err(StoredDagError::Build)?;
         Self::from_definition(info.name, info.default_queue, &definition)
+    }
+}
+
+/// The `input_from` and the `with` of a document task, from the binding of a
+/// compiled task.
+fn stored_input(
+    binding: Option<&DagInputBinding>,
+    name_of: &dyn Fn(usize) -> String,
+) -> (Option<StoredInput>, Option<serde_json::Value>) {
+    match binding {
+        None => (None, None),
+        Some(DagInputBinding::Template(template)) => {
+            (None, Some(template.template.source().clone()))
+        }
+        Some(DagInputBinding::Single(i)) => (Some(StoredInput::One(name_of(*i))), None),
+        Some(DagInputBinding::Merged(sources))
+            if sources.iter().all(|s| s.key == name_of(s.upstream_index)) =>
+        {
+            let all = sources.iter().map(|s| name_of(s.upstream_index)).collect();
+            (Some(StoredInput::All(all)), None)
+        }
+        Some(DagInputBinding::Merged(sources)) => {
+            let aliased = sources
+                .iter()
+                .map(|s| (s.key.clone(), name_of(s.upstream_index)))
+                .collect::<BTreeMap<_, _>>();
+            (Some(StoredInput::Aliased(aliased)), None)
+        }
     }
 }
