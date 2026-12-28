@@ -1537,9 +1537,14 @@ pub(super) async fn history_sample(
 /// open keeps its error, so the export names its shard as unavailable. A
 /// load reads the file that its candidate read opened. See
 /// [`HeldFiles`](super::fanout::HeldFiles).
+///
+/// A slot of another host is read through its owner. A load whose owner does
+/// not answer in time marks the shard down, so each later load of that
+/// shard fails at once and the export waits one deadline per host.
 struct SqliteHistorySource<'a> {
     shards: Vec<i32>,
     files: super::fanout::HeldFiles<'a>,
+    down: std::sync::Mutex<HashMap<i32, String>>,
 }
 
 impl<'a> SqliteHistorySource<'a> {
@@ -1548,7 +1553,42 @@ impl<'a> SqliteHistorySource<'a> {
         Self {
             shards: super::fanout::expected(state),
             files: super::fanout::HeldFiles::new(state),
+            down: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Read `read` from the file of `shard_id`. `None` is a slot with no
+    /// file.
+    async fn read<T: serde::de::DeserializeOwned>(
+        &self,
+        shard_id: i32,
+        read: super::owned_reads::FileRead,
+    ) -> Result<Option<T>, String> {
+        if let Some(error) = self.down_error(shard_id) {
+            return Err(error);
+        }
+        let Some(handle) = self.file(shard_id).await? else {
+            return Ok(None);
+        };
+        match super::owned_reads::read_maybe(&handle, read).await {
+            Ok(value) => Ok(value),
+            Err(error @ super::HarvestSqliteError::FrontTimeout { .. }) => {
+                let text = error.to_string();
+                if let Ok(mut down) = self.down.lock() {
+                    down.insert(shard_id, text.clone());
+                }
+                Err(text)
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// The error of a shard whose owner did not answer in time.
+    fn down_error(&self, shard_id: i32) -> Option<String> {
+        self.down
+            .lock()
+            .ok()
+            .and_then(|down| down.get(&shard_id).cloned())
     }
 
     /// The file of `shard_id`. `None` is a slot with no file.
@@ -1574,13 +1614,13 @@ impl HistoryBundleSource for SqliteHistorySource<'_> {
             updated_before: query.updated_before,
             limit: query.limit,
         };
-        let Some(handle) = self.file(shard_id).await? else {
-            return Ok(Vec::new());
-        };
-        let rows = handle
-            .read(move |reader| reader.history_export_rows(&filter))
-            .await
-            .map_err(|error| error.to_string())?;
+        let rows: Vec<autumn_harvest_sqlite::HistoryExportRow> = self
+            .read(
+                shard_id,
+                super::owned_reads::FileRead::HistoryExportRows { filter },
+            )
+            .await?
+            .unwrap_or_default();
         Ok(rows
             .into_iter()
             .map(|row| ExportCandidate {
@@ -1600,15 +1640,25 @@ impl HistoryBundleSource for SqliteHistorySource<'_> {
 
     async fn load(&self, candidate: &ExportCandidate) -> CandidateHistory {
         let exec = candidate.run.execution_id;
-        let handle = match self.file(candidate.run.shard_id).await {
-            Ok(Some(handle)) => handle,
+        let shard_id = candidate.run.shard_id;
+        // A local file loads in place, with no copy and no size bound.
+        match self.file(shard_id).await {
+            Ok(Some(handle)) if !handle.is_of_another_host() => {
+                return handle
+                    .read(move |reader| Ok(load_export_candidate(reader, exec)))
+                    .await
+                    .unwrap_or_else(|error| CandidateHistory::Failed(error.to_string()));
+            }
+            Ok(Some(_)) => {}
             Ok(None) => return CandidateHistory::Dropped(VANISHED_REASON.to_owned()),
             Err(error) => return CandidateHistory::Failed(error),
-        };
-        handle
-            .read(move |reader| Ok(load_export_candidate(reader, exec)))
-            .await
-            .unwrap_or_else(|error| CandidateHistory::Failed(error.to_string()))
+        }
+        let read = super::owned_reads::FileRead::HistoryLoad { exec };
+        match self.read(shard_id, read).await {
+            Ok(Some(history)) => history,
+            Ok(None) => CandidateHistory::Dropped(VANISHED_REASON.to_owned()),
+            Err(error) => CandidateHistory::Failed(error),
+        }
     }
 
     async fn sample_candidates(
@@ -1623,13 +1673,13 @@ impl HistoryBundleSource for SqliteHistorySource<'_> {
             order: query.order,
             max_total: autumn_harvest::replay_sample::MAX_SAMPLE_TOTAL,
         };
-        let Some(handle) = self.file(shard_id).await? else {
-            return Ok(Vec::new());
-        };
-        let rows = handle
-            .read(move |reader| reader.history_sample_rows(&filter))
-            .await
-            .map_err(|error| error.to_string())?;
+        let rows: Vec<autumn_harvest_sqlite::HistorySampleRow> = self
+            .read(
+                shard_id,
+                super::owned_reads::FileRead::HistorySampleRows { filter },
+            )
+            .await?
+            .unwrap_or_default();
         Ok(rows
             .into_iter()
             .map(|row| SampleCandidate {
@@ -1654,7 +1704,7 @@ impl HistoryBundleSource for SqliteHistorySource<'_> {
 /// The read takes the stored history first and the deadline fields last, the
 /// safe order of the Postgres load. A run that retention purged after the
 /// candidate read is dropped with the Postgres reason.
-fn load_export_candidate(reader: &SqliteReader, exec: ExecutionId) -> CandidateHistory {
+pub(super) fn load_export_candidate(reader: &SqliteReader, exec: ExecutionId) -> CandidateHistory {
     match reader.stored_replay_input(exec) {
         Ok(replay) => {
             let (execution_timeout, deadline_at) = replay.deadline();

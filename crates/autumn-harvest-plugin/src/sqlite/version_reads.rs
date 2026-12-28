@@ -628,46 +628,113 @@ async fn replay_canary(
     result.map(Json).map_err(map_error)
 }
 
+/// A replay of one sampled run: its workflow name, its id and its report.
+pub(super) type CanaryResult = (String, ExecutionId, autumn_harvest::testing::ReplayReport);
+
 /// The sample and the replays of one canary. The sample reads every file,
 /// so a slot-mode canary sees the runs of each slot. A file that cannot be
 /// read fails the canary, so a report never reads as clean over it.
+///
+/// It reads in two steps. The candidates of each file come first, with no
+/// history. Then the owner of each file replays the runs of the sample in
+/// that file and answers the reports only. So a slot of another host joins
+/// the sample, and no history crosses the inbox.
 async fn run_replay_canary(
     state: &ApiState,
     handle: &HarvestSqlite,
     options: autumn_harvest::testing::ReplayCanaryOptions,
 ) -> Result<autumn_harvest::testing::ReplayCanaryReport, super::HarvestSqliteError> {
-    use futures::StreamExt as _;
-
     let sample_size = options.effective_sample_size();
     let catalog = handle.catalog();
     let dags = catalog.dags.iter().map(|dag| dag.name.to_owned());
     let skipped = autumn_harvest::testing::canary_skipped_names(dags, |name| {
         catalog.workflows.iter().any(|info| info.name == name)
     });
-    let (workflow_name, queue_name) = (options.workflow_name, options.queue_name);
+    let candidates: Vec<ShardObservation<Vec<autumn_harvest_sqlite::CanaryCandidate>>> =
+        super::fanout::observe_read(state, |_| FileRead::CanaryCandidates {
+            workflow_name: options.workflow_name.clone(),
+            queue_name: options.queue_name.clone(),
+            skipped: skipped.clone(),
+            limit: sample_size.saturating_add(1),
+        })
+        .await;
     let mut rows = Vec::new();
-    let mut files = super::fanout::files(state, false);
-    while let Some(file) = files.next().await {
-        let Some(file) = file.file? else {
-            continue;
-        };
-        let (workflow_name, skipped) = (workflow_name.clone(), skipped.clone());
-        let queue_name = queue_name.clone();
-        let read = file.read(move |reader| {
-            reader.canary_sample(
-                workflow_name.as_deref(),
-                queue_name.as_deref(),
-                &skipped,
-                sample_size.saturating_add(1),
-            )
-        });
-        rows.extend(read.await?);
+    for observation in candidates {
+        if let Some(error) = observation.error {
+            return Err(super::HarvestSqliteError::Read(format!(
+                "shard {}: {error}",
+                observation.shard_id
+            )));
+        }
+        let shard = observation.shard_id;
+        rows.extend(
+            observation
+                .rows
+                .into_iter()
+                .flatten()
+                .map(|row| (shard, row)),
+        );
     }
     let (sample, truncated) =
-        autumn_harvest::testing::select_canary_sample(rows, sample_size, |row| {
+        autumn_harvest::testing::select_canary_sample(rows, sample_size, |(_, row)| {
             (row.started_at, row.exec_id.as_uuid())
         });
 
+    let mut by_shard: BTreeMap<i32, Vec<(ExecutionId, String)>> = BTreeMap::new();
+    for (shard, row) in &sample {
+        by_shard
+            .entry(*shard)
+            .or_default()
+            .push((row.exec_id, row.workflow_name.clone()));
+    }
+    let replays: Vec<ShardObservation<Vec<CanaryResult>>> =
+        super::fanout::observe_read_some(state, |shard| {
+            by_shard
+                .get(&shard)
+                .map(|runs| FileRead::CanaryReplay { runs: runs.clone() })
+        })
+        .await;
+    let mut reports: std::collections::HashMap<ExecutionId, autumn_harvest::testing::ReplayReport> =
+        std::collections::HashMap::new();
+    for observation in replays {
+        if let Some(error) = observation.error {
+            // A file whose owner cannot replay fails each run of it.
+            for (exec, _) in by_shard.get(&observation.shard_id).into_iter().flatten() {
+                let failure = autumn_harvest::testing::canary_loading_failure(*exec, &error);
+                reports.insert(*exec, failure);
+            }
+            continue;
+        }
+        for (_, exec, report) in observation.rows.into_iter().flatten() {
+            reports.insert(exec, report);
+        }
+    }
+    let results = sample.into_iter().map(|(_, row)| {
+        let report = reports.remove(&row.exec_id).unwrap_or_else(|| {
+            autumn_harvest::testing::canary_loading_failure(row.exec_id, "the owner sent no report")
+        });
+        (row.workflow_name, row.exec_id, report)
+    });
+    Ok(autumn_harvest::testing::fold_canary_reports(
+        results, truncated,
+    ))
+}
+
+/// Replay each run of `runs` in the file `handle`, for the canary.
+///
+/// The owner of the file runs it, so the history stays in its process. A
+/// run whose history cannot load fails its own report only, as on Postgres.
+///
+/// # Errors
+///
+/// Returns the error of the replay settings read or of the history read.
+pub(super) async fn replay_canary_runs(
+    handle: &HarvestSqlite,
+    runs: Vec<(ExecutionId, String)>,
+) -> Result<Vec<CanaryResult>, super::HarvestSqliteError> {
+    use futures::StreamExt as _;
+
+    let catalog = handle.catalog();
     let (history_policy, _) = replay_settings(handle).await?;
     let mut replayer = autumn_harvest::testing::WorkflowReplayer::new()
         .with_shared_state(catalog.state())
@@ -675,27 +742,32 @@ async fn run_replay_canary(
     for info in &catalog.workflows {
         replayer = replayer.register_fn(info.name.to_owned(), info.handler);
     }
+    let inputs = handle
+        .read(move |reader| {
+            Ok(runs
+                .into_iter()
+                .map(|(exec, name)| (exec, name, reader.replay_input(exec)))
+                .collect::<Vec<_>>())
+        })
+        .await?;
     let replayer = &replayer;
-    let results = futures::stream::iter(sample)
-        .map(|row| async move {
-            let report = match row.replay {
+    Ok(futures::stream::iter(inputs)
+        .map(|(exec, name, replay)| async move {
+            let report = match replay {
                 Ok(replay) => {
                     let workflow_id = replay.workflow_id().to_owned();
                     let events = replay.history().to_vec();
                     let headers = replay.context_headers().cloned();
-                    let snapshot = snapshot(row.exec_id, workflow_id, &replay, headers, events);
+                    let snapshot = snapshot(exec, workflow_id, &replay, headers, events);
                     replayer.replay_canary_snapshot(snapshot).await
                 }
-                Err(error) => autumn_harvest::testing::canary_loading_failure(row.exec_id, error),
+                Err(error) => autumn_harvest::testing::canary_loading_failure(exec, error),
             };
-            (row.workflow_name, row.exec_id, report)
+            (name, exec, report)
         })
         .buffered(CANARY_CONCURRENCY)
         .collect::<Vec<_>>()
-        .await;
-    Ok(autumn_harvest::testing::fold_canary_reports(
-        results, truncated,
-    ))
+        .await)
 }
 
 /// The route template of the diagnosis, for its decode audit row.

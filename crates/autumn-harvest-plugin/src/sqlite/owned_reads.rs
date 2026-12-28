@@ -132,6 +132,43 @@ pub enum FileRead {
         /// Only this queue.
         filter: Option<String>,
     },
+    /// The running runs that the replay canary can sample, with no history.
+    /// Rows: one `Vec<CanaryCandidate>`.
+    CanaryCandidates {
+        /// Only this workflow.
+        workflow_name: Option<String>,
+        /// Only this queue.
+        queue_name: Option<String>,
+        /// The workflow names that the canary skips.
+        skipped: Vec<String>,
+        /// The most candidates to read.
+        limit: usize,
+    },
+    /// Replay the sampled runs of the file, with their workflow names.
+    /// Rows: one `Vec<CanaryResult>`.
+    CanaryReplay {
+        /// Each run and its workflow name.
+        runs: Vec<(autumn_harvest::ExecutionId, String)>,
+    },
+    /// The candidates of a batch history export. Rows: one
+    /// `Vec<HistoryExportRow>`.
+    HistoryExportRows {
+        /// The filters of the export.
+        filter: autumn_harvest_sqlite::HistoryExportFilter,
+    },
+    /// The candidates of a sample history export. Rows: one
+    /// `Vec<HistorySampleRow>`.
+    HistorySampleRows {
+        /// The filters of the sample.
+        filter: autumn_harvest_sqlite::HistorySampleFilter,
+    },
+    /// The stored history of one export candidate. Rows: one
+    /// `CandidateHistory`. A history over [`MAX_FORWARDED_HISTORY_BYTES`]
+    /// answers as a failed load, so one answer stays bounded.
+    HistoryLoad {
+        /// The run.
+        exec: autumn_harvest::ExecutionId,
+    },
     /// No read. The owner of the slot answers it at once, so the answer
     /// tells that the owner host drains its inbox. Rows: none.
     Ping,
@@ -233,6 +270,86 @@ impl From<FileRead> for ReadFile {
 }
 
 /// The rows `rows` as JSON values.
+/// The largest history, in JSON bytes, that one export load sends through
+/// the inbox of the control database.
+///
+/// The control database holds the answer until the reader takes it, and a
+/// write to it wakes every process. So one load never sends more than this.
+/// The default document cap of an export is 10 MiB, so a load of a usual
+/// export never reaches it.
+pub(super) const MAX_FORWARDED_HISTORY_BYTES: usize = 16 * 1024 * 1024;
+
+/// The answer of a history export read or a replay canary read.
+async fn export_read(
+    file: &HarvestSqlite,
+    read: FileRead,
+) -> Result<Vec<Value>, HarvestSqliteError> {
+    match read {
+        FileRead::HistoryExportRows { filter } => values(vec![
+            file.read(move |reader| reader.history_export_rows(&filter))
+                .await?,
+        ]),
+        FileRead::HistorySampleRows { filter } => values(vec![
+            file.read(move |reader| reader.history_sample_rows(&filter))
+                .await?,
+        ]),
+        FileRead::HistoryLoad { exec } => history_load(file, exec).await,
+        FileRead::CanaryCandidates {
+            workflow_name,
+            queue_name,
+            skipped,
+            limit,
+        } => values(vec![
+            file.read(move |reader| {
+                reader.canary_candidates(
+                    workflow_name.as_deref(),
+                    queue_name.as_deref(),
+                    &skipped,
+                    limit,
+                )
+            })
+            .await?,
+        ]),
+        FileRead::CanaryReplay { runs } => values(vec![
+            super::version_reads::replay_canary_runs(file, runs).await?,
+        ]),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// The answer of [`FileRead::HistoryLoad`].
+async fn history_load(
+    file: &HarvestSqlite,
+    exec: autumn_harvest::ExecutionId,
+) -> Result<Vec<Value>, HarvestSqliteError> {
+    let history = file
+        .read(move |reader| Ok(super::reads::load_export_candidate(reader, exec)))
+        .await?;
+    bounded_history(&history, MAX_FORWARDED_HISTORY_BYTES).map(|value| vec![value])
+}
+
+/// `history` as JSON, or a failed load when its JSON is over `cap` bytes.
+fn bounded_history(
+    history: &crate::history_bundle::CandidateHistory,
+    cap: usize,
+) -> Result<Value, HarvestSqliteError> {
+    use crate::history_bundle::CandidateHistory;
+
+    let encode = |history: &CandidateHistory| {
+        serde_json::to_value(history).map_err(|error| HarvestSqliteError::Read(error.to_string()))
+    };
+    let value = encode(history)?;
+    let bytes = serde_json::to_vec(&value).map_or(usize::MAX, |bytes| bytes.len());
+    if bytes <= cap {
+        return Ok(value);
+    }
+    let reason = format!(
+        "the history is {bytes} bytes, over the {cap} bytes that a read through the slot \
+         owner sends"
+    );
+    encode(&CandidateHistory::Failed(reason))
+}
+
 fn values<T: Serialize>(rows: Vec<T>) -> Result<Vec<Value>, HarvestSqliteError> {
     rows.into_iter()
         .map(|row| {
@@ -256,6 +373,11 @@ impl Forward for ReadFile {
             FileRead::Stalled(query) => values(file.stalled(query).await?),
             FileRead::Bloat(query) => values(file.history_bloat(query).await?),
             FileRead::Ping => Ok(Vec::new()),
+            read @ (FileRead::HistoryExportRows { .. }
+            | FileRead::HistorySampleRows { .. }
+            | FileRead::HistoryLoad { .. }
+            | FileRead::CanaryCandidates { .. }
+            | FileRead::CanaryReplay { .. }) => export_read(file, read).await,
             FileRead::Schedules { recent_decisions } => schedules_of(file, recent_decisions).await,
             FileRead::QueueCoverage { now, filter } => queue_coverage_of(file, now, filter).await,
             FileRead::ShardHealth { now } => shard_health_of(file, now).await,
@@ -532,5 +654,28 @@ impl ScheduleFile {
             .iter()
             .position(|known| *known == id)
             .and_then(|index| self.schedules.get(index))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history_bundle::CandidateHistory;
+
+    /// A history over the cap answers as a failed load that names its size.
+    /// A history under the cap answers whole.
+    #[test]
+    fn a_history_over_the_cap_answers_as_a_failed_load() {
+        let history = || CandidateHistory::Loaded {
+            events: Vec::new(),
+            execution_timeout: None,
+            deadline_at: None,
+        };
+        let whole = bounded_history(&history(), 1024).unwrap();
+        assert!(whole.get("Loaded").is_some(), "{whole}");
+
+        let failed = bounded_history(&history(), 4).unwrap();
+        let reason = failed["Failed"].as_str().unwrap_or_default();
+        assert!(reason.contains("over the 4 bytes"), "{failed}");
     }
 }

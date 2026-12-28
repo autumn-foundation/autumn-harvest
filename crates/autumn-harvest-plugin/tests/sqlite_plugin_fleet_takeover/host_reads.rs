@@ -234,3 +234,71 @@ async fn the_change_stream_of_one_host_hears_a_run_of_another() {
     fleet.database_fleet().close_all().await;
     b.close_all().await;
 }
+
+/// The replay canary on host `a` samples a run in the slot file of host
+/// `b`. The owner replays it and answers the report only, so no history
+/// crosses the inbox. A Postgres canary samples every shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_replay_canary_of_one_host_replays_a_run_of_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_hosts(dir.path());
+    let default_slot = fleet_slot_shards(SHARDS).expect("a slot count")[0];
+    start(
+        &b.client,
+        &id_on(default_slot, "canary"),
+        json!({ "token": "canary", "wait": true }),
+    )
+    .await;
+
+    let response = a
+        .client
+        .post("/harvest/admin/workflows/replay-canary")
+        .json(&json!({ "sample_size": 10 }))
+        .send()
+        .await;
+    let text = String::from_utf8_lossy(&response.body).into_owned();
+    assert_eq!(response.status.as_u16(), 200, "{text}");
+    let report: Value = serde_json::from_str(&text).expect("a JSON report");
+    assert_eq!(report["verdict"], "pass", "{text}");
+    // The only run is in the slot file of host b.
+    assert_eq!(report["sampled"], 1, "{text}");
+    assert_eq!(report["replay_succeeded"], 1, "{text}");
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// The batch and the sample history exports on host `a` export a run in
+/// the slot file of host `b`. The owner reads the candidates and loads each
+/// history. A Postgres export reads every shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_history_exports_of_one_host_export_a_run_of_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_hosts(dir.path());
+    let default_slot = fleet_slot_shards(SHARDS).expect("a slot count")[0];
+    let exec = start(
+        &b.client,
+        &id_on(default_slot, "exported"),
+        json!({ "token": "exported", "wait": true }),
+    )
+    .await;
+
+    for path in [
+        "/harvest/admin/history/exports?states=RUNNING",
+        "/harvest/admin/history/export-sample?states=RUNNING",
+    ] {
+        let (status, text) = get(&a.client, path).await;
+        assert_eq!(status, 200, "{path}: {text}");
+        let body: Value = serde_json::from_str(&text).expect("a JSON export");
+        assert!(!partial(&body), "{path}: {text}");
+        assert!(!text.contains(NOT_OWNER), "{path}: {text}");
+        let exports = body["exports"].as_array().cloned().unwrap_or_default();
+        assert!(
+            exports.iter().any(|row| row.to_string().contains(&exec)),
+            "{path} misses {exec}: {text}"
+        );
+        let failures = body["failures"].as_array().cloned().unwrap_or_default();
+        assert!(failures.is_empty(), "{path}: {text}");
+    }
+    a.close_all().await;
+    b.close_all().await;
+}

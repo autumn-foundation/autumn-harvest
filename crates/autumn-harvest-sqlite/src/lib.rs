@@ -1261,7 +1261,7 @@ pub use crate::summaries::SummaryRow;
 pub use crate::swarm_board::SqliteSwarmBoard;
 #[doc(hidden)]
 pub use crate::version_reads::{
-    CanarySample, MarkerVersion, OpenRunCount, RunStartRow, VersionMarkerRow,
+    CanaryCandidate, CanarySample, MarkerVersion, OpenRunCount, RunStartRow, VersionMarkerRow,
 };
 pub use crate::visibility::{
     DEFAULT_LIST_LIMIT, ExecutionDescription, ExecutionFilter, ExecutionPage, ExecutionSummary,

@@ -21,10 +21,14 @@ shard and answered `partial`.
 - The change stream hears a triage change or a search attribute upsert of
   a sibling process. Persistent triggers count such a change in
   `harvest_row_marks`, and a poll reads the count.
-- Still open: the replay canary and the history exports read only the
-  files of this host.
+- The replay canary samples a run on another host. The owner of each
+  file replays its sampled runs and answers the reports only, so no
+  history crosses the inbox.
+- The batch and sample history exports export a run on another host. The
+  owner loads one history per answer. A history over 16 MiB of JSON fails
+  its own run, so one answer on the control database stays bounded.
 
 Tests: `sqlite_plugin_fleet_takeover` `host_reads` (each fleet read, the
-run list, the by-id schedule routes and the change stream across two
-hosts) and `a_fan_out_over_two_down_hosts_waits_one_deadline`;
+run list, the by-id schedule routes, the change stream, the replay canary
+and the history exports across two hosts) and `a_fan_out_over_two_down_hosts_waits_one_deadline`;
 `sqlite_plugin_processes` `the_change_stream_hears_a_triage_change_of_a_sibling`.

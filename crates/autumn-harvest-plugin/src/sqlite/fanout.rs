@@ -706,7 +706,9 @@ struct Held {
 /// as a history export.
 ///
 /// It holds each file that it opened until its end. So a load reads the
-/// file that its candidate read opened, and never opens it again. Only an
+/// file that its candidate read opened, and never opens it again. A slot of
+/// another host gives a handle of its owner. A caller reads it through
+/// [`super::owned_reads::read_values`], never through `read`. Only an
 /// open that finds no room under `max_open` closes the oldest file that
 /// the reader opened. The files stay open after the reader, as for
 /// [`FanOut`].
@@ -761,6 +763,19 @@ async fn held_open(
                 return Ok(Some(handle));
             }
             Some(Open::File(Ok(None), _)) => return Ok(None),
+            Some(Open::File(
+                Err(refusal @ HarvestSqliteError::Fleet(FleetError::NotOwner { .. })),
+                _,
+            )) => {
+                // A slot of another host is read through its owner.
+                let handle = match slot_fleet(state) {
+                    Some(fleet) => fleet.forward_to_owner(refusal),
+                    None => Err(refusal),
+                }
+                .map_err(|error| error.to_string())?;
+                held.files.insert(shard, handle.clone());
+                return Ok(Some(handle));
+            }
             Some(Open::File(Err(error), _)) => return Err(error.to_string()),
             Some(Open::NoRoom(key)) => {
                 tries += 1;

@@ -1191,6 +1191,28 @@ impl SqliteReader {
         crate::version_reads::canary_sample(&self.conn, workflow_name, queue_name, skipped, limit)
     }
 
+    /// The running runs that the replay canary can sample, as
+    /// [`canary_sample`](Self::canary_sample) reads them, with no history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn canary_candidates(
+        &self,
+        workflow_name: Option<&str>,
+        queue_name: Option<&str>,
+        skipped: &[String],
+        limit: usize,
+    ) -> SqliteResult<Vec<crate::CanaryCandidate>> {
+        crate::version_reads::canary_candidates(
+            &self.conn,
+            workflow_name,
+            queue_name,
+            skipped,
+            limit,
+        )
+    }
+
     /// The newest runs of the synthetic liveness canary, at most `limit`.
     ///
     /// The newest close comes first, and an open run comes last. The read

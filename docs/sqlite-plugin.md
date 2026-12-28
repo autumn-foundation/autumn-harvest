@@ -843,12 +843,18 @@ Each file is one shard, and each row names the shard of its file:
   answers `partial` and names the slot in `unavailable_shards`, never an
   empty list. A hard read, such as the summaries and the held starts,
   fails the request with `503`, as on Postgres.
-- **Two fleet reads still miss a slot of another host.** The replay
-  canary and the history exports read only the files that this host can
-  open. Each treats a slot of another host as a down shard. Postgres reads
-  every shard, so this is a gap of the SQLite backend. Issue
-  [#3195](https://github.com/autumn-foundation/autumn-harvest/issues/3195)
-  tracks it.
+- **The replay canary replays a run of another host on its owner.** The
+  canary reads the candidates of each file first, with no history. The
+  owner of each file then replays the sampled runs of that file and
+  answers the reports only. So no history crosses the inbox, and the
+  sample covers every slot, as on Postgres.
+- **The history exports load a run of another host through its owner.**
+  The owner reads the candidates of its file and loads one history per
+  answer. A history over 16 MiB of JSON fails its own run with a reason
+  that names its size, so one answer on the control database stays
+  bounded. The default `max_bytes` of an export is 10 MiB, so a usual
+  export never meets that bound. A host that does not answer fails the
+  rest of its runs at once, so an export waits one deadline per host.
 - **A fan-out write reaches a slot of another host through the inbox.**
   This covers each admin write over the slot files: a hold, a calendar
   write, a pacing write and its clear, a build routing write, a
@@ -2337,6 +2343,9 @@ coverage. So the body has the Postgres shape.
   the clear, so no codec decodes them.
 - A run over `max_bytes` is a failure in the body. The request still
   answers `200`.
+- A slot of another host is read through its owner. See
+  [Shard ids in slot mode](#shard-ids-in-slot-mode) for the bound on one
+  history.
 
 ### Replay sample export
 
