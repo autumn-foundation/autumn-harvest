@@ -906,15 +906,10 @@ where
             continue;
         };
         let (rows, error) = match file {
-            Ok(Some(handle)) => {
-                match handle
-                    .forward(super::owned_reads::ReadFile::from(query))
-                    .await
-                {
-                    Ok(rows) => (rows, None),
-                    Err(error) => (Vec::new(), Some(error.to_string())),
-                }
-            }
+            Ok(Some(handle)) => match super::owned_reads::read_values(&handle, query).await {
+                Ok(rows) => (rows, None),
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            },
             Ok(None) => (Vec::new(), None),
             Err(error) => (Vec::new(), Some(error.to_string())),
         };

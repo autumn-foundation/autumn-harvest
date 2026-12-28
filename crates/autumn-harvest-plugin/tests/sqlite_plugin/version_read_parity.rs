@@ -320,7 +320,7 @@ async fn version_usage_report_groups_active_and_terminal_version_markers() {
     let usage = get(&client, "/admin/version-gates/usage").await;
 
     assert_eq!(usage.status, 200, "{usage:?}");
-    assert_eq!(usage.body["status"], "complete");
+    assert_eq!(usage.body["status"], "complete", "{}", usage.body);
     let v1 = usage_row(&usage.body, "checkout", 1);
     assert_eq!(v1["active_executions"], 1);
     assert_eq!(v1["terminal_executions"], 1);

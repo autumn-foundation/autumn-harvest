@@ -1700,6 +1700,10 @@ pub struct Front {
     /// The routing slot of the key, so an owner reads the rows of its
     /// slot ranges only.
     routing_slot: i64,
+    /// Whether the file belongs to another host. A read then goes to its
+    /// owner. Any other front file is on this volume, so a read reads it
+    /// here, also when no driver runs it.
+    elsewhere: bool,
 }
 
 impl std::fmt::Debug for Front {
@@ -1711,8 +1715,21 @@ impl std::fmt::Debug for Front {
 }
 
 impl Front {
+    /// Mark the file as a file of another host.
+    #[must_use]
+    pub const fn of_another_host(mut self) -> Self {
+        self.elsewhere = true;
+        self
+    }
+
+    /// Whether the file belongs to another host.
+    pub const fn is_of_another_host(&self) -> bool {
+        self.elsewhere
+    }
+
     pub const fn new(inbox: Arc<Inbox>, key: String, routing_slot: i64) -> Self {
         Self {
+            elsewhere: false,
             inbox,
             key,
             routing_slot,

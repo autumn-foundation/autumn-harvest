@@ -66,7 +66,8 @@ pub enum FileRead {
         /// The queue.
         queue_name: String,
     },
-    /// The version markers of a gate. Rows: `VersionMarkerRow`.
+    /// The version markers of a gate. Rows: one list of `VersionMarkerRow`,
+    /// so the report groups the markers of one file together.
     VersionMarkers {
         /// Only the markers of this workflow.
         workflow_name: Option<String>,
@@ -312,12 +313,12 @@ impl Forward for ReadFile {
             FileRead::VersionMarkers {
                 workflow_name,
                 change_id,
-            } => values(
+            } => values(vec![
                 file.read(move |reader| {
                     reader.version_markers(workflow_name.as_deref(), change_id.as_deref())
                 })
                 .await?,
-            ),
+            ]),
             FileRead::MarkersAndPreGate {
                 workflow_name,
                 change_id,
@@ -467,6 +468,27 @@ pub(super) async fn read_one<T: serde::de::DeserializeOwned>(
         .ok_or_else(|| HarvestSqliteError::Read("the file of the read is missing".to_owned()))
 }
 
+/// The answer of `read` on `file`.
+///
+/// The front handle of a file of another host sends the read to its owner.
+/// Any other file is on this volume, so the read reads it here, also when
+/// no driver runs it. So a drained process still reads its own files.
+///
+/// # Errors
+///
+/// Returns the error of the read.
+pub(super) async fn read_values(
+    file: &HarvestSqlite,
+    read: FileRead,
+) -> Result<Vec<Value>, HarvestSqliteError> {
+    let op = ReadFile::from(read);
+    if file.is_of_another_host() {
+        file.forward(op).await
+    } else {
+        op.apply(file).await
+    }
+}
+
 /// As [`read_one`], with `None` for a slot with no file.
 ///
 /// # Errors
@@ -476,7 +498,7 @@ pub(super) async fn read_maybe<T: serde::de::DeserializeOwned>(
     file: &HarvestSqlite,
     read: FileRead,
 ) -> Result<Option<T>, HarvestSqliteError> {
-    let rows = file.forward(ReadFile::from(read)).await?;
+    let rows = read_values(file, read).await?;
     rows.into_iter()
         .next()
         .map(serde_json::from_value)

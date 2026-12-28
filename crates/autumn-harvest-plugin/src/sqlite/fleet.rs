@@ -535,6 +535,7 @@ impl HarvestFleet {
             return Err(refusal);
         };
         self.front_of(&key, false)
+            .map(HarvestSqlite::of_another_host)
     }
 
     /// A front handle of the slot `slot` of another host, for a liveness
@@ -547,6 +548,7 @@ impl HarvestFleet {
         let key = FleetDbKey::slot(slot)
             .map_err(|error| HarvestSqliteError::Tenant(error.to_string()))?;
         self.front_of(&key, false)
+            .map(HarvestSqlite::of_another_host)
     }
 
     /// Whether this host holds the lease of the routing slot `slot`.
