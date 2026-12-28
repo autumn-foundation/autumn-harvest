@@ -394,7 +394,9 @@ pub struct HarvestApiState {
 #[derive(Default)]
 struct SqliteBackendSlot {
     on: std::sync::atomic::AtomicBool,
-    handle: std::sync::OnceLock<crate::sqlite::HarvestSqlite>,
+    /// A shared control file moves between hosts, so the handle changes
+    /// with each drive of this process.
+    handle: crate::sqlite::ControlCell,
     /// The slot fleet cell of the boot. A start surface outside the HTTP
     /// routes reads its start files through it.
     slots: std::sync::OnceLock<crate::sqlite::SlotCell>,
@@ -1401,7 +1403,13 @@ impl HarvestApiState {
     /// Install the control Harvest of a SQLite app.
     #[cfg(feature = "sqlite")]
     pub(crate) fn install_sqlite_handle(&self, handle: crate::sqlite::HarvestSqlite) {
-        let _ = self.sqlite_backend.handle.set(handle);
+        self.sqlite_backend.handle.set(handle);
+    }
+
+    /// Remove the control Harvest when this process stops driving it.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn clear_sqlite_handle(&self) {
+        self.sqlite_backend.handle.clear();
     }
 
     /// The control Harvest of a SQLite app.
@@ -1421,7 +1429,7 @@ impl HarvestApiState {
         ) {
             return None;
         }
-        Some(self.sqlite_backend.handle.get().cloned().ok_or_else(|| {
+        Some(self.sqlite_backend.handle.get().ok_or_else(|| {
             AutumnError::service_unavailable_msg("the Harvest SQLite backend is not running yet")
         }))
     }

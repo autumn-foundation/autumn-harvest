@@ -8,9 +8,11 @@
   one control Harvest file. The host of the control slot drives it. The file
   ships to the replica under the epoch of that slot. A host that takes the
   slot restores the file and goes on with its runs. The setting needs slot
-  mode, `[database.fleet.ownership]` and a replica, or the boot stops.
+  mode, `[database.fleet.ownership]` and a replica (`[replication]` or the
+  builder), or the boot stops.
   A host that loses the slot stops the driver of the file and its loops,
-  and drives it again when it gets the slot back. Control routes on the
+  and drives it again when it gets the slot back. The MCP and webhook
+  surfaces then read the handle of the new driver. Control routes on the
   other hosts answer `503`.
 
 ### Fixed

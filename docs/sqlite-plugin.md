@@ -1095,8 +1095,9 @@ fails closed, as each producer does on Postgres. See
 `AUTUMN_HARVEST_SQLITE__SHARED_CONTROL=true`, makes the hosts share one
 control Harvest file. `TenantReplica::share_control(true)` turns it on in
 code. It is off by default. It needs slot mode, `[database.fleet.ownership]`
-and a replica of the slot files. Without one of them, the boot stops and
-names the missing part.
+and a replica of the slot files: an enabled `[replication]` section or
+`HarvestPlugin::sqlite_tenant_replica`. Without one of them, the boot stops
+and names the missing part.
 
 - The host that holds the control slot drives the control file. The
   control slot is the default slot, the first slot of the set.

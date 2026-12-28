@@ -1262,12 +1262,12 @@ impl ControlCell {
     }
 
     /// Install the control Harvest of a driver that this process started.
-    fn set(&self, handle: HarvestSqlite) {
+    pub(crate) fn set(&self, handle: HarvestSqlite) {
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(handle);
     }
 
     /// Remove the control Harvest when this process stops its driver.
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
@@ -1614,7 +1614,11 @@ async fn start(
     ));
     let files = choose_files(state, choice, &handles.slots).await?;
     if shared {
-        check_shared_control(state, &files, tenant_replica.is_some())?;
+        let replicated = has_replica(
+            tenant_replica.is_some(),
+            state.config().replication.as_deref(),
+        );
+        check_shared_control(state, &files, replicated)?;
     }
     let (gate_store, fleet_gates) =
         gate_stores(state, &files, handles, (&path, Arc::clone(&parts.metrics))).await?;
@@ -1738,6 +1742,15 @@ fn check_shared_control(
             )))
         },
     )
+}
+
+/// Whether the Harvest files get a replica: from the plugin builder
+/// (`explicit`) or from the `[replication]` section of the app.
+fn has_replica(
+    explicit: bool,
+    replication: Option<&autumn_web::config::ReplicationConfig>,
+) -> bool {
+    explicit || replication.is_some_and(|section| section.enabled)
 }
 
 /// The first part that a shared control file needs and does not have.
@@ -3208,6 +3221,7 @@ impl ControlBoot {
     /// and stop its driver and loops.
     async fn demote(&self) {
         self.handles.control.clear();
+        self.api_state.clear_sqlite_handle();
         if let Some(fleet) = self.handles.fleet.get() {
             fleet.drop_control();
         }
@@ -3440,9 +3454,8 @@ async fn replica_from_config(state: &AppState) -> Option<TenantReplica> {
                 Arc::clone(runtime.replicator.destination()),
                 runtime.settings,
             )
-            .ship_before_ack(
-                HarvestSqliteConfig::load().is_ok_and(|config| config.ship_before_ack),
-            ),
+            .ship_before_ack(HarvestSqliteConfig::load().is_ok_and(|config| config.ship_before_ack))
+            .share_control(HarvestSqliteConfig::load().is_ok_and(|config| config.shared_control)),
         ),
         Ok(Err(autumn_web::replication::SetupError::Disabled)) => None,
         Ok(Err(error)) => {
@@ -3722,6 +3735,61 @@ mod tests {
         assert!(gap(false, true, true).contains("slot mode"));
         assert!(gap(true, false, true).contains("ownership"));
         assert!(gap(true, true, false).contains("replica"));
+    }
+
+    /// A replica comes from the plugin builder or from `[replication]`. A
+    /// section that is off gives no replica.
+    #[test]
+    fn a_shared_control_file_takes_the_replica_of_the_app_settings() {
+        let section = |enabled| autumn_web::config::ReplicationConfig {
+            enabled,
+            path: Some("/replica".to_owned()),
+            ..autumn_web::config::ReplicationConfig::default()
+        };
+        assert!(has_replica(true, None));
+        assert!(has_replica(false, Some(&section(true))));
+        assert!(!has_replica(false, Some(&section(false))));
+        assert!(!has_replica(false, None));
+    }
+
+    /// A control handle on a new file at `path`, and its driver.
+    fn control_handle(path: &Path) -> (HarvestSqlite, Driver) {
+        let registry = Registry::empty();
+        let runtime = Driver::open(path, &registry).expect("open");
+        let retention = Arc::new(Retention::new(&registry.retention));
+        let driver = Driver::start(
+            runtime,
+            Duration::from_millis(20),
+            Arc::clone(&retention),
+            None,
+        );
+        let reader = autumn_harvest_sqlite::SqliteReader::open(path).expect("a reader");
+        let handle = HarvestSqlite::new(
+            driver.sender.clone(),
+            reader,
+            path.to_path_buf(),
+            Arc::new(handle::Catalog::of(&registry)),
+            retention,
+            Arc::clone(&driver.hub),
+        );
+        (handle, driver)
+    }
+
+    /// A host that lets the shared control file go and drives it again
+    /// gives the API the handle of the new driver.
+    #[tokio::test]
+    async fn the_api_state_takes_the_control_handle_of_each_drive() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (first, _first) = control_handle(&dir.path().join("first.harvest.db"));
+        let (second, _second) = control_handle(&dir.path().join("second.harvest.db"));
+        let api = HarvestApiState::new();
+        api.set_sqlite_backend();
+        api.install_sqlite_handle(first);
+        api.clear_sqlite_handle();
+        assert!(matches!(api.sqlite_handle(), Some(Err(_))));
+        api.install_sqlite_handle(second);
+        let read = api.sqlite_handle().expect("on").expect("a handle");
+        assert_eq!(read.path(), dir.path().join("second.harvest.db"));
     }
 
     /// An archiver that accepts each document.
