@@ -82,6 +82,27 @@ async fn fw_spawner(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
     Ok(child.to_string())
 }
 
+/// Spawns a detached [`fw_child`] run, then ends as `end` names. The
+/// `cancel` run parks first, and spawns after the cancel request.
+#[workflow]
+async fn fw_spawns_and_ends(ctx: &WorkflowContext, end: String) -> Result<Value, String> {
+    let waits = end == "cancel" && ctx.cancellation_reason().is_none();
+    if waits || end == "successor" {
+        return ctx.wait_for_signal("go").await.map_err(|e| e.to_string());
+    }
+    ctx.spawn_child_workflow_detached(&fw_child_info(), 5, ParentClosePolicy::Abandon)
+        .map_err(|e| e.to_string())?;
+    match end.as_str() {
+        "fail" => Err("the parent gives up".to_string()),
+        "continue" => ctx
+            .continue_as_new(json!("successor"))
+            .await
+            .map(|()| json!(null))
+            .map_err(|e| e.to_string()),
+        _ => Ok(json!("done")),
+    }
+}
+
 /// The target of [`fw_hop`]. Only the decider registers it.
 #[workflow(execution_timeout = "1h")]
 async fn fw_landing(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
@@ -124,6 +145,7 @@ fn driver(path: &Path) -> SqliteRuntime {
         fw_paced_flow_info(),
         fw_parent_info(),
         fw_spawner_info(),
+        fw_spawns_and_ends_info(),
         fw_hop_info(),
         fw_waits_info(),
     ] {
@@ -143,6 +165,7 @@ fn decider() -> SqliteRuntime {
         fw_child_info(),
         fw_parent_info(),
         fw_spawner_info(),
+        fw_spawns_and_ends_info(),
         fw_landing_info(),
         fw_hop_info(),
         fw_waits_info(),
@@ -432,6 +455,45 @@ async fn a_detached_child_of_a_type_only_the_decider_registers_starts_and_comple
     );
     assert_eq!(output, "10");
     assert_replays("fw_spawner", fw_spawner_info().handler, history).await;
+}
+
+// A run can spawn that child in a failing, a continuing or a cancelled
+// cycle too. Each one starts the child with the frozen type of the decider.
+#[tokio::test]
+async fn each_terminal_cycle_starts_a_child_of_a_type_only_the_decider_registers() {
+    for (end, state) in [
+        ("complete", "COMPLETED"),
+        ("fail", "FAILED"),
+        ("continue", "CONTINUED_AS_NEW"),
+        ("cancel", "CANCELLED"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ends.db");
+        let mut rt = driver(&path);
+        let mut far = decider();
+        let exec = start_far(&mut rt, "fw_spawns_and_ends", json!(end));
+        if end == "cancel" {
+            rt.poll_once().await.unwrap();
+            for decision in rt.take_remote_decisions() {
+                let verdict = far.decide_remote(&decision).await;
+                rt.apply_remote_decision(verdict).await.unwrap();
+            }
+            rt.cancel(exec, "ops").unwrap();
+        }
+        drive_until_closed(&mut rt, &mut far, &path, exec).await;
+
+        assert_eq!(run_state(&path, exec), state, "the `{end}` cycle");
+        let history = rt.load_history(exec).unwrap();
+        let child = history
+            .iter()
+            .find_map(|event| match event {
+                WorkflowEvent::ChildWorkflowSpawnedDetached { child_id, .. } => Some(*child_id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("`{end}`: no child: {history:?}"));
+        drive_until_closed(&mut rt, &mut far, &path, child).await;
+        assert_eq!(run_state(&path, child), "COMPLETED", "`{end}`: the child");
+    }
 }
 
 // A continue-as-new into a type that only the decider registers starts the
