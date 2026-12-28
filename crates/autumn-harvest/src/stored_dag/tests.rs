@@ -857,3 +857,21 @@ fn an_id_equal_to_the_activity_name_survives_an_export() {
     assert_eq!(exported.tasks[0].id.as_deref(), Some("proxy"));
     assert_eq!(shape(&exported.compile().unwrap()), shape(&def));
 }
+
+/// An explicit `"with": null` is a template that gives a `null` input. An
+/// absent `with` is no template.
+#[test]
+fn a_null_with_template_is_kept() {
+    let document = doc(&one(&json!({"activity": "a", "with": null})));
+    assert_eq!(document.tasks[0].with, Some(Value::Null));
+    assert!(document.canonical_json().unwrap().contains("\"with\":null"));
+    let def = document.compile().unwrap();
+    let Some(DagInputBinding::Template(template)) = &def.tasks()[0].input_from else {
+        panic!("expected a template");
+    };
+    assert_eq!(template.render(&json!({"x": 1}), &[]), Value::Null);
+    let exported = StoredDagDocument::from_definition("x", None, &def).unwrap();
+    let reread = doc(&serde_json::to_value(&exported).unwrap());
+    assert_eq!(reread.tasks[0].with, Some(Value::Null));
+    assert_eq!(doc(&one(&json!({"activity": "a"}))).tasks[0].with, None);
+}

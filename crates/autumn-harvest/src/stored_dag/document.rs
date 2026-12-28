@@ -99,8 +99,13 @@ pub struct StoredTask {
     pub input_from: Option<StoredInput>,
     /// A static input template (issue #3235). A string in it can hold
     /// `{{ input.a }}` or `{{ <node>.a }}` references. Each named node is
-    /// also an upstream. See [`crate::dag_template`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// also an upstream. See [`crate::dag_template`]. An explicit `null` is
+    /// a template too: the activity input is then `null`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value"
+    )]
     pub with: Option<serde_json::Value>,
     /// How a failed activity retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -482,4 +487,13 @@ pub fn hash_text(text: &str) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Read a field that is present as `Some`, also when its value is `null`.
+/// `#[serde(default)]` gives `None` when the field is absent.
+fn present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <serde_json::Value as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
