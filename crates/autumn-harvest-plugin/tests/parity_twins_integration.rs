@@ -39,9 +39,39 @@ use tower::ServiceExt;
 const INVOICE: &str = "invoice_workflow";
 
 /// A migrated database for one test, and the container that holds it.
+///
+/// On a shared server, a drop removes the database that the test made.
 struct Database {
     url: String,
     _container: Option<ContainerAsync<Postgres>>,
+    made: Option<(String, String)>,
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        let Some((server, name)) = self.made.take() else {
+            return;
+        };
+        // A drop cannot await. A thread with its own runtime sends the
+        // statement, and `FORCE` closes the connections that the test left.
+        let dropped = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async move {
+                if let Ok(mut admin) = AsyncPgConnection::establish(&server).await {
+                    let _ =
+                        diesel::sql_query(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+                            .execute(&mut admin)
+                            .await;
+                }
+            });
+        });
+        let _ = dropped.join();
+    }
 }
 
 /// Make a fresh migrated database.
@@ -60,6 +90,7 @@ async fn fresh_database() -> Database {
         return Database {
             url,
             _container: None,
+            made: Some((server, name)),
         };
     }
     let container = Postgres::default()
@@ -74,6 +105,7 @@ async fn fresh_database() -> Database {
     Database {
         url,
         _container: Some(container),
+        made: None,
     }
 }
 

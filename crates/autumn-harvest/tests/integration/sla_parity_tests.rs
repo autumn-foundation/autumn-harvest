@@ -36,8 +36,6 @@ use autumn_harvest::{
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
-use testcontainers::ContainerAsync;
-use testcontainers_modules::postgres::Postgres;
 use uuid::Uuid;
 
 use crate::integration_e2e::{
@@ -156,17 +154,17 @@ struct Fixture {
     url: String,
     queue: String,
     spy: Arc<Spy>,
-    _container: Option<ContainerAsync<Postgres>>,
+    _db: crate::fresh_db::FreshDb,
 }
 
 impl Fixture {
     async fn new() -> Self {
-        let (url, container) = crate::fresh_db::fresh_database().await;
+        let (url, db) = crate::fresh_db::fresh_database().await;
         Self {
             url,
             queue: format!("sla-{}", Uuid::new_v4().simple()),
             spy: Arc::new(Spy::default()),
-            _container: container,
+            _db: db,
         }
     }
 
