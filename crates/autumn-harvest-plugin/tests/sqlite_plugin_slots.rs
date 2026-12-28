@@ -1895,6 +1895,38 @@ async fn a_signal_with_start_attaches_to_a_live_run_off_its_hash_slot() {
     host.close_all().await;
 }
 
+/// A DAG trigger for a home slot of another host goes to its owner. A DAG
+/// patch reads the schedules of the home file for its answer, and a read
+/// does not cross hosts. So a patch there keeps the `421` of the fence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dag_of_another_host_triggers_there_and_refuses_a_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), "a", 2, Some(("host-a", "0-8191")));
+    let b = boot(dir.path(), "b", 2, Some(("host-b", "8192-16383")));
+    let home = router(2).pick_for_dag("slot_dag");
+    let (near, far) = if home == slot(8192) {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    let (status, body) = post(&near.client, "/harvest/dags/slot_dag/trigger", &json!({})).await;
+    assert_eq!(status, 201, "{body}");
+    let exec = body["execution_id"].as_str().unwrap().to_owned();
+    assert_eq!(exec.parse::<ExecutionId>().unwrap().shard(), home);
+    wait_for(&far.client, &format!("/harvest/workflows/{exec}"), |body| {
+        body["execution"]["state"] == "COMPLETED"
+    })
+    .await;
+    near.client
+        .patch("/harvest/dags/slot_dag")
+        .json(&json!({ "schedule_expr": "interval:60", "reason": "drill" }))
+        .send()
+        .await
+        .assert_status(421);
+    a.close_all().await;
+    b.close_all().await;
+}
+
 /// A DAG run lands on the home slot of the DAG, the slot of `pick_for_dag`.
 /// Its run list and its graph read that slot. Twin of the Postgres DAG
 /// routing on `pick_for_dag`.

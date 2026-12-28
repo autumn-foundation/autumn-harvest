@@ -4,10 +4,11 @@ Four "Several hosts" gaps of the SQLite slot fleet close. Postgres had
 each of these already.
 
 - **An HTTP start for a slot of another host reaches its owner.** The start
-  routes, the DAG start and the start of a keyed signal-with-start file now
+  routes, the DAG trigger and the start of a keyed signal-with-start file now
   forward through the control inbox, as a webhook, a connector or an MCP
   start does. They no longer answer `421`. A retry with the same
-  idempotency key starts no second run.
+  idempotency key starts no second run. A DAG patch for a home slot of
+  another host still answers `421`, because its answer reads that file.
 - **`ship_before_ack` (off by default).** `[harvest.sqlite]
   ship_before_ack = true`, `AUTUMN_HARVEST_SQLITE__SHIP_BEFORE_ACK=true` or
   `TenantReplica::ship_before_ack(true)` makes each write of a slot or
