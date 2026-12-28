@@ -13,7 +13,8 @@
   A host that loses the slot stops the driver of the file and its loops,
   and drives it again when it gets the slot back. The MCP and webhook
   surfaces then read the handle of the new driver. Control routes on the
-  other hosts answer `503`.
+  other hosts answer `503`. With `ship_before_ack`, a control file write
+  waits for the replica too.
 
 ### Fixed
 

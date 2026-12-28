@@ -187,6 +187,55 @@ impl Replicas {
         }
     }
 
+    /// Ship the shared control file until the replica holds each frame that
+    /// it committed. It blocks the thread. A write that waits for the
+    /// replica calls it before it answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when this host does not hold the control slot at
+    /// the epoch of the shipper, or when the ship fails.
+    pub fn ship_control_now(&self) -> Result<(), String> {
+        let (slot, shipper) = self
+            .control_ship()
+            .as_ref()
+            .map(|ship| (ship.slot.clone(), Arc::clone(&ship.shipper)))
+            .ok_or_else(|| "the shared control file has no open replica".to_owned())?;
+        if shipper.fenced() || shipper.retired.load(Ordering::Acquire) {
+            return Err(format!("{slot}: the control file replica has stopped"));
+        }
+        match self.hold(&slot, shipper.epoch) {
+            Hold::Held => {}
+            Hold::Lost => {
+                fence(&slot, &shipper, "another owner holds the control slot");
+                return Err(format!("{slot}: another owner holds the control slot"));
+            }
+            Hold::Unknown => {
+                return Err(format!(
+                    "{slot}: the local lease of the control slot ran out"
+                ));
+            }
+        }
+        if !shipper.claim() {
+            return Err(format!(
+                "{slot}: another process holds the control replicator lock"
+            ));
+        }
+        let (outcome, newest) = {
+            let mut replicator = shipper
+                .replicator
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let outcome = ship_until_caught_up(&mut replicator, &|| shipper.fenced());
+            (outcome, replicator.fenced_by())
+        };
+        if let Some(newest) = newest {
+            fence(&slot, &shipper, &format!("epoch {newest} took over"));
+            return Err(format!("{slot}: epoch {newest} took over"));
+        }
+        outcome.map_err(|error| format!("{slot}: the control file replica ship failed: {error}"))
+    }
+
     /// Ship what the shared control file committed, then stop its shipper.
     /// It blocks the thread. The shutdown calls it.
     pub fn close_control(&self) {

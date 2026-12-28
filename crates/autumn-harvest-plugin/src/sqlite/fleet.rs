@@ -960,6 +960,26 @@ impl HarvestFleet {
         }
     }
 
+    /// The ship that a write to the shared control file waits for, when the
+    /// replica ships before the answer. A weak link: the handle lives
+    /// inside the fleet that owns the shipper.
+    pub(crate) fn control_durability(
+        &self,
+    ) -> Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>> {
+        let replicas = self
+            .shared
+            .replicas
+            .as_ref()
+            .filter(|replicas| replicas.ships_before_ack())?;
+        let replicas = Arc::downgrade(replicas);
+        Some(Arc::new(move || {
+            replicas
+                .upgrade()
+                .ok_or_else(|| "the Harvest replica has stopped".to_owned())?
+                .ship_control_now()
+        }))
+    }
+
     /// Ship the shared control file at `path`, which this host opened
     /// under `epoch`.
     pub(crate) fn attach_control(&self, path: &Path, epoch: u64) {

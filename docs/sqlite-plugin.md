@@ -1103,6 +1103,8 @@ and names the missing part.
   control slot is the default slot, the first slot of the set.
 - The control file ships to the replica under `control/harvest` in the
   replica root of the slot fleet, under the epoch of the control slot.
+  With `ship_before_ack`, a control file write answers only after the
+  replica holds it, as a slot file write does.
 - A host that takes the control slot restores the control file before it
   drives it. It restores when its own copy is missing, or when its copy
   is from an older epoch than the replica holds. Then the runs of the

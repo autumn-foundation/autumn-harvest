@@ -2925,7 +2925,7 @@ impl ControlBoot {
         runtime: Option<ControlOpen>,
     ) -> autumn_web::AutumnResult<Option<HandoffGate>> {
         match runtime {
-            Some(ControlOpen::Opened(runtime)) => self.drive(*runtime).await.map(|()| None),
+            Some(ControlOpen::Opened(runtime)) => self.drive(*runtime, None).await.map(|()| None),
             Some(ControlOpen::Sibling) => {
                 let stop = self.stand_by();
                 Ok(self
@@ -2984,6 +2984,7 @@ impl ControlBoot {
     async fn drive(
         &self,
         runtime: autumn_harvest_sqlite::SqliteRuntime,
+        durable: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     ) -> autumn_web::AutumnResult<()> {
         let registry = &self.registry;
         let retention = Arc::new(Retention::new(&registry.retention).with_archiver(registry));
@@ -3008,6 +3009,12 @@ impl ControlBoot {
             retention,
             Arc::clone(&driver.hub),
         );
+        // A shared control file that ships before the answer holds each
+        // answer until the replica holds the write.
+        let handle = match durable {
+            Some(ship) => handle.durable_by(ship),
+            None => handle,
+        };
         let outbox = self.outbox.clone();
         keep_control(
             &self.state,
@@ -3130,7 +3137,7 @@ impl ControlBoot {
             )
             .await;
             let taken = match opened {
-                Ok(ControlOpen::Opened(runtime)) => self.drive(*runtime).await,
+                Ok(ControlOpen::Opened(runtime)) => self.drive(*runtime, None).await,
                 Ok(ControlOpen::Sibling | ControlOpen::Shared) => continue,
                 Err(error) => Err(error),
             };
@@ -3173,9 +3180,14 @@ impl ControlBoot {
         let Some((runtime, fence)) = opened else {
             return Ok(None);
         };
-        self.drive(runtime).await?;
+        // The shipper starts before the handle goes out, so the first write
+        // that waits for the replica finds it.
         if let Some(epoch) = autumn_harvest_sqlite::fence::WriteFence::epoch(fence.as_ref()) {
             fleet.attach_control(&self.path, epoch);
+        }
+        if let Err(error) = self.drive(runtime, fleet.control_durability()).await {
+            fleet.drop_control();
+            return Err(error);
         }
         Ok(Some(fence))
     }

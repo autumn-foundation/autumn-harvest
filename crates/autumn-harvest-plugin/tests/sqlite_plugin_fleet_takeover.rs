@@ -720,6 +720,50 @@ fn control_objects(dir: &Path) -> Vec<String> {
     objects
 }
 
+/// With `ship_before_ack`, a write to the shared control file answers only
+/// after the replica holds it. A write that does not reach the replica
+/// gets the durability refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_control_write_waits_for_the_replica() {
+    let dir = tempfile::tempdir().unwrap();
+    let broken = Arc::new(AtomicBool::new(false));
+    let replica = TenantReplica::new(
+        Arc::new(Breakable {
+            inner: destination(dir.path()),
+            broken: Arc::clone(&broken),
+        }),
+        settings(),
+    )
+    .ship_before_ack(true)
+    .share_control(true);
+    let a = boot_with(
+        dir.path(),
+        &Options::replicated("host-a").sharing_control(),
+        |plugin| plugin.sqlite_tenant_replica(replica),
+    );
+    let on_a = a.control().await;
+    on_a.start(
+        "takeover_flow",
+        json!({ "token": "shipped", "wait": true }),
+        StartOptions::default(),
+    )
+    .await
+    .expect("a write that reaches the replica");
+    broken.store(true, Ordering::Release);
+    let refused = on_a
+        .start(
+            "takeover_flow",
+            json!({ "token": "unshipped", "wait": true }),
+            StartOptions::default(),
+        )
+        .await
+        .expect_err("a write that does not reach the replica");
+    assert!(
+        matches!(refused, HarvestSqliteError::NotDurable { .. }),
+        "{refused}"
+    );
+}
+
 /// A host that loses the control slot lets the shared control file go. It
 /// stops the driver, so its old handle commits nothing. Its control routes
 /// answer `503`, and it ships nothing more.
