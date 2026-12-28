@@ -2210,8 +2210,8 @@ reads merge the files and name the diverged queues and pairs.
   publishes again once a slot frees. A pending row and a returned claim
   hold no slot, as a Postgres task in `PENDING` holds none. A restarted
   driver runs no keyed cycle before its first sync adopts the claimed rows
-  of its file. A decider of an older build does not wait for the
-  admission, so mix builds only while no run uses a concurrency key. A
+  of its file. A decider of a wire revision below that of the driver
+  never claims the row, see the decider revision rule below. A
   decision of an older driver asks for no admission, and its claim decides
   at once. So it holds its slot from the adoption to its settle. A dead
   claim that waits for its admission ran no decision. The sweep puts it
@@ -2238,7 +2238,10 @@ reads merge the files and name the diverged queues and pairs.
   of the run, and a `WorkflowTaskTimeout` dead letter at
   `poison_pill_threshold`. See
   [the backend guide](sqlite-backend.md#workflow-task-timeout-issue-494).
-- A verdict of an older decider carries no rate. A driver that does not
+- A verdict of a decider before wire revision 1 settles only when its
+  local body ran, see the decider revision rule below. The older decider
+  rules here apply to such a verdict. A verdict of an older decider
+  carries no rate. A driver that does not
   register the activity then adds no bucket. A start whose bucket is
   missing and whose rate is unknown fails closed, as on Postgres. It takes
   no token, and the task waits until a bucket exists or a deadline ends it.
@@ -2283,11 +2286,34 @@ reads merge the files and name the diverged queues and pairs.
   keeps the other frozen values, and resolves the keys with the key
   expressions of the driver. A driver with no key expression waits in the
   outbox until it registers the type. A frozen target of an older decider
-  has no input digest, so its frozen keys apply to each input. The input
+  has no input digest. It matches no input, so the driver resolves its
+  keys in the same way. The input
   digest takes the codec rule of the input next to it. A verdict seals it
   under the event rule, and an outbox row under the column rule.
-- Gap: a session of a run that the driver may not run waits, because a
-  session task never leaves its file.
+- A session task never leaves its file, and its session lives on the
+  driver. So the inline claim takes it whatever the build of its run, as
+  a Postgres activity claim reads no build. A run of a build that the
+  driver may not decide gets its session, or its `SessionAcquireTimeout`.
+  The members of the session run on the driver too.
+- Each decision names the lowest decider wire revision whose verdict the
+  driver settles (`DECIDER_REVISION`, in the `revision` column of the
+  row). A decider of a lower revision skips the row at its claim. A
+  verdict of a lower revision, from a build that does not read the
+  column, does not settle. Neither does a verdict whose decider build a
+  compat pair no longer lets run the run, also when the operator revoked
+  the pair after the claim. The driver drops such a decision, and the
+  next drive publishes a fresh one for the builds of now. The rule does
+  not apply to a verdict whose local body ran: that body never runs
+  again, so the verdict settles. So in a rolling deploy no driver reads
+  its own registry for a value that the decider had to freeze, and no
+  decider of an older build runs a body that the driver did not admit.
+- An update runs its handler in the driver. A run of a build that the
+  driver may not run refuses the update with
+  `SqliteError::UpdateBuildIncompatible`, and the route answers `409`. No
+  event is written. A Postgres update runs in a workflow task, which only
+  a compatible worker claims, so it waits instead. Retry the update once
+  the driver runs a compatible build, or declare a compat pair for its
+  build.
 - `POST /admin/build-routing/retire` counts the open runs and the pending
   activity tasks of the build in each file. The worker counts come from the
   registry. SQLite has no decision task rows, so a pending decision is not
@@ -3422,13 +3448,18 @@ SqliteAuthStore::open("app.harvest.db")?.insert_token(&NewToken {
 
 ### Where auth differs
 
-- **An audit row is best effort.** A start, a signal, a signal-with-start,
-  an update-with-start, a cancel, a terminate, a pause and the operator
-  routes write the Postgres rows. A failed write logs a warning, and the
-  call keeps its answer. On Postgres a start or a signal that cannot write
-  its succeeded row answers an error, although the write took effect.
-- **A webhook or connector start writes no audit row.** On Postgres the
-  trigger calls the start route, which writes one (#2947).
+- **The audit rows of the workflow writes match Postgres.** A start, a
+  signal, a signal-with-start, an update-with-start, a cancel and a
+  terminate answer `503` when their `succeeded` row cannot be written,
+  although the write took effect. A failed row, the row of a keyed replay,
+  a pause and the operator routes stay best effort: a failed write logs a
+  warning, and the call keeps its answer.
+- **A webhook or connector start writes the row of the route that it
+  stands in for.** On Postgres the trigger calls the start or the
+  signal-with-start route, which writes a `workflow.start` or a
+  `workflow.signal_with_start` row. The SQLite trigger writes the same row,
+  with the actor of the trigger and the shard of the file that took the
+  start, beside its `webhook.trigger` row.
 - The token, audit and audit export routes serve the control Harvest. No
   `/tenants/{key}/..` route serves them.
 

@@ -784,15 +784,50 @@ fn digestless_decider(verdict: RemoteVerdict) -> RemoteVerdict {
     serde_json::from_value(wire).unwrap()
 }
 
-// A decider of the build before the input digest freezes no digest. Its
-// frozen keys still apply, as they did on that build. Twin of the Postgres
-// `an_inline_target_start_takes_the_declared_values`.
+// A decider of the build before the input digest freezes no digest. An
+// operator changes the mapping before the settle. No input matches a run
+// with no digest, so the frozen key of tenant `a` never admits the new
+// input. The fire resolves the key of tenant `b` with the key expression
+// of the driver, and keeps the other frozen values. Twin of the Postgres
+// `quota_enforcement_tests::a_failed_source_starts_its_target_with_the_key_of_its_stored_error`,
+// which resolves the keys of the planned input.
 #[tokio::test]
-async fn a_frozen_target_with_no_input_digest_keeps_its_keys() {
+async fn a_frozen_target_with_no_input_digest_never_keys_a_changed_mapping() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("digestless.db");
     let (mut rt, _clock) = driver(&path);
-    rt.register_workflow(&older_target());
+    rt.register_workflow(&keyed_older_target());
+    let mut far = decider();
+    let id = trigger(&mut rt);
+    let source = start_source(&mut rt, json!({ "tenant": "a" }));
+    for _ in 0..32 {
+        rt.poll_once().await.unwrap();
+        for decision in rt.take_remote_decisions() {
+            let verdict = digestless_decider(far.decide_remote(&decision).await);
+            re_put_trigger(&mut rt, id, InputMapping::Static(json!({ "tenant": "b" })));
+            rt.apply_remote_decision(verdict).await.unwrap();
+        }
+        if run_state(&path, source) != "RUNNING" {
+            break;
+        }
+    }
+
+    assert_eq!(run_state(&path, source), "COMPLETED");
+    let target = target_of(&path, id, source).expect("the target started");
+    assert_eq!(target.timeout_ms, Some(DECIDER_TIMEOUT_MS), "{target:?}");
+    assert_eq!(target.quota_key.as_deref(), Some("b"), "{target:?}");
+    assert_eq!(run_input(&path, target.exec), json!({ "tenant": "b" }));
+}
+
+// A decider of the build before the input digest freezes no digest, and
+// the mapping does not change. The driver still resolves the key with its
+// own key expression, which gives the same key here.
+#[tokio::test]
+async fn a_frozen_target_with_no_input_digest_resolves_its_key_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("digestless-same.db");
+    let (mut rt, _clock) = driver(&path);
+    rt.register_workflow(&keyed_older_target());
     let mut far = decider();
     let id = trigger(&mut rt);
     let source = start_source(&mut rt, json!({ "tenant": "a" }));

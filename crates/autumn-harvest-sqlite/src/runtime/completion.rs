@@ -468,8 +468,11 @@ pub(super) enum TargetKeys {
 /// The other frozen values do not depend on the input, so they still
 /// apply. Only the key expressions come from the registry of this process.
 ///
-/// A run of a decider of an older build has no input digest. Its keys
-/// apply, as they did on that build.
+/// A run of a decider of an older build has no input digest. No input
+/// matches it, so its keys never apply. The start resolves the keys of
+/// its input with the key expressions of this process, as for a changed
+/// mapping. So a digestless key never admits the input of a changed
+/// mapping.
 ///
 /// # Errors
 ///
@@ -494,7 +497,7 @@ fn frozen_target_keys(
     run: &FrozenRun,
     input: &Value,
 ) -> SqliteResult<TargetKeys> {
-    if run.input_digest.is_none() || run.planned_for(input) {
+    if run.planned_for(input) {
         return RunKeys::frozen(&run.admission()).map(TargetKeys::Frozen);
     }
     let registry = effects.policies.get(name);

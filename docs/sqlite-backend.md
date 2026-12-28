@@ -1138,7 +1138,10 @@ the decider. Each step of a remote settle and of a remote task reads the
 frozen value first. Only a value that the verdict or the task row lacks
 falls back to the registry of the driver. So a driver of an older build
 that registers the activity with no cap or rate of its own keeps the cap
-and the rate of the decider. A verdict of an older decider carries no rate.
+and the rate of the decider. A verdict of a decider before wire revision 1
+settles only when its local body ran (see the decider revision rule of the task
+market). The rules below for an older decider apply to such a verdict. A verdict
+of an older decider carries no rate.
 A driver that does not register the activity then adds no bucket. A start
 whose bucket is missing and whose rate is unknown fails closed, as on
 Postgres. It takes no token, and the task waits until a bucket exists or a
@@ -1229,8 +1232,9 @@ verdict of an older decider carries no policy of a type. A held pair of
 such a verdict also starts at once when no frozen target of its type
 matches. An inline cycle and a cascade close read the registry of the
 driver too, as on Postgres. A target that a
-decider of an older build froze has no digest. Its frozen keys apply as
-they did on that build, also to the input of a changed mapping. A cancel seal counts a
+decider of an older build froze has no digest. No input matches it, so
+its frozen keys never apply. The start resolves the keys with the key
+expressions of the driver, also for the input of a changed mapping. A cancel seal counts a
 task row with frozen defaults as a registered activity, so it records
 `CancelSealed`. A fork override of an activity reads the result cap from
 the registry of the process that serves the fork, as on Postgres. The
@@ -2721,7 +2725,11 @@ ctx.register_update_handler(
 let result = rt.update(exec, "quote", serde_json::json!(5)).await?;
 ```
 
-`update` replays the run to rebuild its handlers. The arg schema runs first. A
+`update` replays the run to rebuild its handlers. A run of a build that the
+worker build of the runtime may not run refuses the update with
+`SqliteError::UpdateBuildIncompatible`, and writes no event. The handler would
+run the code of the wrong build. A Postgres update runs in a workflow task, which
+only a worker of a compatible build claims. Then the arg schema runs. A
 violation is `SqliteError::UpdateInputInvalid`. The validator runs next. A
 rejection is `SqliteError::UpdateRejected`. Neither writes an event.
 
@@ -4450,7 +4458,20 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   `staged_task`. A row that does not open fails its attempt, and the next
   publish seals the work again under the active key.
 - **A session task stays on its worker.** Its session lives on the driver,
-  so the market never gets it.
+  so the market never gets it. The inline claim takes it whatever the
+  build of its run, as a Postgres activity claim reads no build. So a run
+  that the build of the driver may not decide still gets its session, or
+  its `SessionAcquireTimeout`.
+- **A decision names the decider revision that it needs.** Each decision
+  carries `min_revision`, the wire revision of its driver
+  (`DECIDER_REVISION`). The market claim of a decider of a lower revision
+  skips the row. Each verdict names the revision and the worker build of
+  its decider. A verdict below the revision of its decision does not
+  settle. Neither does a verdict of a build that the compat pairs of now
+  do not let run the run. So a pair that an operator revokes after the
+  claim still applies. The driver drops such a decision, and the next
+  drive publishes a fresh one. A verdict whose local body ran settles in
+  each case, because the body must not run again.
 - **A commit wakes the market.** Each commit on the control database wakes
   each serving process and each driver with remote tasks. A serving
   process opens a closed file of its own slots when the market holds a
@@ -4884,10 +4905,6 @@ backends, and each gap below has an issue under epic #2019. Most gaps are
 rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
-- The audit row of a webhook or connector start: #2947. The runtime keeps the run tenant, the management API binds
-  it, and retention honours the tenant ages. The cost hold runs, and each
-  workflow write route writes its Postgres audit rows. Each agent option
-  runs, also with a Harvest per tenant.
 - Several workers on one database, the forward of a request to the
   process that drives its file and the takeover of the control Harvest
   file across hosts: #2948.

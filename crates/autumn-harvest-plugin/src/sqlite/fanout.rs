@@ -85,9 +85,15 @@ fn slot_fleet(state: &ApiState) -> Option<&HarvestFleet> {
 
 /// The shard of the file of `handle`.
 pub(super) fn shard_of(state: &ApiState, handle: &HarvestSqlite) -> i32 {
+    shard_of_file(handle, slot_fleet(state).is_some())
+}
+
+/// The shard of `handle`. `slot_mode` is `true` when the app has a slot
+/// fleet, so the control file is the control shard.
+pub(super) fn shard_of_file(handle: &HarvestSqlite, slot_mode: bool) -> i32 {
     match handle.tenant() {
         Some(FleetDbKey::Slot(slot)) => i32::from(*slot),
-        None if slot_fleet(state).is_some() => CONTROL_SHARD,
+        None if slot_mode => CONTROL_SHARD,
         Some(FleetDbKey::Tenant { .. }) | None => FILE_SHARD,
     }
 }

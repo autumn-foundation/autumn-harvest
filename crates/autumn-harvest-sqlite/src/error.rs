@@ -275,6 +275,29 @@ pub enum SqliteError {
         execution_id: ExecutionId,
     },
 
+    /// An update reached a run whose build the worker build of this driver
+    /// may not run.
+    ///
+    /// A Postgres update runs its handler in a workflow task, which only a
+    /// worker of a compatible build claims. This driver runs each handler
+    /// in its own process. So it refuses the update, and no handler of
+    /// another build records a result in the history of the run. The call
+    /// writes no event, and the management API answers `409`. A retry
+    /// passes once the driver runs a compatible build, or once an operator
+    /// declares a compat pair for its build.
+    #[error(
+        "execution {execution_id} runs build {assigned_build:?}, which worker build \
+         {worker_build:?} may not run; the update was not admitted"
+    )]
+    UpdateBuildIncompatible {
+        /// The execution the update targeted.
+        execution_id: ExecutionId,
+        /// The build that the run is pinned to.
+        assigned_build: String,
+        /// The worker build of the driver.
+        worker_build: String,
+    },
+
     /// A pause reached a run with a pending cancel.
     ///
     /// A paused run runs no cycle, so the cancel could never end the run.
