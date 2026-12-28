@@ -161,9 +161,8 @@ const SELF_EXCLUDE: &[&str] = &["ci_run_coverage", "migration_hygiene"];
 /// A `block_on` counts only beside a `#[test]`. A fixture can call it from a
 /// `Drop` to clean up its database, and a file with no test runs nothing.
 ///
-/// Deliberately narrow: the moment such a file gains a `#[tokio::test]`, or a
-/// `#[test]` beside a `block_on`, it stops being a harness and the guard
-/// demands coverage again.
+/// The rule is narrow. A `#[tokio::test]`, or a `#[test]` beside a
+/// `block_on`, makes the file a suite. Then the guard demands coverage again.
 fn is_db_harness_only(source: &str) -> bool {
     let code = strip_line_comments(source);
     let async_test = code.contains("#[tokio::test");
