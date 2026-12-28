@@ -9,4 +9,6 @@
   ships to the replica under the epoch of that slot. A host that takes the
   slot restores the file and goes on with its runs. The setting needs slot
   mode, `[database.fleet.ownership]` and a replica, or the boot stops.
-  Control routes on the other hosts still use their own volume.
+  A host that loses the slot stops the driver of the file and its loops,
+  and drives it again when it gets the slot back. Control routes on the
+  other hosts answer `503`.

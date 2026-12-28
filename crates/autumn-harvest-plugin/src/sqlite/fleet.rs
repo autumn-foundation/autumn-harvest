@@ -508,7 +508,7 @@ impl HarvestFleet {
             .as_ref()?
             .relay
             .clone()?;
-        relay.control_handle().cloned()
+        relay.control_handle()
     }
 
     /// A front handle of the slot file that another host owns, for a start
@@ -950,6 +950,14 @@ impl HarvestFleet {
             slot.routing_slot(),
             epoch,
         ))))
+    }
+
+    /// Stop the ship of the shared control file, when this host lost the
+    /// control slot.
+    pub(crate) fn drop_control(&self) {
+        if let Some(replicas) = &self.shared.replicas {
+            replicas.drop_control();
+        }
     }
 
     /// Ship the shared control file at `path`, which this host opened

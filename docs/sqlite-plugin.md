@@ -1109,11 +1109,16 @@ names the missing part.
   file writes.
 - The control file opens behind the write fence of the control slot. A
   host that lost the slot commits nothing more to it.
+- A host that loses the control slot lets the control file go. It stops
+  the driver of the file and each loop that works through it, such as the
+  outbox relay and the audit export. It ships nothing more, and its control
+  routes answer `503`. It drives the file again when it gets the slot back.
 - A host that does not hold the control slot drives no control file.
 
-The control routes of a host that does not hold the control slot still
-read and write the control file of its own volume. So send control routes
-to the host of the control slot. The code schedules of a control file
+A host that does not hold the control slot has no control Harvest. Its
+control routes answer `503`, and a fan-out over the files reports the
+control file as not inspected. So send control routes to the host of the
+control slot. The code schedules of a control file
 from before slot mode keep no pause state when this setting is on.
 
 

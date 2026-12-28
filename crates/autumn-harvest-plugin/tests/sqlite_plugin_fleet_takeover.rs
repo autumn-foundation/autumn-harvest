@@ -703,6 +703,93 @@ async fn a_shared_control_file_moves_to_the_new_owner_of_its_slot() {
     b.close_all().await;
 }
 
+/// The fleet key of the control slot: the first slot of the set.
+fn control_key() -> FleetDbKey {
+    let slot = fleet_slot_shards(SHARDS).expect("a slot count")[0];
+    FleetDbKey::slot(u16::try_from(slot.as_i32()).unwrap()).unwrap()
+}
+
+/// Every object under the replica of the shared control file.
+fn control_objects(dir: &Path) -> Vec<String> {
+    let name = FleetName::parse("harvest").expect("fleet name");
+    let base = replica_base(BASE, Some(&name));
+    let mut objects = destination(dir)
+        .list(&format!("{base}/control/harvest/"))
+        .expect("list");
+    objects.sort();
+    objects
+}
+
+/// A host that loses the control slot lets the shared control file go. It
+/// stops the driver, so its old handle commits nothing. Its control routes
+/// answer `503`, and it ships nothing more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_loses_the_control_slot_lets_the_control_file_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), &Options::replicated("host-a").sharing_control());
+    let on_a = a.control().await;
+    let exec = on_a
+        .start(
+            "takeover_flow",
+            json!({ "token": "demoted", "wait": true }),
+            StartOptions::default(),
+        )
+        .await
+        .expect("a starts a run in the control file")
+        .exec_id
+        .to_string();
+    wait_for_event(&on_a, &exec, "ActivityCompleted").await;
+    a.ship().await;
+    let defaults = "/harvest/admin/workflow-types/takeover_flow/run-defaults";
+    a.client.get(defaults).send().await.assert_ok();
+
+    let b = boot(
+        dir.path(),
+        &Options::replicated("host-b")
+            .after_the_lease()
+            .sharing_control(),
+    );
+    drop(b.control().await);
+    b.ship().await;
+    let after_takeover = control_objects(dir.path());
+    assert!(!after_takeover.is_empty(), "the control file shipped");
+
+    // A learns of the newer epoch of the control slot.
+    let epoch = b.ownership().held()[0].1;
+    assert!(a.ownership().lose(control_key().routing_slot(), epoch));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while a.client.get(defaults).send().await.status != 503 {
+        assert!(Instant::now() < deadline, "a never let the control file go");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let refused = on_a
+        .signal(
+            exec.parse().expect("an execution id"),
+            "go",
+            json!(null),
+            None,
+        )
+        .await
+        .expect_err("a commits nothing to the control file after it let it go");
+    assert!(
+        matches!(
+            refused,
+            HarvestSqliteError::Sqlite(SqliteError::Fenced { .. }) | HarvestSqliteError::Stopped
+        ),
+        "{refused}"
+    );
+    a.ship().await;
+    assert_eq!(
+        control_objects(dir.path()),
+        after_takeover,
+        "a host that lost the control slot ships nothing"
+    );
+    b.client.get(defaults).send().await.assert_ok();
+    drop(on_a);
+    a.close_all().await;
+    b.close_all().await;
+}
+
 /// A host whose writes wait for the replica loses no acknowledged write to
 /// a takeover. Host `a` never runs a ship tick here: the sync interval is an
 /// hour. Its start still reaches the replica before it answers, so host `b`

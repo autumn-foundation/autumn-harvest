@@ -98,8 +98,12 @@ the fence of the control slot (`FleetWriteFence::of_slot`), and the takeover
 through the standby loop (`ControlBoot::take_shared`). Test:
 `a_shared_control_file_moves_to_the_new_owner_of_its_slot`.
 
-Known limits until later stages: a host that loses the control slot keeps
-its driver stopped by the fence but does not stand by again (stage 2);
-control routes on other hosts use their own volume (stages 3 and 4); the
+Stage 2 built: `ControlBoot::share_until` watches the fence. A host that
+loses the slot clears the control cell (`ControlCell`, which replaced the
+`OnceLock` of the control handle), drops the control shipper, and stops the
+control driver and its loops (`stop_control_parts`). It then waits for the
+slot again. Test: `a_host_that_loses_the_control_slot_lets_the_control_file_go`.
+
+Known limits until later stages: control routes on other hosts use their own volume (stages 3 and 4); the
 close ships before the control driver stops, so the last writes of a clean
 shutdown can stay local until the next owner.

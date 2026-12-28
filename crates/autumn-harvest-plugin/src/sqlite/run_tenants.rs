@@ -33,14 +33,14 @@ use crate::tenant::StoreUnavailable;
 #[derive(Clone)]
 pub struct RunTenants {
     /// The control Harvest. The startup hook fills it.
-    control: Arc<OnceLock<HarvestSqlite>>,
+    control: Arc<super::ControlCell>,
     /// The per-tenant Harvests, when `sqlite_per_tenant` is on.
     fleet: Arc<OnceLock<HarvestFleet>>,
 }
 
 impl RunTenants {
     pub(super) const fn new(
-        control: Arc<OnceLock<HarvestSqlite>>,
+        control: Arc<super::ControlCell>,
         fleet: Arc<OnceLock<HarvestFleet>>,
     ) -> Self {
         Self { control, fleet }
@@ -52,12 +52,7 @@ impl RunTenants {
     /// reader never creates a tenant.
     async fn harvest_of(&self, tenant: &str) -> Result<Option<HarvestSqlite>, StoreUnavailable> {
         let Some(fleet) = self.fleet.get() else {
-            return self
-                .control
-                .get()
-                .cloned()
-                .map(Some)
-                .ok_or(StoreUnavailable);
+            return self.control.get().map(Some).ok_or(StoreUnavailable);
         };
         match fleet.open_existing_for(tenant).await {
             Ok(handle) => Ok(Some(handle)),
@@ -80,13 +75,13 @@ impl RunTenants {
     /// the set, or a slot with no file, holds no run. The open is a
     /// background open, so the reader never creates a slot file.
     async fn harvest_of_exec(
-        control: &OnceLock<HarvestSqlite>,
+        control: &super::ControlCell,
         fleet: &HarvestFleet,
         slots: &[ShardId],
         exec: ExecutionId,
     ) -> Result<Option<HarvestSqlite>, StoreUnavailable> {
         let key = match super::slots::exec_target(slots, exec) {
-            ExecTarget::Control => return control.get().cloned().map(Some).ok_or(StoreUnavailable),
+            ExecTarget::Control => return control.get().map(Some).ok_or(StoreUnavailable),
             ExecTarget::Unknown(_) => return Ok(None),
             ExecTarget::Slot(key) => key,
         };

@@ -101,7 +101,7 @@ pub(super) async fn report(state: &ApiState, candidate_shard: Option<i32>) -> Sh
         None => Err("the Harvest SQLite worker registry is not running yet".to_owned()),
     };
     let fleet = Fleet::of(state);
-    let fallback = super::api::request_file().or_else(|| state.handle.get().cloned());
+    let fallback = super::api::request_file().or_else(|| state.handle.get());
     let expected = super::fanout::expected(state);
     let mut rows = Vec::new();
     let mut files = super::fanout::files(state, false);

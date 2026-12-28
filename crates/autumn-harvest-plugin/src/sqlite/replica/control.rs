@@ -214,8 +214,8 @@ impl Replicas {
     }
 
     /// Stop the shipper of the shared control file without a ship. A
-    /// restore replaces the file next.
-    fn drop_control(&self) {
+    /// restore replaces the file next, or this host lost the control slot.
+    pub fn drop_control(&self) {
         let ship = self.control_ship().take();
         if let Some(ship) = ship {
             ship.shipper.fenced.store(true, Ordering::Release);

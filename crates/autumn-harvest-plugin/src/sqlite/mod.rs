@@ -921,6 +921,41 @@ async fn stop(slot: &Mutex<Slot>) {
     }
 }
 
+/// Stop the driver of the control file and each loop that works through
+/// it, as [`stop`] does. The slot files and their loops keep running. A
+/// host that lost the control slot calls it.
+async fn stop_control_parts(slot: &Mutex<Slot>) {
+    #[cfg(feature = "connectors")]
+    {
+        let loops = std::mem::take(
+            &mut slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .connector_loops,
+        );
+        crate::plugin::stop_connectors(loops).await;
+    }
+    let control_inbox = take_loop(slot, |slot| slot.control_inbox.take());
+    stop_loop(control_inbox, "control inbox").await;
+    let trigger_sync = take_loop(slot, |slot| slot.trigger_sync.take());
+    stop_loop(trigger_sync, "completion trigger sync").await;
+    let callback_pump = take_loop(slot, |slot| slot.callback_pump.take());
+    stop_loop(callback_pump, "completion-callback pump").await;
+    let audit_pump = take_loop(slot, |slot| slot.audit_pump.take());
+    stop_loop(audit_pump, "audit exporter").await;
+    let ledger_pump = take_loop(slot, |slot| slot.ledger_pump.take());
+    stop_loop(ledger_pump, "write ledger pump").await;
+    stop_loop(take_loop(slot, |slot| slot.relay.take()), "outbox relay").await;
+    let driver = slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .driver
+        .take();
+    if let Some(driver) = driver {
+        driver.shutdown().await;
+    }
+}
+
 /// The management router with its auth (issue #2469).
 ///
 /// The one layer stack of both backends wraps the routes, and the OIDC
@@ -1209,11 +1244,39 @@ fn sibling_harvest_file(app_file: &Path) -> PathBuf {
     app_file.with_file_name(format!("{stem}.harvest.db"))
 }
 
+/// The control Harvest of this process.
+///
+/// A shared control file moves between hosts. So this process can drive it,
+/// let it go, and drive it again, and the cell changes with it.
+#[derive(Default)]
+pub(crate) struct ControlCell(std::sync::RwLock<Option<HarvestSqlite>>);
+
+impl ControlCell {
+    /// The control Harvest, or `None` while this process does not drive
+    /// the control file.
+    pub(crate) fn get(&self) -> Option<HarvestSqlite> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Install the control Harvest of a driver that this process started.
+    fn set(&self, handle: HarvestSqlite) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(handle);
+    }
+
+    /// Remove the control Harvest when this process stops its driver.
+    fn clear(&self) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 /// The handles that the startup hook fills and the API reads.
 #[derive(Clone, Default)]
 struct Handles {
     /// The control Harvest.
-    control: Arc<OnceLock<HarvestSqlite>>,
+    control: Arc<ControlCell>,
     /// The per-tenant Harvests, when `sqlite_per_tenant` is on, or the slot
     /// Harvests in slot mode.
     fleet: Arc<OnceLock<HarvestFleet>>,
@@ -2665,17 +2728,20 @@ async fn open_shared_control(
     registry: Arc<Registry>,
     spread: ControlSpread,
     fleet: HarvestFleet,
-) -> autumn_web::AutumnResult<Option<(autumn_harvest_sqlite::SqliteRuntime, u64)>> {
+) -> autumn_web::AutumnResult<
+    Option<(
+        autumn_harvest_sqlite::SqliteRuntime,
+        Arc<fence::FleetWriteFence>,
+    )>,
+> {
     tokio::task::spawn_blocking(move || {
         let Some(fence) = fleet.take_control(&path)? else {
             return Ok(None);
         };
-        let epoch = autumn_harvest_sqlite::fence::WriteFence::epoch(fence.as_ref())
-            .ok_or("the fence of the control slot has no epoch")?;
-        let mut runtime = Driver::open_fenced(&path, &registry, true, fence)
+        let mut runtime = Driver::open_fenced(&path, &registry, true, Arc::clone(&fence) as _)
             .map_err(|error| error.to_string())?;
         set_up_control(&mut runtime, &path, &registry, &spread)?;
-        Ok::<_, String>(Some((runtime, epoch)))
+        Ok::<_, String>(Some((runtime, fence)))
     })
     .await
     .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?
@@ -2887,7 +2953,7 @@ impl ControlBoot {
         };
         self.state.insert_extension(handle.clone());
         self.api_state.install_sqlite_handle(handle.clone());
-        let _ = self.handles.control.set(handle);
+        self.handles.control.set(handle);
         tracing::info!(
             path = %self.path.display(),
             "harvest serves the control SQLite file as a front"
@@ -2973,7 +3039,7 @@ impl ControlBoot {
             registry,
             Arc::clone(&self.auth_store),
         );
-        let _ = self.handles.control.set(handle);
+        self.handles.control.set(handle);
         tracing::info!(path = %self.path.display(), "harvest is running on SQLite");
         Ok(())
     }
@@ -3017,11 +3083,19 @@ impl ControlBoot {
                 "a sibling process drives the control Harvest file: this process stands by"
             );
         }
-        if let (Some(relay), Some(front)) = (&self.registry.relay, self.front_handle()) {
+        // The local copy of a shared control file is not the file that the
+        // owner drives, so no read goes to it.
+        if let (false, Some(relay), Some(front)) =
+            (self.shared, &self.registry.relay, self.front_handle())
+        {
             relay.set_control_front(front);
         }
         let stop = CancellationToken::new();
-        let task = tokio::spawn(self.clone().stand_by_until(stop.clone()));
+        let task = if self.shared {
+            tokio::spawn(self.clone().share_until(stop.clone()))
+        } else {
+            tokio::spawn(self.clone().stand_by_until(stop.clone()))
+        };
         self.slot
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -3036,24 +3110,16 @@ impl ControlBoot {
                 () = stop.cancelled() => return,
                 () = tokio::time::sleep(self.tick) => {}
             }
-            let taken = if self.shared {
-                match self.take_shared().await {
-                    Ok(true) => Ok(()),
-                    Ok(false) => continue,
-                    Err(error) => Err(error),
-                }
-            } else {
-                let opened = open_control(
-                    self.path.clone(),
-                    Arc::clone(&self.registry),
-                    self.spread.clone(),
-                )
-                .await;
-                match opened {
-                    Ok(ControlOpen::Opened(runtime)) => self.drive(*runtime).await,
-                    Ok(ControlOpen::Sibling | ControlOpen::Shared) => continue,
-                    Err(error) => Err(error),
-                }
+            let opened = open_control(
+                self.path.clone(),
+                Arc::clone(&self.registry),
+                self.spread.clone(),
+            )
+            .await;
+            let taken = match opened {
+                Ok(ControlOpen::Opened(runtime)) => self.drive(*runtime).await,
+                Ok(ControlOpen::Sibling | ControlOpen::Shared) => continue,
+                Err(error) => Err(error),
             };
             match taken {
                 Ok(()) => {
@@ -3080,9 +3146,9 @@ impl ControlBoot {
     ///
     /// Returns the error of the restore, of the open, or of the driver
     /// start.
-    async fn take_shared(&self) -> autumn_web::AutumnResult<bool> {
+    async fn take_shared(&self) -> autumn_web::AutumnResult<Option<Arc<fence::FleetWriteFence>>> {
         let Some(fleet) = self.handles.fleet.get().cloned() else {
-            return Ok(false);
+            return Ok(None);
         };
         let opened = open_shared_control(
             self.path.clone(),
@@ -3091,12 +3157,61 @@ impl ControlBoot {
             fleet.clone(),
         )
         .await?;
-        let Some((runtime, epoch)) = opened else {
-            return Ok(false);
+        let Some((runtime, fence)) = opened else {
+            return Ok(None);
         };
         self.drive(runtime).await?;
-        fleet.attach_control(&self.path, epoch);
-        Ok(true)
+        if let Some(epoch) = autumn_harvest_sqlite::fence::WriteFence::epoch(fence.as_ref()) {
+            fleet.attach_control(&self.path, epoch);
+        }
+        Ok(Some(fence))
+    }
+
+    /// The loop of a host that shares the control file. It drives the file
+    /// while its host holds the control slot. When the host loses the slot,
+    /// it stops the driver and waits for the slot again. It ends when
+    /// `stop` fires.
+    async fn share_until(self, stop: CancellationToken) {
+        loop {
+            let fence = loop {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(self.tick) => {}
+                }
+                match self.take_shared().await {
+                    Ok(Some(fence)) => break fence,
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "this host cannot drive the shared control Harvest file yet");
+                    }
+                }
+            };
+            tracing::info!(
+                path = %self.path.display(),
+                "this host holds the control slot: it drives the shared control Harvest file"
+            );
+            while fence.holds() && !fence.tripped() {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(self.tick) => {}
+                }
+            }
+            tracing::warn!(
+                path = %self.path.display(),
+                "this host lost the control slot: it stops the shared control Harvest file"
+            );
+            self.demote().await;
+        }
+    }
+
+    /// Let the shared control file go: remove its handle, stop its ship,
+    /// and stop its driver and loops.
+    async fn demote(&self) {
+        self.handles.control.clear();
+        if let Some(fleet) = self.handles.fleet.get() {
+            fleet.drop_control();
+        }
+        stop_control_parts(&self.slot).await;
     }
 }
 

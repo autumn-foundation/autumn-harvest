@@ -85,7 +85,7 @@ const MAX_AWAIT_HOPS: usize = 64;
 /// The relay of one process. Each driver of slot mode shares it.
 pub struct Relay {
     fleet: Arc<OnceLock<HarvestFleet>>,
-    control: Arc<OnceLock<HarvestSqlite>>,
+    control: Arc<super::ControlCell>,
     /// A front handle of the control file, which a standby process fills.
     /// The relay uses it only while `control` is empty.
     control_front: OnceLock<HarvestSqlite>,
@@ -205,7 +205,7 @@ impl Relay {
     /// stays pending.
     pub(crate) fn new(
         fleet: Arc<OnceLock<HarvestFleet>>,
-        control: Arc<OnceLock<HarvestSqlite>>,
+        control: Arc<super::ControlCell>,
         grace: Duration,
     ) -> Self {
         Self {
@@ -258,8 +258,10 @@ impl Relay {
 
     /// The handle of the control file: its driver here, or else a front
     /// handle. `None` before the boot fills either.
-    pub(super) fn control_handle(&self) -> Option<&HarvestSqlite> {
-        self.control.get().or_else(|| self.control_front.get())
+    pub(super) fn control_handle(&self) -> Option<HarvestSqlite> {
+        self.control
+            .get()
+            .or_else(|| self.control_front.get().cloned())
     }
 
     /// The place of the control file.
@@ -270,7 +272,7 @@ impl Relay {
             .map_or(CONTROL_KEY, |inbox| inbox.control_key());
         self.control_handle()
             .map_or(Located::Uninspected, |control| {
-                Located::of(control.clone(), || Remote::control(key))
+                Located::of(control, || Remote::control(key))
             })
     }
 
@@ -767,7 +769,7 @@ impl Relay {
         };
         let wanted = (workflow_name, workflow_id, key);
         match self.control_handle() {
-            Some(control) => fanout.read(ShardId::UNENCODED, control, wanted).await,
+            Some(control) => fanout.read(ShardId::UNENCODED, &control, wanted).await,
             None => fanout.uninspected.push(UninspectedShard::new(
                 ShardId::UNENCODED,
                 "the control file has no handle in this process yet",

@@ -111,7 +111,7 @@ fn store(state: &ApiState) -> Result<Arc<SqliteAuthStore>, AutumnError> {
 
 /// The control Harvest, or a `503` before the startup hook filled it.
 fn control(state: &ApiState) -> Result<HarvestSqlite, AutumnError> {
-    state.handle.get().cloned().ok_or_else(|| {
+    state.handle.get().ok_or_else(|| {
         AutumnError::service_unavailable_msg("the Harvest SQLite backend is not running yet")
     })
 }
