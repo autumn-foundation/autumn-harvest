@@ -275,7 +275,7 @@ pub struct EligibilityTask {
     /// The sticky worker and the end of its hold.
     pub sticky: Option<(String, jiff::Timestamp)>,
     /// The concurrency key and its cap.
-    pub concurrency: Option<(String, i32)>,
+    pub concurrency_cap: Option<(String, i32)>,
     /// The rate limit key.
     pub rate_limit_key: Option<String>,
     /// The parsed label requirements of an activity task.
@@ -367,7 +367,7 @@ fn task_reasons(
         reasons.push("sticky_owned_by_other_worker".to_string());
     }
     // Task-intrinsic impediments block every worker equally.
-    let concurrency_saturated = task.concurrency.as_ref().is_some_and(|(key, cap)| {
+    let concurrency_saturated = task.concurrency_cap.as_ref().is_some_and(|(key, cap)| {
         let running = facts
             .running
             .get(&(key.clone(), task.task_type.clone()))
@@ -684,7 +684,7 @@ fn eligibility_task(
         queue_name: task.queue_name.clone(),
         required_build_id: task.required_build_id.clone(),
         sticky: task.sticky_worker_id.clone().zip(task.sticky_until),
-        concurrency: task.concurrency_key.clone().zip(task.concurrency_cap),
+        concurrency_cap: task.concurrency_key.clone().zip(task.concurrency_cap),
         rate_limit_key: task.rate_limit_key.clone(),
         requirements: task_requirements(task, registry),
     }

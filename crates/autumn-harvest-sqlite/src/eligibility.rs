@@ -38,7 +38,7 @@ pub struct EligibilityTaskRow {
     /// The build of the run. Postgres copies it into the task row.
     pub required_build_id: Option<String>,
     /// The concurrency key and its cap.
-    pub concurrency: Option<(String, i64)>,
+    pub concurrency_cap: Option<(String, i64)>,
     /// The rate limit key.
     pub rate_limit_key: Option<String>,
     /// The `requires` string of the activity.
@@ -70,6 +70,10 @@ pub struct EligibilityFacts {
     /// The remote tasks of the queue that are due. The plugin keeps each
     /// task that waits in the market.
     pub remote: Vec<EligibilityTaskRow>,
+    /// The fence and the due time of each due remote task of the queue,
+    /// with no limit. The plugin counts the backlog from it, so the limit
+    /// of `remote` changes only the assessed sample.
+    pub remote_backlog: Vec<(RemoteKey, Timestamp)>,
     /// The claimed `RUNNING` count of each concurrency key of `tasks` and
     /// `remote`.
     pub running: Vec<(String, i64)>,
@@ -93,6 +97,11 @@ const TASK_COLUMNS: &str = "t.task_id, t.attempt, t.reclaims, t.queue, t.state, 
 const PENDING_FILTER: &str = "t.queue = ?2 AND t.state = 'PENDING' AND t.run_at <= ?1 \
      AND (t.schedule_to_close_at IS NULL OR t.schedule_to_close_at > ?1)";
 
+/// The filter of a due remote task of queue `?2` at `?1`.
+const REMOTE_FILTER: &str = "t.queue = ?2 AND t.state = 'RUNNING' AND t.remote_at IS NOT NULL \
+     AND t.remote_started_at IS NULL AND t.run_at <= ?1 \
+     AND (t.schedule_to_close_at IS NULL OR t.schedule_to_close_at > ?1)";
+
 /// One task row of [`TASK_COLUMNS`].
 fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EligibilityTaskRow> {
     let key: Option<String> = row.get(9)?;
@@ -109,7 +118,7 @@ fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EligibilityTaskRow> {
         run_at: crate::dispatch::millis(row.get(6)?),
         schedule_to_close_at: row.get::<_, Option<i64>>(7)?.map(crate::dispatch::millis),
         required_build_id: row.get(8)?,
-        concurrency: key.zip(cap),
+        concurrency_cap: key.zip(cap),
         rate_limit_key: row.get(11)?,
         required_capabilities: row.get(12)?,
         remote: row.get(13)?,
@@ -145,13 +154,32 @@ fn remote_tasks(conn: &Connection, queue: &str, now: i64) -> SqliteResult<Vec<El
     let sql = format!(
         "SELECT {TASK_COLUMNS} FROM harvest_tasks t \
          LEFT JOIN harvest_executions e ON e.exec_id = t.exec_id \
-         WHERE t.queue = ?2 AND t.state = 'RUNNING' AND t.remote_at IS NOT NULL \
-         AND t.remote_started_at IS NULL AND t.run_at <= ?1 \
-         AND (t.schedule_to_close_at IS NULL OR t.schedule_to_close_at > ?1) \
-         ORDER BY t.priority DESC, t.run_at, t.seq LIMIT ?3"
+         WHERE {REMOTE_FILTER} ORDER BY t.priority DESC, t.run_at, t.seq LIMIT ?3"
     );
     let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement.query_map(params![now, queue, ELIGIBILITY_TASK_LIMIT], task_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The fence and the due time of each due remote task of `queue`.
+fn remote_backlog(
+    conn: &Connection,
+    queue: &str,
+    now: i64,
+) -> SqliteResult<Vec<(RemoteKey, Timestamp)>> {
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT t.task_id, t.attempt, t.reclaims, t.run_at FROM harvest_tasks t WHERE {REMOTE_FILTER}"
+    ))?;
+    let rows = statement.query_map(params![now, queue], |row| {
+        Ok((
+            RemoteKey {
+                task_id: row.get(0)?,
+                attempt: u32::try_from(row.get::<_, i64>(1)?).unwrap_or(u32::MAX),
+                reclaims: u32::try_from(row.get::<_, i64>(2)?).unwrap_or(u32::MAX),
+            },
+            crate::dispatch::millis(row.get(3)?),
+        ))
+    })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -172,7 +200,7 @@ fn add_shared(conn: &Connection, facts: &mut EligibilityFacts, now: i64) -> Sqli
     let rows = facts.tasks.iter().chain(&facts.remote);
     let keys: BTreeSet<&str> = rows
         .clone()
-        .filter_map(|task| task.concurrency.as_ref().map(|(key, _)| key.as_str()))
+        .filter_map(|task| task.concurrency_cap.as_ref().map(|(key, _)| key.as_str()))
         .collect();
     for key in keys {
         let running = crate::dispatch::running_with_key(conn, key)?;
@@ -216,6 +244,7 @@ pub fn queue_facts(
         pending_count,
         oldest_pending_at: oldest.map(crate::dispatch::millis),
         remote: remote_tasks(conn, queue, now)?,
+        remote_backlog: remote_backlog(conn, queue, now)?,
         ..EligibilityFacts::default()
     };
     add_shared(conn, &mut facts, now)?;
@@ -267,5 +296,57 @@ impl crate::SqliteReader {
         now: Timestamp,
     ) -> SqliteResult<Option<EligibilityFacts>> {
         task_facts(&self.conn, task_id, now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file with `count` due remote tasks in `default`.
+    fn remote_file(count: i64) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::SCHEMA).unwrap();
+        for n in 0..count {
+            conn.execute(
+                "INSERT INTO harvest_tasks (task_id, exec_id, activity_id, name, input_json, \
+                 queue, state, attempt, run_at, seq, scheduled_at, remote_at) \
+                 VALUES (?1, 'e', ?1, 'act', 'null', 'default', 'RUNNING', 0, ?2, ?2, 0, 1)",
+                params![format!("t{n}"), n],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn the_remote_backlog_has_every_due_task_past_the_sample_limit() {
+        let count = ELIGIBILITY_TASK_LIMIT + 5;
+        let conn = remote_file(count);
+        let facts = queue_facts(
+            &conn,
+            "default",
+            Timestamp::from_millisecond(count).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            i64::try_from(facts.remote.len()).unwrap(),
+            ELIGIBILITY_TASK_LIMIT
+        );
+        assert_eq!(i64::try_from(facts.remote_backlog.len()).unwrap(), count);
+        let oldest = facts.remote_backlog.iter().map(|(_, at)| *at).min();
+        assert_eq!(oldest, Some(Timestamp::UNIX_EPOCH));
+    }
+
+    #[test]
+    fn the_remote_backlog_skips_a_task_that_is_not_due() {
+        let conn = remote_file(3);
+        let facts = queue_facts(&conn, "default", Timestamp::from_millisecond(1).unwrap()).unwrap();
+        let ids: Vec<&str> = facts
+            .remote_backlog
+            .iter()
+            .map(|(key, _)| key.task_id.as_str())
+            .collect();
+        assert_eq!(ids, ["t0", "t1"]);
     }
 }

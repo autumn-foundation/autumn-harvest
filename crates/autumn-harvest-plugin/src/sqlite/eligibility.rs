@@ -112,8 +112,8 @@ fn eligibility_task(task: &EligibilityTaskRow) -> EligibilityTask {
         queue_name: task.queue.clone(),
         required_build_id: task.required_build_id.clone(),
         sticky: None,
-        concurrency: task
-            .concurrency
+        concurrency_cap: task
+            .concurrency_cap
             .as_ref()
             .map(|(key, cap)| (key.clone(), i32::try_from(*cap).unwrap_or(i32::MAX))),
         rate_limit_key: task.rate_limit_key.clone(),
@@ -150,7 +150,8 @@ where
     };
     let key = claim_state::key_of(file);
     let remote = std::mem::take(&mut facts.remote);
-    if !remote.is_empty() {
+    let backlog = std::mem::take(&mut facts.remote_backlog);
+    if !remote.is_empty() || !backlog.is_empty() {
         let states = match state.workers.get() {
             Some(workers) => {
                 let threshold = state.flags.worker_stale_threshold();
@@ -158,14 +159,20 @@ where
             }
             None => ClaimStates::default(),
         };
-        for task in remote {
-            if states.of_task(&key, &task.key).waits() {
+        // The backlog has every due remote task, so the count and the
+        // oldest due time do not stop at the sample limit.
+        for (task, run_at) in &backlog {
+            if states.of_task(&key, task).waits() {
                 facts.pending_count += 1;
                 facts.oldest_pending_at = Some(
                     facts
                         .oldest_pending_at
-                        .map_or(task.run_at, |at| at.min(task.run_at)),
+                        .map_or(*run_at, |at| at.min(*run_at)),
                 );
+            }
+        }
+        for task in remote {
+            if states.of_task(&key, &task.key).waits() {
                 facts.tasks.push(EligibilityTaskRow {
                     state: "PENDING".to_owned(),
                     ..task
@@ -325,7 +332,7 @@ async fn task_eligibility(
             oldest_pending_age_secs: answer.oldest_pending_age_secs,
             required_build_id: task.required_build_id,
             assigned_shard: shard_id,
-            concurrency_key: task.concurrency.map(|(key, _)| key),
+            concurrency_key: task.concurrency_cap.map(|(key, _)| key),
             eligible_workers,
             ineligible_workers,
             summary: answer.summary,

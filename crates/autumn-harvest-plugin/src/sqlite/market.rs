@@ -250,12 +250,12 @@ const PUBLISH_SQL: &str = "INSERT INTO harvest_fleet_tasks \
 /// The rows of one file.
 const ROWS_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, state, claimant, \
      claimed_at, crash_strikes, heartbeat, result, error, updated_at, builds, claimant_build, \
-     admission, progress FROM harvest_fleet_tasks WHERE target_key = ?";
+     admission, progress, priority FROM harvest_fleet_tasks WHERE target_key = ?";
 
 /// The claimed rows, for the sweep.
 const RUNNING_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, state, claimant, \
      claimed_at, crash_strikes, heartbeat, result, error, updated_at, builds, claimant_build, \
-     admission, progress FROM harvest_fleet_tasks WHERE state = 'RUNNING'";
+     admission, progress, priority FROM harvest_fleet_tasks WHERE state = 'RUNNING'";
 
 /// The decision rows of one file that a driver can adopt: pending, claimed
 /// or posted. A claim can take a pending row at any time.
@@ -417,6 +417,9 @@ struct Row {
     /// [`progress_relay`](super::progress_relay).
     #[diesel(sql_type = Nullable<Text>)]
     progress: Option<String>,
+    /// The claim priority of the row.
+    #[diesel(sql_type = BigInt)]
+    priority: i64,
 }
 
 impl Row {
@@ -1397,21 +1400,24 @@ impl Market {
         Ok(changed > 0)
     }
 
-    /// Write the builds that may claim the `PENDING` `row` now over its
-    /// snapshot. A compat pair that an operator adds or removes after the
-    /// publish then applies to the next claim.
+    /// Write the builds that may claim the `PENDING` `row` now, and the
+    /// priority of its task row, over its snapshot. A compat pair that an
+    /// operator adds or removes after the publish then applies to the next
+    /// claim. A priority update that races the publish applies too.
     async fn refresh_builds(&self, row: &Row, remote: &RemoteRunning) -> Result<(), String> {
         let builds = builds_json(remote.builds.as_deref())?;
-        if builds == row.builds {
+        let priority = remote.priority.map_or(row.priority, i64::from);
+        if builds == row.builds && priority == row.priority {
             return Ok(());
         }
         let mut conn = self.conn().await?;
         diesel::sql_query(
-            "UPDATE harvest_fleet_tasks SET builds = ? WHERE target_key = ? AND task_id = ? \
-             AND attempt = ? AND reclaims = ? AND state = 'PENDING'",
+            "UPDATE harvest_fleet_tasks SET builds = ?, priority = ? WHERE target_key = ? \
+             AND task_id = ? AND attempt = ? AND reclaims = ? AND state = 'PENDING'",
         )
         .into_boxed::<autumn_web::db::RuntimeBackend>()
         .bind::<Nullable<Text>, _>(builds)
+        .bind::<BigInt, _>(priority)
         .bind::<Text, _>(row.target_key.clone())
         .bind::<Text, _>(row.task_id.clone())
         .bind::<BigInt, _>(row.attempt)

@@ -261,6 +261,36 @@ async fn a_republish_carries_a_new_priority() {
     assert_eq!(claim_next(&market).await.unwrap().task_id, newer.task_id);
 }
 
+#[tokio::test]
+async fn the_sync_writes_the_task_priority_over_a_waiting_row() {
+    // A priority update can land after the pass reads a task and before
+    // its publish. The next sync then repairs the waiting row.
+    let dir = tempfile::tempdir().unwrap();
+    let market = market(dir.path(), false);
+    market.ready().await.unwrap();
+    let older = task(order(0, None, 1.0));
+    let newer = task(order(0, None, 1.0));
+    publish(&market, &older).await;
+    publish(&market, &newer).await;
+    let rows = market.rows_of("slot-0").await.unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row.task_id == newer.task_id)
+        .unwrap();
+    let remote = RemoteRunning {
+        key: row.key(),
+        published_at: 0,
+        schedule_to_start_at: None,
+        schedule_to_close_at: None,
+        builds: None,
+        admitted: false,
+        held: false,
+        priority: Some(2),
+    };
+    market.refresh_builds(row, &remote).await.unwrap();
+    assert_eq!(claim_next(&market).await.unwrap().task_id, newer.task_id);
+}
+
 /// One count.
 #[derive(diesel::QueryableByName)]
 struct CountRow {

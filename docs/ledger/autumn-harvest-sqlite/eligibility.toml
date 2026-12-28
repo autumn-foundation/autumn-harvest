@@ -27,3 +27,10 @@ backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_executions", "harvest_tasks"]
 measured = "unmeasured"
+
+["remote_backlog"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
