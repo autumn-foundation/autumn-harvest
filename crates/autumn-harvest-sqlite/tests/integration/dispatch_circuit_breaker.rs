@@ -25,14 +25,14 @@ use autumn_harvest_sqlite::{RunState, SqliteRuntime};
 use serde_json::json;
 
 use super::dispatch_support::{
-    T0, TestClock, assert_completed, assert_replays, assert_waiting, count, file_runtime,
-    task_column, task_states,
+    T0, TestClock, assert_completed, assert_replays, assert_waiting, count, end_breaker_cooldown,
+    file_runtime, task_column, task_states,
 };
 
 #[activity(circuit_breaker = CircuitBreakerPolicy::new(
     2,
     Duration::from_secs(30),
-    Duration::from_millis(300)
+    Duration::from_secs(60)
 ))]
 async fn charge(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
@@ -87,6 +87,7 @@ fn switchable(
 async fn a_tripped_breaker_defers_the_next_task_until_a_probe_closes_it() {
     let dir = tempfile::tempdir().unwrap();
     let (mut rt, path) = file_runtime(&dir);
+    let clock = TestClock::install(&mut rt, T0);
     rt.register_workflow(&charge_wf_info());
     let failing = Arc::new(AtomicBool::new(true));
     let calls = Arc::new(AtomicU32::new(0));
@@ -119,13 +120,11 @@ async fn a_tripped_breaker_defers_the_next_task_until_a_probe_closes_it() {
         .next_wake_at()
         .unwrap()
         .expect("a deferred task is a wake");
-    assert!(
-        wake > jiff::Timestamp::now().as_millisecond(),
-        "the deferral is in the future"
-    );
+    assert!(wake > clock.now(), "the deferral is in the future");
 
     failing.store(false, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    end_breaker_cooldown(&rt, "charge");
+    clock.advance(wake - clock.now());
     let state = rt.run_until_blocked(exec).await.unwrap();
     assert_completed(&state, &json!("completed 5"), "");
     assert_replays(
@@ -529,8 +528,9 @@ async fn a_forced_open_breaker_holds_dispatch() {
         .snapshot("charge", std::time::Instant::now())
         .unwrap();
     assert_eq!(snapshot.state, "closed", "the registry holds the force");
-    // The deferral of a forced breaker has no probe time, so it waits 5 s.
-    clock.advance(5_000);
+    // The deferral of a forced breaker has no probe time. So it waits the
+    // cooldown of 60 s, capped at 30 s.
+    clock.advance(30_000);
     assert_completed(
         &rt.run_until_blocked(exec).await.unwrap(),
         &json!("completed 3"),
