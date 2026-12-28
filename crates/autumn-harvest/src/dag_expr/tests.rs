@@ -156,7 +156,8 @@ fn the_engine_pin_matches_the_stated_version() {
         manifest.contains(&format!("rhai = {{ version = \"={ENGINE_VERSION}\"")),
         "Cargo.toml must pin rhai to ={ENGINE_VERSION}"
     );
-    let lock = include_str!("../../../../Cargo.lock");
+    // A Windows checkout can turn each line end into CRLF.
+    let lock = include_str!("../../../../Cargo.lock").replace("\r\n", "\n");
     assert!(
         lock.contains(&format!("name = \"rhai\"\nversion = \"{ENGINE_VERSION}\"")),
         "Cargo.lock must hold rhai {ENGINE_VERSION}"
