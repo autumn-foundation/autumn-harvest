@@ -45,6 +45,7 @@ use crate::overrides_api::{
     OverridesView, ScheduleOverrideEntry, activity_default_entries, run_default_entries,
 };
 use crate::preflight::{PreflightCheckResult, PreflightReport, PreflightStatus, check};
+use crate::shard_fanout::ShardObservation;
 use crate::usage::{UsageParams, UsageResponse, build_usage_response};
 
 /// The admin read routes. Each `/admin` route needs harvest admin, as on
@@ -81,13 +82,45 @@ async fn codec_rotation(State(state): State<ApiState>) -> Result<Json<Value>, Au
     let active_key_id = codecs.active_key_id();
     let registered_key_ids = codecs.registered_key_ids();
     // A slot of another host answers through its owner, with the codecs
-    // of that host. Each host of a fleet runs the same codec config.
-    let progress =
-        super::fanout::observe_read(&state, |_| super::owned_reads::FileRead::CodecRotation {
-            active_key_id: active_key_id.clone(),
-        })
-        .await;
-    let observations = super::fanout::map_rows(progress, |shard, progress| (shard, progress));
+    // of that host. Each host of a fleet runs the same codec config. A file
+    // on this volume reads through the read-only connection, so a file that
+    // a sibling process drives reads too.
+    let mut observations = Vec::new();
+    let mut files = super::fanout::owner_files(&state);
+    while let Some(super::fanout::ShardFile { shard_id, file }) = files.next().await {
+        let progress = match file {
+            Ok(Some(handle)) if handle.is_of_another_host() => {
+                let read = super::owned_reads::FileRead::CodecRotation {
+                    active_key_id: active_key_id.clone(),
+                };
+                super::owned_reads::read_maybe(&handle, read).await
+            }
+            Ok(Some(handle)) => {
+                let (codecs, pinned) = (codecs.clone(), active_key_id.clone());
+                handle
+                    .read(move |reader| reader.codec_rotation_progress_against(&codecs, &pinned))
+                    .await
+                    .map(Some)
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
+        observations.push(match progress {
+            Ok(progress) => ShardObservation {
+                shard_id,
+                rows: progress
+                    .map(|progress| (shard_id, progress))
+                    .into_iter()
+                    .collect(),
+                error: None,
+            },
+            Err(error) => ShardObservation {
+                shard_id,
+                rows: Vec::new(),
+                error: Some(error.to_string()),
+            },
+        });
+    }
     Ok(Json(crate::api::codec_rotation_report(
         &active_key_id,
         &registered_key_ids,

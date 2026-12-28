@@ -1539,8 +1539,8 @@ pub(super) async fn history_sample(
 /// [`HeldFiles`](super::fanout::HeldFiles).
 ///
 /// A slot of another host is read through its owner. A load whose owner does
-/// not answer in time marks the shard down, so each later load of that
-/// shard fails at once and the export waits one deadline per host.
+/// not answer in time marks the shard down. Each later load of that shard
+/// then fails at once, so the export waits one deadline per host.
 struct SqliteHistorySource<'a> {
     shards: Vec<i32>,
     files: super::fanout::HeldFiles<'a>,
