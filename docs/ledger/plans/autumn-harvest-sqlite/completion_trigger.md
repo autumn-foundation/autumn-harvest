@@ -18,6 +18,14 @@ A full scan of a partial index reads only the rows that match its predicate.
 
 The full statement text is in `docs/perf-artifacts/ledger-census/statements.json`.
 
+## `delete_fire`
+
+Statements: 1. Backend: SQLite. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `DELETE FROM harvest_completion_trigger_fires WHERE source_exec_id = ?1 AND trigger_id = ?2` | `harvest_completion_trigger_fires`: Search on `sqlite_autoindex_harvest_completion_trigger_fires_1` |
+
 ## `delete_outbox`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.

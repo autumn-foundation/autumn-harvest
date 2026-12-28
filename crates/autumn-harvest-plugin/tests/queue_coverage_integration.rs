@@ -1348,3 +1348,99 @@ async fn endpoint_requires_admin_auth() {
     let (status, _) = get_json(&app, "/admin/queue-coverage").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+/// Make a fresh migrated database next to `server_url`, and return its URL.
+async fn sibling_database(server_url: &str) -> String {
+    let name = format!("harvest_coverage_{}", Uuid::new_v4().simple());
+    let mut admin = connect(server_url).await;
+    diesel::sql_query(format!("CREATE DATABASE {name}"))
+        .execute(&mut admin)
+        .await
+        .expect("failed to create the shard database");
+    let (base, _) = server_url.rsplit_once('/').expect("a database URL");
+    let url = format!("{base}/{name}");
+    autumn_web::migrate::run_pending(&url, autumn_harvest::MIGRATIONS)
+        .expect("failed to run Harvest migrations");
+    url
+}
+
+/// A worker that serves a queue on every shard of a fleet covers that queue
+/// on a shard that is not the default shard. Once that worker stops, the
+/// task is uncovered demand. Twin:
+/// `queue_market_parity::a_queue_served_only_by_another_owner_is_covered_for_every_slot`
+/// on SQLite, where the process of another owner serves each slot.
+#[tokio::test]
+async fn a_queue_served_by_another_worker_is_covered_on_every_shard() {
+    const OWNER_B_QUEUE: &str = "owner-b";
+    let (server_url, _container) = setup_db_env_or_container().await;
+    let shard0 = sibling_database(&server_url).await;
+    let shard1 = sibling_database(&server_url).await;
+    // The worker of this process serves only `default`.
+    insert_worker(
+        &shard0,
+        "worker-a",
+        &["default"],
+        &[0, 1],
+        WorkerStatus::Active,
+    )
+    .await;
+    insert_worker(
+        &shard1,
+        "worker-a",
+        &["default"],
+        &[0, 1],
+        WorkerStatus::Active,
+    )
+    .await;
+    // Another worker serves the queue on each shard.
+    insert_worker(
+        &shard0,
+        "owner-b-worker",
+        &[OWNER_B_QUEUE],
+        &[0, 1],
+        WorkerStatus::Active,
+    )
+    .await;
+    insert_worker(
+        &shard1,
+        "owner-b-worker",
+        &[OWNER_B_QUEUE],
+        &[0, 1],
+        WorkerStatus::Active,
+    )
+    .await;
+    let (_task, exec) =
+        insert_pending_task(&shard1, ShardId::new(1), OWNER_B_QUEUE, "owner_b_flow").await;
+
+    let mut pools = std::collections::BTreeMap::new();
+    pools.insert(ShardId::new(0), build_test_pool(&shard0));
+    pools.insert(ShardId::new(1), build_test_pool(&shard1));
+    let pool = HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0)));
+    let app = build_api_app(pool, two_shard_router());
+
+    let (status, covered) = get_json(&app, "/admin/queue-coverage").await;
+    assert_eq!(status, StatusCode::OK, "{covered}");
+    assert_eq!(covered["uncovered"], false, "{covered}");
+    assert_eq!(covered["total_uncovered_queues"], 0, "{covered}");
+    assert_eq!(covered["items"], json!([]), "{covered}");
+
+    // With the other worker stopped, no live worker serves the queue.
+    for url in [&shard0, &shard1] {
+        let mut conn = connect(url).await;
+        transition_status(&mut conn, "owner-b-worker", WorkerStatus::Stopped)
+            .await
+            .expect("failed to stop the worker");
+    }
+    let (status, uncovered) = get_json(&app, "/admin/queue-coverage").await;
+    assert_eq!(status, StatusCode::OK, "{uncovered}");
+    assert_eq!(uncovered["uncovered"], true, "{uncovered}");
+    let items = uncovered["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{uncovered}");
+    assert_eq!(items[0]["queue_name"], OWNER_B_QUEUE, "{uncovered}");
+    assert_eq!(items[0]["pending_count"], 1, "{uncovered}");
+    assert_eq!(
+        items[0]["sample_execution_ids"],
+        json!([exec.as_uuid().to_string()]),
+        "{uncovered}"
+    );
+}
