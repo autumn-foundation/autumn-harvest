@@ -870,10 +870,12 @@ impl HandlerRegistry {
     #[cfg(feature = "wasm-activities")]
     #[must_use]
     pub fn wasm_binding(&self, activity_name: &str) -> Option<&crate::wasm_store::WasmBinding> {
-        self.wasm_activities.get(activity_name).or_else(|| {
-            self.wasm_activities
-                .get(crate::dag::base_activity_name(activity_name))
-        })
+        // Resolve the registration first, so an exact native registration
+        // never takes the binding of another activity.
+        let registered = self
+            .activity(activity_name)
+            .map_or(activity_name, |a| a.name);
+        self.wasm_activities.get(registered)
     }
 
     /// Attach the loaded workflow-module registry of the process (issue #967).
