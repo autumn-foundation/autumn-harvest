@@ -1629,7 +1629,8 @@ pub struct RunOwner<'a> {
     /// unclaimed file counts on 0, the label of the Postgres default shard.
     pub shard_label: u16,
     /// Where the live chunks of each activity attempt go. `None` drops
-    /// them. A local activity gets no sink, as on Postgres.
+    /// them. A local body with a context sends its chunks here too, as on
+    /// Postgres.
     pub progress:
         Option<std::sync::Arc<dyn autumn_harvest::activity_progress::ActivityProgressSink>>,
 }
@@ -3993,6 +3994,10 @@ pub async fn run_local_attempt(
                 .with_previous_failure(previous_failure)
                 .with_write_ledger(owner.write_ledger.cloned())
                 .with_metrics(std::sync::Arc::clone(owner.metrics));
+            let ctx = match &owner.progress {
+                Some(sink) => ctx.with_progress_sink(std::sync::Arc::clone(sink)),
+                None => ctx,
+            };
             let body = run_local_handler(&spec.body, &ctx, run.input.clone());
             let Some(result) = within_budget(body, budget).await else {
                 return (Err(local_timeout_error(run, budget)), Vec::new(), None);

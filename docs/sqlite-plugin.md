@@ -2295,9 +2295,11 @@ reads merge the files and name the diverged queues and pairs.
   one to its own stream hub once, before it applies the result. A write
   holds the chunks of the write before it too, so a sync that misses one
   flush loses no chunk. A chunk arrives up to one flush interval late.
-- A local activity gets no progress sink, inline or on a remote decider,
-  as a Postgres local activity gets none. So its live chunks drop on each
-  path.
+- A local activity sends its live chunks on each path, as a Postgres local
+  activity does. An inline local activity hands them to the stream hub of
+  its driver. A remote decider writes them to the decision row at each
+  beat of its claim, and the driver relays them as it relays the chunks of
+  a remote activity, before it applies the verdict.
 - A completion trigger of a run that a remote verdict closes reads the
   target type of the decider. Each decision carries the triggers of its
   type. The decider plans each fire with its own schema, and freezes the

@@ -742,6 +742,26 @@ async fn local_where_flow(ctx: &WorkflowContext, _input: Value) -> Result<String
         .map_err(|e| e.to_string())
 }
 
+/// A local activity that sends two live chunks. It waits first, so that a
+/// stream subscriber is in place.
+#[activity(local = true)]
+async fn local_speak(ctx: &ActivityContext, _n: i64) -> Result<String, String> {
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    ctx.publish_progress(json!({ "text": "hel" }))
+        .map_err(|e| e.to_string())?;
+    ctx.publish_progress(json!({ "text": "lo" }))
+        .map_err(|e| e.to_string())?;
+    Ok(format!("pid-{}", std::process::id()))
+}
+
+/// Runs [`local_speak`] once as a local activity.
+#[workflow]
+async fn local_speak_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
+    ctx.execute_local_activity(&local_speak_info(), 0)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// The worker knobs of one process.
 #[derive(Default)]
 struct Knobs {
@@ -860,7 +880,8 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             remote_run_budget,
             remote_ledger_flow,
             remote_where_flow,
-            local_where_flow
+            local_where_flow,
+            local_speak_flow
         ])
         .workflows(vec![email_flow_with_schema()])
         .signals(vec![schema_go()])
@@ -885,7 +906,8 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             remote_llm_step,
             remote_ledger_step,
             remote_whereami,
-            local_whereami
+            local_whereami,
+            local_speak
         ])
         .dags(dags![proc_dag, fail_dag])
         .sqlite_path(control_file(dir))
@@ -3849,6 +3871,80 @@ async fn a_remote_activity_chunk_reaches_a_stream_of_its_driver() {
     assert_eq!(frames[0]["_harvest_activity"]["attempt"], 1);
     assert_eq!(frames[1]["_harvest_activity"]["index"], 1);
     assert_replays(history_in(&file, &exec), remote_speak_flow_info()).await;
+    fleet.database_fleet().close_all().await;
+}
+
+/// A sibling decides a run of the `slow` queue, which the driver does not
+/// serve. The local activity of the cycle runs on the sibling. The decision
+/// claim writes its live chunks to the market row. The driver of the file
+/// relays them, as it relays the chunks of a remote activity. So a
+/// subscriber of `GET /workflows/{id}/stream` on the driver gets both
+/// chunks, in order, as `activity` frames. Inline twin:
+/// `remote_progress::an_inline_local_activity_hands_its_chunks_to_its_sink`.
+/// Postgres twin, where `NOTIFY` reaches each process:
+/// `activity_progress_db_tests::a_local_activity_sends_its_live_chunks`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_decided_local_activity_chunk_reaches_a_stream_of_its_driver() {
+    use autumn_web::reexports::axum;
+    use tower::ServiceExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let fleet = fleet_of(&client);
+    let decider = Sibling::spawn_with(dir.path(), "drive", &[], &[(QUEUES_VAR, "default,slow")]);
+    let slot = fleet_slot_shards(N).unwrap()[2];
+    let response = client
+        .post("/harvest/workflows/local_speak_flow/start")
+        .json(&json!({
+            "workflow_id": id_on("local_speak_flow", slot, "lspeak"),
+            "input": null,
+            "queue": "slow",
+        }))
+        .send()
+        .await;
+    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    assert_eq!(response.status.as_u16(), 201, "{body}");
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+    let file = slot_file(&client, slot);
+    let app = client.into_router();
+    let resp = app
+        .oneshot(
+            axum::http::Request::get(format!("/harvest/workflows/{exec}/stream"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let body = tokio::time::timeout(
+        Duration::from_secs(30),
+        axum::body::to_bytes(resp.into_body(), usize::MAX),
+    )
+    .await
+    .expect("the stream ends with its run")
+    .unwrap();
+    let body = String::from_utf8_lossy(&body);
+
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(
+        output_in(&file, &exec),
+        json!(format!("pid-{}", decider.child.id())),
+        "the sibling runs the local activity"
+    );
+    let frames = activity_frames(&body);
+    let texts: Vec<&Value> = frames.iter().map(|frame| &frame["data"]).collect();
+    assert_eq!(
+        texts,
+        [&json!({ "text": "hel" }), &json!({ "text": "lo" })],
+        "body: {body}"
+    );
+    assert_eq!(
+        frames[0]["_harvest_activity"]["activity_type"],
+        "local_speak"
+    );
+    assert_eq!(frames[0]["_harvest_activity"]["attempt"], 1);
+    assert_eq!(frames[1]["_harvest_activity"]["index"], 1);
+    assert_replays(history_in(&file, &exec), local_speak_flow_info()).await;
     fleet.database_fleet().close_all().await;
 }
 
