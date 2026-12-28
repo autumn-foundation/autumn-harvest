@@ -1922,10 +1922,13 @@ retire a key while the market holds a row sealed under it. A row that does
 not open fails its attempt, and the next publish seals the work again under
 the active key. A verdict whose local body ran and that does not seal or
 open fails its run instead, as a Postgres local result that does not encode
-fails it. The inbox of the control database is not sealed yet. It
-holds the payload of a cross-file signal, the body of a front op and the
-outcome of an awaited run in clear while its row lives. An erasure
-tombstones them.
+fails it. A local result that the payload store does not take fails its run
+too, so the body never runs again. A Postgres local result never goes to
+the payload store. The inbox of the control database seals the payload of a
+cross-file signal, the input of a child start, the body of a front op and
+the outcome of an awaited run with the codecs of the app. Each process of
+the fleet needs the same codec keys. The rotation sweep does not reach an
+inbox row. An erasure tombstones its fields, sealed or not.
 Key activation and retirement keep the Postgres key state table and its
 fail-closed checks on each file. See
 [`sqlite-plugin.md`](sqlite-plugin.md). The Redis backend does not use the

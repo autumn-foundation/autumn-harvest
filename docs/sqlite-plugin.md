@@ -2487,16 +2487,27 @@ rows of each erased run, and a driver sync deletes each row that no live
 work names. The rotation sweep does not reach a market row. So do not
 retire a key while the market holds a row sealed under it. A row that does
 not open fails its attempt, and the next publish seals the work again.
-The inbox of the control database is not sealed yet. Its rows hold the
-payload of a cross-file signal, the body of a front op and the outcome of
-an awaited run in clear while they live. An erasure tombstones them.
+The rows of the inbox of the control database hold the same envelopes.
+The process that posts an op seals the payload of a cross-file signal,
+the input and the context headers of a child start, and the body of a
+front op. The driver that runs the op seals its outcome, and the outcome
+of an awaited run too. Each side opens a payload in memory only. Search
+attributes stay clear, as in the run row. So each process of the fleet
+needs the same codec keys. A front op that does not open answers `500`,
+and a relay op that does not open waits in the inbox until a driver with
+the key reads it. A row written in clear before this change still opens.
+The rotation sweep does not reach an inbox row, so do not retire a key
+while the inbox holds a row sealed under it. An erasure tombstones the
+fields of a row, sealed or not.
 
 ### Payload store
 
 The plugin opens each SQLite file with the `PayloadStore` of the builder,
 behind its `payload_offload_threshold`. Each payload field over the
 threshold then goes to the store when the runtime appends its event, as on
-Postgres. The history keeps a small reference, and a cap counts that
+Postgres. A local activity result goes to the store too, but a Postgres
+worker keeps a local result inline. A local result that the store does not
+take fails its run, so the local body never runs again. The history keeps a small reference, and a cap counts that
 reference. A fan-out with the result writer stores each result in the store
 too. Each reader of the plugin reads an offloaded payload back from the
 store, so the history routes that decode payloads also inflate them. The

@@ -3457,9 +3457,13 @@ of the Postgres `cross_shard_child` module:
   parent. A reset and a fork copy the start event of each child of their
   source, so an erasure of the copy leaves the child of the source, as on
   Postgres.
-- A purge removes the history of a parent. So an erasure of a purged parent
-  does not reach a child whose result was delivered, on either backend.
-  Erase that child by its own id.
+- A purge removes the history of a parent. A purge with a summary policy
+  keeps each started child as a link of the summary, in the transaction of
+  the delete, and the summary GC removes the links with the summary. So an
+  erasure of a purged parent still reaches a child whose result was
+  delivered, as on Postgres. A parent purged before the links existed has
+  none, on either backend. Erase a delivered child of such a parent by its
+  own id.
 
 A runtime with no fleet cannot relay. The cycle of a child of another slot
 then fails closed with `SqliteError::ShardUnavailable`, and the run waits

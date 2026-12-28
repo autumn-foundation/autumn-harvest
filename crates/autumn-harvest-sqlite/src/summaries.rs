@@ -75,13 +75,29 @@ const INSERT_SUMMARY: &str = "\
          search_attrs, result, error, parent_exec_id, summarized_at) \
     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
 
+/// The child links of each summarized run of a batch. `?1` is a JSON array
+/// of run ids, and `?2` and `?3` are the child start event types.
+///
+/// The history names each started child. The purge removes the history, so
+/// the summary keeps the ids. The erasure takes only the children in
+/// another file. A repeat writes no second row.
+const INSERT_CHILD_LINKS: &str = "\
+    INSERT OR IGNORE INTO harvest_summary_child_links (parent_exec_id, child_exec_id) \
+    SELECT e.exec_id, json_extract(e.event_json, '$.data.child_id') \
+      FROM harvest_events e \
+     WHERE e.exec_id IN (SELECT value FROM json_each(?1)) \
+       AND json_extract(e.event_json, '$.type') IN (?2, ?3) \
+       AND json_extract(e.event_json, '$.data.child_id') IS NOT NULL \
+       AND EXISTS (SELECT 1 FROM harvest_execution_summaries s WHERE s.exec_id = e.exec_id)";
+
 /// Demote each run of `ids` into a summary row under `policy`. Returns the
 /// rows written.
 ///
 /// `ids` is a JSON array of run ids. The caller deletes the runs in the same
 /// transaction, after this call. The payload is captured only when the
 /// policy asks for it, and each captured value obeys the byte cap of the
-/// policy.
+/// policy. Each summary keeps the children that the history of its run
+/// started, as the Postgres purge does.
 pub fn demote(
     tx: &Connection,
     ids: &str,
@@ -125,6 +141,9 @@ pub fn demote(
             now_micros,
         ])?;
     }
+    let [started, detached] = autumn_harvest::erase::CHILD_START_EVENT_TYPES;
+    tx.prepare_cached(INSERT_CHILD_LINKS)?
+        .execute(params![ids, started, detached])?;
     Ok(written as u64)
 }
 

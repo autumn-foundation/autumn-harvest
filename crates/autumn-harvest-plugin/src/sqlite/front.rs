@@ -72,14 +72,15 @@ use std::time::{Duration, Instant};
 use autumn_harvest::completion_callback::DeliveryRedriveOutcome;
 use autumn_harvest::completion_trigger::{CompletionTrigger, CompletionTriggerView};
 use autumn_harvest::dlq_model::{BulkDlqFilter, BulkDlqResult, RedriveFilter, RedriveResult};
+use autumn_harvest::error::HarvestResult;
 use autumn_harvest::info::SchemaViolation;
 use autumn_harvest::quota::QuotaResource;
 use autumn_harvest::types::ExternalActivityToken;
 use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
-    Admission, AdmittedUpdate, DeadLetterSelection, InboxOutcome, SignalDelivery,
-    SignalWithStartOutcome, SqliteError, StartOptions, StartOutcome, UpdateWithStartOutcome,
-    tombstone_fields, tombstone_listed,
+    Admission, AdmittedUpdate, DeadLetterSelection, FieldVisit, InboxField, InboxOutcome,
+    SignalDelivery, SignalWithStartOutcome, SqliteError, StartOptions, StartOutcome,
+    UpdateWithStartOutcome, erase_field, visit_fields, visit_listed,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1028,31 +1029,49 @@ impl FrontOp {
     /// still parses. A signal by key holds its payload, and a query its
     /// args. A generic write lists its payload fields in `erase`.
     pub fn erase_json(op: &mut Value) -> usize {
+        Self::visit_json(op, &mut erase_field).unwrap_or_default()
+    }
+
+    /// Call `visit` on each payload field that the JSON form `op` of a
+    /// front op holds, as [`erase_json`](Self::erase_json) reads them.
+    /// Returns how many fields `visit` changed.
+    ///
+    /// The input of a start takes the event rule, as its started event
+    /// does. Its memo and its context headers take the column rule. Its
+    /// search attributes stay in clear, as the file keeps them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error of `visit`.
+    pub fn visit_json(op: &mut Value, visit: &mut FieldVisit<'_>) -> HarvestResult<usize> {
         match op.get("front").and_then(Value::as_str) {
             Some("start") => {
-                let mut changed = tombstone_fields(op, &["input"]);
+                let mut changed = visit_fields(op, &["input"], InboxField::Event, visit)?;
                 if let Some(options) = op.get_mut("options") {
-                    changed += tombstone_fields(options, &["memo"]);
+                    changed += visit_fields(options, &["memo"], InboxField::Column, visit)?;
                     if options["search_attributes"]
                         .as_object()
                         .is_some_and(|attributes| !attributes.is_empty())
                     {
-                        changed += tombstone_fields(options, &["search_attributes"]);
+                        changed += visit_fields(
+                            options,
+                            &["search_attributes"],
+                            InboxField::Clear,
+                            visit,
+                        )?;
                     }
-                    if let Some(headers) = options.get_mut("context_headers")
-                        && !headers.is_null()
-                    {
-                        *headers = Value::Null;
-                        changed += 1;
-                    }
+                    changed +=
+                        visit_fields(options, &["context_headers"], InboxField::Headers, visit)?;
                 }
-                changed
+                Ok(changed)
             }
-            Some("signal" | "signal_by_key") => tombstone_fields(op, &["payload"]),
-            Some("update") => tombstone_fields(op, &["input"]),
-            Some("query") => tombstone_fields(op, &["args"]),
-            Some("write") => tombstone_listed(op, "erase"),
-            _ => 0,
+            Some("signal" | "signal_by_key") => {
+                visit_fields(op, &["payload"], InboxField::Event, visit)
+            }
+            Some("update") => visit_fields(op, &["input"], InboxField::Event, visit),
+            Some("query") => visit_fields(op, &["args"], InboxField::Event, visit),
+            Some("write") => visit_listed(op, "erase", visit),
+            _ => Ok(0),
         }
     }
 
@@ -1198,6 +1217,20 @@ pub enum FrontAnswer {
 }
 
 impl FrontAnswer {
+    /// The answer to a front op whose payload does not open under the
+    /// codecs of the driver. The front then gets a refusal, not a wait to
+    /// its deadline. The text names no codec message.
+    pub fn unopened_op(front: &str) -> Self {
+        Self::Refused(WireError::Status {
+            status: 500,
+            message: format!(
+                "the driver of the file cannot open the payload of the front op '{front}' with \
+                 its payload codecs; check that each process holds the same codec keys"
+            ),
+            refusal: None,
+        })
+    }
+
     /// The answer to a front op that this build does not know: the op of
     /// a newer front. The newer front then gets a refusal, not a wait to
     /// its deadline.
