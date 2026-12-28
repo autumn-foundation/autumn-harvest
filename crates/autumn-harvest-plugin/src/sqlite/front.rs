@@ -656,6 +656,9 @@ front_writes! {
     ReadLineageLevel(super::lineage_reads::ReadLineageLevel),
     /// The probe of the unexpanded leaves of a tree read, in each file.
     ProbeLineage(super::lineage_reads::ProbeLineage),
+    /// The parents of one file with a child that retention demoted into a
+    /// summary row.
+    ProbeSummaryChildren(super::lineage_reads::ProbeSummaryChildren),
     /// One more window of the relay rows of a children page, in one file.
     ReadPendingStarts(super::lineage_reads::ReadPendingStarts),
     /// The runs that one file holds of the unlisted relay children of a

@@ -15,7 +15,10 @@
 //!   records it, and drops the row, in one transaction.
 //!
 //! A slot that no host serves keeps the row pending. The child never falls
-//! back to the parent file. A full quota of the child file defers the start,
+//! back to the parent file. A target that fails a step, or that this host
+//! cannot open, counts one failed attempt of the row. The row then waits
+//! its backoff, as a Postgres relay row waits after a target error. An op
+//! that waits for its owner in the inbox counts no attempt. A full quota of the child file defers the start,
 //! and the row waits its backoff. A quota key that the child file refuses
 //! fails the parent with the refusal text, and the row goes. A refusal in
 //! the parent file fails the parent the same way. A child that its file does not hold after a
@@ -97,6 +100,27 @@ impl Record {
     }
 }
 
+/// Why a child op gave no answer.
+enum Miss {
+    /// The op waits for the owner of the file in the inbox, or the inbox
+    /// cannot take it now. The row keeps its backoff.
+    Wait,
+    /// The target file failed the op, or this host cannot read the file.
+    /// The row counts one failed attempt and waits its backoff.
+    Failed(String),
+}
+
+impl Miss {
+    /// The record of a step that missed: a failure counts an attempt, and a
+    /// wait keeps the row as it is.
+    fn record(self) -> Option<Record> {
+        match self {
+            Self::Wait => None,
+            Self::Failed(error) => Some(Record::Failed(error)),
+        }
+    }
+}
+
 /// The turn key of the row of `child` in the relay.
 fn turn_of(child: ExecutionId) -> String {
     format!("child:{child}")
@@ -106,6 +130,33 @@ fn turn_of(child: ExecutionId) -> String {
 /// has one row, so a retry reads the outcome of the first post.
 fn inbox_id_of(child: ExecutionId, verb: &str) -> String {
     format!("{}@{verb}", turn_of(child))
+}
+
+/// The miss of an answer that the step `verb` does not expect. The text
+/// names the kind of the answer only, so it holds no payload.
+fn unexpected(verb: &str, answer: &ChildAnswer) -> Miss {
+    let kind = match answer {
+        ChildAnswer::Started => "started",
+        ChildAnswer::Deferred(_) => "deferred",
+        ChildAnswer::Refused(_) => "refused",
+        ChildAnswer::Live => "live",
+        ChildAnswer::Settled { .. } => "settled",
+        ChildAnswer::NotFound => "not found",
+        _ => "unknown",
+    };
+    Miss::Failed(format!(
+        "the {verb} of the child gave an unexpected answer: {kind}"
+    ))
+}
+
+impl Miss {
+    /// The text of a failure. A wait has a fixed text.
+    fn into_text(self) -> String {
+        match self {
+            Self::Wait => "the op waits in the inbox".to_owned(),
+            Self::Failed(error) => error,
+        }
+    }
 }
 
 impl Relay {
@@ -185,7 +236,10 @@ impl Relay {
     /// until a later pass.
     async fn child_step(&self, row: &CrossSlotChild) -> Option<Record> {
         let observed = if row.status == CrossShardChildStatus::Started {
-            self.observe(row.child).await
+            match self.observe(row.child).await {
+                Ok(observed) => Some(observed),
+                Err(miss) => return miss.record(),
+            }
         } else {
             None
         };
@@ -218,8 +272,8 @@ impl Relay {
     }
 
     /// Read `child` in its file: its state, and the event of its parent
-    /// when it is terminal. `None` is a file that cannot answer now.
-    async fn observe(&self, child: ExecutionId) -> Option<(String, Option<WorkflowEvent>)> {
+    /// when it is terminal. A [`Miss`] is a file that cannot answer now.
+    async fn observe(&self, child: ExecutionId) -> Result<(String, Option<WorkflowEvent>), Miss> {
         let place = self.file_of(child).await;
         match self
             .child_op(
@@ -230,20 +284,20 @@ impl Relay {
             )
             .await?
         {
-            ChildAnswer::Settled { state, event } => Some((state, Some(event))),
-            ChildAnswer::Live => Some((LIVE.to_owned(), None)),
+            ChildAnswer::Settled { state, event } => Ok((state, Some(event))),
+            ChildAnswer::Live => Ok((LIVE.to_owned(), None)),
             ChildAnswer::NotFound => {
                 tracing::warn!(
                     %child,
                     "a cross-slot child no longer exists in its file; its parent gets a failure"
                 );
                 let failure = autumn_harvest::failure::decode_workflow_failure(GONE_ERROR);
-                Some((
+                Ok((
                     GONE.to_owned(),
                     Some(WorkflowEvent::child_workflow_failed_typed(child, &failure)),
                 ))
             }
-            _ => None,
+            other => Err(unexpected("observe", &other)),
         }
     }
 
@@ -274,7 +328,11 @@ impl Relay {
                 row.child.shard()
             )));
         }
-        match self.child_op(place, row.child, "start", op).await? {
+        let answer = match self.child_op(place, row.child, "start", op).await {
+            Ok(answer) => answer,
+            Err(miss) => return miss.record(),
+        };
+        match answer {
             ChildAnswer::Started => Some(Record::Started),
             ChildAnswer::Deferred(reason) => Some(Record::Failed(reason)),
             ChildAnswer::Refused(reason) => {
@@ -286,7 +344,7 @@ impl Relay {
                 );
                 Some(Record::Refused(reason))
             }
-            _ => None,
+            other => Some(Record::Failed(unexpected("start", &other).into_text())),
         }
     }
 
@@ -299,17 +357,21 @@ impl Relay {
         done: Record,
     ) -> Option<Record> {
         let place = self.file_of(child).await;
-        match self.child_op(place, child, verb, op).await? {
+        let answer = match self.child_op(place, child, verb, op).await {
+            Ok(answer) => answer,
+            Err(miss) => return miss.record(),
+        };
+        match answer {
             ChildAnswer::Settled { .. } | ChildAnswer::NotFound => Some(done),
             ChildAnswer::Live => Some(Record::Failed(format!(
                 "the child is still live after the {verb}"
             ))),
-            _ => None,
+            other => Some(Record::Failed(unexpected(verb, &other).into_text())),
         }
     }
 
-    /// Run `op` on `child` in the file at `place`. `None` is a file that
-    /// cannot answer now.
+    /// Run `op` on `child` in the file at `place`. A [`Miss`] is a file
+    /// that cannot answer now.
     ///
     /// A file of this process runs the op through its driver. A file that
     /// another process or host drives gets the op through the inbox. A miss
@@ -320,26 +382,32 @@ impl Relay {
         child: ExecutionId,
         verb: &str,
         op: InboxOp,
-    ) -> Option<ChildAnswer> {
+    ) -> Result<ChildAnswer, Miss> {
         let outcome = match place {
             Located::File(file) => file
                 .run(move |runtime| runtime.run_inbox_op(&op))
                 .await
-                .ok()?
-                .inspect_err(|error| {
+                .map_err(|error| Miss::Failed(format!("the {verb} of the child failed: {error}")))?
+                .map_err(|error| {
                     tracing::debug!(%error, %child, "a cross-slot child op failed");
-                })
-                .ok()?,
-            Located::Elsewhere(remote) => {
-                self.through_inbox(&inbox_id_of(child, verb), &remote, &op, false)
-                    .await?
+                    Miss::Failed(format!("the {verb} of the child failed: {error}"))
+                })?,
+            Located::Elsewhere(remote) => self
+                .through_inbox(&inbox_id_of(child, verb), &remote, &op, false)
+                .await
+                .ok_or(Miss::Wait)?,
+            Located::Absent => return Ok(ChildAnswer::NotFound),
+            Located::Uninspected => {
+                return Err(Miss::Failed(format!(
+                    "the file of the child cannot be read here for its {verb}"
+                )));
             }
-            Located::Absent => return Some(ChildAnswer::NotFound),
-            Located::Uninspected => return None,
         };
         match outcome {
-            InboxOutcome::Child(answer) => Some(answer),
-            _ => None,
+            InboxOutcome::Child(answer) => Ok(answer),
+            _ => Err(Miss::Failed(format!(
+                "the {verb} of the child gave no child answer"
+            ))),
         }
     }
 

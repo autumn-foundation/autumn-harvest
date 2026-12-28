@@ -24,7 +24,6 @@ use autumn_harvest::payload_codec::{LossyDecodeOutcome, PayloadCodecs};
 use autumn_harvest::queue;
 use autumn_harvest::schema::{
     harvest_events, harvest_task_queue, harvest_task_queue_ext, harvest_timers,
-    harvest_workflow_executions,
 };
 use autumn_harvest::stall_diagnosis::{
     ExternalHandoffFacts, NdBlockFacts, PendingChildFacts, PendingTimerFacts,
@@ -988,29 +987,16 @@ pub async fn build_diagnosis_report(
     // `pending_child` for a parent genuinely parked elsewhere. That masks an awaited signal or
     // condition, which only the replay drive, ranked BELOW children, can see. It even masks a lost
     // workflow task as healthy for as long as the detached child runs.
-    snapshot.children = harvest_workflow_executions::table
-        .filter(harvest_workflow_executions::parent_id.eq(Some(exec_uuid)))
-        .filter(harvest_workflow_executions::parent_close_policy.is_null())
-        .filter(harvest_workflow_executions::state.ne_all([
-            "COMPLETED",
-            "FAILED",
-            "CANCELLED",
-            "TIMED_OUT",
-            "CONTINUED_AS_NEW",
-            "TERMINATED",
-        ]))
-        .order(harvest_workflow_executions::id.asc())
-        .select((
-            harvest_workflow_executions::id,
-            harvest_workflow_executions::state,
-        ))
-        .load::<(uuid::Uuid, String)>(&mut conn)
+    // A child can live on another shard than its parent, so the read asks
+    // every shard. A relay row of an awaited child that waits for its start
+    // counts too: the parent waits on that child.
+    snapshot.children = super::open_children::open_children_on_shards(api_state, exec_id)
         .await
-        .map_err(database_error)?
         .into_iter()
-        .map(|(child_exec_id, child_state)| PendingChildFacts {
-            child_exec_id: child_exec_id.to_string(),
-            child_state,
+        .filter(|child| !child.detached)
+        .map(|child| PendingChildFacts {
+            child_exec_id: child.exec_id.to_string(),
+            child_state: child.state,
         })
         .collect();
 

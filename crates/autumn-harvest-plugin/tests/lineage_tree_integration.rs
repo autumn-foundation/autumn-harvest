@@ -1423,8 +1423,9 @@ async fn a_children_page_shows_a_child_that_its_child_read_did_not_list() {
         assert_eq!(item_ids(&page), expected, "{filter}: {page}");
     }
 
-    // A deep read reads each child run of the level. It keeps the relay
-    // row, as a tree level keeps it, so the late child shows there too.
+    // A deep read reads each child run of the level. It probes the held
+    // run of the relay row, as a page does, so the late child shows there
+    // too.
     let (_, deep) = get_json(&app, &format!("{base}?limit=10&depth=1")).await;
     assert_eq!(deep["status"], "complete", "{deep}");
     assert_eq!(item_ids(&deep), sorted_ids(&[listed, late]), "{deep}");
@@ -2295,5 +2296,259 @@ async fn success_metric_depth_six_two_hundred_nodes_returns_in_one_call() {
     assert!(
         elapsed.as_secs() < 5,
         "one call took {elapsed:?}; a per-parent walk regression is the usual cause"
+    );
+}
+
+/// The API router and the Vantage router of one state.
+fn build_app_with_ui(pool: HarvestDbPool, router: ShardRouter) -> (HarvestApiApp, HarvestApiApp) {
+    let api_state = HarvestApiState::new();
+    api_state.set_admin_auth_boundary(true);
+    api_state.install_storage_pool(pool);
+    api_state.install(HarvestApiRuntime::new(
+        Arc::new(HandlerRegistry::new(vec![], vec![])),
+        Arc::new(DagCatalog::default()),
+        Arc::new(Vec::new()),
+        Some("lineage-test".to_string()),
+        vec!["default".to_string()],
+        SchedulerMonitor::offline(),
+        HarvestRetentionRuntime::disabled(autumn_harvest::RetentionConfig::default()),
+        router,
+    ));
+    (
+        harvest_api_router(api_state.clone()),
+        autumn_harvest_plugin::harvest_ui_router(api_state),
+    )
+}
+
+/// The body of a `GET` of `uri` on `app` as text.
+async fn get_text(app: &HarvestApiApp, uri: &str) -> (StatusCode, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("x-harvest-admin", "true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("GET request");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Add a relay row on `conn` for `child` of `parent`, with the target shard
+/// `target`.
+async fn insert_pending_start_on(
+    conn: &mut AsyncPgConnection,
+    parent: ExecutionId,
+    child: ExecutionId,
+    target: i32,
+) {
+    use autumn_harvest::schema::harvest_cross_shard_children as relay;
+
+    diesel::insert_into(relay::table)
+        .values(&autumn_harvest::models::NewCrossShardChildRow {
+            child_exec_id: child.as_uuid(),
+            parent_exec_id: parent.as_uuid(),
+            target_shard: target,
+            status: "PENDING_START".to_owned(),
+            parent_close_policy: None,
+            workflow_name: "child_wf".to_owned(),
+            child_spec: json!({}),
+        })
+        .execute(conn)
+        .await
+        .expect("insert the relay row");
+}
+
+/// A children page asks the target shard of each relay row for the run of
+/// its child. A target shard outside the expected shards of the page, such
+/// as a shard that this node has no pool for, cannot answer. The relay row
+/// stays, and the page is partial and names that shard. Before the fix the
+/// page dropped that error and answered complete. Postgres only: a SQLite
+/// slot that no file serves reads as an absent child.
+#[tokio::test]
+async fn a_children_page_names_a_target_shard_outside_the_expected_set() {
+    let (admin, _guard) = setup_server().await;
+    let (app, mut conn) = single_shard_app(&admin).await;
+    let root = insert(&mut conn, Spec::root("root")).await;
+    let child = ExecutionId::new_for_shard(ShardId::new(7));
+    insert_pending_start_on(&mut conn, root, child, 7).await;
+
+    let (status, page) = get_json(&app, &format!("/workflows/{root}/children")).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["status"], "partial", "{page}");
+    let unavailable: Vec<i64> = page["unavailable_shards"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|shard| shard["shard_id"].as_i64())
+        .collect();
+    assert_eq!(unavailable, [7], "{page}");
+    assert_eq!(item(&page, child)["status"], "PendingStart", "{page}");
+}
+
+/// Add `count` relay rows of `root` on `conn0` whose children shard 1 holds
+/// already, with no parent link, so no child read lists them.
+async fn held_backlog(
+    conn0: &mut AsyncPgConnection,
+    conn1: &mut AsyncPgConnection,
+    root: ExecutionId,
+    count: i64,
+) {
+    let base = Timestamp::now() - SignedDuration::from_hours(1);
+    for n in 0..count {
+        let name = format!("held-{root}-{n}");
+        let child = ExecutionId::new_for_shard(ShardId::new(1));
+        insert_pending_start_at(
+            conn0,
+            root,
+            child.as_uuid(),
+            base + SignedDuration::from_secs(n),
+        )
+        .await;
+        insert_as(
+            conn1,
+            child,
+            Spec {
+                parent: None,
+                ..Spec::child(root, &name, n - 100).on_shard(1)
+            },
+        )
+        .await;
+    }
+}
+
+/// A children page reads at most `MAX_PENDING_WINDOWS` windows of relay
+/// rows from one shard. Each relay row here belongs to a child that shard 1
+/// holds, and `?status=PendingStart` leaves each such run out, so no row
+/// fills the window. A page of one child reads two rows a window. A
+/// backlog of more than eight windows makes the page stop at the cap, and
+/// the page is partial with the reason of the cap. A smaller backlog stays
+/// complete. Twin of the SQLite `a_relay_backlog_past_the_window_cap_marks_the_page_partial`.
+#[tokio::test]
+async fn a_relay_backlog_past_the_window_cap_marks_the_page_partial() {
+    let (admin, _guard) = setup_server().await;
+    let url0 = create_shard_db(&admin, &unique("lineage_c0")).await;
+    let url1 = create_shard_db(&admin, &unique("lineage_c1")).await;
+    let mut conn0 = AsyncPgConnection::establish(&url0).await.expect("shard 0");
+    let mut conn1 = AsyncPgConnection::establish(&url1).await.expect("shard 1");
+    let small = insert(&mut conn0, Spec::root("small")).await;
+    held_backlog(&mut conn0, &mut conn1, small, 6).await;
+    let large = insert(&mut conn0, Spec::root("large")).await;
+    held_backlog(&mut conn0, &mut conn1, large, 20).await;
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url0));
+    pools.insert(ShardId::new(1), build_pool(&url1));
+    let app = build_app(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0, 1]),
+    );
+
+    let (status, whole) = get_json(
+        &app,
+        &format!("/workflows/{small}/children?status=PendingStart&limit=1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{whole}");
+    assert_eq!(whole["status"], "complete", "{whole}");
+    assert_eq!(item_ids(&whole), [] as [String; 0], "{whole}");
+
+    let (status, capped) = get_json(
+        &app,
+        &format!("/workflows/{large}/children?status=PendingStart&limit=1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{capped}");
+    assert_eq!(capped["status"], "partial", "{capped}");
+    assert_eq!(capped["unavailable_shards"][0]["shard_id"], 0, "{capped}");
+    assert!(
+        capped["unavailable_shards"][0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("relay backlog")),
+        "{capped}"
+    );
+    assert_eq!(item_ids(&capped), [] as [String; 0], "{capped}");
+
+    // A deep read stops at the same cap.
+    let (status, deep) = get_json(
+        &app,
+        &format!("/workflows/{large}/children?status=PendingStart&limit=1&depth=1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deep}");
+    assert_eq!(deep["status"], "partial", "{deep}");
+}
+
+/// The stack, the diagnosis and the UI detail of a run list its open
+/// children from every shard. A child on another shard than its parent
+/// shows, and so does a relay row that waits for its start. Before the fix
+/// each read asked the shard of the run only. Twin of the SQLite
+/// `the_stack_diagnosis_and_detail_list_children_in_other_slot_files`.
+#[tokio::test]
+async fn the_stack_diagnosis_and_detail_list_children_on_other_shards() {
+    let (admin, _guard) = setup_server().await;
+    let url0 = create_shard_db(&admin, &unique("lineage_o0")).await;
+    let url1 = create_shard_db(&admin, &unique("lineage_o1")).await;
+    let mut conn0 = AsyncPgConnection::establish(&url0).await.expect("shard 0");
+    let mut conn1 = AsyncPgConnection::establish(&url1).await.expect("shard 1");
+    let root = insert(&mut conn0, Spec::root("root")).await;
+    let away = insert(&mut conn1, Spec::child(root, "away", 1).on_shard(1)).await;
+    let waiting = ExecutionId::new_for_shard(ShardId::new(1));
+    insert_pending_start_on(&mut conn0, root, waiting, 1).await;
+
+    let mut pools = BTreeMap::new();
+    pools.insert(ShardId::new(0), build_pool(&url0));
+    pools.insert(ShardId::new(1), build_pool(&url1));
+    let (app, ui) = build_app_with_ui(
+        HarvestDbPool::sharded(ShardedDbPool::from_map(pools, ShardId::new(0))),
+        router_for(&[0, 1]),
+    );
+
+    let (status, stack) = get_json(&app, &format!("/workflows/{root}/stack")).await;
+    assert_eq!(status, StatusCode::OK, "{stack}");
+    let listed: BTreeMap<String, String> = stack["pending_child_workflows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|child| {
+            (
+                child["child_exec_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                child["state"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed.get(&away.to_string()).map(String::as_str),
+        Some("RUNNING"),
+        "{stack}"
+    );
+    assert_eq!(
+        listed.get(&waiting.to_string()).map(String::as_str),
+        Some("PENDING_START"),
+        "{stack}"
+    );
+    assert_eq!(listed.len(), 2, "{stack}");
+
+    let (status, diagnosis) = get_json(&app, &format!("/workflows/{root}/diagnose")).await;
+    assert_eq!(status, StatusCode::OK, "{diagnosis}");
+    assert_eq!(
+        diagnosis["blocked_on"]["type"], "pending_child",
+        "{diagnosis}"
+    );
+
+    let (status, page) = get_text(&ui, &format!("/workflows/{root}")).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(
+        page.contains(&away.to_string()),
+        "the detail lists the child"
     );
 }

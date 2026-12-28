@@ -35,8 +35,8 @@ use super::fanout::{OwnerWatch, ShardFile};
 use super::front::Forward;
 use super::{HarvestSqlite, HarvestSqliteError};
 use crate::lineage::{
-    HeldSplit, LineageLimits, LineageTreeReport, LineageWalk, PendingPage, PendingPageRows,
-    PendingStart, lineage_root_node,
+    LineageLimits, LineageTreeReport, LineageWalk, PendingPage, PendingPageRows, PendingStart,
+    lineage_root_node,
 };
 use crate::shard_fanout::{FanoutStatus, UnavailableShard};
 
@@ -52,6 +52,17 @@ pub struct ReadLineageLevel {
     /// How the level reads the relay rows that wait for their start.
     #[serde(default)]
     pub pending: PendingRead,
+    /// Whether the level reads the child runs. A level reads its relay rows
+    /// in one op and its child runs in a second op, so that the relay rows
+    /// of every file come first. See [`crate::lineage::relay_rows_first`].
+    /// An op of an older host has no such field, and reads both.
+    #[serde(default = "reads_children")]
+    pub children: bool,
+}
+
+/// The default of [`ReadLineageLevel::children`].
+const fn reads_children() -> bool {
+    true
 }
 
 /// How one level of a lineage walk reads the relay rows that wait for
@@ -127,6 +138,7 @@ impl Forward for ReadLineageLevel {
             parents,
             limit,
             pending,
+            children,
         } = self;
         file.read(move |reader| {
             let pending = match pending {
@@ -134,10 +146,12 @@ impl Forward for ReadLineageLevel {
                 PendingRead::Page(page) => reader.pending_child_starts_page(&parents, &page)?,
                 PendingRead::Skip => Vec::new(),
             };
-            Ok(LineageLevel {
-                children: reader.children(&parents, limit)?,
-                pending,
-            })
+            let children = if children {
+                reader.children(&parents, limit)?
+            } else {
+                Vec::new()
+            };
+            Ok(LineageLevel { children, pending })
         })
         .await
     }
@@ -174,6 +188,31 @@ impl Forward for ProbeLineage {
             Ok(found)
         })
         .await
+    }
+}
+
+/// The parents of one file that have a child that retention demoted into a
+/// summary row. Retention collects the run of such a child, so a tree walk
+/// cannot see it. The tree names these parents, as on Postgres.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeSummaryChildren {
+    /// The parents to probe.
+    pub parents: Vec<ExecutionId>,
+}
+
+impl Forward for ProbeSummaryChildren {
+    type Output = Vec<ExecutionId>;
+    const READ: bool = true;
+
+    /// A missing slot file holds no summary.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { parents } = self;
+        file.read(move |reader| reader.parents_with_summary_children(&parents))
+            .await
     }
 }
 
@@ -303,19 +342,34 @@ async fn each_file<W: Forward + Clone + Sync>(
 
 /// Send the op that `op_of` gives for the shard of each file, as
 /// [`each_file`] does. A file with no op gets no answer.
+///
+/// A file of this host answers at once, one file at a time, so the fan-out
+/// holds one open file at a time. A slot of another host answers through
+/// the inbox, and a host that is down answers only at the deadline. So the
+/// ops to other hosts all go out first, and the read waits for them
+/// together. A level over many hosts that are down then waits one
+/// deadline, not one for each host. The answers come back in shard order.
 async fn each_file_with<W: Forward + Sync>(
     state: &ApiState,
     owners: &mut OwnerWatch,
     op_of: impl Fn(i32) -> Option<W>,
 ) -> Vec<(i32, Result<W::Output, String>)> {
     let mut answers = Vec::new();
-    let watch = std::mem::replace(owners, OwnerWatch::new());
+    let mut remote = Vec::new();
+    let watch = std::mem::take(owners);
     let mut files = super::fanout::lineage_files(state, watch);
     while let Some(ShardFile { shard_id, file }) = files.next().await {
         let Some(op) = op_of(shard_id) else {
             continue;
         };
         let answer = match file {
+            Ok(Some(handle)) if handle.is_front() => {
+                remote.push(async move {
+                    let answer = handle.forward(op).await;
+                    (shard_id, answer.map_err(|error| error.to_string()))
+                });
+                continue;
+            }
             Ok(Some(handle)) => handle.forward(op).await,
             Ok(None) => op.absent(),
             Err(error) => Err(error),
@@ -323,6 +377,8 @@ async fn each_file_with<W: Forward + Sync>(
         answers.push((shard_id, answer.map_err(|error| error.to_string())));
     }
     *owners = files.into_owners();
+    answers.extend(futures::future::join_all(remote).await);
+    answers.sort_by_key(|(shard_id, _)| *shard_id);
     answers
 }
 
@@ -487,13 +543,23 @@ pub(super) struct Descendants {
     pub(super) unavailable_shards: Vec<UnavailableShard>,
 }
 
+/// The state that both reads of one lineage level change: the tally of
+/// the shards, and the owner watch of the walk.
+#[derive(Default)]
+struct Reads {
+    tally: Tally,
+    owners: OwnerWatch,
+}
+
 /// Walk the descendants of `root` for the children page of `filters`. See
 /// [`Descendants`].
 ///
 /// The page reads its relay rows with [`PendingPage`], as on Postgres. A
 /// status filter that selects no relay row reads none. Page mode reads the
-/// run of each relay row that no child read listed, with
-/// [`crate::lineage::split_held`]. A deep read keeps such a row.
+/// run of each relay row from its target file, with
+/// [`crate::lineage::split_held`], at each depth. Each level
+/// reads the relay rows of every file before the child runs of any file,
+/// with [`crate::lineage::relay_rows_first`].
 pub(super) async fn descendants(
     state: &ApiState,
     root: ExecutionId,
@@ -501,9 +567,7 @@ pub(super) async fn descendants(
 ) -> Descendants {
     let page = PendingPage::of(filters);
     let page = page.as_ref();
-    let held = (filters.max_depth == 0).then_some(filters);
-    let mut tally = Tally::default();
-    let mut owners = OwnerWatch::new();
+    let mut reads = Reads::default();
     let mut rows = Vec::new();
     let mut seen = HashSet::from([root]);
     let mut frontier = vec![root];
@@ -511,16 +575,54 @@ pub(super) async fn descendants(
         if frontier.is_empty() {
             break;
         }
-        let op = ReadLineageLevel {
-            parents: frontier,
-            limit: None,
-            pending: page.map_or(PendingRead::Skip, |page| {
-                PendingRead::Page(sqlite_page(page))
-            }),
-        };
+        let parents = frontier;
+        let seen_before = &seen;
+        let ((pending, started), level) = crate::lineage::relay_rows_first(
+            &mut reads,
+            async |reads: &mut Reads| {
+                let Some(page) = page else {
+                    return (Vec::new(), Vec::new());
+                };
+                let op = ReadLineageLevel {
+                    parents: parents.clone(),
+                    limit: None,
+                    pending: PendingRead::Page(sqlite_page(page)),
+                    children: false,
+                };
+                let answers = each_file(state, &mut reads.owners, &op).await;
+                let windows = reads
+                    .tally
+                    .absorb(answers)
+                    .into_iter()
+                    .map(|(shard_id, level)| (shard_id, level.pending))
+                    .collect();
+                pending_page(
+                    state,
+                    reads,
+                    PageLevel {
+                        parents: &parents,
+                        first: page,
+                        filters,
+                    },
+                    windows,
+                    seen_before,
+                )
+                .await
+            },
+            async |reads: &mut Reads| {
+                let op = ReadLineageLevel {
+                    parents: parents.clone(),
+                    limit: None,
+                    pending: PendingRead::Skip,
+                    children: true,
+                };
+                let answers = each_file(state, &mut reads.owners, &op).await;
+                reads.tally.absorb(answers)
+            },
+        )
+        .await;
         let mut next = Vec::new();
-        let mut windows = Vec::new();
-        for (shard_id, level) in tally.absorb(each_file(state, &mut owners, &op).await) {
+        for (shard_id, level) in level {
             for child in level.children {
                 // A corrupt parent link can form a cycle. Each run counts once.
                 if seen.insert(child.exec_id) {
@@ -528,29 +630,19 @@ pub(super) async fn descendants(
                     rows.push(child_row(child, depth, shard_id));
                 }
             }
-            windows.push((shard_id, level.pending));
         }
-        if let Some(page) = page {
-            let (pending, started) = pending_page(
-                state,
-                &mut tally,
-                &mut owners,
-                PageLevel {
-                    parents: &op.parents,
-                    first: page,
-                    held,
-                },
-                windows,
-                &seen,
-            )
-            .await;
-            for run in started {
-                if seen.insert(run.exec_id) {
-                    rows.push(run);
-                }
+        // The child read can list a child that the relay read gave too.
+        // That child shows once, as the child read gives it. Its own
+        // children belong to the next level.
+        for mut run in started {
+            if seen.insert(run.exec_id) {
+                next.push(run.exec_id);
+                run.depth = depth;
+                rows.push(run);
             }
-            for start in pending {
-                seen.insert(start.child);
+        }
+        for start in pending {
+            if seen.insert(start.child) {
                 rows.push(start.child_row(depth));
             }
         }
@@ -558,8 +650,8 @@ pub(super) async fn descendants(
     }
     Descendants {
         rows,
-        status: tally.children_status(),
-        unavailable_shards: tally.unavailable(),
+        status: reads.tally.children_status(),
+        unavailable_shards: reads.tally.unavailable(),
     }
 }
 
@@ -570,26 +662,26 @@ struct PageLevel<'a> {
     parents: &'a [ExecutionId],
     /// The first window of each file.
     first: &'a PendingPage,
-    /// The filters of a page that reads the run of each relay row that no
-    /// child read listed. `None` for a deep read.
-    held: Option<&'a crate::api::WorkflowChildrenFilters>,
+    /// The filters of the page. They apply to the run of each relay row.
+    filters: &'a crate::api::WorkflowChildrenFilters,
 }
 
 /// The relay rows of the parents of `level` on one children page, from
 /// the first window of each file in `windows`. See [`PendingPage`].
 ///
-/// A row whose child is in `seen` drops. With the filters of a page, the
-/// read asks the target file of each row left for the run of its child.
+/// A row whose child is in `seen` drops. The read asks the target file of
+/// each row left for the run of its child.
 /// See [`crate::lineage::split_held`]. The second value holds
 /// the runs that show in place of a relay row. Each such run counts toward
 /// the window, as [`PendingPageRows`] says. A file whose full window
 /// left the page short gives its next window, until each file fills the
 /// page or runs out. A file that fails a next window counts as
-/// unavailable, and its rows drop, as on Postgres.
+/// unavailable, and its rows drop, as on Postgres. A file that reaches the
+/// window cap keeps its rows, and counts as unavailable with
+/// [`crate::lineage::capped_reason`].
 async fn pending_page(
     state: &ApiState,
-    tally: &mut Tally,
-    owners: &mut OwnerWatch,
+    reads: &mut Reads,
     level: PageLevel<'_>,
     windows: Vec<(i32, Vec<PendingChildStart>)>,
     seen: &HashSet<ExecutionId>,
@@ -597,7 +689,7 @@ async fn pending_page(
     let PageLevel {
         parents,
         first,
-        held,
+        filters,
     } = level;
     let mut kept: BTreeMap<i32, PendingPageRows> = BTreeMap::new();
     let mut pages: BTreeMap<i32, PendingPage> = windows
@@ -606,30 +698,23 @@ async fn pending_page(
         .collect();
     let mut answers = windows;
     loop {
-        let mut reads = Vec::new();
+        let mut windows_read = Vec::new();
         for (shard_id, read) in answers {
             let Some(page) = pages.remove(&shard_id) else {
                 continue;
             };
             let read: Vec<PendingStart> = read.into_iter().map(pending_start).collect();
             let left = crate::lineage::unstarted(read.clone(), |child| seen.contains(&child));
-            reads.push((shard_id, page, read, left));
+            windows_read.push((shard_id, page, read, left));
         }
-        let runs = if held.is_some() {
-            let unlisted: Vec<PendingStart> = reads
-                .iter()
-                .flat_map(|(_, _, _, left)| left.iter().cloned())
-                .collect();
-            held_children(state, tally, owners, &unlisted).await
-        } else {
-            Vec::new()
-        };
+        let unlisted: Vec<PendingStart> = windows_read
+            .iter()
+            .flat_map(|(_, _, _, left)| left.iter().cloned())
+            .collect();
+        let runs = held_children(state, &mut reads.tally, &mut reads.owners, &unlisted).await;
         let mut more = BTreeMap::new();
-        for (shard_id, page, read, left) in reads {
-            let split = match held {
-                Some(filters) => crate::lineage::split_held(left, runs.clone(), filters),
-                None => HeldSplit::unsplit(left),
-            };
+        for (shard_id, page, read, left) in windows_read {
+            let split = crate::lineage::split_held(left, runs.clone(), filters);
             let rows = kept.entry(shard_id).or_default();
             if let Some(next) = rows.absorb(&page, &read, split) {
                 more.insert(shard_id, next);
@@ -638,14 +723,14 @@ async fn pending_page(
         if more.is_empty() {
             break;
         }
-        let replies = each_file_with(state, owners, |shard_id| {
+        let replies = each_file_with(state, &mut reads.owners, |shard_id| {
             more.get(&shard_id).map(|page| ReadPendingStarts {
                 parents: parents.to_vec(),
                 page: sqlite_page(page),
             })
         })
         .await;
-        answers = tally.absorb(replies);
+        answers = reads.tally.absorb(replies);
         for shard_id in more.keys() {
             if !answers.iter().any(|(answered, _)| answered == shard_id)
                 && let Some(rows) = kept.get_mut(shard_id)
@@ -657,7 +742,14 @@ async fn pending_page(
     }
     let mut pending = Vec::new();
     let mut started = Vec::new();
-    for rows in kept.into_values() {
+    for (shard_id, rows) in kept {
+        if rows.capped {
+            reads
+                .tally
+                .errors
+                .entry(shard_id)
+                .or_insert_with(crate::lineage::capped_reason);
+        }
         pending.extend(rows.pending);
         started.extend(rows.started);
     }
@@ -671,8 +763,7 @@ pub(super) async fn lineage_report(
     root: &LineageChildRow,
     limits: LineageLimits,
 ) -> LineageTreeReport {
-    let mut tally = Tally::default();
-    let mut owners = OwnerWatch::new();
+    let mut reads = Reads::default();
     let mut walk = LineageWalk::new(root.exec_id, limits);
     let mut frontier = vec![root.exec_id.as_uuid()];
     for depth in 1..=limits.max_depth {
@@ -682,27 +773,45 @@ pub(super) async fn lineage_report(
         // One row past the budget, so the walk sees an overflow. The relay
         // rows use the same window, so a relay backlog costs one window too.
         let window = walk.fetch_window();
-        let op = ReadLineageLevel {
-            parents: frontier.into_iter().map(ExecutionId::from_uuid).collect(),
+        let parents: Vec<ExecutionId> = frontier.into_iter().map(ExecutionId::from_uuid).collect();
+        let level_op = |pending, children| ReadLineageLevel {
+            parents: parents.clone(),
             limit: Some(window.sqlite_limit()),
-            pending: PendingRead::Limit,
+            pending,
+            children,
         };
+        let (relay, level) = crate::lineage::relay_rows_first(
+            &mut reads,
+            async |reads: &mut Reads| {
+                let op = level_op(PendingRead::Limit, false);
+                let answers = each_file(state, &mut reads.owners, &op).await;
+                reads.tally.absorb(answers)
+            },
+            async |reads: &mut Reads| {
+                let op = level_op(PendingRead::Skip, true);
+                let answers = each_file(state, &mut reads.owners, &op).await;
+                reads.tally.absorb(answers)
+            },
+        )
+        .await;
         let mut rows = Vec::new();
         let mut pending = Vec::new();
         let mut saturated = false;
         let mut full = BTreeSet::new();
-        for (shard_id, level) in tally.absorb(each_file(state, &mut owners, &op).await) {
+        for (shard_id, level) in level {
             if window.is_full(level.children.len()) {
                 full.insert(shard_id);
+                saturated = true;
             }
-            saturated |=
-                window.is_full(level.children.len()) || window.is_full(level.pending.len());
             rows.extend(
                 level
                     .children
                     .into_iter()
                     .map(|child| lineage_row(child, shard_id)),
             );
+        }
+        for (_, level) in relay {
+            saturated |= window.is_full(level.pending.len());
             pending.extend(level.pending.into_iter().map(pending_start));
         }
         let found: HashSet<ExecutionId> = rows.iter().map(|row| row.exec_id).collect();
@@ -710,7 +819,7 @@ pub(super) async fn lineage_report(
         // A full window can leave out a child that the relay created
         // already. So its target file says whether it holds the child.
         let cut = crate::lineage::cut_by_window(&unlisted, &full);
-        let held = started_children(state, &mut tally, &mut owners, &cut).await;
+        let held = started_children(state, &mut reads.tally, &mut reads.owners, &cut).await;
         rows.extend(
             crate::lineage::unstarted(unlisted, |child| held.contains(&child))
                 .into_iter()
@@ -726,16 +835,151 @@ pub(super) async fn lineage_report(
         let op = ProbeLineage {
             parents: frontier.into_iter().map(ExecutionId::from_uuid).collect(),
         };
-        let with_children: Vec<uuid::Uuid> = tally
-            .absorb(each_file(state, &mut owners, &op).await)
+        let answers = each_file(state, &mut reads.owners, &op).await;
+        let with_children: Vec<uuid::Uuid> = reads
+            .tally
+            .absorb(answers)
             .into_iter()
             .flat_map(|(_, parents)| parents)
             .map(|parent| parent.as_uuid())
             .collect();
         walk.record_probe_result(&with_children);
     }
+    // Retention can demote a terminal child into a summary row while its
+    // parent is still live. Its run is then gone, so the walk above cannot
+    // see it. The probe asks for every admitted node, not only the leaves,
+    // as on Postgres.
+    let admitted = walk.admitted_ids();
+    if !admitted.is_empty() {
+        let op = ProbeSummaryChildren {
+            parents: admitted.into_iter().map(ExecutionId::from_uuid).collect(),
+        };
+        let answers = each_file(state, &mut reads.owners, &op).await;
+        let parents: Vec<uuid::Uuid> = reads
+            .tally
+            .absorb(answers)
+            .into_iter()
+            .flat_map(|(_, parents)| parents)
+            .map(|parent| parent.as_uuid())
+            .collect();
+        walk.record_retained_summary_parents(&parents);
+    }
     let mut report = walk.finish(lineage_root_node(root));
-    report.status = tally.tree_status();
-    report.unavailable_shards = tally.unavailable();
+    report.status = reads.tally.tree_status();
+    report.unavailable_shards = reads.tally.unavailable();
     report
+}
+
+/// One open child of a run, for the stack and the diagnosis.
+#[derive(Debug, Clone)]
+pub(super) struct OpenChild {
+    /// The id of the child.
+    pub(super) exec_id: ExecutionId,
+    /// The workflow type of the child.
+    pub(super) workflow_name: String,
+    /// The state of the child, or `PENDING_START` for a relay row.
+    pub(super) state: String,
+    /// Whether the child is detached. A detached child never wakes its
+    /// parent.
+    pub(super) detached: bool,
+}
+
+/// Log each file of a read of the children of `parent` that failed. The
+/// stack, the diagnosis and the UI detail have no `partial` marker.
+fn warn_failed(reads: &Reads, parent: ExecutionId) {
+    for failed in reads.tally.unavailable() {
+        tracing::warn!(
+            shard_id = failed.shard_id,
+            %parent,
+            reason = %failed.reason,
+            "a file gave no children of the run"
+        );
+    }
+}
+
+/// The open children of `parent` in every file of the lineage fan-out, in
+/// id order. A relay row that waits for its start shows as
+/// [`crate::lineage::PENDING_START`].
+///
+/// Slot mode can place a child in another slot file, so the read asks
+/// each file, as a children page does. It reads the relay rows first, with
+/// [`crate::lineage::relay_rows_first`]. A child that both reads give
+/// shows once, as its run. Outside slot mode it reads the file of the
+/// request.
+pub(super) async fn open_children(state: &ApiState, parent: ExecutionId) -> Vec<OpenChild> {
+    let mut reads = Reads::default();
+    let level_op = |pending, children| ReadLineageLevel {
+        parents: vec![parent],
+        limit: None,
+        pending,
+        children,
+    };
+    let (relay, level) = crate::lineage::relay_rows_first(
+        &mut reads,
+        async |reads: &mut Reads| {
+            let op = level_op(PendingRead::Limit, false);
+            let answers = each_file(state, &mut reads.owners, &op).await;
+            reads.tally.absorb(answers)
+        },
+        async |reads: &mut Reads| {
+            let op = level_op(PendingRead::Skip, true);
+            let answers = each_file(state, &mut reads.owners, &op).await;
+            reads.tally.absorb(answers)
+        },
+    )
+    .await;
+    warn_failed(&reads, parent);
+    let mut children: Vec<OpenChild> = level
+        .into_iter()
+        .flat_map(|(_, level)| level.children)
+        .filter(|child| !crate::api::is_terminal_state(&child.state))
+        .map(|child| OpenChild {
+            exec_id: child.exec_id,
+            detached: child.detached,
+            workflow_name: child.workflow_name,
+            state: child.state,
+        })
+        .collect();
+    let mut shown: HashSet<ExecutionId> = children.iter().map(|child| child.exec_id).collect();
+    children.extend(
+        relay
+            .into_iter()
+            .flat_map(|(_, level)| level.pending)
+            .filter(|start| shown.insert(start.child))
+            .map(|start| OpenChild {
+                exec_id: start.child,
+                detached: start.parent_close_policy.is_some(),
+                workflow_name: start.workflow_name,
+                state: crate::lineage::PENDING_START.to_owned(),
+            }),
+    );
+    children.sort_by_key(|child| child.exec_id.as_uuid());
+    children
+}
+
+/// The direct child runs of `parent` in every file of the lineage fan-out,
+/// oldest start first, at most `limit`. The UI detail shows them.
+pub(super) async fn direct_children(
+    state: &ApiState,
+    parent: ExecutionId,
+    limit: u32,
+) -> Vec<ChildRun> {
+    let mut reads = Reads::default();
+    let op = ReadLineageLevel {
+        parents: vec![parent],
+        limit: Some(limit),
+        pending: PendingRead::Skip,
+        children: true,
+    };
+    let answers = each_file(state, &mut reads.owners, &op).await;
+    let mut children: Vec<ChildRun> = reads
+        .tally
+        .absorb(answers)
+        .into_iter()
+        .flat_map(|(_, level)| level.children)
+        .collect();
+    warn_failed(&reads, parent);
+    children.sort_by_key(|child| (child.started_at, child.exec_id.as_uuid()));
+    children.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    children
 }

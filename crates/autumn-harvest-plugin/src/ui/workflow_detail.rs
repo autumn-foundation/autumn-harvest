@@ -41,7 +41,6 @@ use autumn_harvest::schema::harvest_external_tasks;
 use autumn_harvest::schema::harvest_signals;
 use autumn_harvest::schema::harvest_task_queue;
 use autumn_harvest::schema::harvest_timers;
-use autumn_harvest::schema::harvest_workflow_executions;
 use autumn_harvest::types::ExecutionId as HarvestExecutionId;
 use autumn_web::error::AutumnError;
 use autumn_web::extract::Path;
@@ -299,16 +298,11 @@ pub(super) async fn render_workflow_detail_page(
         .collect();
     signal_update_events.reverse();
 
-    // Load direct children (cap at 50 to avoid overwhelming the UI).
-    let children: Vec<WorkflowExecution> = harvest_workflow_executions::table
-        .filter(harvest_workflow_executions::parent_id.eq(Some(exec_uuid)))
-        .order(harvest_workflow_executions::created_at.asc())
-        .limit(50)
-        .select(WorkflowExecution::as_select())
-        .load(&mut conn)
-        .await
-        .map_err(database_error)
-        .map_err(map_error)?;
+    // Load direct children (cap at 50 to avoid overwhelming the UI). A
+    // child can live on another shard than its parent, so the read asks
+    // every shard.
+    let children: Vec<WorkflowExecution> =
+        crate::api::open_children::direct_children_on_shards(api_state, exec_id, 50).await;
 
     // Load blocked-on data for non-terminal workflows. Reuse the #252
     // activity-result payload cap as the response-side guard for heartbeat

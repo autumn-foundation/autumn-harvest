@@ -1245,8 +1245,8 @@ async fn a_children_page_shows_a_child_that_its_child_read_did_not_list() {
         assert_eq!(item_ids(&page), expected, "{filter}: {page}");
     }
 
-    // A deep read keeps the relay row, as a tree level keeps it, so the
-    // late child shows there too.
+    // A deep read probes the held run of the relay row, as a page does, so
+    // the late child shows there too.
     let deep = read(&host.client, &format!("{base}?limit=10&depth=1")).await;
     assert_eq!(deep["status"], "complete", "{deep}");
     assert_eq!(item_ids(&deep), sorted(&[listed, &late]), "{deep}");
@@ -1380,5 +1380,254 @@ async fn a_children_page_counts_its_held_runs_toward_its_window() {
         Some(next.as_str()),
         "{second}"
     );
+    host.close_all().await;
+}
+
+/// Start a `slot_flow` run on the slot `slot`, so its file exists. Wait
+/// until it completes. Returns the run.
+async fn finished_run_on(host: &Host, slot_id: i32, name: &str) -> String {
+    let id = id_on(2, "slot_flow", slot(slot_id), name);
+    let exec = start(&host.client, "slot_flow", &id, json!(false)).await;
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{exec}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    exec
+}
+
+/// Add `count` relay rows of `parent` to `home_file` whose children
+/// `away_file` holds already, with no parent link, so no child read lists
+/// them.
+fn held_backlog(home_file: &Path, away_file: &Path, parent: &str, away: i32, count: i64) {
+    let started_at = jiff::Timestamp::now().as_microsecond();
+    let recorded_at = jiff::Timestamp::now().as_millisecond() - 3_600_000;
+    for n in 0..count {
+        let child = autumn_harvest::types::ExecutionId::new().to_string();
+        open(away_file)
+            .execute(
+                "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state, \
+                 started_at) VALUES (?1, 'xlineage_leaf', 'null', 'RUNNING', ?2)",
+                rusqlite::params![child.as_str(), started_at + n],
+            )
+            .expect("add a held child");
+        open(home_file)
+            .execute(
+                "INSERT INTO harvest_cross_shard_children (child_exec_id, parent_exec_id, \
+                 target_shard, status, workflow_name, child_spec, created_at, attempts, \
+                 last_attempt_at) \
+                 VALUES (?1, ?2, ?3, 'PENDING_START', 'xlineage_leaf', '{}', ?4, 1, ?5)",
+                rusqlite::params![child.as_str(), parent, away, recorded_at + n, i64::MAX / 2],
+            )
+            .expect("hold the relay row");
+    }
+}
+
+/// A children page reads at most `MAX_PENDING_WINDOWS` windows of relay
+/// rows from one file. Each relay row here belongs to a child that the
+/// away file holds, and `?status=PendingStart` leaves each such run out, so
+/// no row fills the window. A page of one child reads two rows a window. A
+/// backlog of more than eight windows makes the page stop at the cap, and
+/// the page is partial with the reason of the cap. A smaller backlog stays
+/// complete. Twin of the Postgres
+/// `a_relay_backlog_past_the_window_cap_marks_the_page_partial`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_backlog_past_the_window_cap_marks_the_page_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let away = 8192;
+    let small = finished_run_on(&host, 0, "cap_small").await;
+    let large = finished_run_on(&host, 0, "cap_large").await;
+    finished_run_on(&host, away, "cap_warm").await;
+    let home_file = host.slot_file(slot(0));
+    let away_file = host.slot_file(slot(away));
+    held_backlog(&home_file, &away_file, &small, away, 6);
+    held_backlog(&home_file, &away_file, &large, away, 20);
+
+    let whole = read(
+        &host.client,
+        &format!("/workflows/{small}/children?status=PendingStart&limit=1"),
+    )
+    .await;
+    assert_eq!(whole["status"], "complete", "{whole}");
+    assert!(item_ids(&whole).is_empty(), "{whole}");
+
+    let capped = read(
+        &host.client,
+        &format!("/workflows/{large}/children?status=PendingStart&limit=1"),
+    )
+    .await;
+    assert_eq!(capped["status"], "partial", "{capped}");
+    assert!(
+        capped["unavailable_shards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|shard| shard["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("relay backlog"))),
+        "{capped}"
+    );
+    assert!(item_ids(&capped).is_empty(), "{capped}");
+
+    // A deep read stops at the same cap.
+    let deep = read(
+        &host.client,
+        &format!("/workflows/{large}/children?status=PendingStart&limit=1&depth=1"),
+    )
+    .await;
+    assert_eq!(deep["status"], "partial", "{deep}");
+    host.close_all().await;
+}
+
+/// The stack, the diagnosis and the UI detail of a run list its open
+/// children from every slot file. A child in another file than its parent
+/// shows, and so does a relay row that waits for its start. Before the fix
+/// each read asked the file of the run only. Twin of the Postgres
+/// `the_stack_diagnosis_and_detail_list_children_on_other_shards`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stack_diagnosis_and_detail_list_children_in_other_slot_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let away = 8192;
+    let away_file = refuse_leaves_on(&host, away).await;
+    let id = id_on(2, "xlineage_pinned", slot(0), "open_children");
+    let parent = start(&host.client, "xlineage_pinned", &id, json!(away)).await;
+    let home_file = host.slot_file(slot(0));
+    let waiting = recorded_pending_child(&host.client, &parent, &home_file).await;
+    // A running child of the parent in another file. The refusal trigger
+    // of that file stops only `xlineage_leaf` runs.
+    let other = autumn_harvest::types::ExecutionId::new().to_string();
+    open(&away_file)
+        .execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state, \
+             started_at, parent_exec_id) \
+             VALUES (?1, 'xlineage_other', 'null', 'RUNNING', ?2, ?3)",
+            rusqlite::params![
+                other.as_str(),
+                jiff::Timestamp::now().as_microsecond(),
+                parent.as_str()
+            ],
+        )
+        .expect("add a child in another file");
+    assert!(!holds(&away_file, &waiting));
+
+    let stack = read(&host.client, &format!("/workflows/{parent}/stack")).await;
+    let listed: std::collections::BTreeMap<String, String> = stack["pending_child_workflows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|child| {
+            (
+                child["child_exec_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                child["state"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed.get(&other).map(String::as_str),
+        Some("RUNNING"),
+        "{stack}"
+    );
+    assert_eq!(
+        listed.get(&waiting).map(String::as_str),
+        Some("PENDING_START"),
+        "{stack}"
+    );
+    assert_eq!(listed.len(), 2, "{stack}");
+
+    let diagnosis = read(&host.client, &format!("/workflows/{parent}/diagnose")).await;
+    assert_eq!(
+        diagnosis["blocked_on"]["type"], "pending_child",
+        "{diagnosis}"
+    );
+
+    let page = host
+        .client
+        .get(&format!("/harvest/ui/workflows/{parent}"))
+        .send()
+        .await;
+    page.assert_ok();
+    assert!(page.text().contains(&other), "the detail lists the child");
+    host.close_all().await;
+}
+
+/// A tree names a node whose child retention demoted into a summary row.
+/// The summary row sits in another slot file than its parent. Twin of the
+/// Postgres `a_child_demoted_into_a_retention_summary_is_reported_not_silently_dropped`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_demoted_into_a_retention_summary_is_reported_not_silently_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let root = finished_run_on(&host, 0, "summary_root").await;
+    finished_run_on(&host, 8192, "summary_warm").await;
+    let now = jiff::Timestamp::now().as_microsecond();
+    open(&host.slot_file(slot(8192)))
+        .execute(
+            "INSERT INTO harvest_execution_summaries (exec_id, workflow_name, workflow_id, \
+             state, started_at, completed_at, parent_exec_id, summarized_at) \
+             VALUES (?1, 'xlineage_leaf', 'demoted', 'FAILED', ?2, ?2, ?3, ?2)",
+            rusqlite::params![
+                autumn_harvest::types::ExecutionId::new().to_string(),
+                now,
+                root.as_str()
+            ],
+        )
+        .expect("add a summary child");
+
+    let body = read(&host.client, &format!("/workflows/{root}/tree")).await;
+    let named: Vec<&str> = body["retained_summary_parent_ids"]
+        .as_array()
+        .expect("retained_summary_parent_ids must be present")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(named, [root.as_str()], "{body}");
+    host.close_all().await;
+}
+
+/// The cross-slot relay counts each failed start of a child on its row. A
+/// refused start records an attempt and its error, so the relay backs off
+/// as the Postgres relay does. Before the fix the relay retried a refused
+/// start at its fixed cadence, with no count. Twin of the Postgres relay
+/// backoff of `harvest_cross_shard_children`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_cross_slot_start_counts_its_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let away = 8192;
+    refuse_leaves_on(&host, away).await;
+    let id = id_on(2, "xlineage_pinned", slot(0), "backoff");
+    let parent = start(&host.client, "xlineage_pinned", &id, json!(away)).await;
+    let home_file = host.slot_file(slot(0));
+    let child = recorded_pending_child(&host.client, &parent, &home_file).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (attempts, error): (i64, Option<String>) = open(&home_file)
+            .query_row(
+                "SELECT attempts, last_error FROM harvest_cross_shard_children \
+                 WHERE child_exec_id = ?1",
+                [child.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read the relay row");
+        if attempts >= 1 {
+            let error = error.unwrap_or_default();
+            assert!(
+                error.contains("the test refuses the child"),
+                "the row records the refusal: {error}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the relay never counted an attempt"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     host.close_all().await;
 }

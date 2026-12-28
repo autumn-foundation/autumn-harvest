@@ -903,13 +903,14 @@ impl PendingStart {
 /// page size plus one.
 /// A status filter without [`PENDING_START`] reads no relay row.
 ///
-/// A read drops each relay row whose child a shard gives already. A full
-/// window with a dropped row can leave the page short of its window. Only
-/// then does the read take the next window, past the last row that it
-/// read. So the page keeps the order, the next cursor and the filter
-/// results of a read of every relay row. A page with no dropped row reads
-/// one window. A run that shows in place of a relay row counts as a row of
-/// the page. See [`PendingPageRows`].
+/// A read drops each relay row whose child its target shard holds
+/// already. A full window with a dropped row can leave the page short of
+/// its window. Only then does the read take the next window, past the last
+/// row that it read. So the page keeps the order, the next cursor and the
+/// filter results of a read of every relay row. A page with no dropped row
+/// reads one window. A run that shows in place of a relay row counts as a
+/// row of the page. A page reads at most [`MAX_PENDING_WINDOWS`] windows.
+/// See [`PendingPageRows`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingPage {
     window: FetchWindow,
@@ -990,7 +991,8 @@ impl PendingPage {
 /// [`children_by_target`]. A tree level asks only for the rows of
 /// [`cut_by_window`], and drops each row whose child the shard holds. A
 /// children page shows the run of that child in place of the row, with
-/// [`split_held`].
+/// [`split_held`]. Each read takes its relay rows first. See
+/// [`relay_rows_first`].
 pub fn unstarted(
     pending: Vec<PendingStart>,
     found: impl Fn(ExecutionId) -> bool,
@@ -1027,12 +1029,13 @@ pub fn children_by_target(pending: &[PendingStart]) -> BTreeMap<i32, Vec<Executi
 ///
 /// Only a full window can cut a child that the relay created already. So
 /// only such a row asks its target shard, with [`children_by_target`]. A
-/// level reads the child runs of a shard before the relay rows of another
-/// shard. The relay can create a child between those two reads. A target
-/// whose window is not full cut no child, so its row stays, and the level
-/// shows it as `PENDING_START`. That row is stale, but the child shows. A
-/// full window marks the level truncated, so a child that a drop hides
-/// there still counts as cut.
+/// level reads its relay rows before its child runs, with
+/// [`relay_rows_first`]. So a child that the relay created before the
+/// child read is in that read, unless a full window cut it. A target whose
+/// window is not full cut no child. Its row stays only when the relay
+/// created the child after the child read, so the row shows the state at
+/// that read. A full window marks the level truncated, so a child that a
+/// drop hides there still counts as cut.
 #[must_use]
 pub fn cut_by_window(unlisted: &[PendingStart], full: &BTreeSet<i32>) -> Vec<PendingStart> {
     unlisted
@@ -1042,8 +1045,34 @@ pub fn cut_by_window(unlisted: &[PendingStart], full: &BTreeSet<i32>) -> Vec<Pen
         .collect()
 }
 
-/// What a children page shows for the relay rows of one window that no
-/// child read of the page listed. See [`split_held`].
+/// Run the two reads of one lineage level in their safe order: the relay
+/// rows first, then the child runs. Returns both results.
+///
+/// The relay creates a child, then marks its relay row done in another
+/// transaction. A level that read the child runs first could miss the
+/// child, and then miss its relay row too, when the relay did both steps
+/// between the two reads. In this order, a relay row that the read missed
+/// was done before the relay read began. Its child existed then, so the
+/// child read finds it, unless a filter, the cursor or a full window
+/// leaves it out. A relay row that the read got either names a child that
+/// the child read finds, or shows as [`PENDING_START`]. So no child goes
+/// missing. Each backend reads each level of a children page, a children
+/// read with `?depth` and a tree with this rule.
+///
+/// `ctx` is the state that both reads change, such as the tally of the
+/// shards that failed.
+pub async fn relay_rows_first<C, R, K>(
+    ctx: &mut C,
+    relay_rows: impl AsyncFnOnce(&mut C) -> R,
+    child_runs: impl AsyncFnOnce(&mut C) -> K,
+) -> (R, K) {
+    let relay = relay_rows(ctx).await;
+    let children = child_runs(ctx).await;
+    (relay, children)
+}
+
+/// What a children page shows for the relay rows of one window. See
+/// [`split_held`].
 #[derive(Debug, Clone, Default)]
 pub struct HeldSplit {
     /// The relay rows whose child no target shard holds yet. Each shows as
@@ -1054,16 +1083,28 @@ pub struct HeldSplit {
     pub started: Vec<WorkflowChildRow>,
 }
 
-impl HeldSplit {
-    /// The split of a read that asks for no run: each row of `pending`
-    /// stays. A children read with `?depth` keeps each such row.
-    #[must_use]
-    pub const fn unsplit(pending: Vec<PendingStart>) -> Self {
-        Self {
-            pending,
-            started: Vec::new(),
-        }
-    }
+/// The most relay windows that one children page reads from one shard or
+/// slot file.
+///
+/// A run that the cursor or a status filter leaves out is not a row of the
+/// page, so it does not count toward the window. A waiting row past such a
+/// run can still be a row of the page. So without a cap, a page with a
+/// cursor, or with `?status=PendingStart`, can read each window of a
+/// backlog of relay rows whose runs exist already. Each window costs one
+/// relay query and one target query. The cap bounds that cost. A page that
+/// reaches it marks its shard unavailable, with [`capped_reason`], so the
+/// page is `partial`. The cap is a constant here, so a later change of it,
+/// or a change on the relay side, changes no wire shape.
+pub const MAX_PENDING_WINDOWS: usize = 8;
+
+/// The reason of a shard whose relay rows reached [`MAX_PENDING_WINDOWS`]
+/// on one children page.
+#[must_use]
+pub fn capped_reason() -> String {
+    format!(
+        "the relay backlog of this shard passed {MAX_PENDING_WINDOWS} windows of \
+         the page; the page may leave out a child that waits for its start"
+    )
 }
 
 /// What one shard or slot file gives of the relay rows of one children
@@ -1072,21 +1113,17 @@ impl HeldSplit {
 /// A run that shows in place of a relay row is a row of the page, as a
 /// waiting row is. So it counts toward the window when it sorts at or
 /// before the last row read. Each relay row of a later window sorts after
-/// that row. The run of such a row can sort earlier only when no child read
-/// listed it. A filter or the cursor then leaves the run out. A full child
-/// window puts it past the page. The relay can also create it after the
-/// child read, and a page that stops at its window never read that relay
-/// row anyway.
+/// that row. The run of such a row can sort earlier only when a filter or
+/// the cursor leaves the run out, or when a full child window puts it past
+/// the page.
 ///
 /// Without that count, a backlog of relay rows whose runs exist already
 /// makes a page of one child read each window of the backlog.
 ///
 /// The count does not bound every page. A run that the cursor or a status
-/// filter leaves out is not a row of the page, so it does not count. A
-/// waiting row past such a run can still be a row of the page. So a page
-/// with a cursor, or with `?status=PendingStart`, can still read many
-/// windows of such a backlog. Each window costs one relay query and one
-/// target query. The memory bound below holds for each page.
+/// filter leaves out is not a row of the page, so it does not count. So a
+/// page reads at most [`MAX_PENDING_WINDOWS`] windows, and then sets
+/// `capped`. The memory bound below holds for each page.
 ///
 /// The page keeps at most one window of runs, in page order. Each run past
 /// that cut has a full window of runs before it. So it sorts past the page
@@ -1097,17 +1134,24 @@ pub struct PendingPageRows {
     pub pending: Vec<PendingStart>,
     /// The runs that show in place of a relay row, in page order.
     pub started: Vec<WorkflowChildRow>,
+    /// The windows that the page read.
+    pub windows: usize,
+    /// Whether the page stopped at [`MAX_PENDING_WINDOWS`] with more relay
+    /// rows to read. The caller then marks the shard unavailable.
+    pub capped: bool,
 }
 
 impl PendingPageRows {
     /// Add `split`, the split of `read`, which is one window of `page`.
-    /// Returns the window to read next, or `None` when the read is whole.
+    /// Returns the window to read next, or `None` when the read is whole or
+    /// reached [`MAX_PENDING_WINDOWS`].
     pub fn absorb(
         &mut self,
         page: &PendingPage,
         read: &[PendingStart],
         split: HeldSplit,
     ) -> Option<PendingPage> {
+        self.windows = self.windows.saturating_add(1);
         self.pending.extend(split.pending);
         self.started.extend(split.started);
         crate::api::sort_workflow_child_rows(&mut self.started);
@@ -1119,20 +1163,27 @@ impl PendingPageRows {
             .iter()
             .filter(|run| (run.started_at, run.exec_id.as_uuid()) >= key)
             .count();
-        page.next(read, self.pending.len().saturating_add(held))
+        let next = page.next(read, self.pending.len().saturating_add(held))?;
+        if self.windows >= MAX_PENDING_WINDOWS {
+            self.capped = true;
+            return None;
+        }
+        Some(next)
     }
 }
 
 /// Split `unlisted` by `held`. `unlisted` holds the relay rows of one
-/// window of a children page that no child read of the page listed.
-/// `held` holds the runs of those children that their target shards hold.
+/// window of a children page. `held` holds the runs of those children that
+/// their target shards hold.
 ///
-/// A page reads the child runs before the relay rows. So the relay can
-/// create a child between those reads, while its relay row still waits. A
-/// filter, the cursor or the window of a child read can also leave out a
-/// child that the relay created earlier. The page cannot tell these cases
-/// apart, so it reads the run of each such child from its target shard,
-/// with [`children_by_target`].
+/// A page reads its relay rows before its child runs, with
+/// [`relay_rows_first`]. So it reads the run of each relay row from its
+/// target shard, with [`children_by_target`], before any child read. The
+/// relay can create a child after the relay read, while its relay row still
+/// waits. A filter, the cursor or the window of a child read can also leave
+/// out a child that the relay created earlier. The target read finds the
+/// run in each case. The child read can list a run that the target read
+/// gave too. The page then keeps that run once.
 ///
 /// A relay row with a held run drops. The run joins the page when it
 /// passes the filters and the cursor of the page. The sort of the page
@@ -1684,12 +1735,12 @@ mod tests {
 
     /// A run that the cursor leaves out is not a row of the page, so it
     /// does not count toward the window. The waiting row past each such
-    /// run still shows. The page reads each window of the backlog to reach
-    /// it, as a read of every relay row would.
+    /// run still shows. A page reads each window of a backlog within the
+    /// window cap to reach it, as a read of every relay row would.
     #[test]
     fn a_run_before_the_cursor_does_not_fill_the_window() {
         let root = id(1);
-        let mut backlog: Vec<PendingStart> = (1..=100)
+        let mut backlog: Vec<PendingStart> = (1..=10)
             .map(|n| start(id(100 + u128::try_from(n).unwrap()), root, n))
             .collect();
         let waiting = start(id(50), root, 0);
@@ -1707,7 +1758,8 @@ mod tests {
             [waiting],
             "the waiting row past the runs shows"
         );
-        assert_eq!(read, 101, "the page reads each relay row");
+        assert_eq!(read, 11, "the page reads each relay row");
+        assert!(!rows.capped, "the backlog fits in the window cap");
     }
 
     /// A status filter that leaves out each run counts no run toward the
@@ -1715,7 +1767,7 @@ mod tests {
     #[test]
     fn a_run_that_the_status_filter_leaves_out_does_not_fill_the_window() {
         let root = id(1);
-        let mut backlog: Vec<PendingStart> = (1..=100)
+        let mut backlog: Vec<PendingStart> = (1..=10)
             .map(|n| start(id(100 + u128::try_from(n).unwrap()), root, n))
             .collect();
         let waiting = start(id(50), root, 0);
@@ -1734,7 +1786,163 @@ mod tests {
             [waiting],
             "the waiting row past the runs shows"
         );
-        assert_eq!(read, 101, "the page reads each relay row");
+        assert_eq!(read, 11, "the page reads each relay row");
+        assert!(!rows.capped, "the backlog fits in the window cap");
+    }
+
+    /// A page stops at the window cap. A backlog of held runs that the
+    /// status filter leaves out would make the page read each window. The
+    /// page reads [`MAX_PENDING_WINDOWS`] windows, then sets `capped`, so
+    /// the caller marks the page partial.
+    #[test]
+    fn a_page_stops_at_the_window_cap_and_says_so() {
+        let root = id(1);
+        let mut backlog: Vec<PendingStart> = (1..=100)
+            .map(|n| start(id(100 + u128::try_from(n).unwrap()), root, n))
+            .collect();
+        let waiting = start(id(50), root, 0);
+        backlog.push(waiting.clone());
+        let mut filters = page_filters(1);
+        filters.statuses = vec![PENDING_START.to_owned()];
+        let (rows, read) = read_held_page(&backlog, &filters, &[waiting.child], 5);
+        assert_eq!(
+            read,
+            MAX_PENDING_WINDOWS * 2,
+            "the cap of windows of two rows"
+        );
+        assert_eq!(rows.windows, MAX_PENDING_WINDOWS);
+        assert!(rows.capped, "the page says that it stopped early");
+        assert_eq!(
+            rows.pending,
+            [] as [PendingStart; 0],
+            "the waiting row is past the cap"
+        );
+
+        let mut cursor = page_filters(1);
+        cursor.cursor = Some(crate::api::WorkflowChildrenCursor {
+            started_at: t(1_001),
+            exec_id: id(101).as_uuid(),
+        });
+        let (rows, read) = read_held_page(&backlog, &cursor, &[waiting.child], 1_000);
+        assert_eq!(
+            read,
+            MAX_PENDING_WINDOWS * 2,
+            "a cursor page stops there too"
+        );
+        assert!(rows.capped);
+    }
+
+    /// A page that reads its whole backlog within the cap is not capped,
+    /// also when its last window is full.
+    #[test]
+    fn a_page_that_ends_at_the_cap_is_not_capped() {
+        let root = id(1);
+        let backlog: Vec<PendingStart> = (1..=15)
+            .map(|n| start(id(100 + u128::try_from(n).unwrap()), root, n))
+            .collect();
+        let mut filters = page_filters(1);
+        filters.statuses = vec![PENDING_START.to_owned()];
+        let (rows, read) = read_held_page(&backlog, &filters, &[], 5);
+        assert_eq!(read, 15);
+        assert_eq!(rows.windows, MAX_PENDING_WINDOWS);
+        assert!(!rows.capped, "no relay row is left to read");
+    }
+
+    /// One step of a relay that starts one child: the relay creates the
+    /// child, then marks its relay row done.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RelayStep {
+        /// The relay row waits, and no shard holds the child.
+        Waiting,
+        /// The target shard holds the child, and the relay row still waits.
+        Created,
+        /// The relay row is done, and the target shard holds the child.
+        Done,
+    }
+
+    /// A model of one lineage level and one relay. The relay takes
+    /// `steps_left` steps after the first read of the level, so it acts
+    /// between the two reads.
+    struct RaceModel {
+        step: RelayStep,
+        steps_left: u8,
+        reads: u8,
+        start: PendingStart,
+    }
+
+    impl RaceModel {
+        fn act(&mut self) {
+            self.reads += 1;
+            if self.reads != 1 {
+                return;
+            }
+            for _ in 0..self.steps_left {
+                self.step = match self.step {
+                    RelayStep::Waiting => RelayStep::Created,
+                    RelayStep::Created | RelayStep::Done => RelayStep::Done,
+                };
+            }
+        }
+
+        fn relay_rows(&mut self) -> Vec<PendingStart> {
+            let rows = match self.step {
+                RelayStep::Waiting | RelayStep::Created => vec![self.start.clone()],
+                RelayStep::Done => Vec::new(),
+            };
+            self.act();
+            rows
+        }
+
+        fn child_runs(&mut self) -> Vec<ExecutionId> {
+            let rows = match self.step {
+                RelayStep::Waiting => Vec::new(),
+                RelayStep::Created | RelayStep::Done => vec![self.start.child],
+            };
+            self.act();
+            rows
+        }
+    }
+
+    /// The level of `model`, read in the order of [`relay_rows_first`]:
+    /// each child that it shows, as a run or as a relay row.
+    fn read_race_level(model: &mut RaceModel) -> Vec<ExecutionId> {
+        let (pending, runs) = futures::executor::block_on(relay_rows_first(
+            model,
+            async |model: &mut RaceModel| model.relay_rows(),
+            async |model: &mut RaceModel| model.child_runs(),
+        ));
+        let mut shown = runs.clone();
+        shown.extend(
+            unstarted(pending, |child| runs.contains(&child))
+                .into_iter()
+                .map(|start| start.child),
+        );
+        shown
+    }
+
+    /// A relay that creates a child and marks its row done between the two
+    /// reads of a level never hides the child. The model runs the relay
+    /// from each step, with each count of steps between the reads. Each
+    /// read shows the child once.
+    #[test]
+    fn a_relay_between_the_two_reads_never_hides_the_child() {
+        let root = id(1);
+        let child = start(id(7), root, 0);
+        for step in [RelayStep::Waiting, RelayStep::Created, RelayStep::Done] {
+            for steps_left in 0..=2 {
+                let mut model = RaceModel {
+                    step,
+                    steps_left,
+                    reads: 0,
+                    start: child.clone(),
+                };
+                assert_eq!(
+                    read_race_level(&mut model),
+                    [child.child],
+                    "from {step:?} with {steps_left} relay steps"
+                );
+            }
+        }
     }
 
     #[test]
