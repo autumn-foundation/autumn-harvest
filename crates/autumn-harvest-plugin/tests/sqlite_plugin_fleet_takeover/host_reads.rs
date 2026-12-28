@@ -206,6 +206,22 @@ async fn a_by_id_schedule_route_of_one_host_reads_a_schedule_of_another() {
         let (status, text) = get(&a.client, &path).await;
         assert_eq!(status, 200, "{path}: {text}");
     }
+    let one = format!("/harvest/admin/schedules/{id}");
+    let (status, text) = get(&a.client, &one).await;
+    assert_eq!(status, 200, "{one}: {text}");
+    assert!(text.contains("host_read_flow"), "{text}");
+
+    // The owner applies the patch, and the answer reads its file.
+    let response = a
+        .client
+        .patch(&one)
+        .json(&json!({ "jitter_secs": 5 }))
+        .send()
+        .await;
+    let text = String::from_utf8_lossy(&response.body).into_owned();
+    assert_eq!(response.status.as_u16(), 200, "PATCH {one}: {text}");
+    let patched: Value = serde_json::from_str(&text).expect("a JSON entry");
+    assert_eq!(patched["jitter_secs"], 5, "{text}");
     a.close_all().await;
     b.close_all().await;
 }

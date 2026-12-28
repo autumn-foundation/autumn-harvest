@@ -437,8 +437,15 @@ fn optional_body<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> Result
         .map_err(|error| AutumnError::bad_request_msg(format!("invalid request body: {error}")))
 }
 
-/// Every schedule, read off the driver.
+/// Every schedule, read off the driver. The owner of a slot of another
+/// host answers the read.
 async fn load_all(handle: &HarvestSqlite) -> Result<Vec<ScheduleSummary>, AutumnError> {
+    if handle.is_of_another_host() {
+        return super::owned_reads::schedule_file(handle)
+            .await
+            .map(|file| file.schedules)
+            .map_err(map_error);
+    }
     handle
         .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
         .await
@@ -459,8 +466,15 @@ async fn load_one(handle: &HarvestSqlite, raw: &str) -> Result<ScheduleSummary, 
         .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {id}")))
 }
 
-/// The newest backfill of each schedule, read off the driver.
+/// The newest backfill of each schedule, read off the driver. The owner of
+/// a slot of another host answers the read.
 async fn load_backfills(handle: &HarvestSqlite) -> Result<Vec<BackfillLog>, AutumnError> {
+    if handle.is_of_another_host() {
+        return super::owned_reads::schedule_file(handle)
+            .await
+            .map(|file| file.backfills)
+            .map_err(map_error);
+    }
     handle
         .read(autumn_harvest_sqlite::SqliteReader::last_backfills)
         .await
