@@ -697,6 +697,18 @@ async fn spawns_then_panics(ctx: &WorkflowContext, _n: i64) -> Result<Value, Str
     panic!("kaboom")
 }
 
+/// Joins one child run per name of `children`.
+#[workflow]
+async fn joins_children(ctx: &WorkflowContext, children: Vec<String>) -> Result<usize, String> {
+    let runs = children
+        .iter()
+        .map(|name| ctx.spawn_child_workflow_raw(name, json!(1)));
+    let joined = futures::future::try_join_all(runs)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(joined.len())
+}
+
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 fn runtime() -> SqliteRuntime {
@@ -775,6 +787,7 @@ fn fixtures() -> Vec<WorkflowInfo> {
         holds_the_lock_info(),
         takes_the_lock_info(),
         spawns_then_panics_info(),
+        joins_children_info(),
     ]
 }
 
@@ -962,6 +975,74 @@ async fn a_parent_waits_on_a_blocked_child_and_starts_it_once() {
     );
     assert_replays(&rt, parent, "parent_of_waiter").await;
     assert_replays(&rt, child, "waits_for_go").await;
+}
+
+/// The run state reads of one drive of a parent that joins `n` children.
+async fn state_reads_of_a_join(n: usize) -> usize {
+    let mut rt = runtime();
+    let parent = rt
+        .start_workflow("joins_children", json!(vec!["child_work"; n]))
+        .unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&reads);
+    rt.observe_statements(move |trace| {
+        if trace
+            .sql
+            .starts_with("SELECT state FROM harvest_executions")
+        {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+    })
+    .unwrap();
+    rt.run_until_blocked(parent).await.unwrap();
+    assert_eq!(completed(&rt, parent), json!(n));
+    assert_eq!(children_of(&rt, parent).len(), n, "each child starts once");
+    assert_replays(&rt, parent, "joins_children").await;
+    reads.load(Ordering::Relaxed)
+}
+
+/// A parent cycle that parks on many open children reads no state per child.
+/// Each cycle once read two states per open child, so the drive was quadratic.
+#[tokio::test]
+async fn a_join_reads_run_states_in_proportion_to_its_children() {
+    let few = state_reads_of_a_join(8).await;
+    let many = state_reads_of_a_join(64).await;
+    assert!(few > 0, "the filter must match the state read");
+    assert!(
+        many <= few * 10,
+        "8 times the children took {many} reads, not {few}"
+    );
+}
+
+/// A drive runs each child that can run, past the siblings that wait.
+#[tokio::test]
+async fn a_join_drives_the_children_behind_a_blocked_sibling() {
+    let mut rt = runtime();
+    let names = ["waits_for_go", "child_work", "waits_for_go", "child_work"];
+    let parent = rt.start_workflow("joins_children", json!(names)).unwrap();
+
+    let state = rt.run_until_blocked(parent).await.unwrap();
+    let children = children_of(&rt, parent);
+    assert_eq!(children.len(), names.len());
+    assert!(
+        matches!(state, RunState::WaitingWorkflow(id) if id == children[0]),
+        "the parent waits on its first open child: {state:?}"
+    );
+    for (child, name) in children.iter().zip(names) {
+        let done = matches!(rt.outcome(*child).unwrap(), ExecutionOutcome::Completed(_));
+        assert_eq!(done, name == "child_work", "{name}");
+    }
+
+    for child in [children[2], children[0]] {
+        rt.send_signal(child, "go", json!("ready")).unwrap();
+    }
+    let state = rt.run_until_blocked(parent).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == &json!(names.len())),
+        "{state:?}"
+    );
+    assert_eq!(children_of(&rt, parent).len(), names.len());
+    assert_replays(&rt, parent, "joins_children").await;
 }
 
 /// Retention can remove a closed parent while its awaited child still runs

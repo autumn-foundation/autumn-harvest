@@ -4,7 +4,8 @@
 parent runs one decision cycle after each child ends. That cycle parks on
 each child that is still open, so it emits their start commands again.
 
-Baseline at `trunk-dev` `278b5dc`.
+Baseline at `trunk-dev` `278b5dc`. The [change](#change) below checks the open
+children in one pass: -31.22% `Ir` at N=800.
 
 ## Workload
 
@@ -76,3 +77,58 @@ The commands arrive in the order of their recorded starts. A lookup that
 goes on from the last start reads the history once per cycle. One state read
 serves a row of commands that write nothing. A lazy search stops at the first
 child that it can return. At N=800 that removes up to 34% of the `Ir`.
+
+## Change
+
+`composition::RecordedStarts` holds the history of one batch and the position
+of the last start that it found. `start_child` asks it for the recorded start.
+
+`apply_commands` keeps the last answer of the state check. A command that can
+write drops that answer, so the check after it reads the row again. The start
+of a child that the history records writes nothing, so it keeps the answer.
+
+`composition::next_awaited_run` returns the run that the driver drives next.
+It stops at the first live run that the drive did not find blocked.
+
+The events, the drive order and the reported states do not change. The
+Postgres worker already reads the open children with one query per batch, so
+it needs no twin of this change.
+
+Same harness, same session, callgrind whole program:
+
+| Shape | N | Before `Ir` | After `Ir` | Delta |
+|---|---:|---:|---:|---:|
+| `children` | 100 | 629,558,518 | 558,957,854 | -11.21% |
+| `children` | 200 | 1,854,404,055 | 1,538,714,808 | -17.02% |
+| `children` | 400 | 6,432,910,892 | 4,927,038,940 | -23.41% |
+| `children` | 800 | 25,311,762,334 | 17,408,484,559 | -31.22% |
+| `children_fleet` (control) | 200 | 566,847,290 | 562,638,191 | -0.74% |
+| `children_fleet` (control) | 400 | 1,085,070,672 | 1,071,809,571 | -1.22% |
+| `children_timeout` (control) | 200 | 1,801,926,585 | 1,805,233,364 | +0.18% |
+| `signals_timeout` (control) | 200 | 1,960,389,295 | 1,959,845,889 | -0.03% |
+| `signals` (control) | 200 | 382,458,937 | 382,618,248 | +0.04% |
+
+Dhat, whole program, `children`:
+
+| N | Bytes before | Bytes after | Delta | Blocks before | Blocks after | Delta |
+|---:|---:|---:|---:|---:|---:|---:|
+| 200 | 790,560,908 | 785,281,616 | -0.67% | 1,947,907 | 1,827,493 | -6.18% |
+| 400 | 1,922,209,068 | 1,900,011,208 | -1.15% | 7,153,112 | 6,671,532 | -6.73% |
+
+At N=800 `drive_suspension` falls from 36.47% to 7.64%, and
+`execution_state` from 17.21% to 0.21%.
+
+`a_join_reads_run_states_in_proportion_to_its_children` counts the state
+reads of a drive. It fails if a cycle reads a state per open child again.
+
+## What is left
+
+- The replay of the parent body is now 75.03% at N=800. A wait on a child
+  does not stay resident in memory, so each child result replays the parent
+  from the top. That keeps the run quadratic. Resident child waits need a
+  design decision, as for the races in
+  [`performance-race-settle.md`](performance-race-settle.md).
+- 33.27% of the `Ir` at N=800 is `order` in the harness. The body builds each
+  child input again on each replay, as a real workflow does.
+- A drive whose children all block still reads the state of each child in
+  each cycle. This harness does not measure that shape.
