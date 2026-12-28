@@ -458,7 +458,7 @@ async fn update_with_start(
     }
     let result = handle.update_with_start(request).await;
     let row = update_with_start_row(&workflow_name, &result);
-    audit.write(&state, &headers, &row).await;
+    audit.write(&state, &headers, &row).await?;
     Ok(match result {
         Ok(outcome) => update_with_start_reply(&workflow_name, &body.workflow_id, &outcome),
         Err(error) => update_with_start_error(&workflow_name, update_id, error),

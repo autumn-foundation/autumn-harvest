@@ -1210,9 +1210,10 @@ pub use crate::operator::{
     QueueDemand, QueueTaskCounts, RemoteTaskRow, TimedEvent,
 };
 pub use crate::outbox::{
-    AwaitAnswer, CancelAnswer, ChildAnswer, ExternalRequest, ExternalRequestKind, InboxOp,
-    InboxOutcome, SignalAnswer, grace_expired, tombstone_fields, tombstone_listed,
-    tombstone_pointer,
+    AwaitAnswer, CancelAnswer, ChildAnswer, ExternalRequest, ExternalRequestKind, FieldVisit,
+    InboxField, InboxOp, InboxOutcome, SignalAnswer, erase_field, grace_expired, open_field,
+    seal_field, tombstone_fields, tombstone_listed, tombstone_pointer, visit_event, visit_fields,
+    visit_listed, visit_pointer,
 };
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]
@@ -1222,7 +1223,8 @@ pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeF
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
 pub use crate::remote_decision::{
-    AdmittedLocal, DECISION_BEAT_INTERVAL, DecisionAdmit, RemoteDecision, RemoteVerdict,
+    AdmittedLocal, DECIDER_REVISION, DECISION_BEAT_INTERVAL, DecisionAdmit, RemoteDecision,
+    RemoteVerdict,
 };
 pub use crate::remote_task::{
     REMOTE_PUBLISH_HOLD_MS, RemoteAdmission, RemoteAdmit, RemoteKey, RemoteLlmBudget,

@@ -378,22 +378,33 @@ pub async fn start_workflow(
     // simultaneous first deliveries both miss this probe, because nothing is committed yet. Both
     // proceed, and the reserve serializes them: one creates, one dedups. This early probe is an
     // additional fast path for COMMITTED replays only, never a replacement for the reserve.
-    if let Some(ref key) = idempotency_key
-        && let Some(resp) = probe_committed_start_replay(
-            &api_state,
-            &workflow_name,
-            key,
-            shard,
-            &actor,
-            &source,
-            request_id.as_deref(),
-            route,
-            pinned_shard_id,
-            tenant,
-        )
-        .await
-    {
-        return resp;
+    //
+    // An empty `workflow_id` is no business identity, and its fresh start is a `400` below. So a
+    // keyed start with one probes the shard of its key first, as a start that omits the id claims
+    // its key there. A retry with an empty id then finds the claim of a first delivery that sent
+    // no id. The shard of the empty id comes next, for a claim that an older build wrote there.
+    if let Some(ref key) = idempotency_key {
+        let key_shard = (placement.is_auto() && request.workflow_id.as_deref() == Some(""))
+            .then(|| runtime.router.pick_for_idempotency_key(&workflow_name, key))
+            .filter(|key_shard| *key_shard != shard);
+        for probe_shard in key_shard.into_iter().chain([shard]) {
+            if let Some(resp) = probe_committed_start_replay(
+                &api_state,
+                &workflow_name,
+                key,
+                probe_shard,
+                &actor,
+                &source,
+                request_id.as_deref(),
+                route,
+                pinned_shard_id,
+                tenant,
+            )
+            .await
+            {
+                return resp;
+            }
+        }
     }
 
     // This check is fresh-start-only, like every check below. It runs AFTER the committed-replay

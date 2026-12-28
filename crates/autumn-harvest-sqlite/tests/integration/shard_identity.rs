@@ -1477,6 +1477,87 @@ async fn an_erasure_reaches_a_delivered_cross_slot_child() {
     );
 }
 
+/// A purge of the parent after the delivery removes its history. The purge
+/// keeps the child as a link of the summary, so the erasure still lists the
+/// child in its own file. Twin of the Postgres
+/// `erasing_a_purged_parent_reaches_a_delivered_cross_shard_child`.
+#[tokio::test]
+async fn an_erasure_of_a_purged_parent_reaches_a_delivered_cross_slot_child() {
+    let mut pair = cross_slot_pair(true).await;
+    let policy = autumn_harvest_sqlite::PurgePolicy::new()
+        .max_age(Duration::from_secs(3600))
+        .summary(autumn_harvest::retention::SummaryPolicy::for_days(30));
+    let purged = pair
+        .parent_file
+        .purge_with_as_of(
+            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2),
+            &policy,
+        )
+        .unwrap();
+    assert_eq!(purged.summarized, 1, "{purged:?}");
+    assert!(
+        matches!(
+            pair.parent_file.load_history(pair.parent),
+            Err(SqliteError::ExecutionNotFound(_))
+        ),
+        "the purge removes the parent and its history"
+    );
+
+    let outcome = erase_across_files(&mut pair);
+
+    assert!(outcome.summary_scrubbed, "{outcome:?}");
+    assert!(outcome.failures.is_empty(), "{outcome:?}");
+    assert_eq!(
+        outcome
+            .children
+            .iter()
+            .map(|child| child.execution_id.clone())
+            .collect::<Vec<_>>(),
+        vec![pair.child.to_string()],
+        "{outcome:?}"
+    );
+    assert_eq!(
+        started_input(&pair.child_file, pair.child),
+        json!({ "_harvest_erased": true })
+    );
+}
+
+/// The summary GC removes the links of the summary with it.
+#[tokio::test]
+async fn the_summary_gc_removes_the_child_links_of_a_summary() {
+    let mut pair = cross_slot_pair(true).await;
+    let policy = autumn_harvest_sqlite::PurgePolicy::new()
+        .max_age(Duration::from_secs(3600))
+        .summary(autumn_harvest::retention::SummaryPolicy::for_days(30));
+    pair.parent_file
+        .purge_with_as_of(
+            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2),
+            &policy,
+        )
+        .unwrap();
+    let links = |path: &std::path::Path| -> Vec<String> {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT child_exec_id FROM harvest_summary_child_links ORDER BY child_exec_id")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(links(&pair.path), vec![pair.child.to_string()]);
+
+    rusqlite::Connection::open(&pair.path)
+        .unwrap()
+        .execute(
+            "DELETE FROM harvest_execution_summaries WHERE exec_id = ?1",
+            [pair.parent.to_string()],
+        )
+        .unwrap();
+
+    assert_eq!(links(&pair.path), Vec::<String>::new());
+}
+
 /// A child in another slot file whose result never reached its parent is
 /// erased with its parent too. Its relay row names it.
 #[tokio::test]

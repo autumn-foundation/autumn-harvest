@@ -1432,6 +1432,27 @@ CREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_key
 CREATE INDEX IF NOT EXISTS idx_harvest_execution_summaries_parent
     ON harvest_execution_summaries (parent_exec_id) WHERE parent_exec_id IS NOT NULL;
 
+-- The child links that a purge keeps with the summary of a parent, as the
+-- Postgres migration `20261227235121_harvest_summary_child_links` does. The
+-- purge removes the history, which names each started child. The relay
+-- deletes its row of a child in another slot file when it delivers the
+-- result. So the purge copies each started child id here, in the
+-- transaction of the delete, and an erasure of the summary reads it. A row
+-- holds two ids and no payload. The trigger removes the links of a summary
+-- with the summary, also on a connection with no `foreign_keys` pragma. A
+-- parent purged before the table existed has no links. The table is new, so
+-- `CREATE TABLE IF NOT EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_summary_child_links (
+    parent_exec_id TEXT NOT NULL,
+    child_exec_id  TEXT NOT NULL,
+    PRIMARY KEY (parent_exec_id, child_exec_id)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS harvest_summary_child_links_gc
+AFTER DELETE ON harvest_execution_summaries
+BEGIN
+    DELETE FROM harvest_summary_child_links WHERE parent_exec_id = OLD.exec_id;
+END;
+
 -- The dead letters of the runs of this file, as on Postgres. A history cap
 -- writes one row in the transaction of the seal. The delivery pump writes a
 -- `CALLBACK` row for a completion callback that it gives up. `failed_at`

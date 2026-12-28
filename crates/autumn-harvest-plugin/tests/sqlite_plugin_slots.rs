@@ -109,6 +109,12 @@ mod ramp_guard_parity;
 #[path = "sqlite_plugin_slots/owner_read_parity.rs"]
 mod owner_read_parity;
 
+#[path = "sqlite_plugin_slots/start_batch_parity.rs"]
+mod start_batch_parity;
+
+#[path = "sqlite_plugin_slots/canary_parity.rs"]
+mod canary_parity;
+
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
 
