@@ -93,6 +93,16 @@ pub enum HarvestSqliteError {
         /// The inbox key of the file.
         key: String,
     },
+    /// The write committed in the local file, but its WAL frames did not
+    /// reach the replica. A takeover can lose it, so the call answers
+    /// `503`. Retry later. See `TenantReplica::ship_before_ack`.
+    #[error("{key}: the write is not in the replica yet ({reason}); retry later")]
+    NotDurable {
+        /// The name of the fleet key.
+        key: String,
+        /// Why the ship failed.
+        reason: String,
+    },
     /// The driver of the file refused a write of a front handle. The
     /// status and the text are those of the refusal on the driver.
     #[error("{message}")]
@@ -210,6 +220,10 @@ struct Inner {
     fence: Option<Arc<super::fence::FleetWriteFence>>,
     /// The stream hub of the file, which its driver feeds.
     hub: Arc<StreamHub>,
+    /// The ship that each driver call waits for before it answers, when the
+    /// replica of the file ships before the acknowledgement. `None` ships on
+    /// the sync interval.
+    durable: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
 }
 
 impl std::fmt::Debug for HarvestSqlite {
@@ -303,6 +317,7 @@ impl HarvestSqlite {
                 retention,
                 fence: None,
                 hub,
+                durable: None,
             }),
             lease: None,
         }
@@ -479,13 +494,58 @@ impl HarvestSqlite {
         &self,
         command: impl FnOnce(oneshot::Sender<T>) -> Command,
     ) -> Result<T, HarvestSqliteError> {
+        let (answer, durable) = self.call_keeping(command).await?;
+        durable?;
+        Ok(answer)
+    }
+
+    /// As [`call`](Self::call), but a failed ship to the replica comes back
+    /// beside the answer. The write committed in the local file, so a caller
+    /// that must undo it gets what it needs.
+    async fn call_keeping<T>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<T>) -> Command,
+    ) -> Result<(T, Result<(), HarvestSqliteError>), HarvestSqliteError> {
         let (reply, response) = oneshot::channel();
         self.inner
             .sender
             .send(command(reply))
             .await
             .map_err(|_| self.unanswered())?;
-        response.await.map_err(|_| self.unanswered())
+        let answer = response.await.map_err(|_| self.unanswered())?;
+        Ok((answer, self.await_replica().await))
+    }
+
+    /// Wait until the replica holds each frame that the driver committed, when
+    /// the file ships before the acknowledgement. Each driver call waits for
+    /// it before it answers, so the caller never sees a write that a takeover
+    /// can lose.
+    async fn await_replica(&self) -> Result<(), HarvestSqliteError> {
+        let Some(durable) = self.inner.durable.clone() else {
+            return Ok(());
+        };
+        let key = self
+            .inner
+            .tenant
+            .as_ref()
+            .map_or_else(|| self.inner.path.display().to_string(), FleetDbKey::name);
+        tokio::task::spawn_blocking(move || durable())
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|shipped| shipped)
+            .map_err(|reason| HarvestSqliteError::NotDurable { key, reason })
+    }
+
+    /// Mark a new handle as one whose driver calls wait for `ship` before
+    /// they answer. See `TenantReplica::ship_before_ack`.
+    pub(crate) fn durable_by(
+        mut self,
+        ship: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    ) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.durable = Some(ship);
+        }
+        self
     }
 
     /// A runtime reply, with a schema refusal lifted to its own variant.
@@ -518,6 +578,20 @@ impl HarvestSqlite {
         job: impl FnOnce(&mut autumn_harvest_sqlite::SqliteRuntime) -> T + Send + 'static,
     ) -> Result<T, HarvestSqliteError> {
         self.call(|reply| {
+            Command::Run(Box::new(move |runtime| {
+                let _ = reply.send(job(runtime));
+            }))
+        })
+        .await
+    }
+
+    /// As [`run`](Self::run), but a failed ship to the replica comes back
+    /// beside the result of `job`, which committed in the local file.
+    pub(crate) async fn run_keeping<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut autumn_harvest_sqlite::SqliteRuntime) -> T + Send + 'static,
+    ) -> Result<(T, Result<(), HarvestSqliteError>), HarvestSqliteError> {
+        self.call_keeping(|reply| {
             Command::Run(Box::new(move |runtime| {
                 let _ = reply.send(job(runtime));
             }))
@@ -1862,6 +1936,11 @@ pub struct Catalog {
     /// The run-default cache of every start of this app. The run-defaults
     /// route writes a committed change through to it.
     pub run_defaults: Arc<autumn_harvest::run_defaults::RunDefaultsCache>,
+    /// The control database that holds the overrides and the route
+    /// completion triggers, when the fleet has ownership on. The defaults
+    /// and trigger routes write it there. See
+    /// [`Registry::fleet_store`](super::driver::Registry::fleet_store).
+    pub fleet_store: Option<std::path::PathBuf>,
     /// The fleet ceiling on the workflow `max_attempts` of a new run.
     pub max_workflow_attempts: Option<u32>,
     /// The worker id of the driver. A session member runs only on the host
@@ -1993,6 +2072,7 @@ impl Catalog {
                 .map(|schedule| schedule.workflow_name.clone())
                 .collect(),
             run_defaults: Arc::clone(&registry.run_defaults),
+            fleet_store: registry.fleet_store.clone(),
             max_workflow_attempts: registry.run_ceilings.max_workflow_attempts,
             worker_id: registry.worker_id.clone(),
             worker_labels: registry.worker_labels.clone(),

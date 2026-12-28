@@ -391,9 +391,11 @@ sequenceDiagram
   stops, and the plugin closes the tenant. The open records the epoch with
   or without a replica, and refuses a file that records a newer one. See
   [the write fence](sqlite-backend.md#the-write-fence-of-a-fleet-file).
-- **A takeover loses up to `rpo_secs` of acknowledged writes.** The new
-  owner restores the last shipped generation. Postgres loses none. With
-  ownership on and no tenant replica, the boot logs a warning.
+- **A takeover loses up to `rpo_secs` of acknowledged writes by default.**
+  The new owner restores the last shipped generation. Postgres loses none.
+  With ownership on and no tenant replica, the boot logs a warning. To lose
+  no acknowledged write, turn on `ship_before_ack`. See
+  [Ship before the answer](#ship-before-the-answer).
 - **A delete covers both files.** The tombstone marker sits under the
   tenant prefix, and the purge removes both replicas. A re-created tenant
   gets no deleted run back.
@@ -558,6 +560,15 @@ directory `app.harvest-slots`.
   terminate or an update to the driver process through the inbox. A front start keeps each start
   option, the queue included. A write with no answer in ten seconds
   answers `503` with `Retry-After`.
+- **A control file write stays on its volume.** Each volume has its own
+  control file, and each host drains the shared control database. So the
+  inbox rows of a control file carry the key of its volume. The first
+  process of a volume writes that key to `<control file>.inbox-key`, and
+  each later process of the volume reads it. A host then applies only the
+  rows of its own control file. A driver also applies the rows that a
+  process of an older build posts with the shared key `control`. A front
+  of a new build needs a driver of a new build, so upgrade the driver
+  process of a volume first.
 - **A front forwards these writes too.** Each one runs on the driver
   process through the same code as a request there. The answer, the
   effect on the run and the audit row match those of the driver process:
@@ -886,13 +897,13 @@ Each file is one shard, and each row names the shard of its file:
   row, so the job opens no missing slot file. A file that does not open,
   or a batch that fails, is in `unavailable_shards`. A front sends each
   batch through the inbox to the driver of its file, and so does a host
-  for a slot of another host. Each batch checks the override in the
-  control file of the host that serves the request, by its path. The
-  owner of a slot on another volume cannot read that file. Its batch then
-  fails, or it reads its own control file and reports `superseded`. Each
-  host keeps its run-default overrides in its own control file, so a run
-  that starts on another host keeps the defaults of that host. Issue
-  #2948 tracks this gap.
+  for a slot of another host. With ownership on, the run-default and
+  activity overrides live on the control database, which every host
+  shares, as they live on the one default shard of Postgres. So each
+  batch checks the same override on each host, and a run that starts on
+  any host takes the same defaults. The first host that boots copies the
+  overrides of its control file there. Without ownership, the control
+  file holds them.
 - **A rate-limit baseline and each pacing override reach every file.** The
   baseline, the activity rate-limit override and the start throttle
   override write the bucket of each slot file and of the control file, as
@@ -1028,8 +1039,9 @@ failed read of the registry, sets each dimension to `0`.
 
 When `[database.fleet.ownership]` is set, the slot fleet joins the slot
 ownership of the app. It has the owner, the ranges and the epoch of the app
-fleet. So a host drives only the slot files of its own ranges, and a slot of
-another host answers `421`. Each slot file opens behind the write fence of
+fleet. So a host drives only the slot files of its own ranges. A start for
+a slot of another host goes to its owner through the control inbox. Each
+slot file opens behind the write fence of
 [the fleet file](sqlite-backend.md#the-write-fence-of-a-fleet-file).
 
 `sqlite_tenant_replica` ships each slot Harvest file too, under the epoch
@@ -1037,16 +1049,34 @@ of its slot. Its root gets the suffix `fleets/harvest`. Without it, the
 plugin uses the `[replication]` settings of the app. With
 `[database.fleet] restore_missing`, a host that takes over a range restores
 each slot file at its first open. The wake sweep opens an owned slot with
-due work, so its runs go on with no request. A takeover loses up to
-`rpo_secs` of acknowledged writes. Postgres loses none.
+due work, so its runs go on with no request. By default a takeover loses
+up to `rpo_secs` of acknowledged writes. Postgres loses none.
+
+#### Ship before the answer
+
+`ship_before_ack = true` in `[harvest.sqlite]`, or
+`AUTUMN_HARVEST_SQLITE__SHIP_BEFORE_ACK=true`, makes each write of a slot
+file or a tenant file wait until the replica holds it. Then the write
+answers. A takeover restores each write that answered, as Postgres keeps
+each committed write. `TenantReplica::ship_before_ack(true)` turns it on in
+code. It is off by default:
+
+- Each write waits for one ship. So it costs one round trip to the replica
+  destination.
+- A write that does not reach the replica answers `503` with
+  `Retry-After`. The write is in the local file, so a retry with the same
+  idempotency key finds it.
+- A host that lost the range ships nothing, so its write answers `503`.
 
 Without a replica, the boot logs a warning and refuses nothing. A host that
 takes over a range then starts from its own copy of each slot file, or from
 none.
 
-A broker connector, a webhook or an MCP tool start on a slot of another host
-goes through the control inbox, and the owner applies it. A redelivery of
-the message starts no second run. The HTTP start routes still answer `421`.
+A broker connector, a webhook, an MCP tool or an HTTP start on a slot of
+another host goes through the control inbox, and the owner applies it. A
+redelivery of the message, or a retry with the same idempotency key, starts
+no second run. A signal-with-start or an update-with-start for a slot of
+another host answers `503`.
 
 The control Harvest file does not move with a slot. Each host drives the
 control file of its own volume (#2948). So the admission gates of a fleet
@@ -1535,10 +1565,12 @@ The list reads the control file, or the file of a tenant route.
 
 Each host of a slot fleet with several hosts keeps its own control file.
 An unscoped create reaches each slot file of each host, so a run on a
-slot fires the trigger on any host. The control file of another host gets
-the trigger only from a create on that host. So its list misses the
-trigger, and a run there with no shard does not fire it. Issue #2948
-tracks this gap.
+slot fires the trigger on any host. With ownership on, the create also
+writes the row to the control database, which every host shares. Each
+host copies a new row into its own control file at its next tick. So the
+list of each host shows the trigger, and a run there with no shard fires
+it. A create that the control database refuses restores each file and
+fails.
 
 ## The management API
 
