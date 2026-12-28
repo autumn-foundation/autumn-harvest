@@ -1010,9 +1010,19 @@ thresholds of `HarvestPlugin::with_status_thresholds`.
   a slot of another host, is in `unavailable_shards`. Each block except
   `shards` is then at least `degraded` with `shard_unreachable`.
 
-The workers block lists no outliers. The SQLite worker registry records
-no task statistics of a worker, so this backend finds no gray failure
-(#2948).
+The workers block lists outliers, as on Postgres. Each process keeps a
+window of the outcomes of the tasks that it ran. Its heartbeat writes the
+window to its registry row, in `task_stats`, with a cohort key. The key
+names the queues, the build, the labels, the handlers, the slots and the
+codec keys of the process, with the active key. A codec key change starts
+a new cohort. The window then keeps only the tasks dispatched after the
+change, as on Postgres. The block compares the healthy `Active` rows of
+one cohort, so a process of another shape is no peer. A task counts only
+on the process that ran its body. A driver that records a remote task for
+a serving process does not count it. Each heartbeat also sets the
+`harvest_worker_outlier` gauge of the process, as on Postgres: it compares
+the process with the live rows of its cohort. A draining process, or a
+failed read of the registry, sets each dimension to `0`.
 
 ### Ownership
 
@@ -1774,8 +1784,19 @@ status codes. Both backends give the verdict with `finish` of
 
 Some Postgres tests have no SQLite twin:
 
-- The build and replica worker tests wait for several workers on one file
-  (#2948). The tests of one worker and the drain tests have twins.
+- The build tests have twins in `sqlite_plugin_processes.rs`: a remote
+  task or decision pinned to a build that no live process runs has no
+  worker, and a compat pair counts as cover. The diagnosis reads the builds
+  of the market row, which the publisher keeps current with the compat
+  pairs. The tests of one worker and the drain tests have twins.
+- Two replica tests have twins there too. The breaker of the driver is no
+  block of a remote task while a peer serves its queue. A front, which runs
+  no worker, reads no breaker as a block.
+- The rolling deploy and off-build rate limit tests have no twin, because
+  their risk does not exist here. Each market row keeps the requirement
+  that its publisher froze, and the claim checks that value. The file of
+  the run admits each remote start with the rate rule of its own driver.
+  So the build of the claimant changes neither gate.
 - A missing rate bucket is no refusal here, because a claim builds it again.
   The Postgres test of a missing bucket has no twin until that rule is
   decided.
@@ -2057,18 +2078,10 @@ holds scheduled work records its start once on both backends. A
 dead-letter redrive records no second start on either backend.
 
 `GET /admin/metrics` serves the four queue gauges in the Postgres text,
-built by the Postgres formatter. It needs no admin, as on Postgres. Two
-values differ:
-
-- The counts read the activity tasks only. A workflow runs on the driver,
-  so it has no task row.
-- `harvest_queue_active_workers` is always `1` for each listed queue. The
-  route reads no worker registry. A driver with a queue list or a task
-  market serves only its polled queues. So a `1` does not prove that a
-  process serves the queue. `GET /admin/queues/scaling` counts the live
-  workers. Issue
-  [#3195](https://github.com/autumn-foundation/autumn-harvest/issues/3195)
-  tracks the gap.
+built by the Postgres formatter. It needs no admin, as on Postgres. It
+renders the signals of `GET /admin/queues/scaling`: the task counts of each
+file and the live workers of the worker registry. The counts read the
+activity tasks only. A workflow runs on the driver, so it has no task row.
 
 ### Queue admin routes
 
@@ -2096,19 +2109,20 @@ cannot drift on a field.
   file. Each queue read counts it by its market row. A task that waits in
   the market is pending demand and backlog. A task that a process holds
   is in flight, and counts once. `GET /admin/metrics` counts the remote
-  tasks of its file the same way. The queue depth of
+  tasks the same way. The queue depth of
   `GET /admin/shards/health` and of `GET /admin/status` adds each remote
   task that waits and that a claim may start.
 - A driver with no task market and a queue list from the code claims each
-  queue, also a queue that the code does not declare. Its registry
-  row names the declared queues and the queue of each activity. A queue of
-  no activity is not in the row. So the report can name such a queue as
-  uncovered while the driver runs its tasks (#2948).
+  queue, also a queue that the code does not declare. Its registry row
+  names the declared queues and the queue of each activity, and sets
+  `every_queue`. The report counts such a live row as a cover of each
+  queue of the files that its process drives or may drive. Postgres has no
+  such worker: a Postgres worker polls only the queues that it lists.
 - `GET /admin/queues/scaling` adds the task counts of each file. Its
   `active_workers` counts the healthy `Active` registry rows that name the
-  queue, as on Postgres. `?format=prometheus` gives the text of
-  `GET /admin/metrics`, but `GET /admin/metrics` still reports a fixed `1`
-  for each queue.
+  queue, as on Postgres. A healthy `Active` row with `every_queue` counts
+  for each queue with tasks too. `?format=prometheus` gives the text of
+  `GET /admin/metrics`.
 - Each file keeps its own fairness weights, as each Postgres shard does. A
   weight write reaches each file, a slot of another host through the
   inbox. A write that misses a file is a `207`. A new key on a queue at the cap of 1,000 overrides is a `409`.
@@ -3046,6 +3060,16 @@ and the drain audit rows follow Postgres.
   its open slot and tenant files, and the sibling takes their locks. The
   row then reads `Stopped`. A drain with no deadline uses
   `WorkerConfig::shutdown_timeout`.
+- **The detail names the market claims.** `GET /workers/{id}` also names
+  each task market row that the worker holds, as a Postgres worker names
+  each row that it claimed. So a serving process names its remote tasks,
+  though it drives no file of them. The sweep returns the claims of a dead
+  worker, so a stale worker names them only until the sweep.
+- **The row records two more facts.** `every_queue` marks a driver with no
+  task market whose queue list comes from the code: it claims each queue.
+  `task_stats` holds the recent task outcomes of the process for the
+  outliers of `GET /admin/status`. The first open of a new build adds both
+  columns to an older table, also when two processes open at once.
 - **A drain stops the market claims.** The draining process claims no new
   activity or decision from the task market. `in_flight_count` counts its
   claims in flight. At the deadline each such claim stops its body and goes

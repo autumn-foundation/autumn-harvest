@@ -8,3 +8,10 @@ backend = ["postgres", "sqlite"]
 kind = ["read"]
 tables = ["harvest_fleet_tasks"]
 measured = "unmeasured"
+
+["held_by"]
+driver = "per_request"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"

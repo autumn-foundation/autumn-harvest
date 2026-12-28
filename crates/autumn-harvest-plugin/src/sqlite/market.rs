@@ -2448,6 +2448,9 @@ pub struct Serving {
     pub metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
     /// The build of this process, the `build_id` label of each attempt.
     pub worker_build: String,
+    /// The outlier window of this process. Each remote attempt counts in
+    /// it, as a Postgres worker counts each task that it runs.
+    pub task_outcomes: Arc<autumn_harvest::worker_outlier::TaskOutcomeWindow>,
     /// `HarvestBuilder::write_ledger`. A body stages its entries under it,
     /// and the driver stores them with the completion.
     pub write_ledger: Option<Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
@@ -2857,6 +2860,7 @@ impl Serving {
             admission,
             metrics: &self.metrics,
             worker_build: &self.worker_build,
+            task_outcomes: Some(&self.task_outcomes),
             write_ledger: self.write_ledger.as_ref(),
             progress: Some(Arc::clone(&relay) as Arc<dyn ActivityProgressSink>),
             max_result_bytes: self.result_caps.get(&claim.task.name).copied(),

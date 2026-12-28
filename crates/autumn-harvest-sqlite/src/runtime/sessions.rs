@@ -28,6 +28,20 @@ impl SqliteRuntime {
         self.worker_id = worker_id.into();
     }
 
+    /// Count each activity attempt whose body this runtime runs in
+    /// `window`, as a Postgres worker counts each task that it runs.
+    ///
+    /// The worker registry publishes a snapshot of the window, and the
+    /// status summary compares the peers of one cohort with it. An attempt
+    /// that the driver records for a serving process counts on the serving
+    /// process only. `None`, the default, counts nothing.
+    pub fn set_task_outcomes(
+        &mut self,
+        window: Option<std::sync::Arc<autumn_harvest::worker_outlier::TaskOutcomeWindow>>,
+    ) {
+        self.task_outcomes = window;
+    }
+
     /// The most sessions that this worker hosts at one time.
     #[must_use]
     pub const fn max_concurrent_sessions(&self) -> u32 {

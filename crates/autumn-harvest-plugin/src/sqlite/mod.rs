@@ -1507,6 +1507,11 @@ async fn start(
         relay: relay::Relay::of_slots(&files, handles, &parts.worker_config, market_pool),
         served_queues: served_without_market(&queues),
         worker_build: parts.worker_config.build_id.clone(),
+        task_outcomes: Arc::new(
+            autumn_harvest::worker_outlier::TaskOutcomeWindow::for_heartbeat(
+                parts.worker_config.worker_heartbeat_interval,
+            ),
+        ),
     });
     let spread = ControlSpread::of(&files);
     let workers = WorkersBoot::of(&parts.worker_config, &registry, &path, front, &queues);
@@ -1679,10 +1684,13 @@ impl WorkersBoot {
                     .collect(),
             })
             .ok(),
+            // A driver with no task market and no queue list claims each
+            // queue of its files. Its row names only the known queues.
+            every_queue: registry.own().is_none(),
+            task_stats: None,
         };
-        self.serve_market(&registry, slot, handles);
         let heartbeat = workers::Heartbeat {
-            workers: registry,
+            workers: Arc::clone(&registry),
             state: api::ApiState {
                 handle: Arc::clone(&handles.control),
                 fleet: Arc::clone(&handles.fleet),
@@ -1701,7 +1709,12 @@ impl WorkersBoot {
                 .as_ref()
                 .and_then(|relay| relay.market())
                 .cloned(),
+            task_outcomes: Arc::clone(&self.registry.task_outcomes),
+            metrics: Arc::clone(&self.registry.metrics),
         };
+        // The window enters its cohort before the market serves a task.
+        heartbeat.seed_cohort();
+        self.serve_market(&registry, slot, handles);
         let stop = CancellationToken::new();
         let task = tokio::spawn(heartbeat.run(stop.clone()));
         slot.lock()
@@ -1812,6 +1825,7 @@ impl WorkersBoot {
             breakers,
             metrics: Arc::clone(&self.registry.metrics),
             worker_build: self.registry.worker_build.clone(),
+            task_outcomes: Arc::clone(&self.registry.task_outcomes),
             write_ledger: self.registry.write_ledger.clone(),
             result_caps: self
                 .registry
