@@ -3828,8 +3828,8 @@ async fn a_remote_activity_chunk_reaches_a_stream_of_its_driver() {
 
 /// A sibling decides a run of the `slow` queue, which the driver does not
 /// serve. The local activity of the cycle runs on the sibling. The decision
-/// claim writes its live chunks to the market row, and the driver of the
-/// file relays them, as it relays the chunks of a remote activity. So a
+/// claim writes its live chunks to the market row. The driver of the file
+/// relays them, as it relays the chunks of a remote activity. So a
 /// subscriber of `GET /workflows/{id}/stream` on the driver gets both
 /// chunks, in order, as `activity` frames. Inline twin:
 /// `remote_progress::an_inline_local_activity_hands_its_chunks_to_its_sink`.

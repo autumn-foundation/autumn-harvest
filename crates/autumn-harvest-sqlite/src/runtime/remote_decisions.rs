@@ -836,7 +836,7 @@ impl SqliteRuntime {
     /// chunks of the local activity of the cycle.
     ///
     /// The stream hub of the run lives on the driver of its file. So a
-    /// serving process gives a relay here, and the task market carries each
+    /// serving process gives a relay here. The task market carries each
     /// chunk to the driver, as it carries the chunks of a remote activity.
     /// `None` drops the chunks.
     pub async fn decide_remote_relaying(
