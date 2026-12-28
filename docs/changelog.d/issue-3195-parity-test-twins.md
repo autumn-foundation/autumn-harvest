@@ -2,7 +2,7 @@
 
 New Postgres tests mirror SQLite tests that had no Postgres twin: queue
 routing from a webhook and a connector binding, cost hold timing,
-retention batches inside a tenant pass, dead-letter redrive, 13 soft SLA
+retention batches inside a tenant pass, dead-letter redrive, 15 soft SLA
 cases, schedule retry policy, queue, calendar skip and execution timeout,
 the schedule preview and calendar routes, and the gates, workers and
 update pages of Vantage. The shared conformance scenario for a mutex

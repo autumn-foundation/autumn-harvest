@@ -69,6 +69,39 @@ async fn sla_looper(ctx: &WorkflowContext, phase: i64) -> Result<i64, String> {
     Ok(phase)
 }
 
+/// Declares an SLA longer than its execution timeout.
+#[workflow(execution_timeout = "1h", sla = "10h")]
+async fn sla_clamped(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+/// `sla_waiter` under the name `zero_sla`, with a zero SLA.
+fn zero_sla_info() -> WorkflowInfo {
+    let mut info = sla_waiter_info();
+    info.name = "zero_sla";
+    info.sla = Some(Duration::ZERO);
+    info
+}
+
+/// Waits for `go`, then continues as `sla_clamped`.
+#[workflow(sla = "2h")]
+async fn into_clamped(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    ctx.continue_as_new_as_type("sla_clamped", json!(0))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Waits for `go`, then continues as `zero_sla`, a type with a zero SLA.
+#[workflow(sla = "2h")]
+async fn into_zero_sla(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    ctx.continue_as_new_as_type("zero_sla", json!(0))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Starts an `sla_waiter` child and waits for it.
 #[workflow]
 async fn sla_parent(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
@@ -153,6 +186,10 @@ impl Fixture {
                 sla_looper_info(),
                 sla_parent_info(),
                 sla_flaky_info(),
+                sla_clamped_info(),
+                zero_sla_info(),
+                into_clamped_info(),
+                into_zero_sla_info(),
             ],
             Vec::new(),
             autumn_harvest::context::empty_shared_state(),
@@ -721,4 +758,59 @@ async fn terminating_a_paused_run_records_no_false_breach() {
     assert_eq!(row.state, "TERMINATED");
     assert!(!row.sla_breached, "{:?}", row.sla_deadline_at);
     assert_eq!(f.spy.calls().len(), 0, "no breach is recorded");
+}
+
+/// The successor of `exec`, once `exec` continued as new.
+async fn successor_of(f: &Fixture, exec: ExecutionId) -> WorkflowExecution {
+    f.wait_state(exec, "CONTINUED_AS_NEW").await;
+    let successor = diesel::sql_query(
+        "SELECT id FROM harvest_workflow_executions WHERE continued_from_exec_id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(exec.as_uuid())
+    .get_result::<IdRow>(&mut f.conn().await)
+    .await
+    .expect("the successor row");
+    f.row(ExecutionId::from_uuid(successor.id)).await
+}
+
+/// A cross-type successor takes the SLA of its new type, clamped to the
+/// execution timeout of that type.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_type_clamps_sla_to_the_execution_timeout() {
+    let f = Fixture::new().await;
+    let (worker, handle) = f.worker();
+    let exec = f.start(&into_clamped_info()).await;
+    f.wait_blocked(exec).await;
+    let before = Timestamp::now();
+    f.signal_go(exec).await;
+    let row = successor_of(&f, exec).await;
+    let after = Timestamp::now();
+    worker.shutdown();
+    handle.await.expect("worker joins");
+    let hour = SignedDuration::from_hours(1);
+    assert_eq!(row.workflow_name, "sla_clamped");
+    assert_eq!(row.sla, Some(hour));
+    assert_anchored(row.sla_deadline_at, hour, before, after);
+    assert!(!row.sla_breached);
+    let info = into_clamped_info();
+    f.assert_replays(info.name, info.handler, exec).await;
+}
+
+/// A cross-type successor of a type with a zero SLA has no SLA, even when
+/// the predecessor had one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_type_non_positive_sla_is_dropped() {
+    let f = Fixture::new().await;
+    let (worker, handle) = f.worker();
+    let exec = f.start(&into_zero_sla_info()).await;
+    f.wait_blocked(exec).await;
+    f.signal_go(exec).await;
+    let row = successor_of(&f, exec).await;
+    worker.shutdown();
+    handle.await.expect("worker joins");
+    assert_eq!(row.workflow_name, "zero_sla");
+    assert_eq!(row.sla, None);
+    assert_eq!(row.sla_deadline_at, None);
+    let info = into_zero_sla_info();
+    f.assert_replays(info.name, info.handler, exec).await;
 }
