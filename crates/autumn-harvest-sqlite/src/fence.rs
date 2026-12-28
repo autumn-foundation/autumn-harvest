@@ -164,6 +164,10 @@ mod tests {
                 Writer::Allowed("the agent stores open a file of the app"),
             ),
             (
+                "stored_dag.rs",
+                Writer::Allowed("the stored DAG store opens a file of the app"),
+            ),
+            (
                 "swarm_board.rs",
                 Writer::Allowed("the swarm board opens a file of the app"),
             ),
