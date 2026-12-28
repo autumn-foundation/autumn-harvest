@@ -8,6 +8,7 @@ use autumn_harvest::queue;
 use autumn_harvest::schema::harvest_task_queue;
 use autumn_harvest::time::sql::SqlTimestamp;
 use autumn_harvest::types::ShardId;
+use autumn_harvest::worker::HandlerRegistry;
 use autumn_harvest::workers::{WorkerFilters, list_workers};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
@@ -19,6 +20,7 @@ use diesel::{
 use diesel_async::RunQueryDsl;
 use jiff_diesel::ToDiesel;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct QueueEligibilityResponse {
@@ -256,19 +258,467 @@ pub fn task_intrinsic_impediment_reasons(
     reasons
 }
 
-#[allow(
-    clippy::collapsible_if,
-    clippy::cast_precision_loss,
-    clippy::too_many_lines
-)]
+/// One pending task, as the eligibility rule reads it.
+///
+/// Each backend loads its own rows into this shape. Then [`assess_shard`]
+/// gives the same answer for the same facts on both backends.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EligibilityTask {
+    /// `activity` or `workflow`.
+    pub task_type: String,
+    /// The activity type, or the workflow sentinel of a workflow task.
+    pub activity_name: Option<String>,
+    /// The queue of the task.
+    pub queue_name: String,
+    /// The build that must run the task. `None` lets each build run it.
+    pub required_build_id: Option<String>,
+    /// The sticky worker and the end of its hold.
+    pub sticky: Option<(String, jiff::Timestamp)>,
+    /// The concurrency key and its cap.
+    pub concurrency: Option<(String, i32)>,
+    /// The rate limit key.
+    pub rate_limit_key: Option<String>,
+    /// The parsed label requirements of an activity task.
+    pub requirements: Option<Vec<autumn_harvest::eligibility::Requirement>>,
+}
+
+/// One online worker, as the eligibility rule reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct EligibilityWorker<'a> {
+    /// The registry row of the worker. Its health is `Healthy`.
+    pub row: &'a autumn_harvest::workers::WorkerRow,
+    /// Whether the worker covers the shard of the facts.
+    pub covers_shard: bool,
+}
+
+/// The facts of one shard that [`assess_shard`] reads.
+#[derive(Debug)]
+pub(crate) struct ShardFacts<'a> {
+    /// The queue of the report.
+    pub queue_name: &'a str,
+    /// The time of the read.
+    pub now: jiff::Timestamp,
+    /// The claimable count of the queue, or of the one task.
+    pub pending_count: i64,
+    /// The age of the oldest claimable task, in seconds.
+    pub oldest_pending_age_secs: Option<i64>,
+    /// The builds that the `PENDING` tasks require, in first-seen order.
+    pub required_build_ids: Vec<String>,
+    /// The `PENDING` tasks that are due now.
+    pub pending: Vec<EligibilityTask>,
+    /// The online workers.
+    pub workers: Vec<EligibilityWorker<'a>>,
+    /// The build compatibility declarations of the shard.
+    pub compat: &'a autumn_harvest::build_routing::BuildCompatibilitySet,
+    /// The `RUNNING` count of each concurrency key and task type.
+    pub running: HashMap<(String, String), i64>,
+    /// The rate limit keys with less than one token.
+    pub saturated_rate_limits: HashSet<String>,
+    /// The activity types with a circuit breaker.
+    pub cb_activities: Vec<String>,
+    /// The phase of each breaker, by activity type.
+    pub cb_phase: HashMap<String, &'static str>,
+    /// The queues that an operator paused.
+    pub paused_queues: HashSet<String>,
+    /// The activity types that an operator paused.
+    pub paused_activities: HashSet<String>,
+}
+
+/// The worker reasons that do not depend on a task.
+fn worker_level_reasons(worker: &EligibilityWorker<'_>, queue_name: &str) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let subscribed = worker.row.worker.queues.as_array().is_some_and(|queues| {
+        queues
+            .iter()
+            .any(|value| value.as_str() == Some(queue_name))
+    });
+    if !subscribed {
+        reasons.push("wrong_queue_subscription".to_string());
+    }
+    if !worker.covers_shard {
+        reasons.push("wrong_shard_assignment".to_string());
+    }
+    match worker.row.worker.status.as_str() {
+        "Draining" => reasons.push("worker_draining".to_string()),
+        "Stopped" => reasons.push("worker_stopped".to_string()),
+        _ => {}
+    }
+    reasons
+}
+
+/// The reasons that keep `worker` from `task`. Empty means eligible.
+fn task_reasons(
+    facts: &ShardFacts<'_>,
+    worker: &EligibilityWorker<'_>,
+    task: &EligibilityTask,
+) -> Vec<String> {
+    let row = &worker.row.worker;
+    let mut reasons = Vec::new();
+    if !facts
+        .compat
+        .is_eligible(&row.build_id, task.required_build_id.as_deref())
+    {
+        reasons.push("build_incompatible".to_string());
+    }
+    if let Some((sticky_worker, sticky_until)) = &task.sticky
+        && *sticky_until > facts.now
+        && row.worker_id != *sticky_worker
+    {
+        reasons.push("sticky_owned_by_other_worker".to_string());
+    }
+    // Task-intrinsic impediments block every worker equally.
+    let concurrency_saturated = task.concurrency.as_ref().is_some_and(|(key, cap)| {
+        let running = facts
+            .running
+            .get(&(key.clone(), task.task_type.clone()))
+            .copied()
+            .unwrap_or(0);
+        running >= i64::from(*cap)
+    });
+    let has_cb = task
+        .activity_name
+        .as_ref()
+        .is_some_and(|name| facts.cb_activities.contains(name));
+    reasons.extend(task_intrinsic_impediment_reasons(
+        task.activity_name.as_deref(),
+        task.rate_limit_key.as_deref(),
+        has_cb,
+        &facts.saturated_rate_limits,
+        concurrency_saturated,
+        &facts.cb_phase,
+        OperatorPauseHolds {
+            queue: facts.paused_queues.contains(&task.queue_name),
+            activity: task_is_activity_paused(
+                &task.task_type,
+                task.activity_name.as_deref(),
+                &facts.paused_activities,
+            ),
+        },
+    ));
+    if let Some(requirements) = &task.requirements {
+        let labels = autumn_harvest::payload_codec::string_valued_labels(&row.labels);
+        for requirement in requirements {
+            match requirement {
+                autumn_harvest::eligibility::Requirement::Exact { key, value } => {
+                    if labels.get(key) != Some(value) {
+                        reasons.push(format!("unsatisfied_requirement:{key}={value}"));
+                    }
+                }
+                autumn_harvest::eligibility::Requirement::In { key, values } => {
+                    if !labels.get(key).is_some_and(|value| values.contains(value)) {
+                        reasons.push(format!(
+                            "unsatisfied_requirement:{key} in [{}]",
+                            values.join(", ")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    reasons
+}
+
+/// The diagnosis of one shard from its worker lists.
+fn diagnosis_of(eligible: &[EligibleWorkerInfo], ineligible: &[IneligibleWorkerInfo]) -> String {
+    if eligible.is_empty() && ineligible.is_empty() {
+        return "no_online_workers".to_string();
+    }
+    if eligible.is_empty()
+        && ineligible
+            .iter()
+            .all(|w| is_worker_draining_only(&w.reason_codes))
+    {
+        return "all_draining".to_string();
+    }
+    if eligible.is_empty() {
+        return "no_eligible_workers".to_string();
+    }
+    let non_draining: Vec<_> = eligible.iter().filter(|w| w.status != "Draining").collect();
+    if !non_draining.is_empty()
+        && non_draining
+            .iter()
+            .all(|w| w.in_flight_count >= w.max_concurrency)
+    {
+        return "all_capacity_full".to_string();
+    }
+    "healthy".to_string()
+}
+
+/// The eligibility answer of one shard. Both backends call it, so they
+/// cannot drift on a reason code or a diagnosis.
+pub(crate) fn assess_shard(facts: ShardFacts<'_>) -> ShardEligibilityResponse {
+    let queue_is_paused = facts.paused_queues.contains(facts.queue_name);
+    // The worker short circuit has no task context. Its form of "this task
+    // is held" is "the backlog holds a held task".
+    let any_pending_task_activity_paused = facts.pending.iter().any(|t| {
+        task_is_activity_paused(
+            &t.task_type,
+            t.activity_name.as_deref(),
+            &facts.paused_activities,
+        )
+    });
+    let mut eligible_workers = Vec::new();
+    let mut ineligible_workers = Vec::new();
+    for worker in &facts.workers {
+        let row = &worker.row.worker;
+        let info = EligibleWorkerInfo {
+            worker_id: row.worker_id.clone(),
+            build_id: row.build_id.clone(),
+            deployment_name: row.deployment_name.clone(),
+            shard_assignments: row
+                .shard_assignments
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            status: row.status.clone(),
+            in_flight_count: row.in_flight_count,
+            max_concurrency: row.max_concurrency,
+        };
+        let mut worker_reasons = worker_level_reasons(worker, facts.queue_name);
+        if !worker_reasons.is_empty() {
+            // A pause blocks every worker equally, so this path reports it
+            // too. Else a fleet that is all drained or off the queue never
+            // shows the hold of the operator.
+            if queue_is_paused {
+                worker_reasons.push(QUEUE_PAUSED_REASON_CODE.to_string());
+            }
+            if any_pending_task_activity_paused {
+                worker_reasons.push(ACTIVITY_PAUSED_REASON_CODE.to_string());
+            }
+            sort_reason_codes(&mut worker_reasons);
+            ineligible_workers.push(IneligibleWorkerInfo {
+                worker_id: info.worker_id,
+                reason_codes: worker_reasons,
+            });
+            continue;
+        }
+        if facts.pending.is_empty() {
+            eligible_workers.push(info);
+            continue;
+        }
+        let mut merged = HashSet::new();
+        let mut eligible_for_any = false;
+        for task in &facts.pending {
+            let reasons = task_reasons(&facts, worker, task);
+            if reasons.is_empty() {
+                eligible_for_any = true;
+                break;
+            }
+            merged.extend(reasons);
+        }
+        if eligible_for_any {
+            eligible_workers.push(info);
+        } else {
+            let mut reason_codes: Vec<String> = merged.into_iter().collect();
+            sort_reason_codes(&mut reason_codes);
+            if reason_codes.is_empty() {
+                reason_codes.push("unknown".to_string());
+            }
+            ineligible_workers.push(IneligibleWorkerInfo {
+                worker_id: info.worker_id,
+                reason_codes,
+            });
+        }
+    }
+    let diagnosis = diagnosis_of(&eligible_workers, &ineligible_workers);
+    ShardEligibilityResponse {
+        pending_count: facts.pending_count,
+        oldest_pending_age_secs: facts.oldest_pending_age_secs,
+        required_build_ids: facts.required_build_ids,
+        eligible_workers,
+        ineligible_workers,
+        summary: EligibilitySummary { diagnosis },
+    }
+}
+
+/// The rank of a diagnosis. A higher rank is worse.
+fn diagnosis_rank(diagnosis: &str) -> u8 {
+    match diagnosis {
+        "no_online_workers" => 4,
+        "no_eligible_workers" => 3,
+        "all_draining" => 2,
+        "all_capacity_full" => 1,
+        _ => 0,
+    }
+}
+
+/// The queue answer from the answer of each shard. Both backends call it.
+///
+/// The worst diagnosis of the shards with pending work wins. With no
+/// pending work, the worst diagnosis of all shards wins.
+///
+/// # Errors
+///
+/// Returns a `503` when no shard answered.
+pub(crate) fn merge_shards(
+    queue_name: String,
+    shards: std::collections::BTreeMap<String, ShardEligibilityResponse>,
+    mut shard_errors: Vec<EligibilityShardError>,
+) -> Result<QueueEligibilityResponse, AutumnError> {
+    if shards.is_empty() && !shard_errors.is_empty() {
+        let first_err = shard_errors.remove(0);
+        return Err(AutumnError::service_unavailable_msg(format!(
+            "failed to inspect any shard. First error on shard {}: {}",
+            first_err.shard_id, first_err.error
+        )));
+    }
+    let global_pending_count: i64 = shards.values().map(|res| res.pending_count).sum();
+    let global_oldest_pending_age_secs = shards
+        .values()
+        .filter_map(|res| res.oldest_pending_age_secs)
+        .max();
+    let mut req_builds: Vec<String> = shards
+        .values()
+        .flat_map(|res| res.required_build_ids.iter().cloned())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    req_builds.sort();
+
+    let with_pending: Vec<_> = shards
+        .values()
+        .filter(|res| res.pending_count > 0)
+        .collect();
+    let target_shards = if with_pending.is_empty() {
+        shards.values().collect::<Vec<_>>()
+    } else {
+        with_pending
+    };
+    let mut worst_rank = 0;
+    let mut diagnosis = "healthy".to_string();
+    for res in &target_shards {
+        let rank = diagnosis_rank(&res.summary.diagnosis);
+        if rank > worst_rank {
+            worst_rank = rank;
+            diagnosis.clone_from(&res.summary.diagnosis);
+        }
+    }
+
+    let mut shard_eligible = HashMap::new();
+    let mut shard_ineligible: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut online_worker_ids = HashSet::new();
+    for res in target_shards
+        .into_iter()
+        .filter(|res| diagnosis_rank(&res.summary.diagnosis) == worst_rank)
+    {
+        let has_pending_tasks = res.pending_count > 0;
+        for w in &res.eligible_workers {
+            if has_pending_tasks || global_pending_count == 0 {
+                shard_eligible.insert(w.worker_id.clone(), w.clone());
+            }
+            online_worker_ids.insert(w.worker_id.clone());
+        }
+        for w in &res.ineligible_workers {
+            shard_ineligible
+                .entry(w.worker_id.clone())
+                .or_default()
+                .extend(w.reason_codes.iter().cloned());
+            online_worker_ids.insert(w.worker_id.clone());
+        }
+    }
+
+    let mut eligible_workers = Vec::new();
+    let mut ineligible_workers = Vec::new();
+    for w_id in online_worker_ids {
+        if let Some(info) = shard_eligible.get(&w_id) {
+            eligible_workers.push(info.clone());
+        } else if let Some(reasons) = shard_ineligible.get(&w_id) {
+            let mut reason_codes: Vec<String> = reasons.iter().cloned().collect();
+            // The union goes through a set, so the order comes back here.
+            sort_reason_codes(&mut reason_codes);
+            ineligible_workers.push(IneligibleWorkerInfo {
+                worker_id: w_id,
+                reason_codes,
+            });
+        }
+    }
+    eligible_workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+    ineligible_workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+
+    Ok(QueueEligibilityResponse {
+        queue_name,
+        pending_count: global_pending_count,
+        oldest_pending_age_secs: global_oldest_pending_age_secs,
+        required_build_ids: req_builds,
+        eligible_workers,
+        ineligible_workers,
+        summary: EligibilitySummary { diagnosis },
+        shards,
+        shard_errors,
+    })
+}
+
+/// The parsed label requirements of a Postgres task row. A task row keeps
+/// them, or the registry gives the `requires` string of its activity.
+fn task_requirements(
+    task: &autumn_harvest::models::TaskQueueItem,
+    registry: Option<&HandlerRegistry>,
+) -> Option<Vec<autumn_harvest::eligibility::Requirement>> {
+    if task.task_type != "activity" {
+        return None;
+    }
+    task.required_capabilities.as_ref().map_or_else(
+        || {
+            let activity = registry?.activities.get(task.activity_name.as_ref()?)?;
+            autumn_harvest::eligibility::parse_requirements(activity.requires?).ok()
+        },
+        |value| {
+            serde_json::from_value::<Vec<autumn_harvest::eligibility::Requirement>>(value.clone())
+                .ok()
+        },
+    )
+}
+
+/// One Postgres task row in the shape of [`assess_shard`].
+fn eligibility_task(
+    task: &autumn_harvest::models::TaskQueueItem,
+    registry: Option<&HandlerRegistry>,
+) -> EligibilityTask {
+    EligibilityTask {
+        task_type: task.task_type.clone(),
+        activity_name: task.activity_name.clone(),
+        queue_name: task.queue_name.clone(),
+        required_build_id: task.required_build_id.clone(),
+        sticky: task.sticky_worker_id.clone().zip(task.sticky_until),
+        concurrency: task.concurrency_key.clone().zip(task.concurrency_cap),
+        rate_limit_key: task.rate_limit_key.clone(),
+        requirements: task_requirements(task, registry),
+    }
+}
+
+/// The circuit breaker facts of the runtime: the tracked activity types
+/// and the phase of each breaker.
+///
+/// `list()` prunes the failure window of each breaker and reads its phase.
+/// It never moves a phase, because only a dispatch does that. So this read
+/// is safe for a diagnostic route.
+pub(crate) fn breaker_facts(
+    registry: Option<&HandlerRegistry>,
+) -> (Vec<String>, HashMap<String, &'static str>) {
+    registry.map_or_else(Default::default, |registry| {
+        let breakers = registry.circuit_breakers();
+        let phases = breakers
+            .list(std::time::Instant::now())
+            .into_iter()
+            .map(|snap| (snap.activity_name, snap.state))
+            .collect();
+        (breakers.tracked_activity_names().to_vec(), phases)
+    })
+}
+
+#[allow(clippy::too_many_lines)]
 async fn evaluate_eligibility_for_shard(
     api_state: &HarvestApiState,
     shard_id: ShardId,
     queue_name: &str,
     target_task_id: Option<uuid::Uuid>,
 ) -> Result<ShardEligibilityResponse, AutumnError> {
-    use std::collections::{HashMap, HashSet};
     let mut conn = db_conn_for_shard(api_state, shard_id).await?;
+    let now = jiff::Timestamp::now();
 
     let mut tasks = Vec::new();
     if let Some(task_id) = target_task_id {
@@ -286,10 +736,12 @@ async fn evaluate_eligibility_for_shard(
         tasks = harvest_task_queue::table
             .filter(harvest_task_queue::queue_name.eq(queue_name))
             .filter(harvest_task_queue::state.eq("PENDING"))
-            .filter(harvest_task_queue::scheduled_at.le(jiff::Timestamp::now().to_diesel()))
-            .filter(harvest_task_queue::schedule_to_close_at.is_null().or(
-                harvest_task_queue::schedule_to_close_at.gt(jiff::Timestamp::now().to_diesel()),
-            ))
+            .filter(harvest_task_queue::scheduled_at.le(now.to_diesel()))
+            .filter(
+                harvest_task_queue::schedule_to_close_at
+                    .is_null()
+                    .or(harvest_task_queue::schedule_to_close_at.gt(now.to_diesel())),
+            )
             .order((
                 harvest_task_queue::priority.desc(),
                 harvest_task_queue::scheduled_at.asc(),
@@ -300,51 +752,41 @@ async fn evaluate_eligibility_for_shard(
             .await
             .map_err(database_error)?;
     }
+    let claimable = |t: &autumn_harvest::models::TaskQueueItem| {
+        t.state == "PENDING"
+            && t.scheduled_at <= now
+            && t.schedule_to_close_at.is_none_or(|at| at > now)
+    };
 
-    let pending_count = if target_task_id.is_some() {
-        i64::from(tasks.iter().any(|t| {
-            t.state == "PENDING"
-                && t.scheduled_at <= jiff::Timestamp::now()
-                && t.schedule_to_close_at
-                    .is_none_or(|at| at > jiff::Timestamp::now())
-        }))
+    let (pending_count, oldest_pending_age_secs) = if target_task_id.is_some() {
+        let first = tasks.first().filter(|t| claimable(t));
+        (
+            i64::from(first.is_some()),
+            first.map(|t| now.duration_since(t.scheduled_at).as_secs()),
+        )
     } else {
         let count: i64 = harvest_task_queue::table
             .filter(harvest_task_queue::queue_name.eq(queue_name))
             .filter(harvest_task_queue::state.eq("PENDING"))
-            .filter(harvest_task_queue::scheduled_at.le(jiff::Timestamp::now().to_diesel()))
-            .filter(harvest_task_queue::schedule_to_close_at.is_null().or(
-                harvest_task_queue::schedule_to_close_at.gt(jiff::Timestamp::now().to_diesel()),
-            ))
+            .filter(harvest_task_queue::scheduled_at.le(now.to_diesel()))
+            .filter(
+                harvest_task_queue::schedule_to_close_at
+                    .is_null()
+                    .or(harvest_task_queue::schedule_to_close_at.gt(now.to_diesel())),
+            )
             .count()
             .get_result(&mut conn)
             .await
             .map_err(database_error)?;
-        count
-    };
-
-    let oldest_pending_age_secs = if target_task_id.is_some() {
-        tasks
-            .as_slice()
-            .first()
-            .filter(|&t| {
-                t.state == "PENDING"
-                    && t.scheduled_at <= jiff::Timestamp::now()
-                    && t.schedule_to_close_at
-                        .is_none_or(|at| at > jiff::Timestamp::now())
-            })
-            .map(|t| {
-                let age = jiff::Timestamp::now().duration_since(t.scheduled_at);
-                age.as_secs()
-            })
-    } else {
         let oldest_scheduled: Option<jiff::Timestamp> = harvest_task_queue::table
             .filter(harvest_task_queue::queue_name.eq(queue_name))
             .filter(harvest_task_queue::state.eq("PENDING"))
-            .filter(harvest_task_queue::scheduled_at.le(jiff::Timestamp::now().to_diesel()))
-            .filter(harvest_task_queue::schedule_to_close_at.is_null().or(
-                harvest_task_queue::schedule_to_close_at.gt(jiff::Timestamp::now().to_diesel()),
-            ))
+            .filter(harvest_task_queue::scheduled_at.le(now.to_diesel()))
+            .filter(
+                harvest_task_queue::schedule_to_close_at
+                    .is_null()
+                    .or(harvest_task_queue::schedule_to_close_at.gt(now.to_diesel())),
+            )
             .select(harvest_task_queue::scheduled_at)
             .order(harvest_task_queue::scheduled_at.asc())
             .first::<SqlTimestamp>(&mut conn)
@@ -352,18 +794,18 @@ async fn evaluate_eligibility_for_shard(
             .optional()
             .map_err(database_error)?
             .map(SqlTimestamp::to_jiff);
-        oldest_scheduled.map(|ts| {
-            let age = jiff::Timestamp::now().duration_since(ts);
-            age.as_secs()
-        })
+        (
+            count,
+            oldest_scheduled.map(|ts| now.duration_since(ts).as_secs()),
+        )
     };
 
     let mut required_build_ids = Vec::new();
     for t in tasks.iter().filter(|t| t.state == "PENDING") {
-        if let Some(ref bid) = t.required_build_id {
-            if !required_build_ids.contains(bid) {
-                required_build_ids.push(bid.clone());
-            }
+        if let Some(ref bid) = t.required_build_id
+            && !required_build_ids.contains(bid)
+        {
+            required_build_ids.push(bid.clone());
         }
     }
 
@@ -379,25 +821,20 @@ async fn evaluate_eligibility_for_shard(
     .await
     .map_err(map_error)?;
 
-    let online_workers: Vec<_> = workers
-        .into_iter()
-        .filter(|w| w.health == autumn_harvest::workers::WorkerHealth::Healthy)
-        .collect();
-
     let compat_set = autumn_harvest::build_routing::load_compat_set(&mut conn)
         .await
         .map_err(map_error)?;
 
     let mut keys_to_check = Vec::new();
     for t in tasks.iter().filter(|t| t.state == "PENDING") {
-        if let Some(ref k) = t.concurrency_key {
-            if !keys_to_check.contains(k) {
-                keys_to_check.push(k.clone());
-            }
+        if let Some(ref k) = t.concurrency_key
+            && !keys_to_check.contains(k)
+        {
+            keys_to_check.push(k.clone());
         }
     }
 
-    let mut running_map = HashMap::new();
+    let mut running = HashMap::new();
     if !keys_to_check.is_empty() {
         #[derive(diesel::QueryableByName)]
         struct ConcurrencyRow {
@@ -423,38 +860,12 @@ async fn evaluate_eligibility_for_shard(
         .map_err(database_error)?;
 
         for r in rows {
-            running_map.insert((r.key, r.task_type), r.running_count);
+            running.insert((r.key, r.task_type), r.running_count);
         }
     }
 
-    let cb_activities = api_state
-        .runtime()
-        .ok()
-        .map(|r| {
-            r.registry()
-                .circuit_breakers()
-                .tracked_activity_names()
-                .to_vec()
-        })
-        .unwrap_or_default();
-
-    // Observable circuit-breaker phase per tracked activity. `list()` prunes the rolling failure
-    // window of each breaker and reads its phase. It never transitions phase, because only dispatch
-    // drives Open→HalfOpen. So an open breaker reads "open" through the cooldown until a probe is
-    // admitted. This diagnostic endpoint can read it safely. It calls only `list()`/`snapshot`,
-    // never `on_dispatch`/`on_result`/`force_*`.
-    let cb_phase: HashMap<String, &'static str> = api_state
-        .runtime()
-        .ok()
-        .map(|r| {
-            r.registry()
-                .circuit_breakers()
-                .list(std::time::Instant::now())
-                .into_iter()
-                .map(|snap| (snap.activity_name, snap.state))
-                .collect()
-        })
-        .unwrap_or_default();
+    let registry = api_state.runtime().map(|r| r.registry().clone()).ok();
+    let (cb_activities, cb_phase) = breaker_facts(registry.as_deref());
 
     let mut rate_limit_keys = Vec::new();
     for t in tasks.iter().filter(|t| t.state == "PENDING") {
@@ -479,16 +890,9 @@ async fn evaluate_eligibility_for_shard(
             effective_tokens: f64,
         }
 
-        // Compute the available tokens in SQL, not in Rust. A flat `elapsed *
-        // effective.refill_rate` applies the rate in effect AT THE READ to the WHOLE elapsed
-        // interval. An operator override can expire mid-interval with no write to settle the
-        // bucket. The baseline rate then applies retroactively to the part of the interval that the
-        // override still throttled. That produces a phantom refill. This diagnostic could then
-        // report a key as available while `claim_task` still treats it as saturated (or the
-        // reverse). So the whole computation goes to `queue::effective_available_tokens_expr`. The
-        // claim-time gate, the dispatch-time debit and the refund use the SAME expression. So this
-        // diagnostic cannot drift from what `claim_task` enforces. That follows the
-        // `check_throttled_keys` convention of doing the override and accrual computation in SQL.
+        // The claim gate, the dispatch debit and the refund use this same
+        // SQL expression. So this read cannot drift from what `claim_task`
+        // enforces, also when an override ends between two writes.
         let effective_tokens_expr =
             queue::effective_available_tokens_expr("harvest_rate_limit_buckets");
         let rows: Vec<RateLimitRow> = diesel::sql_query(format!(
@@ -508,489 +912,80 @@ async fn evaluate_eligibility_for_shard(
         }
     }
 
-    // An operator pause makes a queue unclaimable for a reason unrelated to worker capacity. So
-    // surface it, not an empty (falsely "unimpeded") reason set.
-    //
-    // The lookup PROPAGATES a failure and does not default to empty. This
-    // explainer answers "why is nothing being claimed?" during an incident. A
-    // swallowed database error would answer with a confident, wrong "nothing
-    // is holding this queue". The sibling rate-limit read above does the same.
-    let paused_queues: std::collections::HashSet<String> =
-        autumn_harvest::queue_pause::paused_queue_names(&mut conn)
-            .await
-            .map_err(map_error)?
-            .into_iter()
-            .collect();
-
-    // The per-activity-type sibling of the read above, and propagating for the same reason.
-    // Unfiltered by `queue_name`, matching the `paused_activities` CTE in `queue::claim_task`: an
-    // activity pause holds that activity type across every queue on the shard.
-    let paused_activities: std::collections::HashSet<String> =
+    // A failed read of a pause propagates. This route answers "why is
+    // nothing claimed?", and a swallowed error would answer "nothing holds
+    // this queue" with confidence.
+    let paused_queues: HashSet<String> = autumn_harvest::queue_pause::paused_queue_names(&mut conn)
+        .await
+        .map_err(map_error)?
+        .into_iter()
+        .collect();
+    // An activity pause holds its type on each queue of the shard, as the
+    // `paused_activities` CTE of `queue::claim_task` reads it.
+    let paused_activities: HashSet<String> =
         autumn_harvest::activity_pause::paused_activity_names(&mut conn)
             .await
             .map_err(map_error)?
             .into_iter()
             .collect();
 
-    // Hoisted out of the worker loop. The pause is a property of the queue, so
-    // the worker-reason short-circuit and the per-task loop read one answer.
-    let queue_is_paused = paused_queues.contains(queue_name);
-
-    let mut eligible_workers = Vec::new();
-    let mut ineligible_workers = Vec::new();
-
-    let registry = api_state.runtime().map(|r| r.registry().clone()).ok();
-
-    let pending_tasks: Vec<_> = tasks
+    let pending = tasks
         .iter()
-        .filter(|t| {
-            t.state == "PENDING"
-                && t.scheduled_at <= jiff::Timestamp::now()
-                && t.schedule_to_close_at
-                    .is_none_or(|at| at > jiff::Timestamp::now())
+        .filter(|t| claimable(t))
+        .map(|t| eligibility_task(t, registry.as_deref()))
+        .collect();
+    // The canonical predicate reads the raw value. An empty array is the
+    // legacy shape and covers the shard of the row. A malformed value
+    // covers nothing.
+    let workers = workers
+        .iter()
+        .filter(|w| w.health == autumn_harvest::workers::WorkerHealth::Healthy)
+        .map(|row| EligibilityWorker {
+            row,
+            covers_shard: autumn_harvest::workers::shard_assignments_cover(
+                &row.worker.shard_assignments,
+                shard_id.as_i32(),
+            ),
         })
         .collect();
 
-    // For the worker-reason short-circuit below. It has no per-task context, unlike the per-task
-    // loop. The queue-level form of "this task is held" is "the backlog contains a held task". That
-    // is a true and actionable reason why nothing dispatches.
-    let any_pending_task_activity_paused = pending_tasks.iter().any(|t| {
-        task_is_activity_paused(&t.task_type, t.activity_name.as_deref(), &paused_activities)
-    });
-
-    for w in &online_workers {
-        let w_id = w.worker.worker_id.clone();
-        let build_id = w.worker.build_id.clone();
-        let deployment_name = w.worker.deployment_name.clone();
-        let shard_assignments: Vec<i32> = w
-            .worker
-            .shard_assignments
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let status = w.worker.status.clone();
-
-        let w_info = EligibleWorkerInfo {
-            worker_id: w_id.clone(),
-            build_id,
-            deployment_name,
-            shard_assignments: shard_assignments.clone(),
-            status: status.clone(),
-            in_flight_count: w.worker.in_flight_count,
-            max_concurrency: w.worker.max_concurrency,
-        };
-
-        let mut worker_reasons = Vec::new();
-
-        let subscribed_queues: Vec<String> = w
-            .worker
-            .queues
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(ToString::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !subscribed_queues.contains(&queue_name.to_string()) {
-            worker_reasons.push("wrong_queue_subscription".to_string());
-        }
-
-        // The canonical predicate, not literal membership. An empty array is the auto (no sharded
-        // pool) / legacy shape. It covers whatever shard the row was read from. Reading it as
-        // covering nothing would report a healthy worker on this database as
-        // `wrong_shard_assignment`. This reads the raw JSON value, not the decoded `Vec<i32>`
-        // above. That decode maps a *malformed* (non-array) value to an empty vec, which the
-        // predicate would read as the permissive empty/legacy shape. The raw value keeps malformed
-        // == covers nothing, like every other consumer.
-        if !autumn_harvest::workers::shard_assignments_cover(
-            &w.worker.shard_assignments,
-            shard_id.as_i32(),
-        ) {
-            worker_reasons.push("wrong_shard_assignment".to_string());
-        }
-
-        if status == "Draining" {
-            worker_reasons.push("worker_draining".to_string());
-        }
-
-        if status == "Stopped" {
-            worker_reasons.push("worker_stopped".to_string());
-        }
-
-        if !worker_reasons.is_empty() {
-            // A queue pause blocks every worker equally, so this path reports it too. This path
-            // returns before the per-task loop below. Without it, a fleet that is all unsubscribed,
-            // off-shard, draining or stopped would never show the operator's own hold. That fleet
-            // can be drained for the same outage the operator paused for. This endpoint is the one
-            // that answers "why is nothing being claimed?".
-            //
-            // `queue_name` is the right key in both call paths. The queue
-            // endpoint filters tasks to it, and the single-task endpoint passes
-            // the `queue_name` of that task.
-            if queue_is_paused {
-                worker_reasons.push(QUEUE_PAUSED_REASON_CODE.to_string());
-            }
-            // Same argument, one level down. A fleet drained for the very outage the operator
-            // paused an *activity type* for would otherwise never surface that hold either.
-            if any_pending_task_activity_paused {
-                worker_reasons.push(ACTIVITY_PAUSED_REASON_CODE.to_string());
-            }
-            // Sort here too, as the per-task path does, so the pauses lead the worker reasons
-            // instead of trailing them alphabetically.
-            sort_reason_codes(&mut worker_reasons);
-            ineligible_workers.push(IneligibleWorkerInfo {
-                worker_id: w_id,
-                reason_codes: worker_reasons,
-            });
-            continue;
-        }
-
-        if pending_tasks.is_empty() {
-            eligible_workers.push(w_info);
-        } else {
-            let mut eligible_for_any = false;
-            let mut task_failures = Vec::new();
-
-            for t in &pending_tasks {
-                let mut reasons = Vec::new();
-
-                if !compat_set.is_eligible(&w.worker.build_id, t.required_build_id.as_deref()) {
-                    reasons.push("build_incompatible".to_string());
-                }
-
-                if let (Some(sticky_worker), Some(sticky_until)) =
-                    (&t.sticky_worker_id, &t.sticky_until)
-                {
-                    if *sticky_until > jiff::Timestamp::now()
-                        && w.worker.worker_id != *sticky_worker
-                    {
-                        reasons.push("sticky_owned_by_other_worker".to_string());
-                    }
-                }
-
-                // Task-intrinsic impediments: per-key concurrency saturation, rate-limit
-                // exhaustion, and circuit-breaker phase. These block every worker equally; they are
-                // computed once per task and appended alongside the worker-specific reasons above.
-                let concurrency_saturated =
-                    if let (Some(key), Some(cap)) = (&t.concurrency_key, t.concurrency_cap) {
-                        let running = running_map
-                            .get(&(key.clone(), t.task_type.clone()))
-                            .copied()
-                            .unwrap_or(0);
-                        running >= i64::from(cap)
-                    } else {
-                        false
-                    };
-                let has_cb = t
-                    .activity_name
-                    .as_ref()
-                    .is_some_and(|act_name| cb_activities.contains(act_name));
-                reasons.extend(task_intrinsic_impediment_reasons(
-                    t.activity_name.as_deref(),
-                    t.rate_limit_key.as_deref(),
-                    has_cb,
-                    &saturated_rate_limits,
-                    concurrency_saturated,
-                    &cb_phase,
-                    OperatorPauseHolds {
-                        queue: paused_queues.contains(&t.queue_name),
-                        activity: task_is_activity_paused(
-                            &t.task_type,
-                            t.activity_name.as_deref(),
-                            &paused_activities,
-                        ),
-                    },
-                ));
-
-                let parsed_reqs = if t.task_type == "activity" {
-                    t.required_capabilities.as_ref().map_or_else(
-                        || {
-                            if let Some(ref act_name) = t.activity_name
-                                && let Some(ref reg) = registry
-                                && let Some(activity) = reg.activities.get(act_name)
-                                && let Some(req_str) = activity.requires
-                            {
-                                autumn_harvest::eligibility::parse_requirements(req_str).ok()
-                            } else {
-                                None
-                            }
-                        },
-                        |req_val| {
-                            serde_json::from_value::<Vec<autumn_harvest::eligibility::Requirement>>(
-                                req_val.clone(),
-                            )
-                            .ok()
-                        },
-                    )
-                } else {
-                    None
-                };
-
-                if let Some(reqs) = parsed_reqs {
-                    let worker_labels =
-                        autumn_harvest::payload_codec::string_valued_labels(&w.worker.labels);
-                    for req in &reqs {
-                        let satisfied = match req {
-                            autumn_harvest::eligibility::Requirement::Exact { key, value } => {
-                                worker_labels.get(key) == Some(value)
-                            }
-                            autumn_harvest::eligibility::Requirement::In { key, values } => {
-                                worker_labels
-                                    .get(key)
-                                    .is_some_and(|val| values.contains(val))
-                            }
-                        };
-                        if !satisfied {
-                            match req {
-                                autumn_harvest::eligibility::Requirement::Exact { key, value } => {
-                                    reasons.push(format!("unsatisfied_requirement:{key}={value}"));
-                                }
-                                autumn_harvest::eligibility::Requirement::In { key, values } => {
-                                    reasons.push(format!(
-                                        "unsatisfied_requirement:{key} in [{}]",
-                                        values.join(", ")
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if reasons.is_empty() {
-                    eligible_for_any = true;
-                    break;
-                }
-                task_failures.push(reasons);
-            }
-
-            if eligible_for_any {
-                eligible_workers.push(w_info);
-            } else {
-                let mut merged_reasons = HashSet::new();
-                for tf in task_failures {
-                    for r in tf {
-                        merged_reasons.insert(r);
-                    }
-                }
-                let mut reason_codes: Vec<String> = merged_reasons.into_iter().collect();
-                // `merged_reasons` is a HashSet, so the producer's ordering is already gone; this
-                // restores the documented queue-pause priority rather than sorting
-                // plain-alphabetically.
-                sort_reason_codes(&mut reason_codes);
-                if reason_codes.is_empty() {
-                    reason_codes.push("unknown".to_string());
-                }
-                ineligible_workers.push(IneligibleWorkerInfo {
-                    worker_id: w_id,
-                    reason_codes,
-                });
-            }
-        }
-    }
-
-    let num_online = eligible_workers.len() + ineligible_workers.len();
-    let diagnosis = if num_online == 0 {
-        "no_online_workers".to_string()
-    } else {
-        let all_draining = eligible_workers.is_empty()
-            && !ineligible_workers.is_empty()
-            && ineligible_workers
-                .iter()
-                .all(|w| is_worker_draining_only(&w.reason_codes));
-        if all_draining {
-            "all_draining".to_string()
-        } else {
-            let eligible_non_draining: Vec<_> = eligible_workers
-                .iter()
-                .filter(|w| w.status != "Draining")
-                .collect();
-
-            if eligible_workers.is_empty() {
-                "no_eligible_workers".to_string()
-            } else if !eligible_non_draining.is_empty() {
-                let mut all_full = true;
-                for w_info in &eligible_non_draining {
-                    if w_info.in_flight_count < w_info.max_concurrency {
-                        all_full = false;
-                        break;
-                    }
-                }
-                if all_full {
-                    "all_capacity_full".to_string()
-                } else {
-                    "healthy".to_string()
-                }
-            } else {
-                "healthy".to_string()
-            }
-        }
-    };
-
-    let summary = EligibilitySummary { diagnosis };
-
-    Ok(ShardEligibilityResponse {
+    Ok(assess_shard(ShardFacts {
+        queue_name,
+        now,
         pending_count,
         oldest_pending_age_secs,
         required_build_ids,
-        eligible_workers,
-        ineligible_workers,
-        summary,
-    })
+        pending,
+        workers,
+        compat: &compat_set,
+        running,
+        saturated_rate_limits,
+        cb_activities,
+        cb_phase,
+        paused_queues,
+        paused_activities,
+    }))
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) async fn get_queue_eligibility(
     Extension(api_state): Extension<HarvestApiState>,
     Path(queue_name): Path<String>,
 ) -> Result<Json<QueueEligibilityResponse>, AutumnError> {
     let pool = api_state.storage_pool().map_err(map_error)?;
-
     let mut shards = std::collections::BTreeMap::new();
     let mut shard_errors = Vec::new();
-
-    let mut global_pending_count = 0;
-    let mut global_oldest_pending_age_secs = None;
-    let mut global_required_build_ids = std::collections::HashSet::new();
-
-    let mut shard_eligible = std::collections::HashMap::new();
-    let mut shard_ineligible = std::collections::HashMap::new();
-    let mut online_worker_ids = std::collections::HashSet::new();
-
     for (shard_id, _shard_pool) in pool.iter_shards() {
         match evaluate_eligibility_for_shard(&api_state, shard_id, &queue_name, None).await {
             Ok(res) => {
-                global_pending_count += res.pending_count;
-                if let Some(age) = res.oldest_pending_age_secs {
-                    global_oldest_pending_age_secs = Some(
-                        global_oldest_pending_age_secs
-                            .map_or(age, |current| std::cmp::max(current, age)),
-                    );
-                }
-                for bid in &res.required_build_ids {
-                    global_required_build_ids.insert(bid.clone());
-                }
-
                 shards.insert(shard_id.as_i32().to_string(), res);
             }
-            Err(e) => {
-                shard_errors.push(EligibilityShardError {
-                    shard_id: shard_id.as_i32(),
-                    error: e.to_string(),
-                });
-            }
+            Err(e) => shard_errors.push(EligibilityShardError {
+                shard_id: shard_id.as_i32(),
+                error: e.to_string(),
+            }),
         }
     }
-
-    if shards.is_empty() && !shard_errors.is_empty() {
-        let first_err = shard_errors.remove(0);
-        return Err(AutumnError::service_unavailable_msg(format!(
-            "failed to inspect any shard. First error on shard {}: {}",
-            first_err.shard_id, first_err.error
-        )));
-    }
-
-    let shards_with_pending: Vec<_> = shards
-        .values()
-        .filter(|res| res.pending_count > 0)
-        .collect();
-
-    let target_shards = if shards_with_pending.is_empty() {
-        shards.values().collect::<Vec<_>>()
-    } else {
-        shards_with_pending
-    };
-
-    let mut worst_rank = 0;
-    let mut worst_diag = "healthy".to_string();
-    for shard_res in &target_shards {
-        let diag = &shard_res.summary.diagnosis;
-        let rank = match diag.as_str() {
-            "no_online_workers" => 4,
-            "no_eligible_workers" => 3,
-            "all_draining" => 2,
-            "all_capacity_full" => 1,
-            _ => 0,
-        };
-        if rank > worst_rank {
-            worst_rank = rank;
-            worst_diag.clone_from(diag);
-        }
-    }
-    let diagnosis = worst_diag;
-
-    let responsible_shards: Vec<_> = target_shards
-        .into_iter()
-        .filter(|res| {
-            let rank = match res.summary.diagnosis.as_str() {
-                "no_online_workers" => 4,
-                "no_eligible_workers" => 3,
-                "all_draining" => 2,
-                "all_capacity_full" => 1,
-                _ => 0,
-            };
-            rank == worst_rank
-        })
-        .collect();
-
-    for res in responsible_shards {
-        let has_pending_tasks = res.pending_count > 0;
-
-        for w in &res.eligible_workers {
-            if has_pending_tasks || global_pending_count == 0 {
-                shard_eligible.insert(w.worker_id.clone(), w.clone());
-            }
-            online_worker_ids.insert(w.worker_id.clone());
-        }
-
-        for w in &res.ineligible_workers {
-            shard_ineligible
-                .entry(w.worker_id.clone())
-                .or_insert_with(std::collections::HashSet::new)
-                .extend(w.reason_codes.iter().cloned());
-            online_worker_ids.insert(w.worker_id.clone());
-        }
-    }
-
-    let mut eligible_workers = Vec::new();
-    let mut ineligible_workers = Vec::new();
-
-    for w_id in online_worker_ids {
-        if let Some(w_info) = shard_eligible.get(&w_id) {
-            eligible_workers.push(w_info.clone());
-        } else if let Some(reasons_set) = shard_ineligible.get(&w_id) {
-            let mut reason_codes: Vec<String> = reasons_set.iter().cloned().collect();
-            // Second destructive merge (cross-shard): the per-shard arrays are unioned through
-            // another HashSet, so the priority has to be re-established here too.
-            sort_reason_codes(&mut reason_codes);
-            ineligible_workers.push(IneligibleWorkerInfo {
-                worker_id: w_id,
-                reason_codes,
-            });
-        }
-    }
-
-    eligible_workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
-    ineligible_workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
-
-    let mut req_builds: Vec<String> = global_required_build_ids.into_iter().collect();
-    req_builds.sort();
-
-    Ok(Json(QueueEligibilityResponse {
-        queue_name,
-        pending_count: global_pending_count,
-        oldest_pending_age_secs: global_oldest_pending_age_secs,
-        required_build_ids: req_builds,
-        eligible_workers,
-        ineligible_workers,
-        summary: EligibilitySummary { diagnosis },
-        shards,
-        shard_errors,
-    }))
+    merge_shards(queue_name, shards, shard_errors).map(Json)
 }
 
 pub(super) async fn get_task_eligibility(

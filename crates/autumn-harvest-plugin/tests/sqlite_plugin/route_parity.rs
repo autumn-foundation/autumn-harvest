@@ -16,10 +16,7 @@ use serde_json::json;
 /// Each Postgres route that SQLite does not serve, as `"METHOD /path"`,
 /// with the issue that ports it. Remove an entry when its route ships.
 /// Never add one.
-pub const ROUTE_GAPS: &[(&str, u32)] = &[
-    ("GET /admin/queues/{queue_name}/eligibility", 2948),
-    ("GET /admin/tasks/{id}/eligibility", 2948),
-];
+pub const ROUTE_GAPS: &[(&str, u32)] = &[];
 
 /// Each route whose probe never ends, because it serves a stream. A probe of
 /// any other route that times out fails the test, so a hung handler does not

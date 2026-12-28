@@ -202,6 +202,9 @@ mod list_filter_parity;
 #[path = "sqlite_plugin/queue_admin_parity.rs"]
 mod queue_admin_parity;
 
+#[path = "sqlite_plugin/eligibility_parity.rs"]
+mod eligibility_parity;
+
 #[path = "sqlite_plugin/build_routing_parity.rs"]
 mod build_routing_parity;
 

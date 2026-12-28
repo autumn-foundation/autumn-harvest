@@ -53,6 +53,7 @@ mod dead_letters;
 mod decode;
 mod diagnose;
 mod driver;
+mod eligibility;
 mod erase_fleet;
 mod fanout;
 mod fence;

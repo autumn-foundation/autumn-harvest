@@ -658,6 +658,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::shards::routes(flags))
         .merge(super::queues::routes(flags))
         .merge(super::task_priority::routes(flags))
+        .merge(super::eligibility::routes(flags))
         .merge(super::build_routing::routes(flags))
         .merge(super::status::routes(flags))
         .merge(super::version_reads::routes(flags))

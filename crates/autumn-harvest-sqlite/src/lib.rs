@@ -1093,6 +1093,7 @@ mod dead_letter;
 mod diagnose;
 mod dispatch;
 mod dispatch_pause;
+mod eligibility;
 mod entity_state;
 mod erase;
 mod error;
@@ -1179,6 +1180,7 @@ pub use crate::calendar::{CalendarDetail, CalendarRow};
 pub use crate::dead_letter::{DeadLetter, DeadLetterSelection};
 pub use crate::diagnose::{DiagnoseFacts, DiagnoseRunRow, DiagnoseTaskRow};
 pub use crate::dispatch::{cost_holds, labels_meet};
+pub use crate::eligibility::{ELIGIBILITY_TASK_LIMIT, EligibilityFacts, EligibilityTaskRow};
 pub use crate::entity_state::EntityStateRow;
 pub use crate::error::{SqliteError, SqliteResult};
 pub use crate::external_task::{
