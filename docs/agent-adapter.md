@@ -2390,7 +2390,7 @@ so a list of the agents due to wake reads only those agents.
 | `harvest agents profile diff <kind> <a> <b>` | `GET /agents/{kind}/profile/diff?a=&b=` |
 | `harvest agents profile activate <kind> <v> [--expected v\|none]` | `POST /agents/{kind}/profile/activate`, after the `list` route when `--expected` is absent |
 | `harvest agents profile rollback <kind>` | `POST /agents/{kind}/profile/rollback` |
-| `harvest agents profile pending <kind>` | `GET /workflows?state=RUNNING&filter=workflow_name = 'agent_refine' AND attrs.refine_kind = ... AND attrs.refine_status = 'waiting_approval'`, Postgres only |
+| `harvest agents profile pending <kind>` | `GET /workflows?state=RUNNING&filter=workflow_name = 'agent_refine' AND attrs.refine_kind = ... AND attrs.refine_status = 'waiting_approval'` |
 | `harvest agents profile approve <run>` | `POST /workflows/{run}/signal/refine_approval:{run}` |
 | `harvest agents profile reject <run> [--reason text]` | the same route, with `reject` |
 | `harvest agents profile edit <run> --file overlay.json` | the same route, with `edit` |
@@ -2663,8 +2663,10 @@ fn support(
   `output_capped`, `disabled` or `reset`. A refused budget and a reply that
   does not parse write no fact and mark no episode. `output_capped` means
   the reply hit the output cap. A retry fails the same way, so read fewer
-  episodes or raise the cap. SQLite has no run budget, so a pass
-  there always passes the budget check.
+  episodes or raise the cap. A `SqliteRuntime` agent from
+  `sqlite::register` checks no run budget, so a pass there always passes
+  the budget check. Under `HarvestPlugin::agent`, a pass checks it on both
+  backends.
 - **Erase.** `Control::ResetMemory` clears the episode scope first, then the
   memory scope, then the transcript windows of the agent.
   `AgentState::episode_reset` counts the episodes and the derived facts.
@@ -2905,7 +2907,7 @@ the answer of each model turn in two layers:
 | Layer | Sent by | Carries | Stored? | A reader that reconnects gets |
 |---|---|---|---|---|
 | Live | the model-turn activity, with `ActivityContext::publish_progress` | `LiveEvent::Start` and `LiveEvent::Delta` | no | nothing from before |
-| Durable | the workflow, with `publish_durable_progress`, after the turn | one `TurnText` per turn | yes (Postgres only) | each finished turn once |
+| Durable | the workflow, with `publish_durable_progress`, after the turn | one `TurnText` per turn | yes | each finished turn once |
 
 - A model sends live text from `AgentModel::chat_stream`. The default calls
   `chat` and sends no delta. The capstone example has a Claude adapter that
@@ -3256,7 +3258,9 @@ That call:
 The activity records each ledger call under the run that scores, so a
 strategy run owns the tokens of its judge. A budget refusal fails the
 activity with `LlmBudgetExceeded`, also when the scorer hides the error.
-SQLite has no run budget, so there the check passes.
+A `SqliteRuntime` agent from `sqlite::register` checks no run budget, so
+there the check passes. Under `HarvestPlugin::agent`, the call checks it on
+both backends.
 
 A failed attempt writes no ledger row on either backend. So an error after
 a paid judge call fails the activity for good, and no retry pays again

@@ -895,6 +895,7 @@ fn self_test() -> std::result::Result<(), String> {
                 "- **No cross-shard workflows.** A single workflow's state.\n",
                 "No cell on this page\n  claims a throughput or latency comparison.\n",
                 "| default, with the #1971 claim fix (PR #2052, merged to `trunk-dev`, not yet released) |\n",
+                "- On SQLite, live tokens reach only an in-process `LiveSink`. No HTTP\n",
             ),
         ),
         (
@@ -926,7 +927,7 @@ fn self_test() -> std::result::Result<(), String> {
         .filter(|c| old_claims.iter().any(|(p, _)| *p == c.0))
         .collect();
     let found = stale_claim_findings(lookup(old_claims), &claims).map_err(|e| format!("{e:#}"))?;
-    check!(found.len() == 13, "{found:?}");
+    check!(found.len() == 14, "{found:?}");
 
     // True statements that a pin must not match.
     let current: &'static [(&'static str, &'static str)] = &[
@@ -939,6 +940,7 @@ fn self_test() -> std::result::Result<(), String> {
                 "There is no automatic regional failover.\n",
                 "Cross-shard composition is limited.\n",
                 "| default, with the #1971 claim fix (PR #2052, shipped in 0.8.0) |\n",
+                "- On SQLite, live tokens stay in the process that drives the run.\n",
             ),
         ),
         (
