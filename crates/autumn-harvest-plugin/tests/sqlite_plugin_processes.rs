@@ -647,7 +647,7 @@ async fn remote_breaker_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, Strin
 /// which then fails each call fast.
 #[activity(
     queue = "remote",
-    retry = RetryPolicy::fixed(10, Duration::from_millis(50)),
+    retry = RetryPolicy::fixed(10, Duration::from_millis(50)).with_jitter(autumn_harvest::policy::JitterPolicy::None),
     circuit_breaker = CircuitBreakerPolicy::new(
         2,
         Duration::from_secs(60),

@@ -100,7 +100,7 @@ async fn waits_for_a_slot(ctx: &WorkflowContext, _n: i64) -> Result<Value, Strin
 }
 
 /// Fails on each attempt. Its retry waits one hour.
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(3_600)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(3_600)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn always_fails(_ctx: &ActivityContext, _n: i64) -> Result<Value, String> {
     Err("boom".to_string())
 }
@@ -125,7 +125,7 @@ async fn member_retries(ctx: &WorkflowContext, n: i64) -> Result<Value, String> 
 }
 
 /// Fails on the first attempt only. Its retry waits one second.
-#[activity(retry = RetryPolicy::fixed(2, Duration::from_secs(1)))]
+#[activity(retry = RetryPolicy::fixed(2, Duration::from_secs(1)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn fails_once(ctx: &ActivityContext, n: i64) -> Result<Value, String> {
     if ctx.attempt() < 2 {
         return Err("first".to_string());

@@ -547,7 +547,7 @@ async fn the_deadline_bounds_a_regular_activity() {
 }
 
 /// Fails each attempt. The next attempt waits ten minutes.
-#[activity(retry = RetryPolicy::fixed(5, std::time::Duration::from_secs(600)))]
+#[activity(retry = RetryPolicy::fixed(5, std::time::Duration::from_secs(600)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn fails_with_backoff(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
     Err("down".to_string())
 }

@@ -97,7 +97,7 @@ fn column_exists(raw: &rusqlite::Connection, table: &str, column: &str) -> bool 
 // CLAIM TIME. A re-registration between attempts then changed them. Now they freeze
 // onto the row at schedule time and stay fixed for the rest of the run.
 
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn flaky(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
@@ -487,7 +487,7 @@ fn frozen_columns(path: &std::path::Path, exec: ExecutionId) -> (Option<i64>, i6
     .unwrap()
 }
 
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn stable_act(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
@@ -558,7 +558,7 @@ async fn stable_registration_unchanged() {
 // (`defaults_frozen = 0`). The FIRST claim after registration freezes it. A later
 // re-registration under a hostile cap must NOT change the frozen cap.
 
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn late_act(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }

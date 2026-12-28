@@ -455,7 +455,7 @@ async fn two_runs_that_fail_together_retry_at_different_times() {
 
 // An exponential(3) policy would retry, but a typed
 // `ActivityFailure { non_retryable: true }` is terminal on the first attempt.
-#[activity(retry = RetryPolicy::exponential(3, Duration::from_millis(1)))]
+#[activity(retry = RetryPolicy::exponential(3, Duration::from_millis(1)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn nonret_typed(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }

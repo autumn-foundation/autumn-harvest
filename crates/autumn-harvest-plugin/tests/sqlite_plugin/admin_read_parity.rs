@@ -43,7 +43,7 @@ async fn pause_briefly(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
 }
 
 /// Sleeps 20 ms, then fails on each of its two attempts.
-#[activity(retry = RetryPolicy::fixed(2, Duration::from_millis(10)))]
+#[activity(retry = RetryPolicy::fixed(2, Duration::from_millis(10)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn always_refuse(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
     tokio::time::sleep(Duration::from_millis(20)).await;
     Err("the downstream refuses".to_owned())

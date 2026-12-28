@@ -44,7 +44,7 @@ use serde_json::json;
 // The ScheduleActivity command does NOT carry `default_schedule_to_close`. The worker
 // resolves it by name from the registry at dispatch. The Postgres worker resolves
 // ActivityInfo from its HandlerRegistry the same way.
-#[activity(schedule_to_close = "1s", retry = RetryPolicy::fixed(5, Duration::from_secs(30)))]
+#[activity(schedule_to_close = "1s", retry = RetryPolicy::fixed(5, Duration::from_secs(30)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn always_fails(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
@@ -120,7 +120,7 @@ async fn schedule_to_close_deadline_records_activity_timed_out_not_retry_or_comp
 }
 
 // ── Control: a generous schedule_to_close does NOT false-positive ──────────────────
-#[activity(schedule_to_close = "300s", retry = RetryPolicy::fixed(3, Duration::from_secs(1)))]
+#[activity(schedule_to_close = "300s", retry = RetryPolicy::fixed(3, Duration::from_secs(1)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn under_deadline(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
@@ -437,7 +437,7 @@ fn registering_a_local_activity_is_accepted() {
 
 // ── No regression: a plain activity (only body + honored start_to_close/retry) ─────
 
-#[activity(start_to_close = "30s", retry = RetryPolicy::fixed(3, Duration::from_secs(1)))]
+#[activity(start_to_close = "30s", retry = RetryPolicy::fixed(3, Duration::from_secs(1)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn plain_act(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
