@@ -11,7 +11,7 @@
 )]
 //! Debounce integration tests — issue #499.
 //!
-//! Verifies the core debounce ACs against a real Postgres container.
+//! Verifies the core debounce ACs against a real Postgres database.
 //! AC5  — burst collapse: K upserts → 1 row → scanner starts exactly 1 execution.
 //! AC6  — trailing-edge: upsert, advance < window, upsert again → NOT fired before
 //!         the extended deadline; fires after.
@@ -23,6 +23,7 @@
 //! AC11 — operator visibility: list_pending_debounce returns the pending record with
 //!         the expected fields.
 
+use crate::test_postgres::TestPg;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -37,13 +38,8 @@ use autumn_harvest::types::{ExecutionId, ShardId, WorkflowIdReusePolicy};
 use autumn_harvest::worker::DbPool;
 use autumn_harvest::{StartWorkflowParams, start_or_load_workflow_execution};
 use diesel_async::AsyncPgConnection;
-use diesel_async::SimpleAsyncConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use jiff::Timestamp;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 // ── Metrics recorder ─────────────────────────────────────────────────────────
 
@@ -71,33 +67,10 @@ impl MetricsRecorder for RecordingMetrics {
 
 // ── DB setup ─────────────────────────────────────────────────────────────────
 
-async fn setup_db() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-
-    let mut conn = <AsyncPgConnection as diesel_async::AsyncConnection>::establish(&url)
-        .await
-        .expect("connect");
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migrations");
-
-    (conn, container)
-}
-
-/// Derive a running container's own Postgres URL (issue #1362). Needed to
-/// build a second, independent `DbPool` aimed at the same physical database
-/// `setup_db` already connected to, for the multi-shard tests below.
-async fn container_url(container: &ContainerAsync<Postgres>) -> String {
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    format!("postgresql://postgres:postgres@{host}:{port}/postgres")
+async fn setup_db() -> (AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("debounce").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
 /// Build a connection pool for a database URL (issue #1362), to construct a
@@ -1148,14 +1121,8 @@ async fn fire_due_debounced_starts_fires_each_assigned_shards_own_due_row() {
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
 
     let mut pools = BTreeMap::new();
-    pools.insert(
-        ShardId::new(0),
-        build_test_pool(&container_url(&container0).await),
-    );
-    pools.insert(
-        ShardId::new(1),
-        build_test_pool(&container_url(&container1).await),
-    );
+    pools.insert(ShardId::new(0), build_test_pool(container0.url()));
+    pools.insert(ShardId::new(1), build_test_pool(container1.url()));
     let sharded_pool = ShardedDbPool::from_map(pools, ShardId::new(0));
 
     let metrics = no_op_metrics();
@@ -1208,10 +1175,7 @@ async fn fire_due_debounced_starts_skips_an_unreachable_shard_and_still_fires_th
 
     let mut pools = BTreeMap::new();
     pools.insert(ShardId::new(0), unreachable_pool());
-    pools.insert(
-        ShardId::new(1),
-        build_test_pool(&container_url(&container1).await),
-    );
+    pools.insert(ShardId::new(1), build_test_pool(container1.url()));
     let sharded_pool = ShardedDbPool::from_map(pools, ShardId::new(0));
 
     let metrics = no_op_metrics();

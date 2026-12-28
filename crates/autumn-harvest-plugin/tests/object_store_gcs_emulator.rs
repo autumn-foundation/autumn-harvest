@@ -10,6 +10,8 @@
 
 #[path = "support/object_store_e2e.rs"]
 mod object_store_e2e;
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 
 use std::sync::Arc;
 

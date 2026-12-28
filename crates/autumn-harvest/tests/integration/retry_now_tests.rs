@@ -2,9 +2,10 @@
 
 //! Integration tests for `queue::force_retry_activity_now` (issue #516).
 //!
-//! Spins up a real Postgres container with the full harvest schema and verifies
+//! Spins up a real Postgres database with the full harvest schema and verifies
 //! the backing-off-activity force-retry semantics end to end.
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::queue::{self, EnqueueParams, TaskType, force_retry_activity_now};
 use autumn_harvest::schema::harvest_task_queue;
 use diesel::ExpressionMethods;
@@ -12,35 +13,12 @@ use diesel::QueryDsl;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use jiff::{SignedDuration, Timestamp};
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
-}
-
-async fn setup_test_db() -> (AsyncPgConnection, testcontainers::ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container.get_host().await.expect("failed to get host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get port");
-    let database_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-
-    let conn = <AsyncPgConnection as diesel_async::AsyncConnection>::establish(&database_url)
-        .await
-        .expect("failed to connect to Postgres container");
-
-    (conn, container)
+async fn setup_test_db() -> (AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("retry_now").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
 async fn seed_workflow_execution(

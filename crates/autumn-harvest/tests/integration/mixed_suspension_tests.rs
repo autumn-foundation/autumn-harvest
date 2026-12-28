@@ -1552,7 +1552,7 @@ struct RaceLoserFixture {
     loser: autumn_harvest::types::ActivityExecId,
     counter: Arc<AttemptCounter>,
     registry: Arc<HandlerRegistry>,
-    _guard: Option<testcontainers::ContainerAsync<testcontainers_modules::postgres::Postgres>>,
+    _guard: Option<crate::test_postgres::TestPg>,
 }
 
 async fn race_loser_fixture() -> RaceLoserFixture {

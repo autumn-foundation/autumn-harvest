@@ -19,9 +19,12 @@
 //! [s]: autumn_harvest_plugin::connector::SqsSource
 //! [ElasticMQ]: https://github.com/softwaremill/elasticmq
 
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use test_postgres::TestPg;
 
 use autumn_harvest::WorkflowId;
 use autumn_harvest::scheduler::{DagCatalog, SchedulerMonitor};
@@ -41,9 +44,7 @@ use diesel::sql_types::BigInt;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use serde_json::{Value, json};
-use testcontainers::ImageExt;
 use testcontainers_modules::elasticmq::ElasticMq;
-use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 const CONNECTOR_DLQ_SQL: &str =
@@ -51,11 +52,11 @@ const CONNECTOR_DLQ_SQL: &str =
 
 const QUEUE: &str = "orders";
 
-fn init_sql() -> Vec<u8> {
+fn init_sql() -> String {
     let mut sql = autumn_harvest::test_init_sql();
     sql.push('\n');
     sql.push_str(CONNECTOR_DLQ_SQL);
-    sql.into_bytes()
+    sql
 }
 
 // ─────────────────────────── fixtures ───────────────────────────
@@ -222,17 +223,11 @@ async fn harness() -> (
         .queue_url
         .expect("queue url");
 
-    let pg = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
+    let pg = TestPg::empty("connector_sqs").await;
+    diesel_async::SimpleAsyncConnection::batch_execute(&mut pg.connect().await, &init_sql())
         .await
-        .expect("postgres container");
-    let url = format!(
-        "postgres://postgres:postgres@{}:{}/postgres",
-        pg.get_host().await.unwrap(),
-        pg.get_host_port_ipv4(5432).await.unwrap()
-    );
+        .expect("apply the connector schema");
+    let url = pg.url().to_owned();
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url.as_str());
     let pool: DbPool = deadpool::managed::Pool::builder(manager)
         .max_size(8)

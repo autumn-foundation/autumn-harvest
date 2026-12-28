@@ -504,6 +504,8 @@ mod terminal_task_gc_tests;
 #[cfg(feature = "db")]
 mod terminal_write_ownership_tests;
 #[cfg(feature = "db")]
+mod test_postgres;
+#[cfg(feature = "db")]
 mod throttle_bucket_prelock_batch_perf;
 #[cfg(feature = "db")]
 mod throttle_tests;

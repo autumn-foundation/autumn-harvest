@@ -1,6 +1,7 @@
 #![allow(clippy::all, clippy::pedantic, clippy::nursery)]
 //! Type-safe workflow client stubs and handles integration tests (issue #341).
 
+use crate::test_postgres::TestPg;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -12,33 +13,13 @@ use autumn_harvest::{
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 use autumn_harvest::prelude::*;
 
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
-}
-
-async fn setup_database_url() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container.get_host().await.expect("container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("container postgres port");
-    let database_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-
-    (database_url, container)
+async fn setup_database_url() -> (String, TestPg) {
+    let db = TestPg::migrated("typed_stubs").await;
+    let url = db.url().to_owned();
+    (url, db)
 }
 
 fn build_pool(database_url: &str) -> DbPool {

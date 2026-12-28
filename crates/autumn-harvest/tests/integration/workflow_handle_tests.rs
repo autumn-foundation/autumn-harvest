@@ -1,5 +1,6 @@
 //! `WorkflowHandle` request/response embedding tests.
 
+use crate::test_postgres::TestPg;
 use jiff_diesel::ToDiesel;
 use std::time::Duration;
 
@@ -13,31 +14,15 @@ use autumn_harvest::{
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 fn init_sql() -> Vec<u8> {
     autumn_harvest::test_init_sql().as_bytes().to_vec()
 }
 
-async fn setup_database_url() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container.get_host().await.expect("container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("container postgres port");
-    let database_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-
-    (database_url, container)
+async fn setup_database_url() -> (String, TestPg) {
+    let db = TestPg::migrated("workflow_handle").await;
+    let url = db.url().to_owned();
+    (url, db)
 }
 
 fn rewrite_pg_db(base: &str, db: &str) -> String {
@@ -54,7 +39,7 @@ fn rewrite_pg_db(base: &str, db: &str) -> String {
 /// `HARVEST_TEST_DATABASE_URL` when set, otherwise a fresh testcontainers
 /// Postgres. Returns `None` in the container slot for the throwaway-database
 /// path since there is no container to keep alive.
-async fn setup_isolated_database_url() -> (String, Option<ContainerAsync<Postgres>>) {
+async fn setup_isolated_database_url() -> (String, Option<TestPg>) {
     use diesel_async::SimpleAsyncConnection;
     if let Ok(base_url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
         let db_name = format!("harvest1317_{}", uuid::Uuid::new_v4().simple());
@@ -695,7 +680,7 @@ async fn complete_later_with_notify_url(
 ) -> (
     autumn_harvest::WorkflowHandle,
     tokio::task::JoinHandle<()>,
-    Option<ContainerAsync<Postgres>>,
+    Option<TestPg>,
 ) {
     let (database_url, container) = setup_isolated_database_url().await;
     let pool = build_pool(&database_url);

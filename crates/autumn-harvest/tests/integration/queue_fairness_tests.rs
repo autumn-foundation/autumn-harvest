@@ -2,12 +2,13 @@
 
 //! Integration tests for weighted task-queue draining (issue #515).
 //!
-//! These tests spin up a real Postgres container and verify that:
+//! These tests spin up a real Postgres database and verify that:
 //! 1. `with_queue_weights` populates `WorkerRuntimeConfig::queue_weights`.
 //! 2. The per-queue dispatch counter is emitted for each dispatched task.
 //! 3. Under 3:1 weights the observed claim distribution is ≈3:1 (±10%).
 //! 4. The low-weight queue always drains to completion (no-starvation guarantee).
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::queue::{EnqueueParams, TaskClaim, TaskType};
 use autumn_harvest::queue_fairness::{effective_queue_weights, weighted_queue_order};
 use autumn_harvest::schema::harvest_workflow_executions;
@@ -16,48 +17,26 @@ use autumn_harvest::types::ExecutionId;
 use autumn_harvest::worker::WorkerRuntimeConfig;
 use autumn_harvest::{WorkerConfig, queue};
 
-use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use std::collections::HashMap;
 use std::sync::Arc;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
 // Migration SQL (same set as integration_e2e.rs)
 // ---------------------------------------------------------------------------
 
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
-}
-
 // ---------------------------------------------------------------------------
 // DB helpers
 // ---------------------------------------------------------------------------
 
-async fn setup_test_db() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container.get_host().await.expect("get host");
-    let port = container.get_host_port_ipv4(5432).await.expect("get port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-
-    let conn = AsyncPgConnection::establish(&url)
-        .await
-        .expect("establish connection");
-
-    (conn, container)
+async fn setup_test_db() -> (AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("queue_fairness").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
 async fn insert_execution_for_queue(

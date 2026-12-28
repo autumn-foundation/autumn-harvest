@@ -17,6 +17,7 @@
 //!   execution, and emits `harvest.workflow.task_timeout` + terminal metrics.
 //! - `WorkerConfig::workflow_task_timeout` defaults to 10 s; zero disables.
 
+use crate::test_postgres::TestPg;
 use std::sync::Mutex;
 
 use autumn_harvest::dlq::{DeadLetterReason, dead_letter_count};
@@ -25,27 +26,10 @@ use autumn_harvest::worker::{
     ClaimRecovery, DbPool, quarantine_workflow_task_timeout, reset_timed_out_workflow_task,
 };
 use diesel::prelude::*;
-use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
-use diesel_async::SimpleAsyncConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
-
-/// Keepalive handle for either a testcontainers container or a local
-/// per-test database. Dropping this stops the container (testcontainers path).
-/// For the local-PG path we keep `()` — each test uses a unique UUID-named
-/// database so leftover databases are harmless.
-enum Keepalive {
-    #[allow(dead_code)]
-    Container(Box<ContainerAsync<Postgres>>),
-    /// No cleanup needed; the test database is abandoned (unique UUID name).
-    LocalDb,
-}
 
 // ---------------------------------------------------------------------------
 // Diesel helper types
@@ -101,63 +85,15 @@ impl MetricsRecorder for RecordingMetrics {
 // Test helpers
 // ---------------------------------------------------------------------------
 
-async fn setup() -> (AsyncPgConnection, DbPool, Keepalive) {
-    // With `TEST_DATABASE_URL` set, create a fresh per-test database on the
-    // local Postgres instead of a container. This serves hosts that cannot
-    // pull Docker images.
-    if let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") {
-        let db_name = format!("harvest_test_{}", Uuid::new_v4().simple());
-        let mut admin_conn = AsyncPgConnection::establish(&admin_url)
-            .await
-            .expect("connect to admin DB");
-        admin_conn
-            .batch_execute(&format!("CREATE DATABASE \"{db_name}\";"))
-            .await
-            .expect("create test database");
-
-        // Replace the trailing "/postgres" with the new database name.
-        let test_url = {
-            let base = admin_url.trim_end_matches('/');
-            let without_db = base.rfind('/').map_or(base, |i| &base[..i]);
-            format!("{without_db}/{db_name}")
-        };
-
-        let mut conn = AsyncPgConnection::establish(&test_url)
-            .await
-            .expect("connect to test DB");
-        conn.batch_execute(&autumn_harvest::test_init_sql())
-            .await
-            .expect("migration");
-
-        let mgr = AsyncDieselConnectionManager::<AsyncPgConnection>::new(test_url);
-        let pool = deadpool::managed::Pool::builder(mgr)
-            .max_size(4)
-            .build()
-            .expect("pool build");
-
-        return (conn, pool, Keepalive::LocalDb);
-    }
-
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migration");
-
-    let mgr = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url);
+async fn setup() -> (AsyncPgConnection, DbPool, TestPg) {
+    let db = TestPg::migrated("workflow_task_timeout").await;
+    let conn = db.connect().await;
+    let mgr = AsyncDieselConnectionManager::<AsyncPgConnection>::new(db.url());
     let pool = deadpool::managed::Pool::builder(mgr)
         .max_size(4)
         .build()
         .expect("pool build");
-
-    (conn, pool, Keepalive::Container(Box::new(container)))
+    (conn, pool, db)
 }
 
 /// Insert a RUNNING workflow execution and return its UUID.
