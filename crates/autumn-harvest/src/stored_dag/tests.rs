@@ -846,3 +846,14 @@ fn the_builder_refuses_a_template_that_names_a_node_that_is_not_an_upstream() {
         Err(DagBuildError::InvalidInputTemplate { message, .. }) if message.contains("not an upstream")
     ));
 }
+
+/// An `id` equal to the activity name still dispatches `<activity>@<id>`, so
+/// an export keeps it.
+#[test]
+fn an_id_equal_to_the_activity_name_survives_an_export() {
+    let def = compile(&one(&json!({"id": "proxy", "activity": "proxy"}))).unwrap();
+    assert_eq!(def.tasks()[0].activity_name, "proxy@proxy");
+    let exported = StoredDagDocument::from_definition("x", None, &def).unwrap();
+    assert_eq!(exported.tasks[0].id.as_deref(), Some("proxy"));
+    assert_eq!(shape(&exported.compile().unwrap()), shape(&def));
+}

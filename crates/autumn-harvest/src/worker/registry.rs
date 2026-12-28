@@ -749,13 +749,13 @@ impl HandlerRegistry {
             .concurrency_key
             .or_else(|| info.max_concurrent.map(|_| info.name))
             .map(str::to_string);
-        // The sharer scan runs only when an override exists.
-        let cap =
-            self.run_defaults
-                .effective_activity_cap(activity_name, info.max_concurrent, || {
-                    crate::activity_defaults::key_sharer(self.activities.values(), activity_name)
-                        .is_some()
-                });
+        // The sharer scan runs only when an override exists. A DAG node name
+        // `<activity>@<id>` takes the override of its activity (issue #3235).
+        let cap = self
+            .run_defaults
+            .effective_activity_cap(info.name, info.max_concurrent, || {
+                crate::activity_defaults::key_sharer(self.activities.values(), info.name).is_some()
+            });
         (key, cap)
     }
 

@@ -897,7 +897,7 @@ pub(super) async fn process_activity_task(
                         &mut conn,
                         store,
                         binding,
-                        activity_name,
+                        crate::dag::base_activity_name(activity_name),
                         wasm_effective_deadline(
                             task.start_to_close,
                             activity.default_start_to_close,

@@ -354,7 +354,10 @@ impl StoredDagDocument {
             let (input_from, with) = stored_input(task.input_from.as_ref(), &name_of);
             let map_over = task.map_upstream.map(name_of);
             out.push(StoredTask {
-                id: (activity != node).then(|| node.to_string()),
+                id: task
+                    .activity_name
+                    .contains(crate::dag::NODE_ID_MARK)
+                    .then(|| node.to_string()),
                 activity: Some(activity.to_string()),
                 map_failure: (map_over.is_some()
                     && task.map_failure_policy != MapFailurePolicy::FailFast)

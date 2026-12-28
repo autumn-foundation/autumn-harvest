@@ -3511,7 +3511,7 @@ fn a_node_dispatch_name_resolves_to_its_activity() {
         default_schedule_to_start: None,
         default_schedule_to_close: None,
         default_queue: None,
-        max_concurrent: None,
+        max_concurrent: Some(2),
         concurrency_key: None,
         is_local: false,
         max_input_bytes: None,
@@ -3531,6 +3531,11 @@ fn a_node_dispatch_name_resolves_to_its_activity() {
     assert_eq!(registry.activity_result_cap("big@first"), global * 4);
     assert!(registry.activity("other@first").is_none());
     assert!(registry.activity("@first").is_none());
+    // Every node shares the key and the cap of its activity.
+    assert_eq!(
+        registry.activity_concurrency("big@first"),
+        (Some("big".to_owned()), Some(2))
+    );
 }
 
 #[test]

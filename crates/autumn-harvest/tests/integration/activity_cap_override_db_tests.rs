@@ -492,6 +492,30 @@ async fn the_rewrite_changes_only_the_live_rows_of_its_activity() {
     );
 }
 
+/// Issue #3235: the pass also sets the live rows of each DAG node that runs
+/// the activity under the name `<activity>@<id>`. A name that only starts
+/// with the activity name is another activity.
+#[tokio::test]
+async fn the_rewrite_covers_the_dag_node_names_of_its_activity() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let mut conn = connect(&url).await;
+    let name = unique("aco_alias");
+    let queue = unique_queue("aco-alias");
+
+    let node = enqueue(&mut conn, &queue, &format!("{name}@list"), CODE_CAP).await;
+    let longer = enqueue(&mut conn, &queue, &format!("{name}_more"), CODE_CAP).await;
+    let longer_node = enqueue(&mut conn, &queue, &format!("{name}_more@x"), CODE_CAP).await;
+
+    change(&mut conn, &name, cap_patch(Some(1)), false)
+        .await
+        .expect("lower");
+    assert_eq!(rewrite(&mut conn, &name, 1).await.rewritten, 1);
+    assert_eq!(
+        caps(&mut conn, &[node, longer, longer_node]).await,
+        vec![Some(1), Some(3), Some(3)]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The acceptance criteria through a worker.
 // ---------------------------------------------------------------------------
