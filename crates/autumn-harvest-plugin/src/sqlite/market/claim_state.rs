@@ -584,3 +584,100 @@ pub(in crate::sqlite) fn polled(rows: &[OwnedRow], queue: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// Set the priority of the waiting market row of the task `task_id`, so a
+/// `PATCH /tasks/{id}` reaches a task that the market holds. A claimed row
+/// keeps its claim, as a running Postgres task does. Returns whether a row
+/// changed. A control database with no market table holds no row.
+///
+/// # Errors
+///
+/// Returns the text of a failed write.
+pub(in crate::sqlite) async fn set_waiting_priority(
+    workers: &Workers,
+    task_id: &str,
+    priority: i32,
+) -> Result<bool, String> {
+    let mut conn = workers
+        .registry()
+        .pool()
+        .get()
+        .await
+        .map_err(|error| format!("task market: no connection: {error}"))?;
+    let changed = diesel::sql_query(
+        "UPDATE harvest_fleet_tasks SET priority = ? \
+         WHERE task_id = ? AND kind = 'activity' AND state = 'PENDING'",
+    )
+    .bind::<BigInt, _>(i64::from(priority))
+    .bind::<Text, _>(task_id.to_owned())
+    .execute(&mut conn)
+    .await;
+    match changed {
+        Ok(changed) => Ok(changed > 0),
+        Err(error) if error.to_string().contains("no such table") => Ok(false),
+        Err(error) => Err(format!("task market write: {error}")),
+    }
+}
+
+/// The fair claim state of each key of `queue` in the task market, smallest
+/// lag first, as the Postgres `list_fairness_state` gives it. A control
+/// database with no market table holds no state.
+///
+/// # Errors
+///
+/// Returns the text of a failed read.
+pub(in crate::sqlite) async fn fairness_state(
+    workers: &Workers,
+    queue: &str,
+) -> Result<Vec<autumn_harvest::queue_fairness::FairnessKeyState>, String> {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        fairness_key: String,
+        #[diesel(sql_type = diesel::sql_types::Double)]
+        pass: f64,
+        #[diesel(sql_type = diesel::sql_types::Double)]
+        last_start: f64,
+        #[diesel(sql_type = BigInt)]
+        updated_at: i64,
+    }
+    let mut conn = workers
+        .registry()
+        .pool()
+        .get()
+        .await
+        .map_err(|error| format!("task market: no connection: {error}"))?;
+    let rows: Result<Vec<Row>, _> = diesel::sql_query(
+        "SELECT fairness_key, pass, last_start, updated_at FROM harvest_fleet_fairness \
+         WHERE queue = ?",
+    )
+    .bind::<Text, _>(queue.to_owned())
+    .load(&mut conn)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) if error.to_string().contains("no such table") => return Ok(Vec::new()),
+        Err(error) => return Err(format!("task market read: {error}")),
+    };
+    let clock = rows
+        .iter()
+        .map(|row| row.last_start)
+        .fold(0.0_f64, f64::max);
+    let mut state: Vec<_> = rows
+        .into_iter()
+        .map(|row| autumn_harvest::queue_fairness::FairnessKeyState {
+            queue_name: queue.to_owned(),
+            lag: (row.pass - clock).max(0.0),
+            fairness_key: row.fairness_key,
+            pass: row.pass,
+            last_start: row.last_start,
+            updated_at: jiff::Timestamp::from_millisecond(row.updated_at).unwrap_or_default(),
+        })
+        .collect();
+    state.sort_by(|a, b| {
+        a.lag
+            .total_cmp(&b.lag)
+            .then_with(|| a.fairness_key.cmp(&b.fairness_key))
+    });
+    Ok(state)
+}

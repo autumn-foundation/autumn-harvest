@@ -45,6 +45,134 @@ use rusqlite::{
 
 use crate::error::{SqliteError, SqliteResult};
 
+/// The DDL of the override tables. A fleet with many hosts adds them to its
+/// control database, so every host reads one set of overrides.
+pub use crate::schema::RUN_DEFAULT_OVERRIDES_DDL as OVERRIDES_DDL;
+
+/// Open the override store of a fleet at `path`, its control database, and
+/// add the override tables to it.
+///
+/// With ownership on, each host keeps its own control file. The control
+/// database is the one file that every host shares. So the overrides live
+/// there, as they live on the one default shard of Postgres. Then a change
+/// on one host reaches each start and each recompute on every host.
+///
+/// # Errors
+///
+/// [`SqliteError::Sqlite`] when the database does not open or the tables
+/// cannot be added.
+pub fn open_fleet_store(path: &std::path::Path) -> SqliteResult<Connection> {
+    let conn = Connection::open(path)?;
+    // A write waits for the other writers of the shared database.
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch(OVERRIDES_DDL)?;
+    Ok(conn)
+}
+
+/// Run `write` in one write turn of the fleet store at `path`, then run
+/// `then` before the commit.
+///
+/// A route writes its audit row in `then`, in the control file. The write
+/// turn of the store stays open until it returns. So an error of `then`
+/// rolls the change back, as one turn of one file does. Returns `Ok(Err)`
+/// with the error of `then`.
+///
+/// # Errors
+///
+/// [`SqliteError`] when the store does not open, `write` fails or the
+/// commit fails.
+pub fn write_in_fleet_store<T, E>(
+    path: &std::path::Path,
+    write: impl FnOnce(&Connection) -> SqliteResult<T>,
+    then: impl FnOnce() -> Result<(), E>,
+) -> SqliteResult<Result<T, E>> {
+    let conn = open_fleet_store(path)?;
+    let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+    let written = write(&tx)?;
+    if let Err(error) = then() {
+        tx.rollback()?;
+        return Ok(Err(error));
+    }
+    tx.commit()?;
+    Ok(Ok(written))
+}
+
+/// Copy the overrides of the control file at `control` into the fleet store
+/// `store`, once for each kind of override.
+///
+/// A deployment that turns ownership on keeps the overrides that its
+/// control file stored. The first host that boots copies them, and records
+/// the copy in `harvest_fleet_store_adoptions`. A later boot, of any host,
+/// then copies nothing. So a clear of the last shared override stays
+/// cleared after a restart. A store that already holds a row keeps its
+/// rows. Returns the count of copied rows.
+///
+/// # Errors
+///
+/// [`SqliteError::Sqlite`] when the control file does not attach or a copy
+/// fails.
+pub fn adopt_into_fleet_store(
+    store: &Connection,
+    control: &std::path::Path,
+) -> SqliteResult<usize> {
+    if !control.exists() {
+        return Ok(0);
+    }
+    let control = control.to_string_lossy().into_owned();
+    store.execute("ATTACH DATABASE ?1 AS harvest_control_file", [&control])?;
+    let copied = (|| -> SqliteResult<usize> {
+        let tx = Transaction::new_unchecked(store, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS main.harvest_fleet_store_adoptions (
+                 table_name    TEXT PRIMARY KEY NOT NULL,
+                 adopted_at_us INTEGER NOT NULL
+             );",
+        )?;
+        let mut copied = 0;
+        for table in [
+            "harvest_run_default_overrides",
+            "harvest_activity_default_overrides",
+        ] {
+            let adopted: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM main.harvest_fleet_store_adoptions WHERE table_name = ?1",
+                [table],
+                |row| row.get(0),
+            )?;
+            if adopted > 0 {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO main.harvest_fleet_store_adoptions (table_name, adopted_at_us) \
+                 VALUES (?1, ?2)",
+                rusqlite::params![table, Timestamp::now().as_microsecond()],
+            )?;
+            let source_has_table: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM harvest_control_file.sqlite_master \
+                 WHERE type = 'table' AND name = ?1",
+                [table],
+                |row| row.get(0),
+            )?;
+            let held: i64 =
+                tx.query_row(&format!("SELECT COUNT(*) FROM main.{table}"), [], |row| {
+                    row.get(0)
+                })?;
+            if source_has_table == 0 || held > 0 {
+                continue;
+            }
+            copied += tx.execute(
+                &format!("INSERT INTO main.{table} SELECT * FROM harvest_control_file.{table}"),
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(copied)
+    })();
+    let detached = store.execute("DETACH DATABASE harvest_control_file", []);
+    let copied = copied?;
+    detached?;
+    Ok(copied)
+}
+
 /// One row as the table stores it.
 struct StoredRow {
     workflow_name: String,
@@ -818,5 +946,45 @@ pub fn set_live_activity_caps(
                 superseded: false,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{adopt_into_fleet_store, open_fleet_store};
+
+    fn overrides(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM harvest_run_default_overrides",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    // The first boot copies the overrides of the control file. A clear of
+    // the last shared override then stays cleared at each later boot.
+    #[test]
+    fn the_fleet_store_adopts_the_control_file_overrides_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("control.harvest.db");
+        let file = open_fleet_store(&control).unwrap();
+        file.execute(
+            "INSERT INTO harvest_run_default_overrides \
+             (workflow_name, sla_secs, updated_by, created_at_us, updated_at_us) \
+             VALUES ('flow', 60, 'op', 1, 1)",
+            [],
+        )
+        .unwrap();
+        drop(file);
+        let store = open_fleet_store(&dir.path().join("control.db")).unwrap();
+
+        assert_eq!(adopt_into_fleet_store(&store, &control).unwrap(), 1);
+        assert_eq!(overrides(&store), 1);
+        store
+            .execute("DELETE FROM harvest_run_default_overrides", [])
+            .unwrap();
+        assert_eq!(adopt_into_fleet_store(&store, &control).unwrap(), 0);
+        assert_eq!(overrides(&store), 0, "the clear stays after a restart");
     }
 }

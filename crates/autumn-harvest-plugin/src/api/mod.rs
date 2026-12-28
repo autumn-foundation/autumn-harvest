@@ -195,6 +195,10 @@ pub use eligibility::{
     EligibilityShardError, EligibilitySummary, EligibleWorkerInfo, IneligibleWorkerInfo,
     QueueEligibilityResponse, ShardEligibilityResponse, TaskEligibilityResponse,
 };
+#[cfg(feature = "sqlite")]
+pub(crate) use eligibility::{
+    EligibilityTask, EligibilityWorker, ShardFacts, assess_shard, merge_shards,
+};
 pub(crate) use eligibility::{
     OperatorPauseHolds, sort_reason_codes, task_intrinsic_impediment_reasons,
     task_is_activity_paused,

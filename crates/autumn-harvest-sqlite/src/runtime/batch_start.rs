@@ -113,6 +113,8 @@ fn duplicate(index: usize, workflow_id: &str, exec: ExecutionId) -> BatchStartIt
 fn item_options(item: &BatchStartItem, workflow_id: &str) -> SqliteResult<StartOptions> {
     let mut options = StartOptions::new().workflow_id(workflow_id);
     options.context_headers.clone_from(&item.context_headers);
+    options.priority = item.priority;
+    options.fairness_key.clone_from(&item.fairness_key);
     match &item.search_attributes {
         None | Some(Value::Null) => {}
         Some(Value::Object(attrs)) => options.search_attributes.clone_from(attrs),
@@ -200,8 +202,8 @@ impl BatchStartReport {
 impl SqliteRuntime {
     /// Start each item of `request`. See the module documentation.
     ///
-    /// The item fields `priority` and `fairness_key` have no meaning on this
-    /// backend, so an item that sets one is rejected. The run of an item
+    /// An item `priority` and `fairness_key` go to its run, as on Postgres.
+    /// A bad key, or a key on a throttled start, rejects the item. The run of an item
     /// keeps its `context_headers`, as on Postgres. An item
     /// `idempotency_key` is not read, as on Postgres. A workflow id makes a
     /// retry idempotent.
@@ -367,19 +369,21 @@ impl SqliteRuntime {
                  batch (atomic=false) instead"
             ));
         }
-        let unsupported: Vec<&str> = [
-            ("priority", item.priority.is_some()),
-            ("fairness_key", item.fairness_key.is_some()),
-        ]
-        .into_iter()
-        .filter_map(|(field, set)| set.then_some(field))
-        .collect();
-        (!unsupported.is_empty()).then(|| {
-            format!(
-                "not supported on the SQLite backend: {}",
-                unsupported.join(", ")
-            )
-        })
+        // Check the key before any item starts, so an atomic batch with a
+        // bad key inserts nothing, as on Postgres.
+        if let Some(Err(error)) = item
+            .fairness_key
+            .as_deref()
+            .map(autumn_harvest::queue_fairness::validate_fairness_key)
+        {
+            return Some(error.to_string());
+        }
+        // A throttled start can defer. Postgres refuses the explicit key
+        // there, and this backend gives the same answer.
+        if item.fairness_key.is_some() && admission.is_some_and(|p| p.resolves_throttle(input)) {
+            return Some("fairness_key cannot be combined with a throttled start".to_string());
+        }
+        None
     }
 
     /// Start one item of a best-effort batch in its own transaction.
@@ -448,7 +452,10 @@ impl SqliteRuntime {
             self.seal_key_if_overdue(name, workflow_id)?;
         }
         let now = (self.now_fn)().as_millisecond();
-        let config = self.start_config(name, now)?;
+        let config = self.start_config(name, now)?.with_claim_order(
+            options.priority.unwrap_or_default().as_i32(),
+            options.fairness_key.as_deref(),
+        );
         Ok(Prepared {
             input,
             options,

@@ -126,6 +126,130 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_harvest_codec_key_state_one_active
 /// file outside a runtime.
 pub const CODEC_KEY_STATE_DDL: &str = codec_key_state_ddl!();
 
+/// The DDL of the run-default and activity-default override tables.
+///
+/// `SCHEMA` holds it, and so does a fleet control database: with
+/// ownership on, every host reads one set of overrides there. A macro keeps
+/// one copy, because `concat!` takes only literals.
+macro_rules! run_default_overrides_ddl {
+    () => {
+        r"
+-- The run-default overrides that an operator stored, as on Postgres. The
+-- control file holds them. A row overrides the code defaults of one workflow
+-- type, and a NULL column inherits the code value. Each CHECK keeps the
+-- Postgres bound, so the table refuses a value that the engine cannot read.
+-- One such row would fail the load of every override. A value must also be
+-- an integer, as the Postgres column types require. The `_us` columns hold
+-- epoch microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS`
+-- adds it to an older file. An older file holds no row, so the code decides.
+CREATE TABLE IF NOT EXISTS harvest_run_default_overrides (
+    workflow_name                TEXT    PRIMARY KEY,
+    sla_secs                     INTEGER CHECK (sla_secs IS NULL
+        OR (typeof(sla_secs) = 'integer' AND sla_secs > 0)),
+    execution_timeout_secs       INTEGER CHECK (execution_timeout_secs IS NULL
+        OR (typeof(execution_timeout_secs) = 'integer' AND execution_timeout_secs > 0)),
+    chain_execution_timeout_secs INTEGER CHECK (chain_execution_timeout_secs IS NULL
+        OR (typeof(chain_execution_timeout_secs) = 'integer'
+            AND chain_execution_timeout_secs > 0)),
+    concurrency_limit            INTEGER CHECK (concurrency_limit IS NULL
+        OR (typeof(concurrency_limit) = 'integer'
+            AND concurrency_limit BETWEEN 1 AND 2147483647)),
+    quota_max_active_executions  INTEGER CHECK (quota_max_active_executions IS NULL
+        OR (typeof(quota_max_active_executions) = 'integer'
+            AND quota_max_active_executions BETWEEN 1 AND 4294967295)),
+    quota_max_history_bytes      INTEGER CHECK (quota_max_history_bytes IS NULL
+        OR (typeof(quota_max_history_bytes) = 'integer' AND quota_max_history_bytes > 0)),
+    quota_max_dead_letters       INTEGER CHECK (quota_max_dead_letters IS NULL
+        OR (typeof(quota_max_dead_letters) = 'integer'
+            AND quota_max_dead_letters BETWEEN 1 AND 4294967295)),
+    retry_max_attempts           INTEGER CHECK (retry_max_attempts IS NULL
+        OR (typeof(retry_max_attempts) = 'integer'
+            AND retry_max_attempts BETWEEN 1 AND 2147483647)),
+    retry_initial_interval_ms    INTEGER CHECK (retry_initial_interval_ms IS NULL
+        OR (typeof(retry_initial_interval_ms) = 'integer'
+            AND retry_initial_interval_ms BETWEEN 1 AND 31536000000)),
+    retry_max_interval_ms        INTEGER CHECK (retry_max_interval_ms IS NULL
+        OR (typeof(retry_max_interval_ms) = 'integer'
+            AND retry_max_interval_ms BETWEEN 1 AND 31536000000)),
+    reason                       TEXT,
+    updated_by                   TEXT    NOT NULL,
+    created_at_us                INTEGER NOT NULL,
+    updated_at_us                INTEGER NOT NULL,
+    CHECK (retry_max_interval_ms >= retry_initial_interval_ms),
+    CHECK (
+        sla_secs IS NOT NULL
+        OR execution_timeout_secs IS NOT NULL
+        OR chain_execution_timeout_secs IS NOT NULL
+        OR concurrency_limit IS NOT NULL
+        OR quota_max_active_executions IS NOT NULL
+        OR quota_max_history_bytes IS NOT NULL
+        OR quota_max_dead_letters IS NOT NULL
+        OR retry_max_attempts IS NOT NULL
+        OR retry_initial_interval_ms IS NOT NULL
+        OR retry_max_interval_ms IS NOT NULL
+    )
+);
+
+-- The activity default overrides that an operator stored, as on Postgres.
+-- The control file holds them. A row overrides the code defaults of one
+-- activity, and a NULL column inherits the code value. Each CHECK keeps the
+-- Postgres bound, so the table refuses a value that the engine cannot read.
+-- A timeout stops at 100 years and a retry delay at 365 days. A count fits
+-- the Postgres `INTEGER` column. A value must also be an integer, as the
+-- Postgres column types require. The `_us` columns hold epoch
+-- microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS` adds it
+-- to an older file. An older file holds no row, so the code decides.
+CREATE TABLE IF NOT EXISTS harvest_activity_default_overrides (
+    activity_name             TEXT    PRIMARY KEY,
+    retry_max_attempts        INTEGER CHECK (retry_max_attempts IS NULL
+        OR (typeof(retry_max_attempts) = 'integer'
+            AND retry_max_attempts BETWEEN 1 AND 2147483647)),
+    retry_initial_interval_ms INTEGER CHECK (retry_initial_interval_ms IS NULL
+        OR (typeof(retry_initial_interval_ms) = 'integer'
+            AND retry_initial_interval_ms BETWEEN 1 AND 31536000000)),
+    retry_max_interval_ms     INTEGER CHECK (retry_max_interval_ms IS NULL
+        OR (typeof(retry_max_interval_ms) = 'integer'
+            AND retry_max_interval_ms BETWEEN 1 AND 31536000000)),
+    start_to_close_ms         INTEGER CHECK (start_to_close_ms IS NULL
+        OR (typeof(start_to_close_ms) = 'integer'
+            AND start_to_close_ms BETWEEN 1 AND 3153600000000)),
+    heartbeat_timeout_ms      INTEGER CHECK (heartbeat_timeout_ms IS NULL
+        OR (typeof(heartbeat_timeout_ms) = 'integer'
+            AND heartbeat_timeout_ms BETWEEN 1 AND 3153600000000)),
+    schedule_to_start_ms      INTEGER CHECK (schedule_to_start_ms IS NULL
+        OR (typeof(schedule_to_start_ms) = 'integer'
+            AND schedule_to_start_ms BETWEEN 1 AND 3153600000000)),
+    schedule_to_close_ms      INTEGER CHECK (schedule_to_close_ms IS NULL
+        OR (typeof(schedule_to_close_ms) = 'integer'
+            AND schedule_to_close_ms BETWEEN 1 AND 3153600000000)),
+    max_concurrent            INTEGER CHECK (max_concurrent IS NULL
+        OR (typeof(max_concurrent) = 'integer'
+            AND max_concurrent BETWEEN 1 AND 2147483647)),
+    reason                    TEXT,
+    updated_by                TEXT    NOT NULL,
+    created_at_us             INTEGER NOT NULL,
+    updated_at_us             INTEGER NOT NULL,
+    CHECK (retry_max_interval_ms >= retry_initial_interval_ms),
+    CHECK (
+        retry_max_attempts IS NOT NULL
+        OR retry_initial_interval_ms IS NOT NULL
+        OR retry_max_interval_ms IS NOT NULL
+        OR start_to_close_ms IS NOT NULL
+        OR heartbeat_timeout_ms IS NOT NULL
+        OR schedule_to_start_ms IS NOT NULL
+        OR schedule_to_close_ms IS NOT NULL
+        OR max_concurrent IS NOT NULL
+    )
+);
+
+"
+    };
+}
+
+/// The DDL of the override tables, for a database outside a runtime, such
+/// as the control database of a fleet with many hosts.
+pub const RUN_DEFAULT_OVERRIDES_DDL: &str = run_default_overrides_ddl!();
+
 /// The DDL of the agent cost ledger (issue #2275).
 ///
 /// [`SCHEMA`] holds it, and [`migrate`] runs it again to rebuild an older
@@ -624,11 +748,19 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
                                            -- start takes it from the build policy
                                            -- of its queue. A successor, a retry, a
                                            -- reset and a child copy it.
-    frozen_quota_json TEXT                 -- the quota of the type of the run, as
+    frozen_quota_json TEXT,                -- the quota of the type of the run, as
                                            -- the decider of its last remote batch
                                            -- registers it. A remote start reads its
                                            -- LLM caps here first. NULL = no remote
                                            -- batch froze one.
+    priority INTEGER NOT NULL DEFAULT 0,   -- the start priority of the run, as the
+                                           -- Postgres `Priority::as_i32` stores it.
+                                           -- Each activity task copies it. A
+                                           -- successor and a child start at 0.
+    fairness_key TEXT                      -- the fairness key of the run. NULL = the
+                                           -- quota key, when it is a valid key. A
+                                           -- successor and a child copy the key that
+                                           -- their source resolves.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -800,10 +932,13 @@ CREATE TABLE IF NOT EXISTS harvest_tasks (
                                            -- metrics of the admitted remote claim. Each
                                            -- admission sets it to 0. A later settle of the
                                            -- same claim then records nothing.
-    max_result_bytes INTEGER               -- The frozen result cap. A registered activity
+    max_result_bytes INTEGER,              -- The frozen result cap. A registered activity
                                            -- gives its own cap. A driver that does not
                                            -- register the activity reads this one. NULL =
                                            -- the default cap.
+    priority INTEGER NOT NULL DEFAULT 0    -- The claim priority. The insert copies the
+                                           -- priority of the run. `PATCH /tasks/{id}`
+                                           -- changes it while the task waits.
 );
 
 -- Non-unique index on `harvest_tasks(seq)` so `MAX(seq)` (the next-`seq` allocation
@@ -1521,114 +1656,9 @@ CREATE TABLE IF NOT EXISTS harvest_tls_policy (
     updated_at_us INTEGER NOT NULL
 );
 
--- The run-default overrides that an operator stored, as on Postgres. The
--- control file holds them. A row overrides the code defaults of one workflow
--- type, and a NULL column inherits the code value. Each CHECK keeps the
--- Postgres bound, so the table refuses a value that the engine cannot read.
--- One such row would fail the load of every override. A value must also be
--- an integer, as the Postgres column types require. The `_us` columns hold
--- epoch microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS`
--- adds it to an older file. An older file holds no row, so the code decides.
-CREATE TABLE IF NOT EXISTS harvest_run_default_overrides (
-    workflow_name                TEXT    PRIMARY KEY,
-    sla_secs                     INTEGER CHECK (sla_secs IS NULL
-        OR (typeof(sla_secs) = 'integer' AND sla_secs > 0)),
-    execution_timeout_secs       INTEGER CHECK (execution_timeout_secs IS NULL
-        OR (typeof(execution_timeout_secs) = 'integer' AND execution_timeout_secs > 0)),
-    chain_execution_timeout_secs INTEGER CHECK (chain_execution_timeout_secs IS NULL
-        OR (typeof(chain_execution_timeout_secs) = 'integer'
-            AND chain_execution_timeout_secs > 0)),
-    concurrency_limit            INTEGER CHECK (concurrency_limit IS NULL
-        OR (typeof(concurrency_limit) = 'integer'
-            AND concurrency_limit BETWEEN 1 AND 2147483647)),
-    quota_max_active_executions  INTEGER CHECK (quota_max_active_executions IS NULL
-        OR (typeof(quota_max_active_executions) = 'integer'
-            AND quota_max_active_executions BETWEEN 1 AND 4294967295)),
-    quota_max_history_bytes      INTEGER CHECK (quota_max_history_bytes IS NULL
-        OR (typeof(quota_max_history_bytes) = 'integer' AND quota_max_history_bytes > 0)),
-    quota_max_dead_letters       INTEGER CHECK (quota_max_dead_letters IS NULL
-        OR (typeof(quota_max_dead_letters) = 'integer'
-            AND quota_max_dead_letters BETWEEN 1 AND 4294967295)),
-    retry_max_attempts           INTEGER CHECK (retry_max_attempts IS NULL
-        OR (typeof(retry_max_attempts) = 'integer'
-            AND retry_max_attempts BETWEEN 1 AND 2147483647)),
-    retry_initial_interval_ms    INTEGER CHECK (retry_initial_interval_ms IS NULL
-        OR (typeof(retry_initial_interval_ms) = 'integer'
-            AND retry_initial_interval_ms BETWEEN 1 AND 31536000000)),
-    retry_max_interval_ms        INTEGER CHECK (retry_max_interval_ms IS NULL
-        OR (typeof(retry_max_interval_ms) = 'integer'
-            AND retry_max_interval_ms BETWEEN 1 AND 31536000000)),
-    reason                       TEXT,
-    updated_by                   TEXT    NOT NULL,
-    created_at_us                INTEGER NOT NULL,
-    updated_at_us                INTEGER NOT NULL,
-    CHECK (retry_max_interval_ms >= retry_initial_interval_ms),
-    CHECK (
-        sla_secs IS NOT NULL
-        OR execution_timeout_secs IS NOT NULL
-        OR chain_execution_timeout_secs IS NOT NULL
-        OR concurrency_limit IS NOT NULL
-        OR quota_max_active_executions IS NOT NULL
-        OR quota_max_history_bytes IS NOT NULL
-        OR quota_max_dead_letters IS NOT NULL
-        OR retry_max_attempts IS NOT NULL
-        OR retry_initial_interval_ms IS NOT NULL
-        OR retry_max_interval_ms IS NOT NULL
-    )
-);
-
--- The activity default overrides that an operator stored, as on Postgres.
--- The control file holds them. A row overrides the code defaults of one
--- activity, and a NULL column inherits the code value. Each CHECK keeps the
--- Postgres bound, so the table refuses a value that the engine cannot read.
--- A timeout stops at 100 years and a retry delay at 365 days. A count fits
--- the Postgres `INTEGER` column. A value must also be an integer, as the
--- Postgres column types require. The `_us` columns hold epoch
--- microseconds. The table is new, so `CREATE TABLE IF NOT EXISTS` adds it
--- to an older file. An older file holds no row, so the code decides.
-CREATE TABLE IF NOT EXISTS harvest_activity_default_overrides (
-    activity_name             TEXT    PRIMARY KEY,
-    retry_max_attempts        INTEGER CHECK (retry_max_attempts IS NULL
-        OR (typeof(retry_max_attempts) = 'integer'
-            AND retry_max_attempts BETWEEN 1 AND 2147483647)),
-    retry_initial_interval_ms INTEGER CHECK (retry_initial_interval_ms IS NULL
-        OR (typeof(retry_initial_interval_ms) = 'integer'
-            AND retry_initial_interval_ms BETWEEN 1 AND 31536000000)),
-    retry_max_interval_ms     INTEGER CHECK (retry_max_interval_ms IS NULL
-        OR (typeof(retry_max_interval_ms) = 'integer'
-            AND retry_max_interval_ms BETWEEN 1 AND 31536000000)),
-    start_to_close_ms         INTEGER CHECK (start_to_close_ms IS NULL
-        OR (typeof(start_to_close_ms) = 'integer'
-            AND start_to_close_ms BETWEEN 1 AND 3153600000000)),
-    heartbeat_timeout_ms      INTEGER CHECK (heartbeat_timeout_ms IS NULL
-        OR (typeof(heartbeat_timeout_ms) = 'integer'
-            AND heartbeat_timeout_ms BETWEEN 1 AND 3153600000000)),
-    schedule_to_start_ms      INTEGER CHECK (schedule_to_start_ms IS NULL
-        OR (typeof(schedule_to_start_ms) = 'integer'
-            AND schedule_to_start_ms BETWEEN 1 AND 3153600000000)),
-    schedule_to_close_ms      INTEGER CHECK (schedule_to_close_ms IS NULL
-        OR (typeof(schedule_to_close_ms) = 'integer'
-            AND schedule_to_close_ms BETWEEN 1 AND 3153600000000)),
-    max_concurrent            INTEGER CHECK (max_concurrent IS NULL
-        OR (typeof(max_concurrent) = 'integer'
-            AND max_concurrent BETWEEN 1 AND 2147483647)),
-    reason                    TEXT,
-    updated_by                TEXT    NOT NULL,
-    created_at_us             INTEGER NOT NULL,
-    updated_at_us             INTEGER NOT NULL,
-    CHECK (retry_max_interval_ms >= retry_initial_interval_ms),
-    CHECK (
-        retry_max_attempts IS NOT NULL
-        OR retry_initial_interval_ms IS NOT NULL
-        OR retry_max_interval_ms IS NOT NULL
-        OR start_to_close_ms IS NOT NULL
-        OR heartbeat_timeout_ms IS NOT NULL
-        OR schedule_to_start_ms IS NOT NULL
-        OR schedule_to_close_ms IS NOT NULL
-        OR max_concurrent IS NOT NULL
-    )
-);
-
+",
+    run_default_overrides_ddl!(),
+    r"
 -- The completion triggers of this file, as on Postgres. A row starts a run of
 -- its target type when a run of its source type ends in one of its states.
 -- The JSON columns keep the Postgres JSON, so the fire plan of core reads
@@ -2137,6 +2167,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
 /// Add each column of a frozen remote value to an older file.
 fn add_frozen_columns(conn: &Connection) -> SqliteResult<()> {
     add_frozen_quota(conn)?;
+    add_claim_order_columns(conn)?;
     add_frozen_target(conn)
 }
 
@@ -2172,6 +2203,31 @@ fn add_frozen_quota(conn: &Connection) -> SqliteResult<()> {
         "harvest_executions",
         "frozen_quota_json",
         "ALTER TABLE harvest_executions ADD COLUMN frozen_quota_json TEXT",
+    )?;
+    Ok(())
+}
+
+/// Add the priority and the fairness key of a run, and the priority of a
+/// task, to an older file. An old row has priority 0 and no key, as a
+/// Postgres row from before the columns has.
+fn add_claim_order_columns(conn: &Connection) -> SqliteResult<()> {
+    add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "priority",
+        "ALTER TABLE harvest_executions ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "fairness_key",
+        "ALTER TABLE harvest_executions ADD COLUMN fairness_key TEXT",
+    )?;
+    add_column_if_absent(
+        conn,
+        "harvest_tasks",
+        "priority",
+        "ALTER TABLE harvest_tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
     )?;
     Ok(())
 }
@@ -3835,6 +3891,56 @@ mod tests {
             assert!(
                 column_exists(&fresh, "harvest_tasks", column).unwrap(),
                 "{column}"
+            );
+        }
+    }
+
+    // An old file gains the priority and the fairness key of a run, and the
+    // priority of a task. An old row reads priority 0 and no key. A fresh
+    // schema has the columns.
+    #[test]
+    fn migrate_adds_the_claim_order_columns() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_tasks \
+             (task_id, exec_id, activity_id, name, input_json, queue, state, attempt, \
+              run_at, seq, max_attempts, retry_policy_json, start_to_close_ms, scheduled_at) \
+             VALUES ('t1', 'e1', 'a1', 'act', '{}', 'default', 'PENDING', 0, 0, 0, NULL, NULL, NULL, 0)",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let priority: i64 = conn
+            .query_row(
+                "SELECT priority FROM harvest_tasks WHERE task_id = 't1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(priority, 0);
+        for (table, column) in [
+            ("harvest_executions", "priority"),
+            ("harvest_executions", "fairness_key"),
+            ("harvest_tasks", "priority"),
+        ] {
+            assert!(
+                column_exists(&conn, table, column).unwrap(),
+                "{table}.{column}"
+            );
+        }
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for (table, column) in [
+            ("harvest_executions", "priority"),
+            ("harvest_executions", "fairness_key"),
+            ("harvest_tasks", "priority"),
+        ] {
+            assert!(
+                column_exists(&fresh, table, column).unwrap(),
+                "{table}.{column}"
             );
         }
     }

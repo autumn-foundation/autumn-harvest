@@ -72,6 +72,7 @@ impl HarvestPlugin {
             canary_config,
             agent_overlay_store,
             cost_deferral,
+            concurrency_raise_settle_delay,
             #[cfg(feature = "metrics")]
             metrics_scrape_enabled,
             #[cfg(feature = "webhooks")]
@@ -134,6 +135,7 @@ impl HarvestPlugin {
                 #[cfg(feature = "metrics")]
                 metrics_scrape: metrics_scrape_enabled,
                 cost_deferral,
+                concurrency_raise_settle_delay,
                 agent_overlay_store,
                 canary: canary_config,
                 status_thresholds,
@@ -225,6 +227,7 @@ impl HarvestPlugin {
             durable_route_max_chain_steps,
             durable_route_max_streams,
             cost_deferral,
+            concurrency_raise_settle_delay,
             #[cfg(feature = "sqlite")]
                 sqlite_path: _,
             #[cfg(feature = "sqlite")]
@@ -266,6 +269,9 @@ impl HarvestPlugin {
         // which only receives `api_state`, not this consumed `HarvestPlugin`
         // -- can also refuse a non-embedded ambient mode.
         api_state.set_require_embedded_harvest_mode(require_embedded_harvest_mode);
+        if let Some(delay) = concurrency_raise_settle_delay {
+            api_state.set_concurrency_raise_settle_delay(delay);
+        }
 
         // Issue #355: one shared `HarvestMetricsRecorder` backs the engine-side
         // `MetricsRecorder` and the app-level `MetricsSource`. So the shared

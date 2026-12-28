@@ -1031,3 +1031,82 @@ async fn longer_tenant_override_keeps_runs_and_dry_run_deletes_nothing() {
     assert_eq!(surviving_ids(&mut conn).await, vec!["acme-old".to_string()]);
     assert_eq!(result.deleted_by_workflow.get("plain_wf"), Some(&1));
 }
+
+/// Drives `ticks` retention ticks on one runtime and returns the shard-0
+/// result of each. The runtime keeps its scan cursor between ticks.
+async fn run_ticks(
+    pool: DbPool,
+    config: RetentionConfig,
+    ticks: usize,
+) -> Vec<autumn_harvest::retention::RetentionTickResult> {
+    let pools = ShardedDbPool::single(pool);
+    let metrics = Arc::new(CapturingMetrics::default());
+    let runtime = RetentionRuntime::spawn(pools, config, metrics, None, None)
+        .expect("retention runtime should spawn when enabled");
+    let mut results: Vec<autumn_harvest::retention::RetentionTickResult> = Vec::new();
+    for _ in 0..ticks {
+        let last = results.last().and_then(|r| r.ran_at);
+        runtime.run_now();
+        let mut result = None;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let snap = runtime.monitor().snapshot();
+            if let Some(r) = snap.per_shard.iter().find(|r| r.shard == 0)
+                && r.ran_at.is_some()
+                && r.ran_at != last
+            {
+                result = Some(r.clone());
+                break;
+            }
+        }
+        results.push(result.expect("retention tick did not report a result in time"));
+    }
+    runtime.shutdown();
+    results
+}
+
+// Twin of the SQLite `retention_policy::a_batch_limit_resumes_inside_the_tenant_pass`.
+// A batch stops a tick among the runs of a tenant override. The next tick
+// resumes there and deletes the rest. The global age still keeps the run
+// with no tenant.
+#[tokio::test]
+async fn a_batch_limit_resumes_inside_the_tenant_pass() {
+    // A retention tick reads every run of the database, so this test uses
+    // its own database. A worker of an earlier test in this process can pin
+    // the generation of the shared database. The guard clears that pin.
+    let _fence_serial = crate::cross_region_dr_tests::registry_guard().await;
+    autumn_harvest::replication::FenceRegistry::clear();
+    let (url, _container) = crate::fresh_db::fresh_database().await;
+    let pool = build_pool(&url);
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+
+    let batch = 4_usize;
+    let two_hours_ago = Timestamp::now() - jiff::SignedDuration::from_hours(2);
+    for n in 0..batch + 3 {
+        insert_completed_for_tenant(
+            &mut conn,
+            "short",
+            &format!("acme-{n}"),
+            Some("acme"),
+            two_hours_ago,
+        )
+        .await;
+    }
+    insert_completed_for_tenant(&mut conn, "short", "plain", None, two_hours_ago).await;
+
+    let mut config = history_only(Some(Duration::from_hours(3)))
+        .with_tenant_override("acme", Duration::from_hours(1));
+    config.batch_size = batch;
+    let results = run_ticks(pool, config, 2).await;
+
+    assert_eq!(results[0].deleted_count, batch, "the batch stops the tick");
+    assert_eq!(
+        results[1].deleted_count, 3,
+        "the next tick resumes among the tenant runs"
+    );
+    assert_eq!(
+        surviving_ids(&mut conn).await,
+        vec!["plain".to_string()],
+        "the global age keeps the run with no tenant"
+    );
+}

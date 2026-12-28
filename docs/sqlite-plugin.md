@@ -391,9 +391,11 @@ sequenceDiagram
   stops, and the plugin closes the tenant. The open records the epoch with
   or without a replica, and refuses a file that records a newer one. See
   [the write fence](sqlite-backend.md#the-write-fence-of-a-fleet-file).
-- **A takeover loses up to `rpo_secs` of acknowledged writes.** The new
-  owner restores the last shipped generation. Postgres loses none. With
-  ownership on and no tenant replica, the boot logs a warning.
+- **A takeover loses up to `rpo_secs` of acknowledged writes by default.**
+  The new owner restores the last shipped generation. Postgres loses none.
+  With ownership on and no tenant replica, the boot logs a warning. To lose
+  no acknowledged write, turn on `ship_before_ack`. See
+  [Ship before the answer](#ship-before-the-answer).
 - **A delete covers both files.** The tombstone marker sits under the
   tenant prefix, and the purge removes both replicas. A re-created tenant
   gets no deleted run back.
@@ -558,6 +560,15 @@ directory `app.harvest-slots`.
   terminate or an update to the driver process through the inbox. A front start keeps each start
   option, the queue included. A write with no answer in ten seconds
   answers `503` with `Retry-After`.
+- **A control file write stays on its volume.** Each volume has its own
+  control file, and each host drains the shared control database. So the
+  inbox rows of a control file carry the key of its volume. The first
+  process of a volume writes that key to `<control file>.inbox-key`, and
+  each later process of the volume reads it. A host then applies only the
+  rows of its own control file. A driver also applies the rows that a
+  process of an older build posts with the shared key `control`. A front
+  of a new build needs a driver of a new build, so upgrade the driver
+  process of a volume first.
 - **A front forwards these writes too.** Each one runs on the driver
   process through the same code as a request there. The answer, the
   effect on the run and the audit row match those of the driver process:
@@ -886,13 +897,13 @@ Each file is one shard, and each row names the shard of its file:
   row, so the job opens no missing slot file. A file that does not open,
   or a batch that fails, is in `unavailable_shards`. A front sends each
   batch through the inbox to the driver of its file, and so does a host
-  for a slot of another host. Each batch checks the override in the
-  control file of the host that serves the request, by its path. The
-  owner of a slot on another volume cannot read that file. Its batch then
-  fails, or it reads its own control file and reports `superseded`. Each
-  host keeps its run-default overrides in its own control file, so a run
-  that starts on another host keeps the defaults of that host. Issue
-  #2948 tracks this gap.
+  for a slot of another host. With ownership on, the run-default and
+  activity overrides live on the control database, which every host
+  shares, as they live on the one default shard of Postgres. So each
+  batch checks the same override on each host, and a run that starts on
+  any host takes the same defaults. The first host that boots copies the
+  overrides of its control file there. Without ownership, the control
+  file holds them.
 - **A rate-limit baseline and each pacing override reach every file.** The
   baseline, the activity rate-limit override and the start throttle
   override write the bucket of each slot file and of the control file, as
@@ -1028,8 +1039,9 @@ failed read of the registry, sets each dimension to `0`.
 
 When `[database.fleet.ownership]` is set, the slot fleet joins the slot
 ownership of the app. It has the owner, the ranges and the epoch of the app
-fleet. So a host drives only the slot files of its own ranges, and a slot of
-another host answers `421`. Each slot file opens behind the write fence of
+fleet. So a host drives only the slot files of its own ranges. A start for
+a slot of another host goes to its owner through the control inbox. Each
+slot file opens behind the write fence of
 [the fleet file](sqlite-backend.md#the-write-fence-of-a-fleet-file).
 
 `sqlite_tenant_replica` ships each slot Harvest file too, under the epoch
@@ -1037,16 +1049,34 @@ of its slot. Its root gets the suffix `fleets/harvest`. Without it, the
 plugin uses the `[replication]` settings of the app. With
 `[database.fleet] restore_missing`, a host that takes over a range restores
 each slot file at its first open. The wake sweep opens an owned slot with
-due work, so its runs go on with no request. A takeover loses up to
-`rpo_secs` of acknowledged writes. Postgres loses none.
+due work, so its runs go on with no request. By default a takeover loses
+up to `rpo_secs` of acknowledged writes. Postgres loses none.
+
+#### Ship before the answer
+
+`ship_before_ack = true` in `[harvest.sqlite]`, or
+`AUTUMN_HARVEST_SQLITE__SHIP_BEFORE_ACK=true`, makes each write of a slot
+file or a tenant file wait until the replica holds it. Then the write
+answers. A takeover restores each write that answered, as Postgres keeps
+each committed write. `TenantReplica::ship_before_ack(true)` turns it on in
+code. It is off by default:
+
+- Each write waits for one ship. So it costs one round trip to the replica
+  destination.
+- A write that does not reach the replica answers `503` with
+  `Retry-After`. The write is in the local file, so a retry with the same
+  idempotency key finds it.
+- A host that lost the range ships nothing, so its write answers `503`.
 
 Without a replica, the boot logs a warning and refuses nothing. A host that
 takes over a range then starts from its own copy of each slot file, or from
 none.
 
-A broker connector, a webhook or an MCP tool start on a slot of another host
-goes through the control inbox, and the owner applies it. A redelivery of
-the message starts no second run. The HTTP start routes still answer `421`.
+A broker connector, a webhook, an MCP tool or an HTTP start on a slot of
+another host goes through the control inbox, and the owner applies it. A
+redelivery of the message, or a retry with the same idempotency key, starts
+no second run. A signal-with-start or an update-with-start for a slot of
+another host answers `503`.
 
 The control Harvest file does not move with a slot. Each host drives the
 control file of its own volume (#2948). So the admission gates of a fleet
@@ -1535,10 +1565,12 @@ The list reads the control file, or the file of a tenant route.
 
 Each host of a slot fleet with several hosts keeps its own control file.
 An unscoped create reaches each slot file of each host, so a run on a
-slot fires the trigger on any host. The control file of another host gets
-the trigger only from a create on that host. So its list misses the
-trigger, and a run there with no shard does not fire it. Issue #2948
-tracks this gap.
+slot fires the trigger on any host. With ownership on, the create also
+writes the row to the control database, which every host shares. Each
+host copies a new row into its own control file at its next tick. So the
+list of each host shows the trigger, and a run there with no shard fires
+it. A create that the control database refuses restores each file and
+fails.
 
 ## The management API
 
@@ -1559,7 +1591,7 @@ stores, so it can be a subset of the Postgres body.
 | `POST /workflows/{id}/signal/{signal_name}` | `Idempotency-Key` header or `idempotency_key` query. Each call adds one audit row on the run that took the signal. A malformed id or an unknown run adds one failed row |
 | `POST /workflows/{id}/cancel`, `/terminate` | optional `reason`. Each call adds one audit row on the run that it stopped. A malformed id or an unknown run adds one failed row |
 | `GET`/`POST /workflows/{id}/query/{query_name}` | |
-| `POST /workflows/{id}/update/{update_name}` | runs in the request and answers `200` with `update_id` and `output` |
+| `POST /workflows/{id}/update/{update_name}` | runs in the request and answers `200` with `update_id` and `output`. An unknown update name answers the Postgres `409` with `update_id` and `error`, but writes no event. Postgres admits the update first, then its replay fails it, so its history keeps both events. The UI update form refuses an unknown name here, and Postgres shows it as admitted |
 | `GET /workflows/{id}/update/{update_id}/result` | searches the retry chain, deepest first. `200`, `409`, `202` or `404`, as on Postgres |
 | `POST /workflows/{workflow_name}/update-with-start` | starts or attaches, and runs the update in the request. Each call adds the Postgres audit row. See [Update-with-start](#update-with-start) |
 | `GET /workflows/{id}/queries` | the sorted names of the query handlers of the run |
@@ -1675,14 +1707,9 @@ write drops the lines of that cycle and never fails the cycle.
 
 The sections below list more served routes: the admin reads, the
 schedules and calendars, erasure, the codec rotation, the metrics and the
-agent routes. A route that the plugin does not serve yet answers `501` and
-links the epic. These are the routes of these groups:
-
-- the task eligibility routes and `PATCH /tasks/{id}` (#2948).
-
-The test `route_parity` in the SQLite plugin suite holds this list. It fails
-when a listed route is served, or when a route answers `501` and is not
-listed.
+agent routes. The plugin serves each route of the Postgres router. The
+test `route_parity` in the SQLite plugin suite fails when a route answers
+`501`.
 
 ### Progress streams
 
@@ -1881,17 +1908,20 @@ steps. Each body names the shard of each file that it reads.
   `unavailable_shards`, and `GET /admin/config` counts it. The activity default overrides live
   in the control file too, and each schedule applies them. See
   [Activity defaults](#activity-defaults).
-- `GET /admin/preflight` runs `api_reachability`, `migrations`,
-  `shard_availability`, `writer_lock`, `worker_coverage`,
-  `dlq_read_access`, `admin_auth_boundary` and `scanner_liveness`. The
-  checks that read the file share the Postgres budget. `dlq_read_access`
-  reads the dead-letter table and reports its row count, as on Postgres.
-  The Postgres checks of the catalog, the schedules, the retention
-  visibility and the history ceiling do not run here yet. The Postgres
-  write privilege probe, which covers `harvest_tls_policy`, has no SQLite
-  twin. A SQLite file has no grants. This is a gap. Issue
-  [#3195](https://github.com/autumn-foundation/autumn-harvest/issues/3195)
-  ports the missing checks.
+- `GET /admin/preflight` runs the Postgres checks: `api_reachability`,
+  `migrations`, `shard_availability`, `writer_lock`,
+  `catalog_consistency`, `schedule_resolvability`, `worker_coverage`,
+  `dlq_read_access`, `retention_visibility`, `admin_auth_boundary`,
+  `history_ceiling_config` and `scanner_liveness`. The checks that read the
+  file share the Postgres budget. `dlq_read_access` reads the dead-letter
+  table and reports its row count, as on Postgres. The catalog, retention
+  and history ceiling checks use the Postgres rules. The schedule check
+  reads the stored schedules of the file. A file has no grants, so the
+  write probe makes and drops a table in a savepoint that it rolls back.
+  `writer_lock` fails when that probe fails, for example on a read-only
+  mount. A front runs no probe, because it writes through the driver of
+  its sibling. A front does not know the scheduler state of that driver,
+  so the schedule check fails only on a local driver with no scheduler.
 
 ### Synthetic liveness canary
 
@@ -2126,9 +2156,22 @@ cannot drift on a field.
 - Each file keeps its own fairness weights, as each Postgres shard does. A
   weight write reaches each file, a slot of another host through the
   inbox. A write that misses a file is a `207`. A new key on a queue at the cap of 1,000 overrides is a `409`.
-- A run on SQLite takes no fairness key, so the claim reads no weight.
-  `state` in the answer of `GET /admin/queues/{queue_name}/fairness` is
-  always empty. The fair claim of a key is a gap (#2948).
+- A file resolves the weight of a key when it publishes a task to the
+  task market, and the market row carries it. A weight write reaches a
+  waiting row at its next publish. With `fairness_keys` on, a market
+  claim orders by priority, then by the fair lag of the key. `state` in
+  the answer of `GET /admin/queues/{queue_name}/fairness` reads the fair
+  state of the market. Its rows name the control shard.
+- `PATCH /tasks/{id}` writes each file, with the Postgres body, status
+  codes and audit row. A task that waits in the task market takes the new
+  priority there too.
+- `GET /admin/queues/{queue_name}/eligibility` and
+  `GET /admin/tasks/{id}/eligibility` call the reason rule of the Postgres
+  routes. They read the worker registry, so they need the control
+  database. A task that waits in the task market is pending. This backend
+  has no sticky worker, and in one file each process may drive the file.
+  So no row reports `sticky_owned_by_other_worker`, and one file reports
+  no `wrong_shard_assignment`.
 
 The plugin serves the eight `/admin/build-routing` routes with the Postgres
 bodies, status codes and audit rows. Each write needs an admin, as on
@@ -2817,8 +2860,11 @@ reaches every file and names the shard of each one. See
   still runs, as on Postgres.
 - `held_task_count` and `released_task_count` count the held activity
   tasks and the held decision cycles. A run counts when its next drive has
-  work: a first drive or a staged signal. Postgres counts the `PENDING`
-  workflow tasks of the queue in the same place.
+  work: a first drive, a staged signal, a due timer, an unread cancel
+  request, or a result as the newest event. Postgres counts the `PENDING`
+  workflow tasks of the queue in the same place. A run whose drive read a
+  result and added no command still counts here until its next event. See
+  [the held count](sqlite-backend.md#pause-an-activity-type-or-a-queue-issue-2938).
 
 The rules of each hold are in
 [the backend guide](sqlite-backend.md#pause-an-activity-type-or-a-queue-issue-2938).
@@ -3398,7 +3444,7 @@ JSON route behind the page.
 - A route refuses a query parameter that it does not read with a `400`.
   Postgres ignores it. `/history` ignores it, as on Postgres. `/result`
   refuses it on both backends. A start option this backend cannot honour, such as
-  `priority` or `start_at`, is a `400`
+  `start_at`, is a `400`
   that names it. Neither is ever an empty `200`.
 - An empty request body is the default body. Postgres needs a JSON body.
 - A signal idempotency key dedupes across the whole run chain. Postgres

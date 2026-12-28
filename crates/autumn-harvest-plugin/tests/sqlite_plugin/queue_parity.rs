@@ -17,10 +17,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use autumn_harvest::prelude::*;
+use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_plugin::HarvestPlugin;
 use autumn_harvest_plugin::connector::{
     IdempotencyMode, MappedMessage, MappingError, MessageCtx, MockSource, SourceBinding,
 };
+use autumn_harvest_plugin::sqlite::HarvestSqlite;
 use autumn_web::security::hmac_sha256_hex;
 use autumn_web::test::{TestApp, TestClient};
 use autumn_web::webhook::{WebhookConfig, WebhookEndpointConfig};
@@ -98,6 +100,27 @@ async fn output_of(client: &TestClient, exec: &str) -> Value {
     }
 }
 
+/// Replay the history of `exec` on the core `WorkflowReplayer`.
+async fn assert_replays(client: &TestClient, exec: &str, info: WorkflowInfo) {
+    let handle = client
+        .state()
+        .extension::<HarvestSqlite>()
+        .expect("the startup hook installs the handle");
+    let events = handle
+        .history(exec.parse().expect("an execution id"))
+        .await
+        .expect("history");
+    let report = WorkflowReplayer::new()
+        .register(vec![info])
+        .updates(updates![poke])
+        .replay_from_events(events)
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{report}"
+    );
+}
+
 /// The only run of `workflow`, once it exists.
 async fn only_run(client: &TestClient, workflow: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -163,6 +186,7 @@ async fn a_webhook_queue_and_a_connector_queue_reach_the_run() {
     let accepted: Value = response.json();
     let exec = accepted["workflow_exec_id"].as_str().unwrap().to_owned();
     assert_eq!(output_of(&client, &exec).await, json!("fast"));
+    assert_replays(&client, &exec, queue_report_info()).await;
 
     source.push_kafka(0, 1, br#"{"order_id":"o-2"}"#);
     let exec = only_run(&client, "queue_wait").await;
@@ -173,6 +197,7 @@ async fn a_webhook_queue_and_a_connector_queue_reach_the_run() {
         .await
         .assert_success();
     assert_eq!(output_of(&client, &exec).await, json!("ingest"));
+    assert_replays(&client, &exec, queue_wait_info()).await;
 }
 
 /// The start route stores the queue of its body. A body with no queue
@@ -194,6 +219,7 @@ async fn the_start_route_takes_a_queue() {
         let started: Value = response.json();
         let exec = started["execution_id"].as_str().unwrap().to_owned();
         assert_eq!(output_of(&client, &exec).await, json!(want), "{body}");
+        assert_replays(&client, &exec, queue_report_info()).await;
     }
 }
 
@@ -224,6 +250,7 @@ async fn the_with_start_routes_take_a_queue() {
         .await
         .assert_success();
     assert_eq!(output_of(&client, &exec).await, json!("bulk"));
+    assert_replays(&client, &exec, queue_wait_info()).await;
 
     let response = client
         .post("/harvest/workflows/queue_wait/signal-with-start")
@@ -239,4 +266,5 @@ async fn the_with_start_routes_take_a_queue() {
     let answer: Value = response.json();
     let exec = answer["execution_id"].as_str().unwrap().to_owned();
     assert_eq!(output_of(&client, &exec).await, json!("rush"));
+    assert_replays(&client, &exec, queue_wait_info()).await;
 }

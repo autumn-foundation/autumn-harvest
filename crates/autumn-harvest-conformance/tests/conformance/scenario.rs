@@ -62,8 +62,9 @@ pub enum Expect {
     Same,
     /// A loud `UnsupportedFeature` failure that names this feature.
     ///
-    /// The suite does not run such a scenario on Postgres. `SQLite` makes no
-    /// parity claim for it.
+    /// `SQLite` makes no parity claim for it. The suite runs such a scenario
+    /// on Postgres only when [`Scenario::postgres_refusal`] names the
+    /// Postgres refusal.
     Rejected { feature: &'static str },
 }
 
@@ -95,6 +96,9 @@ pub struct Scenario {
     pub output: Option<Value>,
     /// The `#[dag]` that the root workflow lowers, if any.
     pub dag: Option<fn() -> DagInfo>,
+    /// The texts that the Postgres failure holds, when Postgres refuses a
+    /// rejected scenario too. Empty when Postgres runs it.
+    pub postgres_refusal: &'static [&'static str],
 }
 
 impl Scenario {
@@ -118,6 +122,7 @@ impl Scenario {
             expect: Expect::Same,
             output: None,
             dag: None,
+            postgres_refusal: &[],
         }
     }
 
@@ -158,6 +163,12 @@ impl Scenario {
 
     pub const fn rejected(mut self, feature: &'static str) -> Self {
         self.expect = Expect::Rejected { feature };
+        self
+    }
+
+    /// Postgres refuses the scenario too. Its failure holds each of `texts`.
+    pub const fn refused_on_postgres(mut self, texts: &'static [&'static str]) -> Self {
+        self.postgres_refusal = texts;
         self
     }
 }

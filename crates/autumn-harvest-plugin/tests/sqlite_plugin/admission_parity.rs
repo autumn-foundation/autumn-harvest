@@ -153,6 +153,8 @@ async fn get(client: &TestClient, path: &str) -> (u16, Value) {
     (response.status.as_u16(), response.json())
 }
 
+/// The debounce and batch views list each held start. The Postgres twin of
+/// the same name is in `admin_route_twins_integration.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_debounce_and_batch_views_list_each_held_start() {
     let dir = tempfile::tempdir().unwrap();
@@ -163,6 +165,7 @@ async fn the_debounce_and_batch_views_list_each_held_start() {
 
     let (status, debounces) = get(&client, "/admin/debounce").await;
     assert_eq!(status, 200, "{debounces}");
+    super::wire_contract::debounce_list_shape(&debounces);
     assert_eq!(debounces.as_array().unwrap().len(), 1, "{debounces}");
     let row = &debounces[0];
     assert_eq!(row["workflow_name"], "adm_debounced");
@@ -184,6 +187,7 @@ async fn the_debounce_and_batch_views_list_each_held_start() {
 
     let (status, batches) = get(&client, "/batches/pending").await;
     assert_eq!(status, 200, "{batches}");
+    super::wire_contract::pending_batch_list_shape(&batches);
     let row = &batches[0];
     assert_eq!(row["batch_key"], "b");
     assert_eq!(
@@ -245,6 +249,7 @@ async fn an_override_paces_the_held_start_and_the_views_show_it() {
     assert_eq!(row["declared_burst"], 1.0);
     assert_eq!(row["override_active"], false);
     let (status, before) = get(&client, "/admin/start-throttle/adm_paced/override").await;
+    super::wire_contract::pacing_override_shape(&before);
     assert_eq!(
         (status, before["override_active"].clone()),
         (200, json!(false)),

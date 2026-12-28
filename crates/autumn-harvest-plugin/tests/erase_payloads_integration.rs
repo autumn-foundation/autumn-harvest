@@ -51,6 +51,9 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 fn init_sql() -> Vec<u8> {
     autumn_harvest::test_init_sql().as_bytes().to_vec()
 }
@@ -454,6 +457,7 @@ async fn erase_tombstones_pii_in_events_row_and_signals() {
         json!({ "reason": "GDPR Art. 17 DSR-001" }),
     )
     .await;
+    wire_contract::erase_shape(&body);
 
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert!(
