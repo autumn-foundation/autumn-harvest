@@ -4,7 +4,8 @@
 //! Postgres activity task copies the priority of its workflow task. A
 //! published task carries its priority, the key of its run and the weight
 //! of that key. The market claims by them. A child
-//! and a successor keep the key and start at the default priority.
+//! and a successor keep the key and start at the default priority. A
+//! workflow retry keeps both.
 //! `set_task_priority` is the store side of `PATCH /tasks/{id}`.
 //!
 //! The Postgres twins are `queue::tests` (priority order, task priority
@@ -56,12 +57,27 @@ async fn co_hop(ctx: &WorkflowContext, n: i64) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Fails once, then a retry run starts.
+#[workflow(retry = autumn_harvest::policy::RetryPolicy {
+    max_attempts: 2,
+    initial_interval: std::time::Duration::ZERO,
+    backoff_coefficient: 1.0,
+    max_interval: std::time::Duration::ZERO,
+    non_retryable_errors: Vec::new(),
+    jitter: autumn_harvest::policy::JitterPolicy::None,
+})]
+async fn co_fails(ctx: &WorkflowContext, n: i64) -> Result<(), String> {
+    let _ = ctx;
+    Err(format!("broken {n}"))
+}
+
 /// A driver that serves only `default`, and the path of its file.
 fn driver(dir: &tempfile::TempDir) -> (SqliteRuntime, PathBuf) {
     let (mut rt, path) = file_runtime(dir);
     rt.register_workflow(&co_flow_info());
     rt.register_workflow(&co_parent_info());
     rt.register_workflow(&co_hop_info());
+    rt.register_workflow(&co_fails_info());
     rt.register_activity(&co_far_info());
     rt.set_served_queues(Some(vec!["default".to_owned()]));
     (rt, path)
@@ -206,6 +222,33 @@ async fn a_cross_type_successor_keeps_the_key_and_starts_at_the_default_priority
         .unwrap();
     let successor: ExecutionId = successor.parse().unwrap();
     assert_eq!(run_order(&path, successor), (0, Some("acme".to_owned())));
+}
+
+#[tokio::test]
+async fn a_retry_keeps_the_priority_and_the_key() {
+    // The Postgres retry keeps the priority of the failed run.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = driver(&dir);
+    let first = rt
+        .start_workflow_with_options(
+            "co_fails",
+            json!(1),
+            StartOptions::new()
+                .priority(Priority::High)
+                .fairness_key("acme"),
+        )
+        .unwrap()
+        .exec_id;
+    rt.run_until_blocked(first).await.unwrap();
+    let retry: String = file(&path)
+        .query_row(
+            "SELECT exec_id FROM harvest_executions WHERE retry_of_exec_id = ?1",
+            [first.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let retry: ExecutionId = retry.parse().unwrap();
+    assert_eq!(run_order(&path, retry), (1, Some("acme".to_owned())));
 }
 
 #[tokio::test]

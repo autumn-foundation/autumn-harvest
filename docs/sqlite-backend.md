@@ -1087,7 +1087,8 @@ A run takes a `priority` and a `fairness_key` from `StartOptions`, with
 the checks and the refusal texts of Postgres. A key on a throttled,
 debounced or batched start is refused. Each activity task copies the
 priority of its run. A child and a successor keep the key and start at
-the default priority, as on Postgres. With no explicit key, the quota key
+the default priority, as on Postgres. A workflow retry keeps the key and
+the priority. With no explicit key, the quota key
 of the run is its key. `SqliteRuntime::set_task_priority` changes the
 priority of a `PENDING` or a `RUNNING` task.
 

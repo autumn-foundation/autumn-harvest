@@ -8,7 +8,7 @@ claim order gaps of the SQLite backend.
   The checks and refusal texts are the Postgres ones: a bad key, or a key
   on a throttled, debounced or batched start, is refused. Each activity
   task copies the run priority. A child and a successor keep the key and
-  start at the default priority. Schema: `harvest_executions.priority`,
+  start at the default priority. A workflow retry keeps both. Schema: `harvest_executions.priority`,
   `harvest_executions.fairness_key` and `harvest_tasks.priority`, added to
   an older file on open.
 - **Market claim order.** A published task or decision carries its

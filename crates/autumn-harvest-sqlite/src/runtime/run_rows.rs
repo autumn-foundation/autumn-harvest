@@ -218,7 +218,13 @@ pub(super) fn successor_config(
         chain_deadline_at,
         queue_name: config.queue_name,
         build: config.build,
-        priority: 0,
+        // A retry keeps the priority of the failed run, as on Postgres.
+        // Another successor starts at the default priority.
+        priority: if retry_of.is_some() {
+            config.priority
+        } else {
+            0
+        },
         fairness_key: config.fairness_key,
     }
 }
