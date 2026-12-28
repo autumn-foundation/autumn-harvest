@@ -730,12 +730,64 @@ enum Num {
     Double(f64),
 }
 
+/// The number in `value`. An integer above `i64::MAX` has no exact form in
+/// arithmetic, so it gives `None`, and the call fails.
 fn as_num(value: &Value) -> Option<Num> {
     let Value::Number(n) = value else {
         return None;
     };
-    n.as_i64()
-        .map_or_else(|| n.as_f64().map(Num::Double), |i| Some(Num::Int(i)))
+    if let Some(i) = n.as_i64() {
+        return Some(Num::Int(i));
+    }
+    if n.is_u64() {
+        return None;
+    }
+    n.as_f64().map(Num::Double)
+}
+
+/// A number in the exact form that a comparison uses.
+#[derive(Debug, Clone, Copy)]
+enum Exact {
+    Int(i128),
+    Double(f64),
+}
+
+fn as_exact(value: &Value) -> Option<Exact> {
+    let Value::Number(n) = value else {
+        return None;
+    };
+    if let Some(i) = n.as_i64() {
+        return Some(Exact::Int(i128::from(i)));
+    }
+    if let Some(u) = n.as_u64() {
+        return Some(Exact::Int(i128::from(u)));
+    }
+    n.as_f64().map(Exact::Double)
+}
+
+/// Compare an integer with a double without a rounding of the integer.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "the bounds check keeps the truncated value inside i128"
+)]
+fn compare_int_double(i: i128, d: f64) -> Option<Ordering> {
+    if d.is_nan() {
+        return None;
+    }
+    // 2^120 is far above each JSON integer and inside the i128 range.
+    let bound = 2f64.powi(120);
+    if d >= bound {
+        return Some(Ordering::Less);
+    }
+    if d <= -bound {
+        return Some(Ordering::Greater);
+    }
+    let whole = d.trunc();
+    match i.cmp(&(whole as i128)) {
+        Ordering::Equal => (whole - d).partial_cmp(&0.0),
+        order => Some(order),
+    }
 }
 
 #[allow(
@@ -864,7 +916,7 @@ fn index_value(object: Value, index: &Value) -> Eval {
 fn equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(_), Value::Number(_)) => {
-            compare_numbers(as_num(a), as_num(b)) == Some(Ordering::Equal)
+            compare_numbers(as_exact(a), as_exact(b)) == Some(Ordering::Equal)
         }
         (Value::Array(x), Value::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(p, q)| equal(p, q))
@@ -876,10 +928,12 @@ fn equal(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn compare_numbers(a: Option<Num>, b: Option<Num>) -> Option<Ordering> {
+fn compare_numbers(a: Option<Exact>, b: Option<Exact>) -> Option<Ordering> {
     match (a?, b?) {
-        (Num::Int(x), Num::Int(y)) => Some(x.cmp(&y)),
-        (x, y) => to_f64(x).partial_cmp(&to_f64(y)),
+        (Exact::Int(x), Exact::Int(y)) => Some(x.cmp(&y)),
+        (Exact::Int(x), Exact::Double(y)) => compare_int_double(x, y),
+        (Exact::Double(x), Exact::Int(y)) => compare_int_double(y, x).map(Ordering::reverse),
+        (Exact::Double(x), Exact::Double(y)) => x.partial_cmp(&y),
     }
 }
 
@@ -890,7 +944,7 @@ fn binary(op: BinOp, a: &Value, b: &Value) -> Eval {
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             let order = match (a, b) {
                 (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
-                (Value::Number(_), Value::Number(_)) => compare_numbers(as_num(a), as_num(b)),
+                (Value::Number(_), Value::Number(_)) => compare_numbers(as_exact(a), as_exact(b)),
                 _ => {
                     return fail(format!(
                         "cannot order a {} and a {}",

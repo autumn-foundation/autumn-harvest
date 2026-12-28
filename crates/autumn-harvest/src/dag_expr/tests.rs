@@ -54,6 +54,37 @@ fn comparisons_cross_number_kinds() {
 }
 
 #[test]
+fn large_numbers_compare_exactly() {
+    // 2^53 + 1 has no exact double, so a rounded compare calls it equal.
+    assert_eq!(
+        eval0("9007199254740993 == 9007199254740992.0"),
+        Ok(json!(false))
+    );
+    assert_eq!(
+        eval0("9007199254740993 > 9007199254740992.0"),
+        Ok(json!(true))
+    );
+    assert_eq!(
+        eval0("9007199254740992.0 < 9007199254740993"),
+        Ok(json!(true))
+    );
+    assert_eq!(eval0("-3 < -2.5"), Ok(json!(true)));
+    assert_eq!(eval0("-2 > -2.5"), Ok(json!(true)));
+    assert_eq!(eval0("2 == 2.0"), Ok(json!(true)));
+    assert_eq!(eval0("1 < 1e300"), Ok(json!(true)));
+    // Integers above i64::MAX keep their exact value in a compare.
+    let big = [
+        json!(18_446_744_073_709_551_615_u64),
+        json!(18_446_744_073_709_551_614_u64),
+    ];
+    assert_eq!(value("a == b", &["a", "b"], &big), Ok(json!(false)));
+    assert_eq!(value("a > b", &["a", "b"], &big), Ok(json!(true)));
+    assert_eq!(value("a > 1", &["a", "b"], &big), Ok(json!(true)));
+    // Arithmetic has no exact form for them, so it fails.
+    assert!(value("a + 1", &["a", "b"], &big).is_err());
+}
+
+#[test]
 fn logic_follows_cel_error_rules() {
     assert_eq!(eval0("false && (1 / 0 == 1)"), Ok(json!(false)));
     assert_eq!(eval0("(1 / 0 == 1) && false"), Ok(json!(false)));
