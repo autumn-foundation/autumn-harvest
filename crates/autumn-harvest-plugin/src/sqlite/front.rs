@@ -606,6 +606,8 @@ front_writes! {
     ListBatchJobs(super::batch::ListBatchJobs),
     /// The dry run of `POST /batch-operations`, for each file of the fleet.
     PreviewBatchTargets(super::batch::PreviewBatchTargets),
+    /// The canary runs of one slot file, for `GET /admin/canary`.
+    ReadCanaryRuns(super::canary::ReadCanaryRuns),
     /// `POST /workflows/{id}/reset`, its dry run and a DAG run retry.
     ResetRun(super::reset::ResetRun),
     /// `POST /workflows/{id}/fork`.

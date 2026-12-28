@@ -166,8 +166,8 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
     let scope = middleware::from_fn_with_state(state.clone(), tenant_scope);
     // The token, audit, audit export and TLS policy routes use the Harvest
     // file of the control Harvest, so no tenant route serves them (issue
-    // #2469). The canary probes run on the control file only, so its route
-    // is on the control router too. The run-default overrides live in the
+    // #2469). The canary route reads the control file, or each slot file in
+    // slot mode, so it is on the control router too. The run-default overrides live in the
     // control file, so their routes are on the control router as well. The
     // agent profile and sampling policy stores are global to the app, so their
     // routes are on the control router only.

@@ -498,10 +498,11 @@ directory `app.harvest-slots`.
   When an open finds no room, the fan-out closes the oldest file that it
   opened, or another file that only background work used. So a deployment
   with more slot files than `max_open` reads in full. A fan-out admin
-  write does the same. A batch operation and
-  a search see the runs of the control file only. The DAG run list reads
+  write does the same. A batch operation reaches every file. A search
+  filter of the run list reads every file too. The DAG run list reads
   the home slot and the control file. A runtime schedule stays on the
-  control file. A route of one schedule, `{api}/admin/schedules/{id}/..`,
+  control file, as a Postgres runtime schedule stays on the default
+  shard. A route of one schedule, `{api}/admin/schedules/{id}/..`,
   reads the file that holds the id. App code that calls `HarvestSqlite`
   runs in the control file too.
   `HarvestFleet` opens a slot file by its `FleetDbKey`.
@@ -770,8 +771,8 @@ its slot:
   hashes the DAG name over the slot set, as on Postgres. When the old home
   opens next, it deletes its stale row, as the Postgres scheduler collects
   a stale DAG row.
-- **The canary probes stay on the control file.** `GET {api}/admin/canary`
-  reads that file. See [Synthetic liveness canary](#synthetic-liveness-canary).
+- **Each slot file runs the canary probes.** `GET {api}/admin/canary`
+  reads each slot file. See [Synthetic liveness canary](#synthetic-liveness-canary).
 - **The build refuses `all_writable_shards` on a workflow schedule.** Only a
   DAG schedule takes it, as on Postgres.
 - **The list routes read every file.** `GET {api}/admin/schedules`, the
@@ -1875,13 +1876,17 @@ schedule and a retention override. `GET /admin/canary` answers the Postgres
 body, built by the same pure merge. It needs harvest admin. A plugin with no
 canary answers an empty, complete report.
 
-The SQLite canary runs on the control file only, so these things differ:
+A single file runs the probes of its one shard. In slot mode each slot
+file is a writable shard, as on Postgres:
 
-- Each probe schedule fires once per interval on the control file.
-  Postgres fires one probe on each writable shard.
-- The report has one probe for each configured queue, on the shard of the
-  control file. Only the control router serves the route, and it reads the
-  control file. A tenant file and a slot file run no probe yet (#3195).
+- Each slot file holds each probe schedule, and fires it once per
+  interval. Postgres fires one probe on each writable shard. The control
+  file runs no probe in slot mode. Its old probe schedules move to the
+  slot files at the first boot, with their pause and override.
+- The report has one probe for each configured queue on each slot. It
+  reads a slot of another host through its owner. A slot that does not
+  answer is in `unavailable_shards`.
+- A tenant file runs no probe yet (#3195).
 
 On each backend the probe run starts on its probe queue, and the probe
 input names that queue too. A process decides the probe run only when it

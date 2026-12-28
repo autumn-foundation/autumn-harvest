@@ -25,5 +25,13 @@ close issue #3195.
 - **Tests.** New slot-mode tests for the DAG, dead-letter and workers
   pages, and a plugin twin for a key past its window.
 
-Left for a follow-up: search, runtime schedules, preflight and canary
-probes still use one file in slot mode.
+- **Canary probes on every slot.** Each slot file holds each probe
+  schedule, as a Postgres probe fires on each writable shard.
+  `GET /admin/canary` reads each slot file, through the owner of a slot
+  of another host. The control file runs no probe in slot mode.
+- **Docs.** A search filter of the run list already reads every file. A
+  runtime schedule stays on the control file, as a Postgres runtime
+  schedule stays on the default shard.
+
+Left for a follow-up: the preflight checks still read one file in slot
+mode.
