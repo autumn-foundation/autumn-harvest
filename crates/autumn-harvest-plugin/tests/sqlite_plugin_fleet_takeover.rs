@@ -720,6 +720,28 @@ fn control_objects(dir: &Path) -> Vec<String> {
     objects
 }
 
+/// A host with a code schedule boots with a shared control file. Its slot
+/// files take the code values: no control file hands schedules over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_control_host_boots_with_a_code_schedule() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot_with(
+        dir.path(),
+        &Options::replicated("host-a").sharing_control(),
+        |plugin| {
+            plugin.workflow_schedule(
+                autumn_harvest::policy::WorkflowSchedule::new(
+                    "takeover_flow",
+                    autumn_harvest::policy::Schedule::Interval(Duration::from_secs(3600)),
+                )
+                .with_input(json!({ "token": "scheduled" })),
+            )
+        },
+    );
+    drop(a.control().await);
+    a.client.get("/harvest/workflows").send().await.assert_ok();
+}
+
 /// With a shared control file, the tokens live on the shared control
 /// database. A token that one host mints works on the host that takes the
 /// control slot over.

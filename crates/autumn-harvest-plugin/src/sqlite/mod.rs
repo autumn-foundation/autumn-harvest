@@ -1651,6 +1651,11 @@ async fn start(
             state.config().replication.as_deref(),
         );
         check_shared_control(state, &files, replicated)?;
+        // No local control file hands its schedules to the slots, so the
+        // slots open with the code values.
+        if let Some(carried) = files.carried() {
+            carried.load_none();
+        }
     }
     let (gate_store, fleet_gates) =
         gate_stores(state, &files, handles, (&path, Arc::clone(&parts.metrics))).await?;
