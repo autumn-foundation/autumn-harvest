@@ -191,8 +191,8 @@ async fn a_remote_attempt_counts_on_the_serving_process_only() {
     .await;
 }
 
-/// A remote body that ends past the total deadline of its publish records
-/// no attempt metric on the serving process: the driver records it by the
+/// A remote body can end past the total deadline of its publish. The serving
+/// process then records no attempt metric. The driver records it by the
 /// deadline in force. The outlier window still counts the body on the
 /// serving process, because only that process ran it.
 #[tokio::test]
