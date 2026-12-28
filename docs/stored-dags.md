@@ -125,9 +125,9 @@ The `@` mark splits the name, so an activity name and an `id` cannot hold
 `@`. A gate has no `id`: its signal name is its node name.
 
 A node shares the concurrency key, the cap overrides and the circuit
-breaker of its activity. Two settings still match the whole dispatched name:
-a pause and a rate limit on `proxy` do not cover `proxy@list_stale` yet. Set
-them on the full name of each node.
+breaker of its activity. Four settings still match the whole dispatched name:
+a pause, a rate limit, an adaptive limit and a retry budget on `proxy` do not
+cover `proxy@list_stale` yet. Set them on the full name of each node.
 
 ## Conditions
 
