@@ -63,30 +63,31 @@ pub async fn apply_parent_close_cascade(
     // field. Every `append_single_event` call site still takes the configured
     // registry uniformly, so no site needs a payload/no-payload judgement.
     codecs: &crate::payload_codec::PayloadCodecs,
-) -> HarvestResult<(Vec<DeferredTriggerStart>, Vec<(ExecutionId, String)>)> {
+) -> HarvestResult<(Vec<DeferredTriggerStart>, Vec<super::DeferredCheck>)> {
     use crate::store;
 
     // PAUSED is a non-terminal active state (issue #383). A paused child is
     // still an active child, so the parent-close cascade must reach it too.
     // Otherwise it could resume after the parent closed, despite a
     // RequestCancel/Terminate policy.
-    let running_children: Vec<(Uuid, String, String)> = harvest_workflow_executions::table
+    let running_children: Vec<(Uuid, String, String, String)> = harvest_workflow_executions::table
         .filter(harvest_workflow_executions::parent_id.eq(Some(parent_exec_id.as_uuid())))
         .filter(harvest_workflow_executions::parent_close_policy.is_not_null())
         .filter(harvest_workflow_executions::state.eq_any(["RUNNING", "PAUSED"]))
         .select((
             harvest_workflow_executions::id,
             harvest_workflow_executions::workflow_name,
+            harvest_workflow_executions::queue_name,
             harvest_workflow_executions::parent_close_policy.assume_not_null(),
         ))
-        .load::<(Uuid, String, String)>(conn)
+        .load::<(Uuid, String, String, String)>(conn)
         .await
         .map_err(database_error)?;
 
     let mut deferred = Vec::new();
     let mut closed_children = Vec::new();
 
-    for (child_uuid, child_workflow_name, policy_str) in running_children {
+    for (child_uuid, child_workflow_name, child_queue, policy_str) in running_children {
         let child_exec_id = ExecutionId::from_uuid(child_uuid);
         let policy = policy_str.parse::<ParentClosePolicy>().map_err(|_| {
             HarvestError::InvalidParentClosePolicy {
@@ -101,7 +102,7 @@ pub async fn apply_parent_close_cascade(
                 let (success, d, c) = cascade_cancel_detached_child(
                     conn,
                     child_exec_id,
-                    &child_workflow_name,
+                    (&child_workflow_name, &child_queue),
                     "parent closed",
                     codecs,
                 )
@@ -112,7 +113,7 @@ pub async fn apply_parent_close_cascade(
                 let (success, d, c) = cascade_terminate_detached_child(
                     conn,
                     child_exec_id,
-                    &child_workflow_name,
+                    (&child_workflow_name, &child_queue),
                     "ParentClosed",
                     codecs,
                 )
@@ -147,10 +148,10 @@ pub async fn apply_parent_close_cascade(
 async fn cascade_cancel_detached_child(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
-    workflow_name: &str,
+    (workflow_name, queue_name): (&str, &str),
     reason: &str,
     codecs: &crate::payload_codec::PayloadCodecs,
-) -> HarvestResult<(bool, Vec<DeferredTriggerStart>, Vec<(ExecutionId, String)>)> {
+) -> HarvestResult<(bool, Vec<DeferredTriggerStart>, Vec<super::DeferredCheck>)> {
     let mut deferred_starts = Vec::new();
     let mut closed_executions = Vec::new();
 
@@ -192,7 +193,12 @@ async fn cascade_cancel_detached_child(
     if updated == 0 {
         return Ok((false, deferred_starts, closed_executions));
     }
-    closed_executions.push((exec_id, workflow_name.to_string()));
+    closed_executions.push(super::DeferredCheck::cascade_closed(
+        exec_id,
+        workflow_name,
+        queue_name,
+        crate::telemetry::WorkflowStatus::Cancelled,
+    ));
 
     store::append_single_event_with_codecs(
         conn,
@@ -231,10 +237,10 @@ async fn cascade_cancel_detached_child(
 async fn cascade_terminate_detached_child(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
-    workflow_name: &str,
+    (workflow_name, queue_name): (&str, &str),
     reason: &str,
     codecs: &crate::payload_codec::PayloadCodecs,
-) -> HarvestResult<(bool, Vec<DeferredTriggerStart>, Vec<(ExecutionId, String)>)> {
+) -> HarvestResult<(bool, Vec<DeferredTriggerStart>, Vec<super::DeferredCheck>)> {
     let mut deferred_starts = Vec::new();
     let mut closed_executions = Vec::new();
 
@@ -256,7 +262,12 @@ async fn cascade_terminate_detached_child(
     if updated == 0 {
         return Ok((false, deferred_starts, closed_executions));
     }
-    closed_executions.push((exec_id, workflow_name.to_string()));
+    closed_executions.push(super::DeferredCheck::cascade_closed(
+        exec_id,
+        workflow_name,
+        queue_name,
+        crate::telemetry::WorkflowStatus::Terminated,
+    ));
 
     store::append_single_event_with_codecs(
         conn,

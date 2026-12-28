@@ -92,7 +92,7 @@ pub(super) async fn run_latest_wins_supersede(
     conn: &mut AsyncPgConnection,
     request: &StartWorkflowParams<'_>,
     exec_id: ExecutionId,
-    tx_deferred_checks: &mut Vec<(ExecutionId, String)>,
+    tx_deferred_checks: &mut Vec<crate::execution::DeferredCheck>,
     // Issue #1197, item 2: passed on to `supersede_running_for_key`, so a
     // nested-admission residual can be counted, not just logged. A residual
     // is a key left transiently over its limit because the only over-limit

@@ -511,3 +511,75 @@ async fn timeout_scan_reports_the_unfinished_update_handlers() {
         ]
     );
 }
+
+/// A RUNNING detached child of `parent` with an unfinished update, and its
+/// workflow type.
+async fn detached_child(
+    conn: &mut AsyncPgConnection,
+    parent: ExecutionId,
+    policy: &str,
+) -> (ExecutionId, String) {
+    let (child, workflow) = running_row_with_unfinished_update(conn).await;
+    diesel::update(harvest_workflow_executions::table.find(child.as_uuid()))
+        .set((
+            harvest_workflow_executions::parent_id.eq(Some(parent.as_uuid())),
+            harvest_workflow_executions::parent_close_policy.eq(Some(policy)),
+        ))
+        .execute(conn)
+        .await
+        .expect("make the row a detached child");
+    (child, workflow)
+}
+
+/// The calls for a detached child with `policy` when its parent closes.
+async fn cascade_calls(policy: &str) -> (String, String, Vec<Call>) {
+    let (mut conn, _container) = connect().await;
+    let (parent, _) = running_row_with_unfinished_update(&mut conn).await;
+    let (child, workflow) = detached_child(&mut conn, parent, policy).await;
+    let spy = Spy::default();
+
+    cancel_workflow_execution(&mut conn, parent, "stop", &spy)
+        .await
+        .expect("cancel the parent");
+
+    (
+        state_of(&mut conn, child).await,
+        workflow.clone(),
+        spy.calls_for(&workflow),
+    )
+}
+
+/// Twin of the `SQLite`
+/// `a_request_cancel_cascade_records_the_cancelled_terminal_of_its_child`.
+#[tokio::test]
+async fn a_request_cancel_cascade_records_the_cancelled_terminal_of_its_child() {
+    let (state, workflow, calls) = cascade_calls("request_cancel").await;
+
+    assert_eq!(state, "CANCELLED");
+    assert_eq!(
+        calls,
+        vec![
+            terminal(&workflow, WorkflowStatus::Cancelled),
+            unfinished(&workflow),
+        ]
+    );
+}
+
+/// Twin of the `SQLite`
+/// `a_terminate_cascade_records_the_terminated_terminal_of_its_child`.
+///
+/// The local cascade stores the child as FAILED. The counter says
+/// `Terminated`, as the cross-shard cascade and `SQLite` record it.
+#[tokio::test]
+async fn a_terminate_cascade_records_the_terminated_terminal_of_its_child() {
+    let (state, workflow, calls) = cascade_calls("terminate").await;
+
+    assert_eq!(state, "FAILED");
+    assert_eq!(
+        calls,
+        vec![
+            terminal(&workflow, WorkflowStatus::Terminated),
+            unfinished(&workflow),
+        ]
+    );
+}

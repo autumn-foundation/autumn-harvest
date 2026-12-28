@@ -2692,8 +2692,7 @@ pub(super) async fn process_workflow_task(
                     {
                         deferred_cancel_ended_run = true;
                         race_deferred_triggers.extend(starts);
-                        deferred_checks
-                            .extend(checks.into_iter().map(|(id, name)| (id, Some(name))));
+                        deferred_checks.extend(checks);
                         if let Some((workflow_name, queue_name)) = terminal_metric {
                             pending_cancel_metrics.push(
                                 crate::execution::StartCancelledRun::terminated(
@@ -2865,12 +2864,15 @@ pub(super) async fn process_workflow_task(
             run_deferred_schedule_counter(conn, registry, &prepared.execution, effective_counter)
                 .await;
 
-            for (exec_id, name) in deferred_checks {
+            for check in deferred_checks {
+                let metrics: Option<&(dyn crate::telemetry::MetricsRecorder + Send + Sync)> =
+                    Some(registry.telemetry().metrics.as_ref());
+                check.emit_cascade_terminal(metrics);
                 check_and_report_unfinished_handlers_for_worker(
                     conn,
-                    exec_id,
-                    name.as_deref(),
-                    Some(registry.telemetry().metrics.as_ref()),
+                    check.exec_id,
+                    Some(&check.workflow_name),
+                    metrics,
                 )
                 .await;
             }

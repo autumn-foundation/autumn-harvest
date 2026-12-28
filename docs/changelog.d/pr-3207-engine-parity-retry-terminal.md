@@ -11,6 +11,14 @@
   backoff. The resumed cycle waits the rest of it.
 - SQLite: a parent-close cascade records the terminal of each child that it
   closes and reports the unfinished update handlers of the child.
+- Postgres: a parent-close cascade on one shard records the terminal of
+  each detached child that it closes: `cancelled` for `RequestCancel`,
+  `terminated` for `Terminate`. The cross-shard cascade already did.
+- API change: the deferred handler checks are now
+  `execution::DeferredCheck` values, not `(ExecutionId, String)` pairs.
+  `check_and_report_unfinished_handlers_batch` takes `&[DeferredCheck]`.
+  The `*_collect` start, cancel and terminate functions return them.
+  Build one with `DeferredCheck::new` or `From<(ExecutionId, String)>`.
 - Both backends: a session task whose input is not a session id records the
   `failed` terminal of the run.
 

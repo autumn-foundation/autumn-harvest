@@ -353,7 +353,7 @@ pub enum ByIdCancelOutcome {
     Cancelled {
         cancelled: Box<CancelledWorkflowExecution>,
         deferred: Vec<DeferredTriggerStart>,
-        closed_children: Vec<(ExecutionId, String)>,
+        closed_children: Vec<crate::execution::DeferredCheck>,
         metrics: Option<(String, String)>,
     },
     /// No run has ever existed for this `(workflow_name, workflow_id)`.

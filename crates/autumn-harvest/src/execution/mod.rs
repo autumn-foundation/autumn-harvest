@@ -141,6 +141,7 @@ pub use terminate::terminate_workflow_execution;
 pub use terminate::terminate_workflow_execution_collect;
 pub use terminate::workflow_id_slot_is_released;
 pub use triage::annotate_workflow_execution;
+pub use unfinished_handlers::DeferredCheck;
 pub use unfinished_handlers::check_and_report_unfinished_handlers;
 pub use unfinished_handlers::check_and_report_unfinished_handlers_batch;
 pub use update_with_start::UpdateDedupeRow;
