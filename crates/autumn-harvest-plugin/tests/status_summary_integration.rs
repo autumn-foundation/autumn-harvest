@@ -10,7 +10,10 @@
 //! These tests require Docker/testcontainers and are compile-checked in
 //! sandboxes without a Docker daemon (matching the #543/#544/#601 precedent).
 
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 use std::collections::BTreeMap;
+use test_postgres::TestPg;
 
 use autumn_harvest::models::NewWorkflowExecution;
 use autumn_harvest::shard::ShardedDbPool;
@@ -26,69 +29,26 @@ use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use serde_json::Value;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 use uuid::Uuid;
 
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
 
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
-}
-
 type HarvestApiApp = axum::Router;
 
-async fn setup_single_shard() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+async fn setup_single_shard() -> (String, TestPg) {
+    let db = TestPg::migrated("status_summary_integration").await;
+    let url = db.url().to_owned();
+    (url, db)
 }
 
-async fn setup_two_shards() -> ((String, String), ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    let s0 = format!("harvest_shard_{}", Uuid::new_v4().simple());
-    let s1 = format!("harvest_shard_{}", Uuid::new_v4().simple());
-
-    let mut admin = <AsyncPgConnection as AsyncConnection>::establish(&admin_url)
-        .await
-        .expect("admin connect");
-    for db in [&s0, &s1] {
-        diesel::sql_query(format!("CREATE DATABASE {db}"))
-            .execute(&mut admin)
-            .await
-            .expect("create db");
-    }
-    let url0 = format!("postgres://postgres:postgres@{host}:{port}/{s0}");
-    let url1 = format!("postgres://postgres:postgres@{host}:{port}/{s1}");
-    for url in [&url0, &url1] {
-        let mut conn = <AsyncPgConnection as AsyncConnection>::establish(url)
-            .await
-            .expect("shard connect");
-        diesel_async::SimpleAsyncConnection::batch_execute(
-            &mut conn,
-            &autumn_harvest::test_init_sql(),
-        )
-        .await
-        .expect("migrate shard");
-    }
+async fn setup_two_shards() -> ((String, String), TestPg) {
+    let container = TestPg::empty("status_summary").await;
+    let url0 = container.migrated_sibling("status_summary_0").await;
+    let url1 = container
+        .migrated_sibling("harvest_shard_status_summary_1")
+        .await;
     ((url0, url1), container)
 }
 

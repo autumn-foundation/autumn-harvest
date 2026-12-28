@@ -8,26 +8,18 @@
 //! Harvest's schema lands, and a second run is a no-op. A failing migration
 //! takes its ledger row down with it. Diesel and Autumn read the same ledger.
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::migrate::{self, MigrationScript};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
 /// An empty Postgres — deliberately NOT pre-seeded with
 /// `full_migrations_sql()`, because applying the schema is what is under test.
-async fn empty_postgres() -> (ContainerAsync<Postgres>, String) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
-    (container, url)
+async fn empty_postgres() -> (TestPg, String) {
+    let db = TestPg::empty("migrate").await;
+    let url = db.url().to_owned();
+    (db, url)
 }
 
 #[derive(diesel::QueryableByName)]
@@ -549,22 +541,20 @@ async fn a_role_with_only_select_and_insert_on_the_ledger_can_still_migrate() {
     let (_container, url) = empty_postgres().await;
     migrate::apply(&url, &[]).await.expect("ledger created");
 
+    // A role belongs to the whole server. A unique name keeps runs on a shared
+    // `HARVEST_TEST_DATABASE_URL` server apart.
+    let role = format!("harvest_migrator_{}", uuid::Uuid::new_v4().simple());
     let mut owner = connect(&url).await;
     owner
-        .batch_execute(
-            "CREATE ROLE harvest_migrator LOGIN PASSWORD 'harvest_migrator'; \
-             GRANT USAGE, CREATE ON SCHEMA public TO harvest_migrator; \
-             GRANT SELECT, INSERT ON __diesel_schema_migrations TO harvest_migrator;",
-        )
+        .batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN PASSWORD '{role}'; \
+             GRANT USAGE, CREATE ON SCHEMA public TO {role}; \
+             GRANT SELECT, INSERT ON __diesel_schema_migrations TO {role};"
+        ))
         .await
         .expect("provision a least-privilege migration role");
 
-    let port = url
-        .rsplit_once(':')
-        .and_then(|(_, tail)| tail.split('/').next())
-        .expect("the container URL ends in :<port>/<db>");
-    let least_privilege =
-        format!("postgresql://harvest_migrator:harvest_migrator@127.0.0.1:{port}/postgres");
+    let least_privilege = crate::throwaway_db::with_credentials(&url, &role, &role);
 
     let probe = probe_migration(
         "29990105000000",
@@ -585,6 +575,10 @@ async fn a_role_with_only_select_and_insert_on_the_ledger_can_still_migrate() {
             .contains(&"29990105000000".to_string()),
         "the migration must still be recorded when it ran unlocked"
     );
+    owner
+        .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role};"))
+        .await
+        .expect("drop the least-privilege role");
 }
 
 #[tokio::test]

@@ -1,3 +1,5 @@
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 use autumn_harvest_plugin::{
     HarvestDbPool, HarvestOutboxConfig, WorkflowStartRequest, drain_workflow_start_outbox_once,
     enqueue_workflow_start_outbox, flush_workflow_start_outbox,
@@ -9,11 +11,7 @@ use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use diesel_async::SimpleAsyncConnection;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use uuid::Uuid;
+use test_postgres::TestPg;
 
 const OUTBOX_INIT_SQL: &str =
     include_str!("../migrations/app/20260409010000_harvest_workflow_outbox/up.sql");
@@ -405,45 +403,10 @@ async fn framework_outbox_retry_delay_tracks_database_clock() {
 
 async fn setup_split_test_databases(
     apply_harvest_migrations: bool,
-) -> (
-    AppState,
-    AsyncPgConnection,
-    String,
-    String,
-    ContainerAsync<Postgres>,
-) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container
-        .get_host()
-        .await
-        .expect("failed to get container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get container port");
-    let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    let app_db_name = format!("framework_outbox_app_{}", Uuid::new_v4().simple());
-    let harvest_db_name = format!("framework_outbox_harvest_{}", Uuid::new_v4().simple());
-
-    let mut admin_conn = <AsyncPgConnection as AsyncConnection>::establish(&admin_url)
-        .await
-        .expect("failed to connect to admin database");
-    diesel::sql_query(format!("CREATE DATABASE {app_db_name}"))
-        .execute(&mut admin_conn)
-        .await
-        .expect("failed to create app database");
-    diesel::sql_query(format!("CREATE DATABASE {harvest_db_name}"))
-        .execute(&mut admin_conn)
-        .await
-        .expect("failed to create harvest database");
-
-    let app_url = format!("postgres://postgres:postgres@{host}:{port}/{app_db_name}");
-    let harvest_url = format!("postgres://postgres:postgres@{host}:{port}/{harvest_db_name}");
+) -> (AppState, AsyncPgConnection, String, String, TestPg) {
+    let container = TestPg::empty("outbox").await;
+    let app_url = container.sibling("framework_outbox_app").await;
+    let harvest_url = container.sibling("framework_outbox_harvest").await;
 
     let mut app_conn = <AsyncPgConnection as AsyncConnection>::establish(&app_url)
         .await

@@ -38,6 +38,7 @@
 //!   and the `redrive_delivery_*` tests — the management-surface read and
 //!   redrive primitives (issue #605 AC: list + manually redrive).
 
+use crate::test_postgres::TestPg;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -56,10 +57,6 @@ use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tracing_subscriber::layer::SubscriberExt;
 
 /// `GLOBAL_CALLBACK_CONFIG` is a process-wide static (by design — it mirrors
@@ -85,21 +82,13 @@ fn init_sql() -> Vec<u8> {
     autumn_harvest::test_init_sql().as_bytes().to_vec()
 }
 
-async fn setup() -> (String, ContainerAsync<Postgres>) {
+async fn setup() -> (String, TestPg) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
-
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+    let db = TestPg::migrated("completion_callback").await;
+    let url = db.url().to_owned();
+    (url, db)
 }
 
 async fn connect(url: &str) -> AsyncPgConnection {
@@ -1820,7 +1809,7 @@ async fn redrive_delivery_rejects_a_non_failed_delivery() {
 
 /// A Postgres for one test: the database of `HARVEST_TEST_DATABASE_URL` when
 /// it is set, else a new container.
-async fn setup_env_or_container() -> (String, Option<ContainerAsync<Postgres>>) {
+async fn setup_env_or_container() -> (String, Option<TestPg>) {
     if let Ok(url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
         return (url, None);
     }

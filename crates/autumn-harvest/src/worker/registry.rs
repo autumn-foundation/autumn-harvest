@@ -242,6 +242,9 @@ pub struct HandlerRegistry {
     /// (issue #2387). Shared so that a refresh loop and the start paths read
     /// one snapshot.
     run_defaults: Arc<crate::run_defaults::RunDefaultsCache>,
+    /// The results of local bodies whose attempt did not commit. The next
+    /// inline run of the attempt appends the kept result and runs no body.
+    kept_local_attempts: Arc<super::kept_local::KeptLocalAttempts>,
 }
 
 impl HandlerRegistry {
@@ -438,6 +441,7 @@ impl HandlerRegistry {
             max_workflow_execution_timeout: None,
             dag_workflow_names: std::collections::HashSet::new(),
             run_defaults,
+            kept_local_attempts: Arc::default(),
             payload_offloader: None,
             payload_codecs: crate::payload_codec::PayloadCodecs::default(),
             write_ledger: None,
@@ -601,6 +605,12 @@ impl HandlerRegistry {
     {
         self.dag_workflow_names = names.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// The results of local bodies that this process ran and did not
+    /// commit. See [`super::kept_local`].
+    pub(super) fn kept_local_attempts(&self) -> &super::kept_local::KeptLocalAttempts {
+        &self.kept_local_attempts
     }
 
     /// The run-default override cache of this registry (issue #2387).
@@ -1527,6 +1537,7 @@ impl std::fmt::Debug for HandlerRegistry {
         );
         d.field("owner_entity_sql", &self.owner_entity_sql);
         d.field("run_defaults", &self.run_defaults);
+        d.field("kept_local_attempts", &self.kept_local_attempts);
         #[cfg(feature = "owner-disk-cache")]
         d.field(
             "owner_disk_cache_open",

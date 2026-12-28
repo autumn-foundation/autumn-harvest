@@ -110,6 +110,10 @@ pub(super) struct Decisions {
     /// runs that it starts. The settle installs them before its batch and
     /// takes them away after. `None` outside a remote settle.
     pub(super) frozen: Option<crate::frozen::FrozenRuns>,
+    /// The target types that the last verdict of each run froze. A stall
+    /// cut has no verdict, so its close reads these types. A target type
+    /// that only the decider registers then keeps its policy.
+    last_types: HashMap<ExecutionId, Vec<FrozenTargetType>>,
     /// Whether the first market sync did not adopt the claimed decisions
     /// yet. Until then each run with a concurrency key waits, and so does
     /// each run with an open local activity, see
@@ -173,9 +177,23 @@ impl Decisions {
     /// closed or erased run calls it, so the market sync deletes its row.
     pub(super) fn forget(&mut self, exec: ExecutionId) {
         self.outstanding.remove(&exec);
+        self.last_types.remove(&exec);
         self.parked.remove(&exec);
         self.admitted.remove(&exec);
         self.outbox.retain(|decision| decision.exec_id != exec);
+    }
+
+    /// Keep `types`, which a verdict of `exec` froze. A verdict that froze
+    /// no type keeps the types of the verdict before it.
+    fn remember_types(&mut self, exec: ExecutionId, types: &[FrozenTargetType]) {
+        if !types.is_empty() {
+            self.last_types.insert(exec, types.to_vec());
+        }
+    }
+
+    /// The target types that the last verdict of `exec` froze.
+    pub(super) fn last_types(&self, exec: ExecutionId) -> Vec<FrozenTargetType> {
+        self.last_types.get(&exec).cloned().unwrap_or_default()
     }
 
     /// The runs other than `exec` that hold a concurrency slot. `None`
@@ -508,7 +526,8 @@ impl SqliteRuntime {
             .outstanding
             .keys()
             .chain(decisions.parked.keys())
-            .chain(decisions.admitted.keys());
+            .chain(decisions.admitted.keys())
+            .chain(decisions.last_types.keys());
         for &exec in waiting {
             let live = match store::execution_state(&self.conn, exec) {
                 Ok(state) => crate::pause::is_live(&state),
@@ -1434,8 +1453,9 @@ impl SqliteRuntime {
             // A cut at the threshold fails the run. Its triggers read the
             // frozen policy of each target type, as a settle does.
             let mut cycle = verdict.cycle;
-            self.remote_decisions.frozen =
-                Some(typed_only(&outstanding.decision, cycle.take_target_types()));
+            let types = cycle.take_target_types();
+            self.remote_decisions.remember_types(exec, &types);
+            self.remote_decisions.frozen = Some(typed_only(&outstanding.decision, types));
             let mut counted = outstanding.cut_counted;
             let cut = self.settle_remote_cut(&outstanding.decision, budget, &mut counted);
             self.remote_decisions.frozen = None;
@@ -1460,8 +1480,9 @@ impl SqliteRuntime {
             let error = error.to_owned();
             // The failure of the run fires its triggers. They read the
             // frozen policy of each target type, as a settle does.
-            self.remote_decisions.frozen =
-                Some(typed_only(&outstanding.decision, cycle.take_target_types()));
+            let types = cycle.take_target_types();
+            self.remote_decisions.remember_types(exec, &types);
+            self.remote_decisions.frozen = Some(typed_only(&outstanding.decision, types));
             let settled = self.settle_remote_unsealed(outstanding, &error, &failure_now);
             self.remote_decisions.frozen = None;
             return settled;
@@ -1480,9 +1501,11 @@ impl SqliteRuntime {
             .triggers
             .iter()
             .map(|trigger| (trigger.id, trigger.target_workflow_name.clone()));
+        let types = cycle.take_target_types();
+        self.remote_decisions.remember_types(exec, &types);
         let frozen =
             crate::frozen::FrozenRuns::of(exec, (cycle.take_runs(), cycle.take_targets()), held)
-                .with_types(cycle.take_target_types());
+                .with_types(types);
         self.remote_decisions.frozen = Some(frozen);
         let result = boxed(|| self.settle_remote(outstanding, cycle, &failure_now)).await;
         let applied = matches!(result, Ok(Some(_)));
@@ -2368,9 +2391,9 @@ impl SqliteRuntime {
 /// The frozen policy of each target type in `types`, for a verdict of
 /// `decision` that froze no run and no target.
 ///
-/// A cut and a cycle that did not seal fail their task. Each can still
+/// A cut, a stall cut and a cycle that did not seal fail their task. Each can still
 /// close the run, so the triggers of that close read these policies.
-fn typed_only(
+pub(super) fn typed_only(
     decision: &RemoteDecision,
     types: Vec<FrozenTargetType>,
 ) -> crate::frozen::FrozenRuns {

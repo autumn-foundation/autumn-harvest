@@ -5,10 +5,13 @@
 //! GIN index `idx_harvest_we_search` covers the search-attribute predicate via
 //! `EXPLAIN`.
 
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 use autumn_harvest::schema::harvest_workflow_executions_ext;
 use autumn_harvest::table_split::SetExt;
 use jiff_diesel::ToDiesel;
 use std::collections::BTreeMap;
+use test_postgres::TestPg;
 
 use autumn_harvest::schema::harvest_workflow_executions;
 use autumn_harvest::shard::ShardedDbPool;
@@ -29,128 +32,23 @@ use diesel_async::RunQueryDsl;
 use diesel_async::SimpleAsyncConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use serde_json::{Value, json};
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
 
-/// When `HARVEST_TEST_PG_URL` is set (e.g. in CI without Docker Hub access),
-/// we skip container startup and use an already-running Postgres instance.
-/// Format: `postgres://user:pass@host:port/postgres` (admin database).
-const LOCAL_PG_URL_ENV: &str = "HARVEST_TEST_PG_URL";
-
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
-}
-
 type HarvestApiApp = axum::Router;
 
-async fn setup_single_database() -> (String, Option<ContainerAsync<Postgres>>) {
-    if let Ok(admin_url) = std::env::var(LOCAL_PG_URL_ENV) {
-        // Use a fresh uniquely-named database on the already-running Postgres.
-        let db_name = format!("harvest_test_{}", uuid::Uuid::new_v4().simple());
-        let mut admin_conn = <AsyncPgConnection as AsyncConnection>::establish(&admin_url)
-            .await
-            .expect("failed to connect to local admin postgres");
-        diesel::sql_query(format!("CREATE DATABASE {db_name}"))
-            .execute(&mut admin_conn)
-            .await
-            .expect("failed to create test database");
-
-        let database_url = {
-            let base = admin_url.trim_end_matches('/');
-            let without_db = base.rsplit_once('/').map_or(base, |(before, _)| before);
-            format!("{without_db}/{db_name}")
-        };
-
-        let mut conn = <AsyncPgConnection as AsyncConnection>::establish(&database_url)
-            .await
-            .expect("failed to connect to fresh test database");
-        conn.batch_execute(&autumn_harvest::test_init_sql())
-            .await
-            .expect("failed to apply harvest migrations");
-
-        return (database_url, None);
-    }
-
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container
-        .get_host()
-        .await
-        .expect("failed to get container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get container port");
-    let database_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-
-    (database_url, Some(container))
+async fn setup_single_database() -> (String, TestPg) {
+    let db = TestPg::migrated("workflow_filter").await;
+    (db.url().to_owned(), db)
 }
 
-async fn setup_sharded_databases() -> ((String, String), Option<ContainerAsync<Postgres>>) {
-    let (admin_url, container) = if let Ok(local_url) = std::env::var(LOCAL_PG_URL_ENV) {
-        (local_url, None)
-    } else {
-        let container = Postgres::default()
-            .with_tag("16")
-            .start()
-            .await
-            .expect("failed to start Postgres container");
-        let host = container
-            .get_host()
-            .await
-            .expect("failed to get container host");
-        let port = container
-            .get_host_port_ipv4(5432)
-            .await
-            .expect("failed to get container port");
-        let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-        (url, Some(container))
-    };
-
-    let shard0_db = format!("harvest_shard_{}", uuid::Uuid::new_v4().simple());
-    let shard1_db = format!("harvest_shard_{}", uuid::Uuid::new_v4().simple());
-
-    let mut admin_conn = <AsyncPgConnection as AsyncConnection>::establish(&admin_url)
-        .await
-        .expect("failed to connect to admin database");
-    diesel::sql_query(format!("CREATE DATABASE {shard0_db}"))
-        .execute(&mut admin_conn)
-        .await
-        .expect("failed to create shard 0 database");
-    diesel::sql_query(format!("CREATE DATABASE {shard1_db}"))
-        .execute(&mut admin_conn)
-        .await
-        .expect("failed to create shard 1 database");
-
-    let base_url = {
-        let base = admin_url.trim_end_matches('/');
-        let without_db = base.rsplit_once('/').map_or(base, |(before, _)| before);
-        without_db.to_string()
-    };
-    let shard0_url = format!("{base_url}/{shard0_db}");
-    let shard1_url = format!("{base_url}/{shard1_db}");
-
-    for shard_url in [&shard0_url, &shard1_url] {
-        let mut conn = <AsyncPgConnection as AsyncConnection>::establish(shard_url)
-            .await
-            .expect("failed to connect to shard database");
-        conn.batch_execute(&autumn_harvest::test_init_sql())
-            .await
-            .expect("failed to apply harvest migrations to shard database");
-    }
-
-    ((shard0_url, shard1_url), container)
+async fn setup_sharded_databases() -> ((String, String), TestPg) {
+    let db = TestPg::empty("workflow_filter").await;
+    let shard0_url = db.migrated_sibling("workflow_filter_0").await;
+    let shard1_url = db.migrated_sibling("workflow_filter_1").await;
+    ((shard0_url, shard1_url), db)
 }
 
 fn build_pool(database_url: &str) -> DbPool {

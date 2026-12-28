@@ -20,6 +20,7 @@
 //! - The keyset cursor advances past rows it can never resolve, so they
 //!   cannot starve a resolvable row sorted behind them.
 
+use crate::test_postgres::TestPg;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -27,14 +28,8 @@ use autumn_harvest::completion_trigger::{GLOBAL_WORKFLOW_METADATA, WorkflowMetad
 use autumn_harvest::quota::{QuotaPolicy, check_quota, load_quota_usage};
 use autumn_harvest::quota_reconcile::{reconcile_quota_keys, reconcile_quota_keys_from};
 use diesel::prelude::*;
-use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
-use diesel_async::SimpleAsyncConnection;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
@@ -46,20 +41,10 @@ use uuid::Uuid;
 /// unless this process has a pinned generation for the shard.
 const SHARD: Option<autumn_harvest::types::ShardId> = Some(autumn_harvest::types::ShardId::new(0));
 
-async fn setup_db() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migration");
-    (conn, container)
+async fn setup_db() -> (AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("quota_reconcile").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
 /// A unique workflow-type name per test -- `GLOBAL_WORKFLOW_METADATA` is

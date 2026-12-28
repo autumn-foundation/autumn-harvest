@@ -26,6 +26,7 @@
 //! - **AC8 compose with #247 concurrency** — a task carrying BOTH a per-key
 //!   concurrency cap and a per-key rate limit is gated by both.
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::prelude::*;
 use autumn_harvest::queue::{
     self, EnqueueParams, TaskType, claim_task, dynamic_rate_bucket_key, ensure_rate_limit_bucket,
@@ -39,10 +40,6 @@ use diesel_async::AsyncPgConnection;
 use diesel_async::SimpleAsyncConnection;
 use std::sync::Arc;
 use std::time::Duration;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
 // ── DB setup ──────────────────────────────────────────────────────────────────
@@ -55,24 +52,14 @@ async fn connect(url: &str) -> AsyncPgConnection {
 
 /// Bring up a fresh Postgres 16 with the full schema in a testcontainer and
 /// return the connection URL (so a caller can open extra connections).
-async fn setup_db_url() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-    let mut conn = connect(&url).await;
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migrations");
-    (url, container)
+async fn setup_db_url() -> (String, TestPg) {
+    let db = TestPg::migrated("rate_limit_key").await;
+    let url = db.url().to_owned();
+    (url, db)
 }
 
 /// Bring up a fresh Postgres 16 with the full schema in a testcontainer.
-async fn setup_db() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
+async fn setup_db() -> (AsyncPgConnection, TestPg) {
     let (url, container) = setup_db_url().await;
     (connect(&url).await, container)
 }
