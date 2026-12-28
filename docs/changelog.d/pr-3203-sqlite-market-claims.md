@@ -1,7 +1,7 @@
 ## SQLite task market: claims and settling (issue #3195, part)
 
 Closes the "Task market: claim and settle" gaps of the SQLite backend,
-except the expiry race, and fixes one flaky test.
+and fixes one flaky test.
 
 - **A body whose claim is gone stops.** Each heartbeat flush of a remote
   body checks the fence of its claim, also with no new details. When a
@@ -18,7 +18,7 @@ except the expiry race, and fixes one flaky test.
   deadline of each remote task, so the market expiry no longer waits for
   the five-second driver pass.
 - **An unrun claim keeps its start deadline.** The market row has a new
-  nullable `unrun` column. A claim that goes back at a stop, a drain, a
+  nullable `return_reason` column. A claim that goes back at a stop, a drain, a
   missing handler or a damaged admission writes `released`, and the driver
   calls the new `SqliteRuntime::release_unstarted_remote_task`, which keeps
   the start deadline, as the Postgres `release_unstarted_claim` does. A
@@ -30,13 +30,19 @@ except the expiry race, and fixes one flaky test.
   body started records one timed-out attempt in the metrics, as the
   Postgres timeout enforcer does. The `remote_attempt_recorded` mark stops
   a second count.
+- **A market expiry and a late post count the attempt once.** The market
+  expiry of a claimed task first asks the driver
+  (`SqliteRuntime::remote_task_expires`, no writes), then takes the row
+  with a fenced write that sets the reason `expired`. A serving process
+  holds the attempt metric and the breaker outcome of its body
+  (`run_remote_task_held`, `RemoteRecords`) until its post answers. A post
+  that finds the reason `expired` discards them, so the driver alone
+  records the timed-out attempt and counts the breaker. A give back at a
+  stop writes `stopped`, and the driver returns it with the new
+  `SqliteRuntime::return_stopped_remote_task`, which records no attempt.
 - **Flaky test.** `a_drain_deadline_releases_a_market_claim_without_a_strike`
   now waits for the body to start before the drain. A drain during the
   admission wait unclaimed the row to `PENDING`.
-
-Left open: the market expiry can race a serving process and record the
-attempt metric twice. Concurrent remote claims for one serving loop are
-also not done.
 
 Tests: twins in `remote_tasks`, `remote_close_pause`,
 `remote_decision_waits` and `sqlite::market::serving_tests`.

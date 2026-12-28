@@ -127,6 +127,44 @@ async fn orphaned(_ctx: &ActivityContext, _input: Value) -> Result<Value, String
     Ok(Value::Null)
 }
 
+/// Opens [`gated`] bodies, one for each permit.
+static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+/// The bodies of [`gated`] that started, and those that ended.
+static GATED_STARTS: AtomicUsize = AtomicUsize::new(0);
+static GATED_ENDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Waits for a permit of [`GATE`], then answers. It counts its starts and
+/// its ends. The tests that run it hold [`GATED_LOCK`].
+#[activity(queue = "remote")]
+async fn gated(_ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
+    GATED_STARTS.fetch_add(1, Ordering::SeqCst);
+    GATE.acquire()
+        .await
+        .map_err(|error| error.to_string())?
+        .forget();
+    GATED_ENDS.fetch_add(1, Ordering::SeqCst);
+    Ok(Value::Null)
+}
+
+/// Keeps the tests that run [`gated`] one at a time.
+static GATED_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Counts each attempt metric.
+#[derive(Default)]
+struct Attempts(AtomicUsize);
+
+impl autumn_harvest::telemetry::MetricsRecorder for Attempts {
+    fn record_activity_attempt_for_build(
+        &self,
+        _activity_name: &str,
+        _queue: &str,
+        _build_id: &str,
+        _outcome: autumn_harvest::telemetry::ActivityStatus,
+    ) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// A market on a fresh control database in `dir`.
 fn market(dir: &std::path::Path) -> Arc<Market> {
     Arc::new(bare_market(dir))
@@ -203,6 +241,7 @@ async fn serving(market: &Arc<Market>, dir: &std::path::Path) -> Serving {
             ("raced".to_owned(), raced_info().handler),
             ("beat_once".to_owned(), beat_once_info().handler),
             ("beat_to".to_owned(), beat_to_info().handler),
+            ("gated".to_owned(), gated_info().handler),
         ]),
         state: autumn_harvest::context::empty_shared_state(),
         codecs: PayloadCodecs::default(),
@@ -671,9 +710,14 @@ async fn a_stop_during_a_heartbeat_write_exits_cleanly() {
     admit.abort();
 }
 
-/// The unrun reason of the one row of `slot-0`.
-async fn unrun_of(market: &Market) -> Option<String> {
-    market.rows_of("slot-0").await.unwrap().remove(0).unrun
+/// The return reason of the one row of `slot-0`.
+async fn return_reason_of(market: &Market) -> Option<String> {
+    market
+        .rows_of("slot-0")
+        .await
+        .unwrap()
+        .remove(0)
+        .return_reason
 }
 
 /// A body whose claim is gone stops at its next flush. The driver deletes
@@ -749,7 +793,7 @@ async fn a_damaged_admission_gives_the_claim_back_as_a_release() {
     let stop = CancellationToken::new();
     let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
     wait_for(&market, "RETURNED", Duration::from_secs(10)).await;
-    assert_eq!(unrun_of(&market).await.as_deref(), Some("released"));
+    assert_eq!(return_reason_of(&market).await.as_deref(), Some("released"));
     assert_eq!(UNADMITTED_RUNS.load(Ordering::SeqCst), 0, "no body ran");
     stop.cancel();
     loops.await.unwrap();
@@ -769,29 +813,128 @@ async fn a_claim_past_its_deadline_gives_the_claim_back_as_late() {
     let stop = CancellationToken::new();
     let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
     wait_for(&market, "RETURNED", Duration::from_secs(10)).await;
-    assert_eq!(unrun_of(&market).await.as_deref(), Some("late"));
+    assert_eq!(return_reason_of(&market).await.as_deref(), Some("late"));
     assert_eq!(UNADMITTED_RUNS.load(Ordering::SeqCst), 0, "no body ran");
     stop.cancel();
     loops.await.unwrap();
 }
 
-/// A new publish of a returned task clears its unrun reason, so the next
+/// A new publish of a returned task clears its return reason, so the next
 /// claim starts with none.
 #[tokio::test]
-async fn a_new_publish_clears_the_unrun_reason() {
+async fn a_new_publish_clears_the_return_reason() {
     let dir = tempfile::tempdir().unwrap();
     let market = market(dir.path());
     market.ready().await.unwrap();
     let published = task("quick");
     market.publish("slot-0", &published).await.unwrap();
     let mut conn = market.conn().await.unwrap();
-    conn.batch_execute("UPDATE harvest_fleet_tasks SET state = 'RETURNED', unrun = 'released'")
-        .await
-        .unwrap();
-    assert_eq!(unrun_of(&market).await.as_deref(), Some("released"));
+    conn.batch_execute(
+        "UPDATE harvest_fleet_tasks SET state = 'RETURNED', return_reason = 'released'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(return_reason_of(&market).await.as_deref(), Some("released"));
 
     let mut again = published;
     again.reclaims = 1;
     market.publish("slot-0", &again).await.unwrap();
-    assert_eq!(unrun_of(&market).await, None);
+    assert_eq!(return_reason_of(&market).await, None);
+}
+
+/// Run one [`gated`] body on a market whose flush never comes in the test.
+/// `take` runs while the body waits. The gate then opens, and the serving
+/// loop posts and settles its records. Returns the attempt metrics of the
+/// serving process and the return reason of the row.
+async fn race_gated(take: bool) -> (usize, Option<String>) {
+    let _one = GATED_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut bare = bare_market(dir.path());
+    bare.flush = Duration::from_secs(600);
+    let market = Arc::new(bare);
+    market.ready().await.unwrap();
+    market.publish("slot-0", &task("gated")).await.unwrap();
+    let admit = admit_claims(&market);
+    let attempts = Arc::new(Attempts::default());
+    let mut serving = serving(&market, dir.path()).await;
+    serving.metrics = Arc::clone(&attempts) as Arc<dyn autumn_harvest::telemetry::MetricsRecorder>;
+    let started = GATED_STARTS.load(Ordering::SeqCst);
+    let ended = GATED_ENDS.load(Ordering::SeqCst);
+    let stop = CancellationToken::new();
+    let loops = tokio::spawn(serving.run(stop.clone()));
+    wait_until(Duration::from_secs(10), || {
+        GATED_STARTS.load(Ordering::SeqCst) > started
+    })
+    .await;
+
+    if take {
+        let row = market.rows_of("slot-0").await.unwrap().remove(0);
+        assert!(market.take_for_expiry(&row).await.unwrap());
+        assert!(!market.take_for_expiry(&row).await.unwrap(), "fenced");
+    }
+    GATE.add_permits(1);
+    wait_until(Duration::from_secs(10), || {
+        GATED_ENDS.load(Ordering::SeqCst) > ended
+    })
+    .await;
+    if take {
+        // The failed post and the read of the reason take a few
+        // milliseconds. The stop must not cut them.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    } else {
+        wait_for(&market, "DONE", Duration::from_secs(10)).await;
+    }
+    // The stop comes after the body ended. The loop still posts once and
+    // settles its records before it exits.
+    stop.cancel();
+    loops.await.unwrap();
+    admit.abort();
+    (
+        attempts.0.load(Ordering::SeqCst),
+        return_reason_of(&market).await,
+    )
+}
+
+/// The market expiry takes a claim while its body runs, and the body then
+/// ends. The post finds the claim gone and the reason `expired`. So the
+/// serving process records no attempt: the driver of the expiry records it.
+/// Twin of
+/// `activity_timeout_retry_tests::a_failed_write_on_a_held_claim_leaves_the_count_to_the_enforcer`.
+#[tokio::test]
+async fn an_expiry_that_takes_the_claim_leaves_the_attempt_to_the_driver() {
+    let (attempts, reason) = race_gated(true).await;
+    assert_eq!(reason.as_deref(), Some("expired"));
+    assert_eq!(attempts, 0, "the serving process records nothing");
+}
+
+/// A post that wins the race records the attempt on the serving process,
+/// once.
+#[tokio::test]
+async fn a_post_that_wins_the_race_records_the_attempt_once() {
+    let (attempts, reason) = race_gated(false).await;
+    assert_eq!(reason, None);
+    assert_eq!(attempts, 1);
+}
+
+/// A give back at a stop writes the reason `stopped`. The driver then
+/// records no attempt for it, because a live claimant records its own.
+#[tokio::test]
+async fn a_give_back_at_a_stop_writes_the_reason_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let market = market(dir.path());
+    market.ready().await.unwrap();
+    market.publish("slot-0", &task("beat_once")).await.unwrap();
+    let admit = admit_claims(&market);
+    let stop = CancellationToken::new();
+    let loops = tokio::spawn(serving(&market, dir.path()).await.run(stop.clone()));
+    wait_for(&market, "RUNNING", Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    market.drain();
+    market.release_in_flight().await;
+    wait_for(&market, "RETURNED", Duration::from_secs(10)).await;
+    assert_eq!(return_reason_of(&market).await.as_deref(), Some("stopped"));
+    stop.cancel();
+    loops.await.unwrap();
+    admit.abort();
 }

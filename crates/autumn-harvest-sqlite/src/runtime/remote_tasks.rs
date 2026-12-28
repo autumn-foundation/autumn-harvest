@@ -364,16 +364,7 @@ impl SqliteRuntime {
     pub fn expire_remote_task(&mut self, key: &RemoteKey, claimed: bool) -> SqliteResult<bool> {
         let now = (self.now_fn)().as_millisecond();
         let tx = self.conn.transaction()?;
-        let Some((exec, mut task)) = remote_task::fenced(&tx, key)? else {
-            return Ok(false);
-        };
-        if store::execution_state(&tx, exec)? == crate::pause::PAUSED_STATE {
-            return Ok(false);
-        }
-        if claimed {
-            task.schedule_to_start_at = None;
-        }
-        let Some(bound) = worker::passed_bound(&task, now) else {
+        let Some((exec, task, bound)) = expiry_of(&tx, key, claimed, now)? else {
             return Ok(false);
         };
         let started_at = if claimed {
@@ -409,6 +400,41 @@ impl SqliteRuntime {
                 std::time::Duration::from_millis(ran),
             );
         }
+        Ok(true)
+    }
+
+    /// Whether [`expire_remote_task`](Self::expire_remote_task) times out
+    /// the remote task of `key` now. The call writes nothing.
+    ///
+    /// The market asks it before it takes a claimed row from its claimant.
+    /// So a paused run, or a deadline that a resume moved, keeps its claim.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn remote_task_expires(&self, key: &RemoteKey, claimed: bool) -> SqliteResult<bool> {
+        let now = (self.now_fn)().as_millisecond();
+        Ok(expiry_of(&self.conn, key, claimed, now)?.is_some())
+    }
+
+    /// Put the remote task of `key` back to `PENDING` with one more reclaim,
+    /// and record no attempt. Returns `false` when the claim is no longer
+    /// current.
+    ///
+    /// The market calls it when a live claimant gave back its claim at a
+    /// stop or a drain deadline. The claimant records the metrics of a body
+    /// that ended. A body that the stop cut records none, as before the
+    /// stop. A sibling then claims the task.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn return_stopped_remote_task(&mut self, key: &RemoteKey) -> SqliteResult<bool> {
+        let tx = self.conn.transaction()?;
+        if remote_task::fenced(&tx, key)?.is_none() || !remote_task::give_back(&tx, key)? {
+            return Ok(false);
+        }
+        tx.commit()?;
         Ok(true)
     }
 
@@ -632,6 +658,35 @@ impl SqliteRuntime {
         }
         Ok(sealed)
     }
+}
+
+/// The run, the task and the passed deadline of the remote task of `key`,
+/// when an expiry times it out at `now`.
+///
+/// The claim must be current, and the run must not be paused. A task that
+/// a process `claimed` started, so only its total deadline applies.
+fn expiry_of(
+    conn: &rusqlite::Connection,
+    key: &RemoteKey,
+    claimed: bool,
+    now: i64,
+) -> SqliteResult<
+    Option<(
+        autumn_harvest::ExecutionId,
+        crate::queue::ClaimedTask,
+        autumn_harvest::TimeoutType,
+    )>,
+> {
+    let Some((exec, mut task)) = remote_task::fenced(conn, key)? else {
+        return Ok(None);
+    };
+    if store::execution_state(conn, exec)? == crate::pause::PAUSED_STATE {
+        return Ok(None);
+    }
+    if claimed {
+        task.schedule_to_start_at = None;
+    }
+    Ok(worker::passed_bound(&task, now).map(|bound| (exec, task, bound)))
 }
 
 /// What a publish reads to mark one task remote.

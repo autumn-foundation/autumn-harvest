@@ -473,6 +473,77 @@ pub async fn run_remote_task(
     serve: &RemoteServe<'_>,
     beat: &mut (dyn FnMut(&Value) + Send),
 ) -> crate::remote_task::RemoteResult {
+    let (result, records) = run_remote_task_held(task, serve, beat).await;
+    if let Some(records) = records {
+        records.commit();
+    }
+    result
+}
+
+/// The metrics and the breaker outcome of one remote body that ended. They
+/// wait until the serving process knows who owns the attempt.
+///
+/// A market expiry can take the claim while the body runs. The driver then
+/// records the timed-out attempt and counts its breaker. So the serving
+/// process calls [`commit`](Self::commit) only when its post took the
+/// result, or when no expiry took the claim. Otherwise it calls
+/// [`discard`](Self::discard), as a Postgres worker records nothing for a
+/// claim that a timeout took. A drop is a discard.
+#[must_use = "the records of a body record nothing until a commit"]
+pub struct RemoteRecords<'s> {
+    metrics: &'s dyn MetricsRecorder,
+    build: &'s str,
+    name: String,
+    queue: String,
+    /// The real runtime and the failure of the attempt metric, if any.
+    attempt: Option<(std::time::Duration, Option<(String, bool)>)>,
+    ticket: BreakerTicket<'s>,
+    /// The breaker outcome. `None` gives the dispatch back with no count.
+    breaker: Option<AttemptOutcome>,
+}
+
+impl RemoteRecords<'_> {
+    /// Record the attempt metric, then report the breaker outcome and
+    /// record its transition, on the recorder of the serving process.
+    pub fn commit(mut self) {
+        if let Some((elapsed, failure)) = self.attempt.take() {
+            let recorder = AttemptRecorder {
+                metrics: self.metrics,
+                build: self.build,
+            };
+            emit_attempt_of(
+                recorder,
+                (&self.name, &self.queue),
+                elapsed,
+                failure.as_ref(),
+            );
+        }
+        match self.breaker.take() {
+            Some(outcome) => {
+                let transition = self.ticket.report(outcome);
+                emit_circuit_transition(self.metrics, &self.ticket.name, transition);
+            }
+            None => self.ticket.cancel(),
+        }
+    }
+
+    /// Record nothing. The breaker gets its dispatch back with no count.
+    pub fn discard(mut self) {
+        self.ticket.cancel();
+    }
+}
+
+/// Run one remote attempt of `task`, as [`run_remote_task`] does, and hold
+/// the metrics and the breaker outcome of a body that ran.
+///
+/// A short circuit, a deferral and a cell that does not decode record at
+/// once and hold nothing, because no body ran. Each other attempt returns
+/// its [`RemoteRecords`]. The caller commits them after its post.
+pub async fn run_remote_task_held<'s>(
+    task: &crate::remote_task::RemoteTask,
+    serve: &RemoteServe<'s>,
+    beat: &mut (dyn FnMut(&Value) + Send),
+) -> (crate::remote_task::RemoteResult, Option<RemoteRecords<'s>>) {
     use crate::remote_task::RemoteResult;
     let claim_now = Timestamp::now().as_millisecond();
     let stored = task.to_claimed();
@@ -482,7 +553,7 @@ pub async fn run_remote_task(
     };
     let mut ticket = match remote_gate(task, &stored, serve, claim_now) {
         Ok(ticket) => ticket,
-        Err(short_circuit) => return *short_circuit,
+        Err(short_circuit) => return (*short_circuit, None),
     };
     let (claimed, decode_failure) = decode_claimed(serve.codecs, stored);
     let headers = match crate::remote_wire::open_task_headers(serve.codecs, task) {
@@ -501,7 +572,10 @@ pub async fn run_remote_task(
         ticket.cancel();
         let failed = Err(decode_failure.unwrap_or_else(payload_decode_failure));
         record_attempt(recorder, &claimed, std::time::Duration::ZERO, &failed, true);
-        return RemoteResult::without_body(task, serve.worker_id, failed);
+        return (
+            RemoteResult::without_body(task, serve.worker_id, failed),
+            None,
+        );
     };
     let labels = HashMap::new();
     let defaults = autumn_harvest::run_defaults::RunDefaultsCache::new();
@@ -537,33 +611,42 @@ pub async fn run_remote_task(
     // they record here, as the Postgres worker of the body records them.
     let attempt_overrun = run.silent || start_to_close_exceeded(elapsed, claimed.start_to_close_ms);
     let past_publish_close = !attempt_overrun && timed_out == Some(TimeoutType::ScheduleToClose);
-    if run.silent {
-        record_timed_out_attempt(recorder, &claimed, elapsed, TimeoutType::Heartbeat);
-    } else if !past_publish_close {
-        match timed_out {
-            Some(timeout) => record_timed_out_attempt(recorder, &claimed, elapsed, timeout),
-            None => record_attempt(recorder, &claimed, elapsed, &outcome, false),
-        }
-    }
-    if past_publish_close {
-        ticket.cancel();
+    let attempt = if run.silent {
+        Some((
+            elapsed,
+            Some(timeout_failure(&claimed, TimeoutType::Heartbeat)),
+        ))
+    } else if past_publish_close {
+        None
     } else {
-        ticket.finish_and_record(
-            if attempt_overrun {
-                AttemptOutcome::RetryableFailure
-            } else {
-                breaker_outcome(&claimed, &outcome)
-            },
-            serve.metrics.as_ref(),
-        );
-    }
+        match timed_out {
+            Some(timeout) => Some((elapsed, Some(timeout_failure(&claimed, timeout)))),
+            None => Some((elapsed, attempt_failure(&claimed, &outcome, false))),
+        }
+    };
+    let breaker = if past_publish_close {
+        None
+    } else if attempt_overrun {
+        Some(AttemptOutcome::RetryableFailure)
+    } else {
+        Some(breaker_outcome(&claimed, &outcome))
+    };
+    let records = RemoteRecords {
+        metrics: recorder.metrics,
+        build: recorder.build,
+        name: task.name.clone(),
+        queue: task.queue.clone(),
+        attempt,
+        ticket,
+        breaker,
+    };
     let llm_calls = crate::llm_ledger::fill_unset_latency(run.llm_calls, elapsed);
     // Only a completion stores its entries, as inline.
     let staged_writes = match (&outcome, run.staged_writes) {
         (Ok(_), Some(staged)) => staged.to_wire(),
         _ => Vec::new(),
     };
-    RemoteResult {
+    let result = RemoteResult {
         staged_writes,
         result_cap: Some(crate::remote_task::ServedResultCap {
             max_result_bytes: serve.max_result_bytes,
@@ -578,7 +661,8 @@ pub async fn run_remote_task(
         past_publish_close,
         served_build: serve.worker_build.to_owned(),
         ..RemoteResult::without_body(task, serve.worker_id, outcome)
-    }
+    };
+    (result, Some(records))
 }
 
 /// The deadline that the remote task `task` passed at `now`, if any.
@@ -1130,7 +1214,18 @@ fn record_attempt(
     result: &Result<Value, String>,
     before_body: bool,
 ) {
-    let failure = result.as_ref().err().map(|error| {
+    let failure = attempt_failure(task, result, before_body);
+    emit_attempt(recorder, task, elapsed, failure.as_ref());
+}
+
+/// The error type and the non-retryable flag of the attempt `result` of
+/// `task`, or `None` for a completion.
+fn attempt_failure(
+    task: &ClaimedTask,
+    result: &Result<Value, String>,
+    before_body: bool,
+) -> Option<(String, bool)> {
+    result.as_ref().err().map(|error| {
         let (error_type, typed, _) = autumn_harvest::failure::parse_error_payload(error);
         let non_retryable = if before_body {
             failure_is_non_retryable(task, error)
@@ -1138,8 +1233,7 @@ fn record_attempt(
             typed
         };
         (error_type, non_retryable)
-    });
-    emit_attempt(recorder, task, elapsed, failure.as_ref());
+    })
 }
 
 /// Record an attempt whose body ran past a timeout as a failed attempt.
@@ -1153,13 +1247,20 @@ fn record_timed_out_attempt(
     elapsed: std::time::Duration,
     timeout_type: TimeoutType,
 ) {
+    let failure = timeout_failure(task, timeout_type);
+    emit_attempt(recorder, task, elapsed, Some(&failure));
+}
+
+/// The error type and the non-retryable flag of an attempt of `task` that
+/// ran past `timeout_type`.
+fn timeout_failure(task: &ClaimedTask, timeout_type: TimeoutType) -> (String, bool) {
     let error = autumn_harvest::error::HarvestError::Timeout {
         timeout_type,
         task_name: task.name.clone(),
     }
     .to_string();
     let (error_type, non_retryable, _) = autumn_harvest::failure::parse_error_payload(&error);
-    emit_attempt(recorder, task, elapsed, Some(&(error_type, non_retryable)));
+    (error_type, non_retryable)
 }
 
 /// Where the metrics of one attempt go: the recorder and the build of the

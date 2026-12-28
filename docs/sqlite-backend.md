@@ -4429,12 +4429,26 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   Postgres drain also stops its claims, and releases each claim that it
   joins at its deadline.
 - **An unrun claim keeps its start deadline when it goes back.** The
-  claimant writes the reason in the `unrun` column of the market row. A
-  stop, a drain, a missing handler or a damaged admission writes
+  claimant writes the reason in the `return_reason` column of the market
+  row. A stop, a drain, a missing handler or a damaged admission writes
   `released`, and the driver keeps the start deadline of the task, as the
   Postgres `release_unstarted_claim` does. A claim past a deadline writes
   `late`, and the driver drops the start deadline, so the publish times
-  the task out. A new publish clears the column.
+  the task out. A give back after the body started writes `stopped`. The
+  claimant records the metrics of a body that ended, so the driver
+  records no attempt for it. A new publish clears the column.
+- **A market expiry and a late post count the attempt once.** Before it
+  times out a claimed task, the expiry asks the driver whether a deadline
+  in force passed. It then takes the row from its claimant with a write
+  fenced as the post is, and the row goes `RETURNED` with the reason
+  `expired`. So the expiry or the post wins, never both. A serving process
+  holds the attempt metric and the breaker outcome of its body until its
+  post answers. A post that took the result records them. A post that
+  finds the reason `expired` records nothing: the driver recorded the
+  timed-out attempt and counted its breaker, as the Postgres timeout
+  enforcer does. A post that lost its claim to another path still
+  records, as before. The returned row keeps its reason for ten minutes,
+  so a slow claimant still reads it.
 - **A body whose claim is gone stops.** Each heartbeat flush checks the
   fence of the claim, also with no new details. When a sweep, a close or
   an expiry took the claim, the body stops, and the serving loop takes the
