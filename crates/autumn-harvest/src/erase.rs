@@ -1382,8 +1382,9 @@ mod db {
     /// cascade passes over it. Without a pool, the cascade reads the
     /// installed router and pool instead. A deployment of one shard places
     /// no child on another shard. A legacy id names no shard of the router.
-    /// So the cascade passes over both. Each other child of another
-    /// shard is a failure that names it.
+    /// So the cascade passes over both. A process with no installed pool
+    /// and no router knows neither, so each such child stays a failure.
+    /// Each other child of another shard is a failure that names it.
     ///
     /// A purge removes the history of a parent. The purge keeps each child
     /// on another shard as a link of the summary, so the cascade still
@@ -2369,6 +2370,9 @@ mod db {
     /// The erasure then cannot reach another shard. It reads the installed
     /// router and pool to know which child ids name a shard at all.
     struct DeploymentShards {
+        /// `true` when this process installed a pool or a router. A
+        /// maintenance process with a connection only knows no topology.
+        known: bool,
         /// `false` when the installed pool and router name at most one
         /// shard. An unreadable pool lock reads as more than one.
         multi_shard: bool,
@@ -2379,9 +2383,16 @@ mod db {
     impl DeploymentShards {
         /// The shards of the installed router and pool.
         fn installed() -> Self {
+            let router = crate::external_target_location::global_router_snapshot();
+            // An unreadable pool lock counts as an installed pool, so the
+            // multi-shard answer below decides.
+            let pool = crate::shard::GLOBAL_SHARDED_POOL
+                .read()
+                .map_or(true, |guard| guard.is_some());
             Self {
+                known: pool || router.is_some(),
                 multi_shard: crate::external_target_location::deployment_is_multi_shard(),
-                router: crate::external_target_location::global_router_snapshot(),
+                router,
             }
         }
 
@@ -2390,10 +2401,14 @@ mod db {
         ///
         /// A deployment of one shard places no child on another shard. A
         /// legacy child id carries random high bytes. Such an id names no
-        /// readable shard of the router and no retired one. A deployment of
-        /// several shards with no router cannot tell such an id apart, so
+        /// readable shard of the router and no retired one. A process with
+        /// no installed pool and no router cannot tell. A deployment of
+        /// several shards with no router cannot tell either. In both cases
         /// the child stays a failure that names it.
         fn never_placed(&self, child: ExecutionId) -> bool {
+            if !self.known {
+                return false;
+            }
             if !self.multi_shard {
                 return true;
             }
@@ -2403,6 +2418,42 @@ mod db {
                     && !router.readable_shards().contains(&shard)
                     && !ShardedDbPool::shard_is_retired(shard)
             })
+        }
+    }
+
+    #[cfg(test)]
+    mod deployment_shards_tests {
+        use super::DeploymentShards;
+        use crate::types::{ExecutionId, ShardId};
+
+        #[test]
+        fn an_unknown_topology_places_every_child_somewhere() {
+            let unknown = DeploymentShards {
+                known: false,
+                multi_shard: false,
+                router: None,
+            };
+            assert!(!unknown.never_placed(ExecutionId::new_for_shard(ShardId::new(1))));
+        }
+
+        #[test]
+        fn a_known_single_shard_deployment_places_no_child_elsewhere() {
+            let single = DeploymentShards {
+                known: true,
+                multi_shard: false,
+                router: None,
+            };
+            assert!(single.never_placed(ExecutionId::new_for_shard(ShardId::new(1))));
+        }
+
+        #[test]
+        fn several_shards_with_no_router_keep_the_failure() {
+            let several = DeploymentShards {
+                known: true,
+                multi_shard: true,
+                router: None,
+            };
+            assert!(!several.never_placed(ExecutionId::new_for_shard(ShardId::new(1))));
         }
     }
 
