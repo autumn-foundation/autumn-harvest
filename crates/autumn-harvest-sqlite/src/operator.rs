@@ -348,6 +348,97 @@ pub fn claimable_pending_by_queue(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// The oldest due row of each claim group of the queues in `?2`. `?1` is
+/// the current epoch millisecond, and `?2` is a JSON array of queue names.
+///
+/// A row counts when a process may take it now. It is a `PENDING` row of
+/// this file, or a market row that waits for a claim. It is due, inside its
+/// close deadline and not held, and its run is not `PAUSED`. These are the
+/// gates of [`CLAIMABLE_PENDING_SQL`]. The group keys hold the concurrency
+/// key and the rate limit key, so the caller checks those gates once for
+/// each group.
+const OLDEST_PENDING_SQL: &str = concat!(
+    "SELECT t.queue, t.name, t.concurrency_key, t.concurrency_cap, t.rate_limit_key, \
+            min(max(t.run_at, t.scheduled_at)) \
+     FROM harvest_tasks t \
+     WHERE t.queue IN (SELECT value FROM json_each(?2)) \
+     AND (t.state = 'PENDING' \
+          OR (t.state = 'RUNNING' AND t.remote_at IS NOT NULL \
+              AND t.remote_started_at IS NULL)) \
+     AND t.run_at <= ?1 \
+     AND (t.schedule_to_close_at IS NULL OR t.schedule_to_close_at > ?1) \
+     AND NOT ",
+    crate::dispatch_pause::held_task_sql!("t"),
+    " AND NOT EXISTS (SELECT 1 FROM harvest_executions e \
+     WHERE e.exec_id = t.exec_id AND e.state = 'PAUSED') \
+     GROUP BY t.queue, t.name, t.concurrency_key, t.concurrency_cap, t.rate_limit_key"
+);
+
+/// See [`SqliteReader::oldest_pending_ages`](crate::SqliteReader::oldest_pending_ages).
+///
+/// The SQL applies the gates of [`CLAIMABLE_PENDING_SQL`]. This function
+/// then drops each group whose concurrency key is at its cap, and each
+/// group whose bucket holds less than one token. A retried row counts from
+/// its retry time. A row that the rate gate moved to its next token counts
+/// from that time. The ages are seconds, at least 0.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`] if a query fails.
+pub fn oldest_pending_ages(
+    conn: &Connection,
+    now: Timestamp,
+    queues: &[String],
+    circuit_breaker_activities: &[String],
+) -> SqliteResult<Vec<(String, f64)>> {
+    struct Group {
+        queue: String,
+        name: String,
+        concurrency: Option<(String, i64)>,
+        rate_limit_key: Option<String>,
+        oldest: i64,
+    }
+    if queues.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now_ms = now.as_millisecond();
+    let mut statement = conn.prepare_cached(OLDEST_PENDING_SQL)?;
+    let groups = statement.query_map(params![now_ms, serde_json::to_string(queues)?], |row| {
+        let key: Option<String> = row.get(2)?;
+        let cap: Option<i64> = row.get(3)?;
+        Ok(Group {
+            queue: row.get(0)?,
+            name: row.get(1)?,
+            concurrency: key.zip(cap),
+            rate_limit_key: row.get(4)?,
+            oldest: row.get(5)?,
+        })
+    })?;
+    let groups: Vec<Group> = groups.collect::<Result<_, _>>()?;
+    let mut oldest: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for group in groups {
+        if let Some((key, cap)) = &group.concurrency
+            && crate::dispatch::running_with_key(conn, key)? >= *cap
+        {
+            continue;
+        }
+        let breaker = circuit_breaker_activities.contains(&group.name);
+        if let Some(key) = group.rate_limit_key.as_deref().filter(|_| !breaker)
+            && crate::dispatch::stored_bucket(conn, key)?
+                .is_some_and(|bucket| !bucket.has_token(now_ms))
+        {
+            continue;
+        }
+        let slot = oldest.entry(group.queue).or_insert(group.oldest);
+        *slot = (*slot).min(group.oldest);
+    }
+    #[allow(clippy::cast_precision_loss)] // a span of milliseconds
+    Ok(oldest
+        .into_iter()
+        .map(|(queue, at)| (queue, (now_ms.saturating_sub(at).max(0) as f64) / 1000.0))
+        .collect())
+}
+
 /// The statement of the counts of [`pending_queue_demand`]. `?1` is the
 /// queue filter, or NULL for each queue. The partial index
 /// `idx_harvest_tasks_pending_queue` holds the `PENDING` rows by queue.

@@ -1280,6 +1280,33 @@ impl SqliteReader {
         crate::operator::claimable_pending_by_queue(&self.conn, now)
     }
 
+    /// The age in seconds of the oldest claimable task of each queue in
+    /// `queues`, as the Postgres `queue::oldest_pending_ages` reads it. The
+    /// load shed sampler reads it.
+    ///
+    /// A task counts when a process may take it now: a `PENDING` task, or a
+    /// market task that waits for a claim. It is due and inside its close
+    /// deadline. No operator hold holds it, and its run is not `PAUSED`.
+    /// Its concurrency key is under its cap. Its rate limit bucket holds a
+    /// token, unless its activity is in `circuit_breaker_activities`, as at
+    /// the claim.
+    ///
+    /// The age runs from the later of the run time and the first schedule.
+    /// Workflows run on the driver, so no workflow task counts. A queue with
+    /// no claimable task has no entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn oldest_pending_ages(
+        &self,
+        now: Timestamp,
+        queues: &[String],
+        circuit_breaker_activities: &[String],
+    ) -> SqliteResult<Vec<(String, f64)>> {
+        crate::operator::oldest_pending_ages(&self.conn, now, queues, circuit_breaker_activities)
+    }
+
     /// The ids of the `RUNNING` activity tasks, in id order, at most
     /// `limit`.
     ///

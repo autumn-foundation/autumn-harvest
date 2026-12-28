@@ -149,6 +149,10 @@ pub struct WireStartOptions {
     /// the keyless start that the older build ran.
     #[serde(default)]
     idempotency_key: Option<String>,
+    /// A row of an older build has no flag. It reads as `false`, which
+    /// sheds no start, as the older build did.
+    #[serde(default)]
+    load_shed: bool,
 }
 
 impl From<StartOptions> for WireStartOptions {
@@ -165,6 +169,7 @@ impl From<StartOptions> for WireStartOptions {
             start_source,
             start_source_ref,
             idempotency_key,
+            load_shed,
         } = options;
         Self {
             workflow_id,
@@ -178,6 +183,7 @@ impl From<StartOptions> for WireStartOptions {
             start_source,
             start_source_ref,
             idempotency_key,
+            load_shed,
         }
     }
 }
@@ -196,6 +202,7 @@ impl From<WireStartOptions> for StartOptions {
             start_source,
             start_source_ref,
             idempotency_key,
+            load_shed,
         } = wire;
         Self {
             workflow_id,
@@ -209,6 +216,7 @@ impl From<WireStartOptions> for StartOptions {
             start_source,
             start_source_ref,
             idempotency_key,
+            load_shed,
         }
     }
 }
@@ -542,6 +550,8 @@ front_writes! {
     AbortBuildRamp(forwarded::AbortBuildRamp),
     /// The ramp guard read of the ramp steps, for each file.
     ReadRampSteps(super::ramp_guard::ReadRampSteps),
+    /// The load shed sampler read of the oldest-pending ages, for each file.
+    ReadOldestPendingAges(super::load_shed::ReadOldestPendingAges),
     /// `POST /admin/build-routing/compat`, for each file.
     DeclareBuildCompat(forwarded::DeclareBuildCompat),
     /// `DELETE /admin/build-routing/compat/{build_id}/{compat_with}`, for
@@ -1341,6 +1351,11 @@ enum Refusal {
         limit: u64,
         current: u64,
     },
+    LoadShed {
+        queue: String,
+        oldest_pending_age_secs: u64,
+        retry_after_secs: u64,
+    },
     UpdateRejected {
         execution_id: ExecutionId,
         name: String,
@@ -1419,6 +1434,7 @@ const PAYLOAD_KINDS: [&str; 4] = ["workflow_input", "signal_payload", "memo", "q
 impl Refusal {
     /// The fields of `error`, or `None` for an error with no body of its
     /// own.
+    #[allow(clippy::too_many_lines)] // one arm for each refusal
     fn of(error: &HarvestSqliteError) -> Option<Self> {
         let error = match error {
             HarvestSqliteError::InvalidInput(violations) => {
@@ -1456,6 +1472,15 @@ impl Refusal {
                 resource: *resource,
                 limit: *limit,
                 current: *current,
+            },
+            SqliteError::LoadShed {
+                queue,
+                oldest_pending_age_secs,
+                retry_after_secs,
+            } => Self::LoadShed {
+                queue: queue.clone(),
+                oldest_pending_age_secs: *oldest_pending_age_secs,
+                retry_after_secs: *retry_after_secs,
             },
             SqliteError::UpdateRejected {
                 execution_id,
@@ -1551,6 +1576,15 @@ impl Refusal {
                 resource,
                 limit,
                 current,
+            },
+            Self::LoadShed {
+                queue,
+                oldest_pending_age_secs,
+                retry_after_secs,
+            } => SqliteError::LoadShed {
+                queue,
+                oldest_pending_age_secs,
+                retry_after_secs,
             },
             Self::UpdateRejected {
                 execution_id,
@@ -2377,6 +2411,11 @@ mod tests {
                 limit: 1,
                 current: 1,
             }),
+            sqlite(SqliteError::LoadShed {
+                queue: "payments".to_owned(),
+                oldest_pending_age_secs: 90,
+                retry_after_secs: 7,
+            }),
             sqlite(SqliteError::UpdateRejected {
                 execution_id: exec,
                 name: "rename".to_owned(),
@@ -2688,7 +2727,8 @@ mod tests {
             .queue("bulk")
             .start_source(autumn_harvest::StartSource::Api)
             .start_source_ref("ref-1")
-            .idempotency_key("key-1");
+            .idempotency_key("key-1")
+            .shed_on_load();
         let op = FrontOp::Start {
             workflow_name: "flow".to_owned(),
             input: Value::Null,
@@ -2711,6 +2751,7 @@ mod tests {
             start_source,
             start_source_ref,
             idempotency_key,
+            load_shed,
         } = options.into();
         assert_eq!(workflow_id, sent.workflow_id);
         assert_eq!(reuse_policy, sent.reuse_policy);
@@ -2723,6 +2764,7 @@ mod tests {
         assert_eq!(start_source, sent.start_source);
         assert_eq!(start_source_ref, sent.start_source_ref);
         assert_eq!(idempotency_key, sent.idempotency_key);
+        assert_eq!(load_shed, sent.load_shed);
     }
 
     /// Stands in for the durable agent: it takes one entity op and ends.
@@ -2846,6 +2888,7 @@ mod tests {
                 queue: None,
                 start_source: Some(autumn_harvest::StartSource::Webhook),
                 start_source_ref: Some("delivery-7".to_owned()),
+                load_shed: false,
             })
             .await
             .expect("the front signal-with-start");
@@ -2889,6 +2932,7 @@ mod tests {
                 update_id: autumn_harvest::UpdateId::new(),
                 idempotency_key: None,
                 queue: None,
+                load_shed: false,
             })
             .await
             .expect_err("a paused run refuses the update");
@@ -2961,6 +3005,7 @@ mod tests {
             update_id: autumn_harvest::UpdateId::new(),
             idempotency_key: None,
             queue: None,
+            load_shed: false,
         });
         let mut row = serde_json::to_value(&op).unwrap();
         assert_eq!(FrontOp::erase_json(&mut row), 2, "{row}");

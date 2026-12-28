@@ -143,6 +143,7 @@ fn sws<'a>(
         idempotency_key: key,
         tenant: None,
         queue: None,
+        load_shed: false,
     }
 }
 

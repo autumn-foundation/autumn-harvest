@@ -659,6 +659,7 @@ pub(super) fn start_target_run(
                 admission,
                 frozen_keys: frozen_keys.as_ref(),
                 gated: None,
+                shed: None,
                 mint: effects.mint,
                 superseded: Fire::All(effects),
                 metrics: effects.metrics,

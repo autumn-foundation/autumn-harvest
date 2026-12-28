@@ -196,6 +196,14 @@ pub struct StartOptions {
     /// start, whatever its workflow id and reuse policy. `None` gives the
     /// start no key.
     pub idempotency_key: Option<String>,
+    /// Whether load shedding can refuse a fresh run of this start.
+    ///
+    /// Set it only for a caller that can act on `Retry-After`, such as the
+    /// start route. A start that attaches to a run is never shed. A start
+    /// that a debounce, a batch or a throttle holds drops it, so its later
+    /// fire is not shed. An internal producer leaves it `false`, as on
+    /// Postgres. See `docs/operations/load-shedding.md`.
+    pub load_shed: bool,
 }
 
 impl StartOptions {
@@ -217,6 +225,14 @@ impl StartOptions {
     #[must_use]
     pub const fn reuse_policy(mut self, policy: WorkflowIdReusePolicy) -> Self {
         self.reuse_policy = policy;
+        self
+    }
+
+    /// Let load shedding refuse a fresh run of this start. See
+    /// [`load_shed`](Self::load_shed).
+    #[must_use]
+    pub const fn shed_on_load(mut self) -> Self {
+        self.load_shed = true;
         self
     }
 
@@ -327,6 +343,11 @@ pub struct UpdateWithStart<'a> {
     /// The task queue of a new run, as the `queue` field of
     /// [`StartOptions`] documents it. An attach ignores it.
     pub queue: Option<&'a str>,
+    /// Whether load shedding can refuse the run that the call would
+    /// create. Set it only for a caller that can act on `Retry-After`, such
+    /// as the HTTP route. An attach to a live run is never shed. See
+    /// `docs/operations/load-shedding.md`.
+    pub load_shed: bool,
 }
 
 /// The result of [`SqliteRuntime::update_with_start`](crate::SqliteRuntime::update_with_start).
@@ -384,6 +405,11 @@ pub struct SignalWithStart<'a> {
     /// The task queue of a new run, as the `queue` field of
     /// [`StartOptions`] documents it. An attach ignores it.
     pub queue: Option<&'a str>,
+    /// Whether load shedding can refuse the run that the call would
+    /// create. Set it only for a caller that can act on `Retry-After`, such
+    /// as the HTTP route. An attach to a live run is never shed. See
+    /// `docs/operations/load-shedding.md`.
+    pub load_shed: bool,
 }
 
 /// The result of [`SqliteRuntime::signal_with_start`](crate::SqliteRuntime::signal_with_start) (issue #2028).

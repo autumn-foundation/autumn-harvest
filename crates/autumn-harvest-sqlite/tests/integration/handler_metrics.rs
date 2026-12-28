@@ -382,6 +382,7 @@ async fn an_update_with_start_records_admitted_once() {
                 idempotency_key: Some("key-1"),
                 tenant: None,
                 queue: None,
+                load_shed: false,
             })
             .await
             .unwrap();
@@ -417,6 +418,7 @@ async fn an_update_with_start_attach_records_admitted_once() {
             idempotency_key: None,
             tenant: None,
             queue: None,
+            load_shed: false,
         })
         .await
         .unwrap();

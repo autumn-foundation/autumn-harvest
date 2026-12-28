@@ -345,6 +345,7 @@ fn start_one(
         admission: dispatch.admission,
         frozen_keys: None,
         gated: None,
+        shed: None,
         mint: dispatch.effects.mint,
         superseded: Fire::All(&dispatch.effects),
         metrics: dispatch.effects.metrics,

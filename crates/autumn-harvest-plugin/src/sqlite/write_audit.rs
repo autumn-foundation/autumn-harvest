@@ -195,6 +195,11 @@ pub(super) fn start_row(
             return Some(Row::failed(target, "input schema validation failed", false));
         }
         Err(HarvestSqliteError::Sqlite(SqliteError::InvalidAdmission(_))) => return None,
+        // The Postgres start route names the workflow and the short text.
+        Err(HarvestSqliteError::Sqlite(SqliteError::LoadShed { .. })) => {
+            let target = Some(workflow_name.to_owned());
+            return Some(Row::failed(target, "load shed", ON_SHARD));
+        }
         Err(error) => return Some(shared_failure(workflow_name, error)),
     };
     let target = match (&admitted.admission, &admitted.started) {

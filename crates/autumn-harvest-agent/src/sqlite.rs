@@ -1012,6 +1012,7 @@ fn signal(
         idempotency_key,
         tenant: None,
         queue: None,
+        load_shed: false,
     })
 }
 
@@ -1045,6 +1046,7 @@ pub fn undo_tree(
         idempotency_key: None,
         tenant: None,
         queue: None,
+        load_shed: false,
     })
 }
 

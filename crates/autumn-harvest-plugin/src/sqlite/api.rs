@@ -79,6 +79,9 @@ tokio::task_local! {
     /// timed out or the file is between two drivers. [`map_error`] sets
     /// it, and [`front_retry_after`] reads it.
     static RETRY_AFTER: std::cell::Cell<Option<u64>>;
+    /// The load shed refusal of the current request. [`map_error`] sets it,
+    /// and [`front_retry_after`] answers it with the Postgres `429` body.
+    static LOAD_SHED: std::cell::Cell<Option<autumn_harvest::load_shed::ShedDecision>>;
 }
 
 /// How often a `/result` long poll reads the file. SQLite has no `LISTEN`.
@@ -205,13 +208,30 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
 ///
 /// The error type of a route carries no header. So [`map_error`] notes the
 /// seconds in a task-local of the request, and this layer reads it.
+///
+/// A start that load shedding refuses gets the Postgres `429` body and its
+/// `Retry-After` header on each route, also when another host refused it.
 async fn front_retry_after(request: axum::extract::Request, next: middleware::Next) -> Response {
-    let (retry, mut response) = RETRY_AFTER
+    let (retry, shed, mut response) = RETRY_AFTER
         .scope(std::cell::Cell::new(None), async {
-            let response = next.run(request).await;
-            (RETRY_AFTER.with(std::cell::Cell::get), response)
+            LOAD_SHED
+                .scope(std::cell::Cell::new(None), async {
+                    let response = next.run(request).await;
+                    let retry = RETRY_AFTER.with(std::cell::Cell::get);
+                    (retry, LOAD_SHED.with(std::cell::Cell::take), response)
+                })
+                .await
         })
         .await;
+    if let Some(shed) = shed
+        && response.status() == StatusCode::TOO_MANY_REQUESTS
+    {
+        return crate::api::load_shed_response(
+            &shed.queue,
+            shed.oldest_pending_age_secs,
+            shed.retry_after_secs,
+        );
+    }
     if let Some(secs) = retry
         && response.status() == StatusCode::SERVICE_UNAVAILABLE
     {
@@ -875,6 +895,21 @@ fn map_sqlite_error(error: SqliteError) -> AutumnError {
         | SqliteError::BuiltInCalendar(_)
         | SqliteError::InvalidGate(_)
         | SqliteError::InvalidAdmission(_) => AutumnError::bad_request_msg(message),
+        // A shed start is `429` on Postgres. The route layer gives it the
+        // Postgres body and `Retry-After`.
+        SqliteError::LoadShed {
+            queue,
+            oldest_pending_age_secs,
+            retry_after_secs,
+        } => {
+            let decision = autumn_harvest::load_shed::ShedDecision {
+                queue,
+                oldest_pending_age_secs,
+                retry_after_secs,
+            };
+            let _ = LOAD_SHED.try_with(|shed| shed.set(Some(decision)));
+            AutumnError::bad_request_msg(message).with_status(StatusCode::TOO_MANY_REQUESTS)
+        }
         // A full gate cap is `429` on Postgres.
         SqliteError::GateLimitReached { .. } => {
             AutumnError::bad_request_msg(message).with_status(StatusCode::TOO_MANY_REQUESTS)
@@ -2332,6 +2367,9 @@ pub(super) async fn start(
     // The route records the `api` source, as the Postgres start route does.
     // A held start keeps it until its fire.
     options.start_source = Some(autumn_harvest::StartSource::Api);
+    // An API create sheds on load, as on Postgres. The webhook and connector
+    // triggers keep the default, so they never shed.
+    options.load_shed = true;
     let keyed = idempotency_key.is_some();
     options.idempotency_key = idempotency_key.clone();
     let admitted = handle
@@ -2573,6 +2611,7 @@ struct SignalWithStartBody {
 ///
 /// Each later outcome writes the Postgres `workflow.signal_with_start` row,
 /// in the Postgres order of the checks.
+#[allow(clippy::too_many_lines)] // each Postgres refusal runs in its own order
 async fn signal_with_start(
     State(state): State<ApiState>,
     Path(NameParams { workflow_name }): Path<NameParams>,
@@ -2672,6 +2711,7 @@ async fn signal_with_start(
         queue: body.queue,
         start_source: None,
         start_source_ref: None,
+        load_shed: true, // an API create sheds on load, as on Postgres
     };
     let result = handle.signal_with_start_state(request).await;
     if let Some(row) = signal_with_start_row(&workflow_name, &result) {

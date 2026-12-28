@@ -378,6 +378,8 @@ pub use workflow_detail::{StallReason, StalledWorkflowRow};
 pub(crate) use workflow_list::parse_summary_filters;
 pub use workflow_list::{SummaryListItem, SummaryListPage};
 pub(crate) use workflow_read::fetch_archived_history;
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_read::load_shed_response;
 #[cfg(feature = "mcp")]
 pub(crate) use workflow_read::resolve_terminal_workflow_execution;
 #[cfg(feature = "sqlite")]

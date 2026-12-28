@@ -1170,6 +1170,7 @@ async fn completed_snapshot(rt: &mut SqliteRuntime, key: &str) -> ExecutionId {
                 idempotency_key: None,
                 tenant: None,
                 queue: None,
+                load_shed: false,
             })
             .unwrap();
         exec = Some(outcome.exec_id);

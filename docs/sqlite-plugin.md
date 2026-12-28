@@ -3464,10 +3464,9 @@ this backend does not have: `worker(..)` other than
 `max_workflow_pause_duration`, the durable-route limits, the status
 thresholds and `harvest.outbox.claim_ttl_ms`.
 
-`load_shed` does nothing on SQLite yet. This is a gap, not a design
-choice: the plugin accepts the option, but no sampler reads the backlog of
-a queue, so no start answers `429` for load. An app that needs load
-shedding runs on Postgres. Issue #3195 ports the sampler. See
+`load_shed` works on SQLite. The plugin samples the backlog of each
+Harvest file, and a shed API start answers the Postgres `429` with
+`Retry-After`. See
 [Automatic load shedding](operations/load-shedding.md#sqlite).
 
 A dispatched activity retries with no jitter on SQLite. A `RetryPolicy`

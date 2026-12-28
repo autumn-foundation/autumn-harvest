@@ -1106,9 +1106,12 @@ refused. The plugin ramp guard judges the merged counts of each file with
 slot of another host answers the guard through its owner. See
 [Build ramp guard](operations/build-ramp-guard.md#sqlite).
 
-Load shedding is a gap on this backend (#3195). The `load_shed` option
-stores its config and sheds no start. See
-[§12](#12-gaps-and-follow-ups) and
+Load shedding runs on this backend. `SqliteReader::oldest_pending_ages`
+reads the backlog age of each queue of one file. The plugin sampler reads
+each file, and each runtime checks the process shedder in the start
+transaction of an API create. A start asks for the check with
+`StartOptions::shed_on_load`, or with the `load_shed` field of a
+with-start call. See
 [Automatic load shedding](operations/load-shedding.md#sqlite).
 
 The insert of a run stores its build in `assigned_build_id`. A fresh start,
@@ -4911,11 +4914,6 @@ implementation does not ship. The silent gaps follow the list.
 
 The silent gaps have issues too. Each one has a port issue, #3195:
 
-- **Load shedding does not run.** The plugin accepts the `load_shed`
-  option and stores its config, but no sampler reads the backlog of a
-  SQLite queue. So no start answers `429` for load. A SQLite app accepts
-  each start that the manual admission gates admit. See
-  [Automatic load shedding](operations/load-shedding.md#sqlite).
 - **A dispatched activity retries with no jitter.** A `RetryPolicy` with
   `JitterPolicy::Full`, `Equal` or `Decorrelated` waits the base delay of
   the policy on this backend. Postgres applies the seeded jitter. A local

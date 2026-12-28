@@ -25,6 +25,9 @@ use autumn_harvest::start_idempotency::{
 pub(super) struct Keyed<'a> {
     /// Whether an admission gate can refuse a new run.
     pub(super) gated: bool,
+    /// Whether load shedding can refuse a new run too. It binds only with
+    /// `gated`.
+    pub(super) shed: bool,
     /// The idempotency key of the start, if it has one.
     pub(super) key: Option<&'a str>,
 }
@@ -189,6 +192,7 @@ impl SqliteRuntime {
             start_source,
             start_source_ref,
             idempotency_key,
+            load_shed,
         } = options;
         let fields = RunFields {
             memo: memo.as_ref(),
@@ -211,6 +215,7 @@ impl SqliteRuntime {
             fields,
             Keyed {
                 gated: true,
+                shed: load_shed,
                 key: idempotency_key.as_deref(),
             },
         )
@@ -311,6 +316,7 @@ impl SqliteRuntime {
             fields,
             Keyed {
                 gated: true,
+                shed: false,
                 key: None,
             },
         )
@@ -332,7 +338,7 @@ impl SqliteRuntime {
         fields: RunFields<'_>,
         keyed: Keyed<'_>,
     ) -> SqliteResult<StartOutcome> {
-        let Keyed { gated, key } = keyed;
+        let Keyed { gated, shed, key } = keyed;
         // An overdue prior ends first, so the reuse policy sees it terminal.
         if let Some(id) = workflow_id.filter(|id| !id.trim().is_empty()) {
             self.seal_key_if_overdue(workflow_name, id)?;
@@ -383,6 +389,8 @@ impl SqliteRuntime {
                     .map(crate::runtime::WorkflowPolicy::admission),
                 frozen_keys: None,
                 gated: gated.then_some(effects.gates),
+                // Only a new run meets the shedder, after the gate.
+                shed: self.load_shedder.as_deref().filter(|_| gated && shed),
                 mint: effects.mint,
                 superseded: Fire::All(&effects),
                 metrics: effects.metrics,

@@ -140,6 +140,7 @@ async fn every_start_path_applies_the_raised_cap() {
             idempotency_key: None,
             tenant: None,
             queue: None,
+            load_shed: false,
         })
         .unwrap();
     assert!(outcome.started_fresh);

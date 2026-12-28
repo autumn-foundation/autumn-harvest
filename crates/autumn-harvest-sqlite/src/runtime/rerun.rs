@@ -291,6 +291,9 @@ impl SqliteRuntime {
                 admission,
                 frozen_keys: None,
                 gated: Some(effects.gates),
+                // A rerun admits a fresh run for a caller that can act on
+                // `Retry-After`, so the shedder binds, as on Postgres.
+                shed: self.load_shedder.as_deref(),
                 mint: effects.mint,
                 superseded: Fire::All(&effects),
                 metrics: effects.metrics,

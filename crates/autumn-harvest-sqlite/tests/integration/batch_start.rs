@@ -105,7 +105,9 @@ fn results(report: BatchStartReport) -> Vec<BatchStartItemResult> {
 
 fn rejected(report: BatchStartReport) -> (String, Vec<BatchStartItemResult>) {
     match report {
-        BatchStartReport::Rejected { message, rejected } => (message, rejected),
+        BatchStartReport::Rejected {
+            message, rejected, ..
+        } => (message, rejected),
         other @ BatchStartReport::Results(_) => {
             panic!("expected an atomic rejection, got {other:?}")
         }

@@ -61,6 +61,10 @@ pub enum BatchStartReport {
         message: String,
         /// The items that stopped the batch.
         rejected: Vec<BatchStartItemResult>,
+        /// The `Retry-After` seconds when load shedding stopped each item.
+        /// Postgres then answers `429` with `Retry-After`, not `409`.
+        #[serde(default)]
+        retry_after_secs: Option<u64>,
     },
 }
 
@@ -111,7 +115,9 @@ fn duplicate(index: usize, workflow_id: &str, exec: ExecutionId) -> BatchStartIt
 
 /// The start options of `item` under `workflow_id`.
 fn item_options(item: &BatchStartItem, workflow_id: &str) -> SqliteResult<StartOptions> {
-    let mut options = StartOptions::new().workflow_id(workflow_id);
+    // A batch item is a caller that can act on `Retry-After`, so a throttled
+    // item meets the shedder before it takes a token or waits.
+    let mut options = StartOptions::new().workflow_id(workflow_id).shed_on_load();
     options.context_headers.clone_from(&item.context_headers);
     match &item.search_attributes {
         None | Some(Value::Null) => {}
@@ -136,6 +142,7 @@ fn start_item_in_tx(
     workflow_id: &str,
     item: Prepared,
     effects: &TerminalEffects<'_>,
+    shedder: Option<&autumn_harvest::load_shed::LoadShedder>,
 ) -> SqliteResult<StartOutcome> {
     let debounced = policy.is_some_and(|p| p.admission().resolves_debounce(&item.input));
     let attrs = &item.options.search_attributes;
@@ -158,7 +165,10 @@ fn start_item_in_tx(
             input_check: None,
             admission: policy.map(crate::runtime::WorkflowPolicy::admission),
             frozen_keys: None,
+            // A batch item is a fresh admission of a caller that can act on
+            // `Retry-After`, so the shedder binds, as on Postgres.
             gated: Some(effects.gates),
+            shed: shedder,
             mint: effects.mint,
             superseded: Fire::All(effects),
             metrics: effects.metrics,
@@ -193,6 +203,7 @@ impl BatchStartReport {
                 rejected.len()
             ),
             rejected,
+            retry_after_secs: None,
         }
     }
 }
@@ -425,6 +436,7 @@ impl SqliteRuntime {
             workflow_id,
             prepared,
             &super::completion::terminal_effects!(self),
+            self.load_shedder.as_deref(),
         )?;
         tx.commit()?;
         // A start can seal an overdue prior, and its cascade can seal
@@ -475,6 +487,12 @@ impl SqliteRuntime {
                     error.to_string(),
                     None,
                 )],
+                retry_after_secs: match error {
+                    SqliteError::LoadShed {
+                        retry_after_secs, ..
+                    } => Some(*retry_after_secs),
+                    _ => None,
+                },
             };
         let mut prepared = Vec::with_capacity(planned.len());
         for (local, workflow_id) in planned {
@@ -482,6 +500,9 @@ impl SqliteRuntime {
                 Ok(item) => prepared.push((local, workflow_id, item)),
                 Err(error) => return Ok(aborted(at[local], &workflow_id, &error)),
             }
+        }
+        if let Some(report) = self.shed_atomic(items.len(), &prepared, at) {
+            return Ok(report);
         }
         let mut results = Vec::with_capacity(prepared.len());
         let tx = self.conn.transaction()?;
@@ -495,6 +516,7 @@ impl SqliteRuntime {
                 &workflow_id,
                 item,
                 &super::completion::terminal_effects!(self),
+                self.load_shedder.as_deref(),
             );
             // Each return before the commit drops `tx`, so it rolls back
             // each earlier item.
@@ -513,6 +535,7 @@ impl SqliteRuntime {
                              for workflow_id '{workflow_id}'"
                         ),
                         rejected: vec![duplicate(index, &workflow_id, outcome.exec_id)],
+                        retry_after_secs: None,
                     });
                 }
                 Err(error) => return Ok(aborted(index, &workflow_id, &error)),
@@ -522,6 +545,56 @@ impl SqliteRuntime {
         self.forget_sealed_strikes()?;
         results.sort_by_key(|result| result.index);
         Ok(BatchStartReport::Results(results))
+    }
+}
+
+impl SqliteRuntime {
+    /// The `429` answer of an atomic batch when load shedding refuses one
+    /// or more of its `prepared` items, as on Postgres. `None` when no item
+    /// sheds.
+    ///
+    /// Each item is checked before the transaction, so the answer names
+    /// every shed item. The check in the transaction still decides: a queue
+    /// that trips after this check aborts the batch there.
+    fn shed_atomic(
+        &self,
+        count: usize,
+        prepared: &[(usize, String, Prepared)],
+        at: &[usize],
+    ) -> Option<BatchStartReport> {
+        let shedder = self.load_shedder.as_deref()?;
+        let mut rejected = Vec::new();
+        let mut last = None;
+        for (local, workflow_id, item) in prepared {
+            let checked =
+                super::admission::gate::shed(Some(shedder), &*self.metrics, item.config.queue());
+            if let Err(error @ SqliteError::LoadShed { .. }) = checked {
+                rejected.push(rejection(
+                    at[*local],
+                    Some(workflow_id.clone()),
+                    error.to_string(),
+                    None,
+                ));
+                last = Some(error);
+            }
+        }
+        let Some(SqliteError::LoadShed {
+            queue,
+            retry_after_secs,
+            ..
+        }) = last
+        else {
+            return None;
+        };
+        Some(BatchStartReport::Rejected {
+            message: format!(
+                "{} of {count} items shed on queue '{queue}'; no executions inserted \
+                 (atomic=true)",
+                rejected.len()
+            ),
+            rejected,
+            retry_after_secs: Some(retry_after_secs),
+        })
     }
 }
 

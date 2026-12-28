@@ -436,6 +436,7 @@ impl SqliteRuntime {
             shard_router: None,
             fleet_occupancy: None,
             gate_store: None,
+            load_shedder: None,
             gates_gauge_at: None,
             dlq_gauge_at: None,
             rate_gauge_at: None,
