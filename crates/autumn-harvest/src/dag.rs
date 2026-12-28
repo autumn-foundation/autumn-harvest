@@ -37,7 +37,12 @@ use crate::policy::{MapFailurePolicy, RetryPolicy, TaskStatus, TriggerRule};
 /// ```
 #[allow(clippy::type_complexity)]
 #[derive(Clone)]
-pub struct DagCondition(Arc<dyn Fn(&[Value]) -> bool + Send + Sync>);
+pub struct DagCondition {
+    predicate: Arc<dyn Fn(&[Value]) -> bool + Send + Sync>,
+    /// The parsed text of a condition from [`DagTaskRef::when`] (issue
+    /// #3202). `None` for a closure.
+    expr: Option<Arc<crate::dag_expr::Condition>>,
+}
 
 impl DagCondition {
     /// Create a new condition from a predicate closure.
@@ -45,19 +50,43 @@ impl DagCondition {
     where
         F: Fn(&[Value]) -> bool + Send + Sync + 'static,
     {
-        Self(Arc::new(f))
+        Self {
+            predicate: Arc::new(f),
+            expr: None,
+        }
+    }
+
+    /// Create a condition from a parsed condition text (issue #3202).
+    #[must_use]
+    pub fn from_expr(condition: crate::dag_expr::Condition) -> Self {
+        let condition = Arc::new(condition);
+        let eval = Arc::clone(&condition);
+        Self {
+            predicate: Arc::new(move |outputs| eval.evaluate(outputs)),
+            expr: Some(condition),
+        }
+    }
+
+    /// The condition text, when the condition came from text. A closure has
+    /// no text, so a stored DAG cannot hold it.
+    #[must_use]
+    pub fn source(&self) -> Option<&str> {
+        self.expr.as_deref().map(crate::dag_expr::Condition::source)
     }
 
     /// Evaluate the predicate against the given upstream outputs.
     #[must_use]
     pub fn evaluate(&self, upstream_outputs: &[Value]) -> bool {
-        (self.0)(upstream_outputs)
+        (self.predicate)(upstream_outputs)
     }
 }
 
 impl fmt::Debug for DagCondition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("DagCondition(<fn>)")
+        match self.source() {
+            Some(source) => write!(f, "DagCondition({source:?})"),
+            None => f.write_str("DagCondition(<fn>)"),
+        }
     }
 }
 
@@ -163,6 +192,9 @@ struct PendingDagTask {
     map_upstream: Option<usize>,
     map_failure_policy: MapFailurePolicy,
     condition: Option<DagCondition>,
+    /// A condition text from [`DagTaskRef::when`]. The build parses it
+    /// against the upstream names (issue #3202).
+    when: Option<String>,
     signal: Option<DagSignalGate>,
     input_from: Option<DagInputBinding>,
     compensate: Option<String>,
@@ -180,6 +212,7 @@ impl fmt::Debug for PendingDagTask {
             .field("map_upstream", &self.map_upstream)
             .field("map_failure_policy", &self.map_failure_policy)
             .field("condition", &self.condition)
+            .field("when", &self.when)
             .field("signal", &self.signal)
             .field("input_from", &self.input_from)
             .field("compensate", &self.compensate)
@@ -391,6 +424,14 @@ pub enum DagBuildError {
         /// The colliding compensator name.
         compensator: String,
     },
+    /// A condition text from [`DagTaskRef::when`] does not parse, or names a
+    /// node that is not an upstream of its node (issue #3202).
+    InvalidCondition {
+        /// The activity name of the offending node.
+        task: String,
+        /// What is wrong, with the byte offset in the text.
+        message: String,
+    },
 }
 
 impl fmt::Display for DagBuildError {
@@ -429,6 +470,9 @@ impl fmt::Display for DagBuildError {
                 f,
                 "dag task '{task}' declares compensator '{compensator}', which collides with a forward node's name; a compensator dispatched under a node's name would corrupt the name-keyed history classification used by the DAG run graph and retry-from-node"
             ),
+            Self::InvalidCondition { task, message } => {
+                write!(f, "dag task '{task}' has an invalid condition: {message}")
+            }
         }
     }
 }
@@ -533,7 +577,47 @@ impl DagTaskRef {
     where
         F: Fn(&[Value]) -> bool + Send + Sync + 'static,
     {
-        self.mutate(|task| task.condition = Some(DagCondition::new(predicate)))
+        self.mutate(|task| {
+            task.condition = Some(DagCondition::new(predicate));
+            task.when = None;
+        })
+    }
+
+    /// Set a condition as text (issue #3202). It replaces a
+    /// [`condition`](Self::condition) closure.
+    ///
+    /// The text is in the condition language of [`crate::dag_expr`]. Each
+    /// name in it is the name of an upstream node: an activity name, or the
+    /// signal name of a gate. Its value is the output of that node. A node
+    /// that failed or was skipped gives `null`.
+    ///
+    /// [`DagBuilder::build`] parses the text and returns
+    /// [`DagBuildError::InvalidCondition`] when it does not parse or names a
+    /// node that is not an upstream. An evaluation error, such as a missing
+    /// field, makes the condition false. Test a field with `has(a.b)`.
+    ///
+    /// A condition from text can go into a stored DAG. A closure cannot.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use autumn_harvest::DagBuilder;
+    ///
+    /// let mut dag = DagBuilder::new();
+    /// let score = dag.activity_named("score_payment");
+    /// let _review = dag
+    ///     .activity_named("manual_review")
+    ///     .upstream(&score)
+    ///     .when("score_payment.fraud_score > 0.8");
+    /// assert!(dag.build().is_ok());
+    /// ```
+    #[must_use]
+    pub fn when(self, condition: impl Into<String>) -> Self {
+        let condition = condition.into();
+        self.mutate(|task| {
+            task.when = Some(condition);
+            task.condition = None;
+        })
     }
 
     /// Bind this task's activity input to `upstream`'s output, verbatim
@@ -765,6 +849,16 @@ pub struct DagMapTaskRef {
 }
 
 impl DagMapTaskRef {
+    /// A plain handle to this mapped node, before [`over`](Self::over)
+    /// names its source. A stored DAG can name a node before it declares
+    /// it, so its compiler needs the handle first (issue #3202).
+    pub(crate) fn task_ref(&self) -> DagTaskRef {
+        DagTaskRef {
+            tasks: Rc::clone(&self.tasks),
+            index: self.index,
+        }
+    }
+
     /// Bind this mapped task to map over `upstream`.
     ///
     /// # Panics
@@ -857,27 +951,28 @@ impl DagBuilder {
     where
         F: Copy + 'static,
     {
-        let activity_name = short_activity_name(type_name_of_val(&activity));
-        let mut tasks = self.tasks.borrow_mut();
-        let index = tasks.len();
-        tasks.push(PendingDagTask {
-            activity_name,
-            upstreams: Vec::new(),
-            trigger_rule: TriggerRule::AllSuccess,
-            retry_policy: None,
-            start_to_close: None,
-            queue: self.default_queue.clone(),
-            map_upstream: None,
-            map_failure_policy: MapFailurePolicy::FailFast,
-            condition: None,
-            signal: None,
-            input_from: None,
-            compensate: None,
-        });
+        self.activity_named(short_activity_name(type_name_of_val(&activity)))
+    }
 
+    /// Add an activity task by its registered name (issue #3202).
+    ///
+    /// [`activity`](Self::activity) takes the function and so catches a typo
+    /// at compile time. This method takes the name, as a stored DAG does.
+    /// The engine dispatches by name in both cases.
+    ///
+    /// ```rust
+    /// use autumn_harvest::DagBuilder;
+    ///
+    /// let mut dag = DagBuilder::new();
+    /// let extract = dag.activity_named("extract");
+    /// let _load = dag.activity_named("load").upstream(&extract);
+    /// assert_eq!(dag.build().unwrap().tasks()[1].activity_name, "load");
+    /// ```
+    #[must_use]
+    pub fn activity_named(&mut self, name: impl Into<String>) -> DagTaskRef {
         DagTaskRef {
             tasks: Rc::clone(&self.tasks),
-            index,
+            index: self.push_activity(name.into()),
         }
     }
 
@@ -887,7 +982,20 @@ impl DagBuilder {
     where
         F: Copy + 'static,
     {
-        let activity_name = short_activity_name(type_name_of_val(&activity));
+        self.map_activity_named(short_activity_name(type_name_of_val(&activity)))
+    }
+
+    /// Add a mapped activity task by its registered name (issue #3202).
+    #[must_use]
+    pub fn map_activity_named(&mut self, name: impl Into<String>) -> DagMapTaskRef {
+        DagMapTaskRef {
+            tasks: Rc::clone(&self.tasks),
+            index: self.push_activity(name.into()),
+        }
+    }
+
+    /// Push an activity node with the default settings. Returns its index.
+    fn push_activity(&self, activity_name: String) -> usize {
         let mut tasks = self.tasks.borrow_mut();
         let index = tasks.len();
         tasks.push(PendingDagTask {
@@ -900,15 +1008,12 @@ impl DagBuilder {
             map_upstream: None,
             map_failure_policy: MapFailurePolicy::FailFast,
             condition: None,
+            when: None,
             signal: None,
             input_from: None,
             compensate: None,
         });
-
-        DagMapTaskRef {
-            tasks: Rc::clone(&self.tasks),
-            index,
-        }
+        index
     }
 
     /// Add a signal gate node that pauses the DAG until the named signal
@@ -996,6 +1101,7 @@ impl DagBuilder {
             map_upstream: None,
             map_failure_policy: MapFailurePolicy::FailFast,
             condition: None,
+            when: None,
             signal: Some(gate),
             input_from: None,
             compensate: None,
@@ -1014,9 +1120,10 @@ impl DagBuilder {
     /// Returns [`DagBuildError::CycleDetected`] if the task graph contains a
     /// cycle.
     pub fn build(&self) -> Result<DagDefinition, DagBuildError> {
-        let tasks = self.tasks.borrow().clone();
+        let mut tasks = self.tasks.borrow().clone();
 
         validate_compensators(&tasks)?;
+        compile_conditions(&mut tasks)?;
 
         // Input-binding validation (issue #702).
         for task in &tasks {
@@ -1150,6 +1257,31 @@ impl DagBuilder {
             execution_levels,
         })
     }
+}
+
+/// Parse each condition text against the names of its node's upstreams
+/// (issue #3202). The position of a name is the position of its output in
+/// the slice that the walk passes to the condition.
+fn compile_conditions(tasks: &mut [PendingDagTask]) -> Result<(), DagBuildError> {
+    let names: Vec<String> = tasks.iter().map(|t| t.activity_name.clone()).collect();
+    for task in tasks.iter_mut() {
+        let Some(source) = task.when.take() else {
+            continue;
+        };
+        let upstreams: Vec<&str> = task
+            .upstreams
+            .iter()
+            .map(|&i| names.get(i).map_or("", String::as_str))
+            .collect();
+        let condition = crate::dag_expr::Condition::compile(&source, &upstreams).map_err(|e| {
+            DagBuildError::InvalidCondition {
+                task: task.activity_name.clone(),
+                message: e.to_string(),
+            }
+        })?;
+        task.condition = Some(DagCondition::from_expr(condition));
+    }
+    Ok(())
 }
 
 /// Validate every node's compensator declaration (issue #780).

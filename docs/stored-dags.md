@@ -1,0 +1,156 @@
+# Stored DAGs
+
+A stored DAG is a DAG in a JSON document. A worker runs it without a new
+build. The activities stay compiled Rust. The document only wires them:
+the order, the inputs, the conditions, the retries and the gates.
+
+A stored DAG and a `#[dag]` function run on the same engine code,
+`autumn_harvest::dag::run_unified_dag`. So every DAG feature works in both,
+and a run of each replays the same way.
+
+Design record: [`docs/design/DESIGN-3202.md`](design/DESIGN-3202.md).
+
+## A document
+
+```json
+{
+  "harvest_dag": 1,
+  "name": "orders_nightly",
+  "default_queue": "etl",
+  "tasks": [
+    {"activity": "fetch_orders", "retry": {"max_attempts": 5, "initial_interval": "2s"}, "timeout": "30s"},
+    {"activity": "big_batch_alert", "upstream": ["fetch_orders"], "when": "size(fetch_orders.items) > 1000"},
+    {"activity": "order_ids", "input_from": "fetch_orders"},
+    {"activity": "enrich_order", "map_over": "order_ids", "map_failure": "collect_all"},
+    {"activity": "load_orders", "input_from": "enrich_order", "compensate": "unload_orders"},
+    {"signal_gate": {"signal": "approved", "timeout": "4h", "on_timeout": "continue"}, "upstream": ["load_orders"]},
+    {"activity": "publish_report", "input_from": {"rows": "load_orders", "by": "approved"}}
+  ]
+}
+```
+
+### Top-level fields
+
+| Field | Meaning |
+|---|---|
+| `harvest_dag` | The schema version. It must be `1`. |
+| `name` | The DAG name. The store keys versions by it. |
+| `default_queue` | The queue of each activity node that names no queue. Optional. |
+| `tasks` | The nodes, from 1 to 1000. |
+
+### Node fields
+
+Each node is an activity node (`activity`), a mapped node (`activity` and
+`map_over`) or a gate (`signal_gate`). The node name is the activity name,
+or the signal name for a gate. Node names are unique in a document.
+
+| Field | Meaning |
+|---|---|
+| `activity` | A registered activity name. |
+| `map_over` | The node whose output array this node maps over. The activity runs once for each item. |
+| `signal_gate` | `{"signal": "<name>", "timeout": "<duration>", "on_timeout": "fail" \| "continue"}`. The node waits for the signal. |
+| `upstream` | The nodes that must end before this node starts. |
+| `trigger_rule` | `all_success` (default), `all_done`, `one_success`, `one_failed`, `all_failed` or `manual`. |
+| `when` | A condition over the upstream outputs. See [Conditions](#conditions). A false condition skips the node. |
+| `input_from` | `"a"` gives the raw output of `a`. `["a", "b"]` gives `{"a": .., "b": ..}`. `{"x": "a"}` gives `{"x": ..}`. Without it, the activity gets the DAG input. Each named node is also an upstream. |
+| `retry` | `{"max_attempts", "initial_interval", "backoff_coefficient", "max_interval", "non_retryable_errors", "jitter"}`. `jitter` is `none`, `full` (default), `equal` or `decorrelated`. |
+| `timeout` | The start-to-close timeout of one attempt. |
+| `queue` | The queue of this activity. |
+| `map_failure` | `fail_fast` (default) or `collect_all`. Only on a mapped node. |
+| `compensate` | The activity that undoes this node when the DAG fails. |
+
+A duration is a whole number and one unit: `ms`, `s`, `m`, `h` or `d`,
+for example `"250ms"` or `"4h"`. An unknown field refuses the document.
+
+A gate takes only `upstream`, `trigger_rule` and `when`.
+
+## Conditions
+
+`when` takes a small expression language. Each valid expression is valid
+[CEL](https://cel.dev) with the same meaning. Harvest has its own
+evaluator, so a dependency upgrade cannot change a decision that a history
+recorded.
+
+- A name is the output of an upstream node. `fetch_orders.items[0].id`
+  reads into it. A name that is not an upstream refuses the document.
+- Literals: `null`, `true`, `false`, integers, doubles, strings, lists.
+- Operators: `!`, `-`, `*`, `/`, `%`, `+`, `-`, `<`, `<=`, `>`, `>=`, `==`,
+  `!=`, `in`, `&&`, `||` and `? :`.
+- Functions: `size(x)`, `has(x.field)`, `int(x)`, `double(x)`,
+  `string(x)`, and the methods `.size()`, `.contains(s)`,
+  `.startsWith(s)` and `.endsWith(s)`.
+- An error, such as a missing field, makes the condition false. As in CEL,
+  `true || error` is true and `false && error` is false.
+- Limits: 4096 bytes, a depth of 32, and 512 syntax nodes.
+
+## The upload check
+
+`stored_dag::check_document(text, &catalog)` runs every check before a
+store accepts a document:
+
+1. It parses the document and refuses unknown fields.
+2. It runs every check of `DagBuilder::build`: cycles, unknown references,
+   bad conditions and compensator collisions.
+3. It refuses an activity or a compensator that is not in the catalog.
+   `ActivityCatalog::from_activity_infos` builds the catalog from the
+   activities of a worker.
+4. It runs the DAG linter. The warnings are in `CheckedDag::warnings`.
+
+A store takes only a `CheckedDag`. So each stored version passed the check.
+
+## The store
+
+A stored version is immutable, and its key is the SHA-256 hash of its
+canonical JSON. Each name has one active pointer. An activation is a
+compare-and-swap on the pointer, and each move adds one row to the
+activation log. A rollback is one more activation.
+
+| Postgres (`stored_dag::store`) | `SQLite` (`SqliteDagStore`) |
+|---|---|
+| `publish_dag_definition` | `publish` |
+| `activate_dag_definition` | `activate` |
+| `active_dag_definition` | `active` |
+| `active_dag_definitions` | `active_all` |
+| `get_dag_definition` | `get` |
+| `list_dag_definitions` | `list` |
+| `dag_definition_activations` | `activations` |
+
+`Expected::Any`, `Expected::Empty` and `Expected::Hash(h)` say what the
+pointer must be before the move. Of two activations that expect the same
+pointer, only one moves it. A Verus proof,
+[`formal/verus/src/stored_dag.rs`](../formal/verus/src/stored_dag.rs),
+checks the kernel.
+
+## A run
+
+Register `stored_dag::workflow_info()` once on each worker, with the
+activities that the documents use. Then start the workflow
+`harvest_stored_dag` with a `StoredDagStart`:
+
+```rust,ignore
+let row = store.active("orders_nightly")?.expect("an active version");
+let input = row.start_input(json!({"day": "2026-12-27"}))?;
+let exec = rt.start_workflow(STORED_DAG_WORKFLOW, input)?;
+```
+
+The start input holds the whole document and its hash. `WorkflowStarted`
+records it, so the history pins the definition:
+
+- A run keeps its version after a new activation. Only new starts change.
+- A worker reads no store to run or to replay.
+- A changed document with an old hash fails the run before any task.
+
+## From a `#[dag]`
+
+`StoredDagDocument::from_dag_info(&info)` exports a compiled DAG. The
+export refuses a `.condition(..)` closure, because a closure has no text.
+Write the condition with `.when("<expression>")` on the builder instead.
+`.when` takes the same language as a stored document.
+
+## What is not here yet
+
+- Templates in a document. A stored DAG has no `with:` parameters.
+- A schedule for a stored DAG name.
+- REST routes, a CLI and a UI for the store.
+- Signed documents and the retirement of old versions.
+- WASM activities and WASM workflows.

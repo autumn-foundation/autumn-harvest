@@ -310,6 +310,7 @@ pub mod dag_concurrency;
 pub mod dag_crash;
 /// Export format types for Directed Acyclic Graphs (DAGs) representing workflows.
 pub mod dag_export;
+pub mod dag_expr;
 pub mod dag_leverage;
 pub mod dag_linter;
 #[cfg(any(test, feature = "testing"))]
@@ -519,6 +520,7 @@ pub mod quota_reconcile;
 pub mod rebalance_resume;
 /// Durable outbound calls to a remote MCP or A2A task (issue #2006).
 pub mod remote_task;
+pub mod stored_dag;
 // The Postgres side of `remote_task`. A flat file keeps the core module tree
 // flat (`sqlite_feasibility_docs`).
 #[cfg(feature = "db")]
