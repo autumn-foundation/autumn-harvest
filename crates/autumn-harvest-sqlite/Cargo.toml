@@ -13,6 +13,9 @@ categories = ["asynchronous", "database", "embedded"]
 
 [features]
 default = []
+# `SqliteDagStore`, the stored DAG store (issue #3202). It needs the core
+# `stored-dags` feature, which links Rhai.
+stored-dags = ["autumn-harvest/stored-dags"]
 
 [dependencies]
 # The pure, backend-neutral determinism core: `default-features = false` drops
@@ -43,7 +46,9 @@ sha2 = "0.11"
 
 [dev-dependencies]
 # `testing` gives the cross-backend replay harness (`WorkflowReplayer`).
-autumn-harvest = { version = "0.12.0", path = "../autumn-harvest", default-features = false, features = ["testing", "unified-dag-execution"] }
+autumn-harvest = { version = "0.12.0", path = "../autumn-harvest", default-features = false, features = ["testing", "unified-dag-execution", "stored-dags"] }
+# The crate's own tests cover `SqliteDagStore`.
+autumn-harvest-sqlite = { path = ".", default-features = false, features = ["stored-dags"] }
 # Used directly by the orphan-reclaim test to inspect raw `harvest_tasks` state.
 rusqlite = { workspace = true }
 tempfile = "3"

@@ -169,6 +169,7 @@ mod dag_signal_gate_tests;
 #[cfg(all(feature = "testing", feature = "unified-dag-execution"))]
 mod dag_unified_tests;
 mod dashboard_pack_docs;
+mod dead_letter_parity_tests;
 mod debounce_tests;
 #[cfg(feature = "debugger")]
 mod debugger_tests;
@@ -228,6 +229,7 @@ mod fork_start_metric_tests;
 mod fork_tests;
 mod formal_models_coverage;
 mod formal_trace_coverage;
+mod fresh_db;
 mod fuzz_nightly_wiring;
 mod gauge_election_db_tests;
 mod group_commit_db_tests;
@@ -419,6 +421,7 @@ mod scanner_lease_tests;
 mod scanner_liveness_tests;
 mod scanner_tick_db_tests;
 mod schedule_decisions;
+mod schedule_fields_parity_tests;
 mod schedule_override_db_tests;
 mod schedule_override_parity_tests;
 mod schedule_override_reshard_db_tests;
@@ -459,6 +462,7 @@ mod signal_tests;
 #[cfg(feature = "db")]
 mod signal_with_start_tests;
 mod sla_breach_tests;
+mod sla_parity_tests;
 mod slo_pack_docs;
 mod slot_tuner_tests;
 #[cfg(all(feature = "db", feature = "testing"))]
@@ -481,6 +485,8 @@ mod start_source_tests;
 #[cfg(feature = "db")]
 mod sticky_default_tests;
 mod sticky_routing_tests;
+#[cfg(feature = "db")]
+mod stored_dag_store_db_tests;
 #[cfg(feature = "db")]
 mod stream_append_count_perf;
 mod supply_chain_ci;

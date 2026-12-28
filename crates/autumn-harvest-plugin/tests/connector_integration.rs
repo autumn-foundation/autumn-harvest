@@ -986,3 +986,55 @@ fn a_webhook_binding_naming_a_reserved_prefix_fails_the_plugin_build() {
         None
     );
 }
+
+// ─────────────────────────── queue ───────────────────────────
+
+/// The queue of a `SourceBinding` reaches the run that the binding starts.
+/// A binding with no queue starts its run on `default`. Twin:
+/// `queue_parity::a_webhook_queue_and_a_connector_queue_reach_the_run` on
+/// SQLite.
+#[tokio::test]
+async fn a_connector_queue_reaches_the_run() {
+    let (url, _c) = setup_database().await;
+    let mut conn = connect(&url).await;
+    let pool = build_pool(&url, 8);
+    let state = api_state(&pool, vec![workflow_info("fulfil_queued_order")]);
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+
+    for (queue, want) in [(Some("ingest"), "ingest"), (None, "default")] {
+        let source = Arc::new(MockSource::new("orders"));
+        let mut binding = SourceBinding::starts("orders", "orders", "fulfil_queued_order")
+            .map_raw(order_mapper)
+            .idempotency_mode(IdempotencyMode::WorkflowId);
+        if let Some(queue) = queue {
+            binding = binding.queue(queue);
+        }
+        let rt = runtime_for(binding, &source, &state, &pool);
+        let order = format!("queue-{want}-{tag}");
+        source.push_kafka(0, 1, format!(r#"{{"order_id":"{order}"}}"#).as_bytes());
+        rt.run_once().await.expect("pass");
+
+        let stored = diesel::sql_query(
+            "SELECT queue_name AS v FROM harvest_workflow_executions WHERE workflow_id = $1",
+        )
+        .bind::<Text, _>(&order)
+        .load::<TextRow>(&mut conn)
+        .await
+        .expect("queue query");
+        let stored: Vec<String> = stored.into_iter().map(|row| row.v).collect();
+        assert_eq!(stored, [want], "the run of {order}");
+        let task_queues = diesel::sql_query(
+            "SELECT t.queue_name AS v FROM harvest_task_queue t \
+             JOIN harvest_workflow_executions e ON e.id = t.workflow_exec_id \
+             WHERE e.workflow_id = $1",
+        )
+        .bind::<Text, _>(&order)
+        .load::<TextRow>(&mut conn)
+        .await
+        .expect("task queue query");
+        assert!(
+            !task_queues.is_empty() && task_queues.iter().all(|row| row.v == want),
+            "the first workflow task of {order} goes to {want}"
+        );
+    }
+}

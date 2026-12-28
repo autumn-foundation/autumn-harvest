@@ -205,6 +205,9 @@ pub(crate) struct SqliteParts {
     /// `HarvestPlugin::cost_deferrable_activities`. The start reads the
     /// cost signal of the app state for it, as on Postgres.
     pub cost_deferral: crate::cost::CostDeferral,
+    /// `HarvestPlugin::concurrency_raise_settle_delay`. The settle passes
+    /// of a raise wait for it, as on Postgres.
+    pub concurrency_raise_settle_delay: Option<Duration>,
     /// `HarvestPlugin::agent_overlay_store`. The agent profile routes read
     /// it, as on Postgres.
     pub agent_overlay_store: Option<Arc<dyn autumn_harvest_agent::ProfileOverlayStore>>,
@@ -554,6 +557,19 @@ fn refuse_build(
     validate_config();
 }
 
+/// Set the status thresholds and the settle delay of a raise on
+/// `api_state`, as the Postgres build does.
+fn apply_tuning(
+    api_state: &HarvestApiState,
+    status_thresholds: crate::status_summary::StatusThresholds,
+    concurrency_raise_settle_delay: Option<Duration>,
+) {
+    api_state.set_status_thresholds(status_thresholds);
+    if let Some(delay) = concurrency_raise_settle_delay {
+        api_state.set_concurrency_raise_settle_delay(delay);
+    }
+}
+
 /// Build the plugin on the SQLite backend.
 ///
 /// # Panics
@@ -584,6 +600,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         #[cfg(feature = "metrics")]
         metrics_scrape,
         cost_deferral,
+        concurrency_raise_settle_delay: settle_delay,
         agent_overlay_store,
         canary,
         status_thresholds,
@@ -608,7 +625,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     #[cfg(not(feature = "oidc"))]
     let boundary = api_middleware.is_some();
     let api_state = sqlite_api_state(allow_unauthenticated_mutations, boundary);
-    api_state.set_status_thresholds(status_thresholds);
+    apply_tuning(&api_state, status_thresholds, settle_delay);
     api_settings(
         &api_state,
         &builder,
