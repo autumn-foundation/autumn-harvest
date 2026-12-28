@@ -2286,7 +2286,8 @@ reads merge the files and name the diverged queues and pairs.
   keeps the other frozen values, and resolves the keys with the key
   expressions of the driver. A driver with no key expression waits in the
   outbox until it registers the type. A frozen target of an older decider
-  has no input digest, so its frozen keys apply to each input. The input
+  has no input digest. It matches no input, so the driver resolves its
+  keys in the same way. The input
   digest takes the codec rule of the input next to it. A verdict seals it
   under the event rule, and an outbox row under the column rule.
 - A session task never leaves its file, and its session lives on the

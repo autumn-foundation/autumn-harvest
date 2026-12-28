@@ -1229,8 +1229,9 @@ verdict of an older decider carries no policy of a type. A held pair of
 such a verdict also starts at once when no frozen target of its type
 matches. An inline cycle and a cascade close read the registry of the
 driver too, as on Postgres. A target that a
-decider of an older build froze has no digest. Its frozen keys apply as
-they did on that build, also to the input of a changed mapping. A cancel seal counts a
+decider of an older build froze has no digest. No input matches it, so
+its frozen keys never apply. The start resolves the keys with the key
+expressions of the driver, also for the input of a changed mapping. A cancel seal counts a
 task row with frozen defaults as a registered activity, so it records
 `CancelSealed`. A fork override of an activity reads the result cap from
 the registry of the process that serves the fork, as on Postgres. The

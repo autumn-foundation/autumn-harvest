@@ -1,6 +1,6 @@
 ## SQLite parity — build routing in rolling deploys (issue #3195, #2948)
 
-Four paths of a SQLite fleet in a rolling deploy now keep a run on code of
+Five paths of a SQLite fleet in a rolling deploy now keep a run on code of
 its own build, or stop a wait for a build that never comes.
 
 - **Decider wire revision.** `DECIDER_REVISION` (now 1) names the verdict
@@ -25,11 +25,17 @@ its own build, or stop a wait for a build that never comes.
   refused with `SqliteError::UpdateBuildIncompatible` (HTTP `409`) and
   writes no event. Postgres runs the handler in a workflow task on a
   compatible worker, so it has no such gap.
+- **Digestless frozen targets.** A frozen trigger target of a decider built
+  before the input digest has no digest. It now matches no input. Its
+  frozen keys no longer admit the input of a mapping that changed before
+  the settle. The driver resolves the keys with its own key expressions,
+  or waits in the outbox when it has none.
 
 No new `WorkflowEvent` variant and no file migration. The control database
 market table gains one nullable column.
 
 Tests: `remote_build_routing` (update refusal, session acquire and timeout,
 revoked pair), `remote_frozen_wins` (pre-revision child start and
-continue-as-new verdicts), `market::decision_revision_tests` (claim filter,
+continue-as-new verdicts), `remote_frozen_triggers` (digestless
+target after a mapping change), `market::decision_revision_tests` (claim filter,
 column add) and `remote_decision::tests` (settle rule).
