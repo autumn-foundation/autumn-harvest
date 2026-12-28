@@ -164,7 +164,7 @@ async fn with_registry(state: &ApiState, observations: &mut Vec<ShardObservation
 /// the Postgres read loads them. A `Draining` or stale row, and a row of an
 /// older build, give none. The beat of the row orders two snapshots of one
 /// worker, as the snapshot sequence does on Postgres.
-fn live_task_stats(rows: &[super::workers::OwnedRow]) -> Vec<LiveWorkerTaskStats> {
+pub(super) fn live_task_stats(rows: &[super::workers::OwnedRow]) -> Vec<LiveWorkerTaskStats> {
     rows.iter()
         .filter(|owned| {
             owned.row.health == WorkerHealth::Healthy

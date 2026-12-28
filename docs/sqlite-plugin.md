@@ -1007,8 +1007,10 @@ names the queues, the build, the labels, the handlers, the slots and the
 codec keys of the process. The block compares the healthy `Active` rows of
 one cohort, so a process of another shape is no peer. A task counts only
 on the process that ran its body. A driver that records a remote task for
-a serving process does not count it. Postgres also serves a per-process
-`harvest_worker_outlier` gauge. This backend does not serve that gauge.
+a serving process does not count it. Each heartbeat also sets the
+`harvest_worker_outlier` gauge of the process, as on Postgres: it compares
+the process with the live rows of its cohort. A draining process, or a
+failed read of the registry, sets each dimension to `0`.
 
 ### Ownership
 
@@ -1770,12 +1772,19 @@ status codes. Both backends give the verdict with `finish` of
 
 Some Postgres tests have no SQLite twin:
 
-- The replica worker tests have no twin. The build tests have twins in
-  `sqlite_plugin_processes.rs`: a remote task or decision pinned to a build
-  that no live process runs has no worker, and a compat pair counts as
-  cover. The diagnosis reads the builds of the market row, which the
-  publisher keeps current with the compat pairs. The tests of one worker
-  and the drain tests have twins.
+- The build tests have twins in `sqlite_plugin_processes.rs`: a remote
+  task or decision pinned to a build that no live process runs has no
+  worker, and a compat pair counts as cover. The diagnosis reads the builds
+  of the market row, which the publisher keeps current with the compat
+  pairs. The tests of one worker and the drain tests have twins.
+- Two replica tests have twins there too. The breaker of the driver is no
+  block of a remote task while a peer serves its queue. A front, which runs
+  no worker, reads no breaker as a block.
+- The rolling deploy and off-build rate limit tests have no twin, because
+  their risk does not exist here. Each market row keeps the requirement
+  that its publisher froze, and the claim checks that value. The file of
+  the run admits each remote start with the rate rule of its own driver.
+  So the build of the claimant changes neither gate.
 - A missing rate bucket is no refusal here, because a claim builds it again.
   The Postgres test of a missing bucket has no twin until that rule is
   decided.

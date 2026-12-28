@@ -793,6 +793,43 @@ pub struct Heartbeat {
     /// The outlier window of the process. Each beat publishes a snapshot of
     /// it with the cohort key of the process.
     pub task_outcomes: Arc<autumn_harvest::worker_outlier::TaskOutcomeWindow>,
+    /// The engine metrics recorder. Each beat sets the
+    /// `harvest_worker_outlier` gauge of the process in it.
+    pub metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+}
+
+/// The dimensions on which `worker_id` is an outlier against the live rows
+/// of its own cohort. A process with no live row is no outlier.
+pub(super) fn outlier_verdict(
+    worker_id: &str,
+    live: &[autumn_harvest::workers::LiveWorkerTaskStats],
+) -> Vec<autumn_harvest::worker_outlier::OutlierDimension> {
+    live.iter()
+        .find(|row| row.worker_id == worker_id)
+        .map(|me| {
+            let peers: Vec<autumn_harvest::worker_outlier::WorkerTaskStats> = live
+                .iter()
+                .filter(|row| row.worker_id != worker_id && row.cohort == me.cohort)
+                .map(|row| row.stats)
+                .collect();
+            autumn_harvest::worker_outlier::outlier_dimensions(
+                &me.stats,
+                &peers,
+                &autumn_harvest::worker_outlier::OutlierConfig::default(),
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// Write one value of the outlier gauge for each dimension: `1` when
+/// `flagged` names it, else `0`.
+fn emit_outliers(
+    metrics: &dyn autumn_harvest::telemetry::MetricsRecorder,
+    flagged: &[autumn_harvest::worker_outlier::OutlierDimension],
+) {
+    for dimension in autumn_harvest::worker_outlier::OutlierDimension::ALL {
+        metrics.record_worker_outlier(dimension, flagged.contains(&dimension));
+    }
 }
 
 /// What the loop does after one beat.
@@ -825,6 +862,8 @@ impl Heartbeat {
         {
             tracing::warn!(%error, "worker row not marked stopped");
         }
+        // A stopped process is no outlier. The gauge must not keep a 1.
+        emit_outliers(self.metrics.as_ref(), &[]);
     }
 
     /// The labels of the beat: the operator labels, with the codec
@@ -888,6 +927,33 @@ impl Heartbeat {
     }
 
     /// Write one beat, and act on a drain of an operator.
+    /// Set the `harvest_worker_outlier` gauge of the process from the rows
+    /// that the beat reads, as the Postgres heartbeat does.
+    ///
+    /// Only an `Active` process is compared. A failed read clears the
+    /// gauge, so a stale verdict does not stay. With metrics off, the beat
+    /// reads nothing.
+    async fn publish_outliers(&self, active: bool) {
+        if !self.metrics.is_enabled() {
+            return;
+        }
+        let flagged = if active {
+            match self.workers.health_rows(&self.state).await {
+                Ok(rows) => outlier_verdict(
+                    &self.template.worker_id,
+                    &super::status::live_task_stats(&rows),
+                ),
+                Err(error) => {
+                    tracing::debug!(%error, "the outlier read of the registry failed");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        emit_outliers(self.metrics.as_ref(), &flagged);
+    }
+
     async fn tick(&self, drain_seen: &mut Option<i64>) -> Result<Flow, String> {
         let driven = driven(&self.state);
         let claims = self.market.as_ref().map_or(0, |market| {
@@ -910,7 +976,12 @@ impl Heartbeat {
             task_stats: self.task_stats(),
             ..self.template.clone()
         };
-        let Some(row) = self.workers.registry.beat(&beat).await? else {
+        let row = self.workers.registry.beat(&beat).await?;
+        let active = row
+            .as_ref()
+            .is_some_and(|row| row.status == WorkerStatus::Active.as_str());
+        self.publish_outliers(active).await;
+        let Some(row) = row else {
             return Ok(Flow::Beating);
         };
         if row.status != WorkerStatus::Draining.as_str() {
@@ -1615,5 +1686,43 @@ mod tests {
         );
         assert_eq!(driven_files_of(&text), files);
         assert_eq!(driven_files_of("nope"), [] as [DrivenFile; 0]);
+    }
+
+    fn live(
+        worker_id: &str,
+        cohort: &str,
+        failures: u32,
+    ) -> autumn_harvest::workers::LiveWorkerTaskStats {
+        autumn_harvest::workers::LiveWorkerTaskStats {
+            worker_id: worker_id.to_owned(),
+            cohort: cohort.to_owned(),
+            stats: autumn_harvest::worker_outlier::WorkerTaskStats {
+                tasks: 40,
+                failures,
+                p99_latency_ms: Some(20),
+            },
+            snapshot_seq: 1,
+        }
+    }
+
+    /// A process that fails far more often than its peers of one cohort is
+    /// an outlier on the failure ratio. A row of another cohort is no peer,
+    /// and a process with no live row is no outlier.
+    #[test]
+    fn the_outlier_verdict_compares_the_peers_of_one_cohort() {
+        use autumn_harvest::worker_outlier::OutlierDimension;
+        let rows = [
+            live("me", "c1", 30),
+            live("a", "c1", 0),
+            live("b", "c1", 0),
+            live("far", "c2", 40),
+        ];
+        assert_eq!(
+            outlier_verdict("me", &rows),
+            vec![OutlierDimension::FailureRatio]
+        );
+        assert_eq!(outlier_verdict("a", &rows), Vec::new());
+        assert_eq!(outlier_verdict("far", &rows), Vec::new());
+        assert_eq!(outlier_verdict("gone", &rows), Vec::new());
     }
 }

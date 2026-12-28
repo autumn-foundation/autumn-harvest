@@ -20,6 +20,13 @@ backend. The issue stays open for its other sections.
 - The diagnosis reads the builds of a market row. A remote task or
   decision pinned to a build that no live process runs reports no worker.
   A compat pair counts as cover.
+- Each heartbeat sets the `harvest_worker_outlier` gauge of the process,
+  as the Postgres heartbeat does.
+- New twins of the Postgres replica tests: the breaker of the driver is no
+  block while a peer serves the queue, and a front reads no breaker as a
+  block. The rolling deploy and off-build rate tests do not apply: a market
+  row keeps its frozen requirement, and the file of the run admits each
+  remote start with its own rate rule.
 - `harvest_fleet_workers` gains `every_queue` and `task_stats`. An open
   adds a missing column, and tolerates a sibling that adds it first.
 

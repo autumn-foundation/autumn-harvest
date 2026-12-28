@@ -1711,6 +1711,7 @@ impl WorkersBoot {
                 .and_then(|relay| relay.market())
                 .cloned(),
             task_outcomes: Arc::clone(&self.registry.task_outcomes),
+            metrics: Arc::clone(&self.registry.metrics),
         };
         let stop = CancellationToken::new();
         let task = tokio::spawn(heartbeat.run(stop.clone()));
