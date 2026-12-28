@@ -455,7 +455,7 @@ async fn read_detail(
                 shown: Shown::of(&description, &history),
                 description,
                 parent: reader.parent(exec)?,
-                children: reader.children(&[exec], Some(LIST_PAGE))?,
+                children: Vec::new(),
                 history,
             })
         })
@@ -694,6 +694,8 @@ pub(super) async fn render_run(
 ) -> Result<Markup, HarvestSqliteError> {
     let exec = shown.exec;
     let mut detail = read_detail(handle, exec, shown.after).await?;
+    // A child can live in another slot file, so the read asks each file.
+    detail.children = super::lineage_reads::direct_children(state, exec, LIST_PAGE).await;
     let caller = session.as_ref().map(|Extension(session)| session.clone());
     let admin = crate::api::has_harvest_admin_access(&state.flags, caller).await;
     if let Some(codecs) = super::decode::decoder(state, session).await {

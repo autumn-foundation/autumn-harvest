@@ -544,6 +544,30 @@ async fn a_batch_signal_payload_is_ciphertext_and_each_delivery_is_plaintext() {
     assert_eq!(completed(&mut rt, exec).await, secret("signal"));
 }
 
+/// A slot fleet repairs a file that missed a batch job with the stored
+/// submission only. The check decodes the stored signal payload, so the
+/// same payload matches and another payload does not.
+#[tokio::test]
+async fn a_batch_job_matches_its_stored_submission_through_the_codec() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path, column_codecs());
+    let id = rt.submit_batch_job(&signal_job()).unwrap();
+    let reader = autumn_harvest_sqlite::SqliteReader::open(&path).unwrap();
+    reader.set_payload_codecs(column_codecs()).unwrap();
+    assert!(reader.batch_job_matches(id, &signal_job()).unwrap());
+    let mut other = signal_job();
+    other.signal_payload = Some(json!({ "another": "payload" }));
+    assert!(!reader.batch_job_matches(id, &other).unwrap());
+    let mut renamed = signal_job();
+    renamed.signal_name = Some("stop".to_owned());
+    assert!(!reader.batch_job_matches(id, &renamed).unwrap());
+    assert!(
+        !reader
+            .batch_job_matches(uuid::Uuid::new_v4(), &signal_job())
+            .unwrap()
+    );
+}
+
 // ── Context headers ──────────────────────────────────────────────────────────
 
 /// Mirrors `context_headers_are_ciphertext_and_handlers_read_plaintext` and

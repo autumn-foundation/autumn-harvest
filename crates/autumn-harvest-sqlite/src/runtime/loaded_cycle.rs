@@ -786,6 +786,7 @@ impl SqliteRuntime {
         // A clone, so the drive can borrow `self` mutably.
         let served_queues = self.served_queues.clone();
         let worker_build = self.worker_build.clone();
+        let task_outcomes = self.task_outcomes.clone();
         let owner = worker::RunOwner {
             workflow_id: &workflow_id,
             workflow_type: &workflow_name,
@@ -812,6 +813,7 @@ impl SqliteRuntime {
             activity_defaults: &activity_defaults,
             served_queues: served_queues.as_deref(),
             worker_build: &worker_build,
+            task_outcomes: task_outcomes.as_deref(),
             shard_label: self.shard_label(),
             write_ledger: write_ledger.as_ref(),
             progress,

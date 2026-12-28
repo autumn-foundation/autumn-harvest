@@ -276,7 +276,7 @@ const SITES: &[Site] = &[
     site(
         "sqlite/api.rs",
         "signal_with_start_reply",
-        "signal_with_start_outcome",
+        "signal_with_start_state",
         ReservedChecked,
         "its one caller, triggers::signal_with_start, refuses a reserved name and type first",
     ),
@@ -285,8 +285,8 @@ const SITES: &[Site] = &[
         "signal_with_start_outcome",
         "signal_with_start_state",
         ReservedChecked,
-        "both callers check first: signal_with_start_reply serves the checked \
-         trigger, and the post-terminal route names only its fixed signal",
+        "its one caller, the SQLite post-terminal route, names only its fixed \
+         compensation signal",
     ),
     site(
         "sqlite/answers.rs",

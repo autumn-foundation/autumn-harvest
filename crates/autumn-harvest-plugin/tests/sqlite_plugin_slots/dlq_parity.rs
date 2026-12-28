@@ -603,3 +603,40 @@ async fn each_health_row_counts_the_dead_letters_of_its_file() {
     assert_eq!(count(CONTROL), Some(json!(0)), "{body}");
     host.close_all().await;
 }
+
+/// The dead-letter page lists the rows of each slot file and of the control
+/// file. No file reads as unavailable. The summary view merges the rows of
+/// each file. Twin of the Postgres dead-letter page, which reads each shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dead_letter_page_lists_the_rows_of_each_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, low, high) = two_slots(dir.path()).await;
+    let first = store_in(&host.slot_file(slot(0)), &low, "default", "boom");
+    let second = store_in(&host.control, &low, "default", "boom");
+    let third = store_in(&host.slot_file(slot(8192)), &high, "default", "boom");
+
+    let page = host.client.get("/harvest/ui/dead-letters").send().await;
+    page.assert_ok();
+    let html = String::from_utf8(page.body.clone()).unwrap();
+    for id in [&first, &second, &third] {
+        assert!(html.contains(id.as_str()), "the page lists {id}: {html}");
+    }
+    assert!(
+        !html.contains("class=\"shard-error\""),
+        "each file reads: {html}"
+    );
+
+    let page = host
+        .client
+        .get("/harvest/ui/dead-letters?view=summary&group_by=queue_name")
+        .send()
+        .await;
+    page.assert_ok();
+    let html = String::from_utf8(page.body.clone()).unwrap();
+    assert!(html.contains('3'), "the summary counts each row: {html}");
+    assert!(
+        !html.contains("class=\"shard-error\""),
+        "each file reads: {html}"
+    );
+    host.close_all().await;
+}

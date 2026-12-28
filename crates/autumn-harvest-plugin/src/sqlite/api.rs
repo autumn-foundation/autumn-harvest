@@ -57,6 +57,8 @@ use axum::routing::{any, get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+#[cfg(any(feature = "webhooks", feature = "connectors"))]
+use super::write_audit::TriggerAudit;
 use super::write_audit::{
     Delivered, PlainVerb, Row, SIGNAL_SCHEMA_FAILED, WriteAudit, plain_workflow_refusal,
     signal_with_start_row, start_row,
@@ -166,8 +168,8 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
     let scope = middleware::from_fn_with_state(state.clone(), tenant_scope);
     // The token, audit, audit export and TLS policy routes use the Harvest
     // file of the control Harvest, so no tenant route serves them (issue
-    // #2469). The canary probes run on the control file only, so its route
-    // is on the control router too. The run-default overrides live in the
+    // #2469). The canary route reads the control file, or each slot file in
+    // slot mode, so it is on the control router too. The run-default overrides live in the
     // control file, so their routes are on the control router as well. The
     // agent profile and sampling policy stores are global to the app, so their
     // routes are on the control router only.
@@ -346,6 +348,9 @@ struct SqliteSlotStartProbe {
     workflow_id: Option<String>,
     idempotency_key: Option<String>,
     input: Option<Value>,
+    /// Whether the start handler can parse the body.
+    #[serde(skip)]
+    parsed: bool,
 }
 
 impl SqliteSlotStartProbe {
@@ -365,8 +370,16 @@ impl SqliteSlotStartProbe {
                 workflow_id: body.workflow_id,
                 idempotency_key: body.idempotency_key,
                 input: body.input,
+                parsed: true,
             },
         )
+    }
+
+    /// Whether only a replay of a claim can serve the start. The handler
+    /// answers `400` to a body that does not parse and to an empty
+    /// workflow id, unless the key replays a committed start.
+    fn replay_only(&self) -> bool {
+        !self.parsed || self.workflow_id.as_deref() == Some("")
     }
 
     /// The probe of a with-start body. A body that does not parse goes to
@@ -414,6 +427,28 @@ async fn probe_start(
     ))
 }
 
+/// Serves a start that can only replay a claim.
+///
+/// Only the file of a claim can serve the start, so the read creates no
+/// slot file. A start with no key, or a key with no slot file, gets its
+/// `400` from the control file.
+async fn replay_start(
+    fleet: &HarvestFleet,
+    workflow_name: &str,
+    key: Option<String>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let Some(key) = key else {
+        return next.run(request).await;
+    };
+    match super::slots::claim_file(fleet, workflow_name, &key).await {
+        Ok(Some(handle)) => TENANT.scope(handle, next.run(request)).await,
+        Ok(None) => next.run(request).await,
+        Err(error) => map_error(error).into_response(),
+    }
+}
+
 /// Serve one request of slot mode on the file that holds its run. See
 /// [`super::slots`].
 ///
@@ -455,6 +490,9 @@ async fn slot_scope(
                 Err(response) => return *response,
             };
             let key = probe.idempotency_key(request.headers());
+            if probe.replay_only() {
+                return replay_start(fleet, &workflow_name, key, request, next).await;
+            }
             let input = probe.input.unwrap_or(Value::Null);
             let route = super::slots::StartRoute {
                 workflow_id: probe.workflow_id.as_deref(),
@@ -851,6 +889,7 @@ fn map_sqlite_error(error: SqliteError) -> AutumnError {
         SqliteError::AlreadyExists { .. }
         | SqliteError::WorkflowNotRunning { .. }
         | SqliteError::WorkflowPaused { .. }
+        | SqliteError::UpdateBuildIncompatible { .. }
         | SqliteError::PauseRefused { .. }
         | SqliteError::CalendarExists(_)
         | SqliteError::DagTriggerRejected { .. }
@@ -2338,7 +2377,7 @@ pub(super) async fn start(
         .admit_with_state(&workflow_name, input, options)
         .await;
     if let Some(row) = start_row(&workflow_name, &admitted) {
-        audit.write(&state, &headers, &row).await;
+        audit.write(&state, &headers, &row).await?;
     }
     Ok(admitted_reply(&workflow_name, admitted, keyed))
 }
@@ -2423,7 +2462,7 @@ impl<'a> Replay<'a> {
             .ok()??;
         let admitted = Ok(super::driver::Admitted::replayed(started));
         if let Some(row) = start_row(self.workflow_name, &admitted) {
-            audit.write(state, headers, &row).await;
+            audit.record(state, headers, &row).await;
         }
         Some(admitted_reply(self.workflow_name, admitted, true))
     }
@@ -2433,15 +2472,31 @@ impl<'a> Replay<'a> {
 ///
 /// The webhook and connector triggers call it (issue #2471). The start
 /// route shares its answer, so they answer one shape.
+///
+/// The start writes the `workflow.start` audit row that the Postgres start
+/// route writes for the trigger. A `succeeded` row that fails to write
+/// answers `503`, as on Postgres.
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(super) async fn start_reply(
     handle: &HarvestSqlite,
     workflow_name: &str,
     input: Value,
     options: StartOptions,
+    trigger: &TriggerAudit<'_>,
 ) -> Response {
     let keyed = options.idempotency_key.is_some();
+    let key = options.idempotency_key.clone();
     let admitted = handle.admit_with_state(workflow_name, input, options).await;
+    let audit = WriteAudit {
+        operation: autumn_harvest::audit::OP_WORKFLOW_START,
+        route: START_ROUTE,
+        key: key.as_deref(),
+    };
+    if let Some(row) = start_row(workflow_name, &admitted)
+        && let Err(error) = audit.write_trigger(trigger, &row).await
+    {
+        return error.into_response();
+    }
     admitted_reply(workflow_name, admitted, keyed)
 }
 
@@ -2675,7 +2730,7 @@ async fn signal_with_start(
     };
     let result = handle.signal_with_start_state(request).await;
     if let Some(row) = signal_with_start_row(&workflow_name, &result) {
-        audit.write(&state, &headers, &row).await;
+        audit.write(&state, &headers, &row).await?;
     }
     Ok(signal_with_start_answer(&workflow_name, &body.workflow_id, result).0)
 }
@@ -2685,12 +2740,31 @@ async fn signal_with_start(
 /// The webhook and connector triggers call it (issue #2471). The route
 /// shares its answer. The runtime checks the start input when the call
 /// starts a run, and the signal payload, as Postgres does.
+///
+/// The call writes the `workflow.signal_with_start` audit row that the
+/// Postgres route writes for the trigger. A `succeeded` row that fails to
+/// write answers `503`, as on Postgres.
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
 pub(super) async fn signal_with_start_reply(
     handle: &HarvestSqlite,
     request: SignalWithStartParams,
+    trigger: &TriggerAudit<'_>,
 ) -> Response {
-    signal_with_start_outcome(handle, request).await.0
+    let workflow_name = request.workflow_name.clone();
+    let workflow_id = request.workflow_id.clone();
+    let key = request.idempotency_key.clone();
+    let result = handle.signal_with_start_state(request).await;
+    let audit = WriteAudit {
+        operation: autumn_harvest::audit::OP_WORKFLOW_SIGNAL_WITH_START,
+        route: SIGNAL_WITH_START_ROUTE,
+        key: key.as_deref(),
+    };
+    if let Some(row) = signal_with_start_row(&workflow_name, &result)
+        && let Err(error) = audit.write_trigger(trigger, &row).await
+    {
+        return error.into_response();
+    }
+    signal_with_start_answer(&workflow_name, &workflow_id, result).0
 }
 
 /// Run a signal-with-start, and answer the Postgres response with the text
@@ -2901,7 +2975,7 @@ pub(super) async fn signal(
     let handle = state.handle()?;
     let delivered = deliver_to_exec(&handle, exec, &signal_name, payload, key.clone()).await;
     if let Some(row) = delivered.row() {
-        audit.write(&state, &headers, &row).await;
+        audit.write(&state, &headers, &row).await?;
     }
     Ok(delivered.response)
 }
@@ -3024,7 +3098,7 @@ async fn signal_by_id(
         route,
         key: key.as_deref(),
     };
-    audit.write(&state, &headers, &row).await;
+    audit.write(&state, &headers, &row).await?;
     Ok(delivered.response)
 }
 
@@ -3164,13 +3238,18 @@ async fn audited_exec(
 /// A stop that succeeded names the run that it stopped. That can be a live
 /// retry of `exec`. A failed stop names `exec` and keeps the error as its
 /// summary.
+///
+/// # Errors
+///
+/// Returns the Postgres `503` when the `succeeded` row of a stop fails to
+/// write. The stop took effect. The row of a failed stop is best effort.
 async fn audit_stop(
     state: &ApiState,
     headers: &HeaderMap,
     (operation, route): (&str, &str),
     exec: ExecutionId,
     result: &Result<StopAck, HarvestSqliteError>,
-) {
+) -> Result<(), AutumnError> {
     let target = result
         .as_ref()
         .map_or_else(|_| exec.to_string(), |ack| ack.exec.to_string());
@@ -3181,7 +3260,23 @@ async fn audit_stop(
         route,
     };
     let error = result.as_ref().err().map(ToString::to_string);
-    super::ops::audit(state, headers, &row, error).await;
+    let outcome = super::ops::AuditOutcome {
+        status: if error.is_some() {
+            autumn_harvest::audit::STATUS_FAILED
+        } else {
+            autumn_harvest::audit::STATUS_SUCCEEDED
+        },
+        summary: error.as_deref(),
+        ..super::ops::AuditOutcome::default()
+    };
+    match super::ops::try_audit_outcome(state, headers, &row, &outcome).await {
+        Ok(()) => Ok(()),
+        Err(failure) if error.is_none() => Err(super::ops::audit_failure(operation, &failure)),
+        Err(failure) => {
+            tracing::warn!(error = %failure, operation, "audit row not written");
+            Ok(())
+        }
+    }
 }
 
 /// `POST /workflows/{id}/cancel`.
@@ -3214,7 +3309,7 @@ pub(super) async fn cancel_exec(
     let reason = capped_reason(reason);
     let result = state.handle()?.cancel(exec, &reason).await;
     let operation = autumn_harvest::audit::OP_WORKFLOW_CANCEL;
-    audit_stop(state, headers, (operation, CANCEL_ROUTE), exec, &result).await;
+    audit_stop(state, headers, (operation, CANCEL_ROUTE), exec, &result).await?;
     let ack = result.map_err(map_error)?;
     let deferred = ack.state == "RUNNING";
     Ok((
@@ -3243,7 +3338,7 @@ async fn terminate(
         exec,
         &result,
     )
-    .await;
+    .await?;
     let ack = result.map_err(map_error)?;
     Ok((
         StatusCode::ACCEPTED,

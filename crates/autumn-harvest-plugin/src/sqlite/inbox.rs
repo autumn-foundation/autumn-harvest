@@ -48,7 +48,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autumn_harvest::ExecutionId;
-use autumn_harvest_sqlite::{InboxOp, InboxOutcome};
+use autumn_harvest::payload_codec::PayloadCodecs;
+use autumn_harvest_sqlite::{InboxOp, InboxOutcome, open_field, seal_field};
 use autumn_web::db::RuntimeConnection;
 use autumn_web::db::fleet::FleetError;
 use autumn_web::fleet_layout::FleetDbKey;
@@ -321,6 +322,9 @@ pub struct Inbox {
     /// deadline. A fan-out reads it to skip the other slots of a silent
     /// owner host.
     silent: std::sync::Mutex<HashMap<i64, std::time::Instant>>,
+    /// The codecs that seal and open the payload fields of each row, as the
+    /// task market seals its rows. See [`Inbox::with_codecs`].
+    codecs: PayloadCodecs,
 }
 
 /// A position in the PENDING rows of a file: the post time and the id of
@@ -384,7 +388,23 @@ impl Inbox {
             cursors: std::sync::Mutex::default(),
             reading: Arc::default(),
             silent: std::sync::Mutex::default(),
+            codecs: PayloadCodecs::default(),
         })
+    }
+
+    /// This inbox, with the payload codecs `codecs` of the app.
+    ///
+    /// Each payload field of a row takes the rule that the file of its run
+    /// uses for it. A signal payload, the input of a start or an update and
+    /// each output take the event rule. A memo and the context headers
+    /// take the column rule. So the control database holds no payload that
+    /// the file encodes, as for a row of the task market. Every process of
+    /// the fleet must hold the same codecs, as for the market. A row of an
+    /// older build holds clear fields, and a read takes them as they are.
+    #[must_use]
+    pub fn with_codecs(mut self, codecs: PayloadCodecs) -> Self {
+        self.codecs = codecs;
+        self
     }
 
     /// Note that no driver claimed a front row of the routing slot `slot`
@@ -442,7 +462,7 @@ impl Inbox {
         op: &InboxOp,
     ) -> Result<(), String> {
         let target = op.target();
-        let op = serde_json::to_string(op).map_err(|error| format!("inbox post: {error}"))?;
+        let op = sealed_text(&self.codecs, op).map_err(|error| format!("inbox post: {error}"))?;
         self.post_json(id, (name, slot), op, Some(target)).await
     }
 
@@ -460,7 +480,7 @@ impl Inbox {
         op: &FrontOp,
     ) -> Result<(), String> {
         let target = op.exec();
-        let op = serde_json::to_string(op).map_err(|error| format!("inbox post: {error}"))?;
+        let op = sealed_text(&self.codecs, op).map_err(|error| format!("inbox post: {error}"))?;
         self.post_json(id, (name, slot), op, target).await
     }
 
@@ -563,7 +583,8 @@ impl Inbox {
         rows.into_iter()
             .find_map(|row| row.outcome)
             .map(|json| {
-                serde_json::from_str(&json).map_err(|error| format!("inbox outcome: {error}"))
+                InboxOutcome::open_json(&self.codecs, &json)
+                    .map_err(|error| format!("inbox outcome: {}", unopened(&error)))
             })
             .transpose()
     }
@@ -599,8 +620,10 @@ impl Inbox {
     /// Put the DONE row `id` back to PENDING when it still holds the miss
     /// `outcome`. Returns `false` when the row changed in between.
     async fn rearm(&self, id: &str, outcome: &InboxOutcome) -> Result<bool, String> {
-        let outcome =
-            serde_json::to_string(outcome).map_err(|error| format!("inbox rearm: {error}"))?;
+        // A miss holds no payload, so its sealed text is the stored text.
+        let outcome = outcome
+            .sealed_json(&self.codecs)
+            .map_err(|error| format!("inbox rearm: {error}"))?;
         self.write(
             diesel::sql_query(REARM_SQL)
                 .into_boxed::<autumn_web::db::RuntimeBackend>()
@@ -635,7 +658,7 @@ impl Inbox {
         target: Option<ExecutionId>,
         epoch: u64,
     ) -> Result<bool, String> {
-        mark_done_in(&self.pool, id, outcome, target, epoch).await
+        mark_done_in((&self.pool, &self.codecs), id, outcome, target, epoch).await
     }
 
     /// Apply the rows of the file `key` through its driver `file`. Returns
@@ -697,6 +720,7 @@ impl Inbox {
                 let (outcome, target) = match op {
                     Pending::Unreadable => continue,
                     Pending::UnknownFront(front) => refuse_unknown(&front)?,
+                    Pending::UnopenedFront(front) => refuse_unopened(&front)?,
                     Pending::Front(op) if op.is_read() => {
                         self.answer_read(file, &id, *op, epoch).await?;
                         continue;
@@ -790,12 +814,12 @@ impl Inbox {
         if !self.claim(id).await? {
             return Ok(());
         }
-        let (pool, file) = (self.pool.clone(), file.clone());
+        let (pool, codecs, file) = (self.pool.clone(), self.codecs.clone(), file.clone());
         tokio::spawn(async move {
             let answer = front_outcome(super::front::apply(&file, op).await);
             let done = match answer {
                 Ok((outcome, target)) => {
-                    mark_done_in(&pool, &slot.id, &outcome, target, epoch).await
+                    mark_done_in((&pool, &codecs), &slot.id, &outcome, target, epoch).await
                 }
                 Err(error) => Err(error),
             };
@@ -832,6 +856,7 @@ impl Inbox {
                 let outcome = match op {
                     Pending::Unreadable => continue,
                     Pending::UnknownFront(front) => refuse_unknown(&front)?.0,
+                    Pending::UnopenedFront(front) => refuse_unopened(&front)?.0,
                     // A child start creates the file of its child.
                     Pending::Relay(op) if op.creates_file() => {
                         start = true;
@@ -910,7 +935,7 @@ impl Inbox {
         Ok(rows
             .into_iter()
             .map(|row| {
-                let op = pending_of(&row.delivery_id, &row.op);
+                let op = pending_of(&self.codecs, &row.delivery_id, &row.op);
                 (row.delivery_id, op, row.posted_at)
             })
             .collect())
@@ -933,10 +958,12 @@ impl Inbox {
         // and a start would mint a new id.
         Ok(rows
             .into_iter()
-            .filter_map(|row| match parse_op(&row.delivery_id, &row.op)? {
-                Posted::Relay(op) => Some((row.delivery_id, op)),
-                Posted::Front(_) => None,
-            })
+            .filter_map(
+                |row| match parse_op(&self.codecs, &row.delivery_id, &row.op)? {
+                    Posted::Relay(op) => Some((row.delivery_id, op)),
+                    Posted::Front(_) => None,
+                },
+            )
             .collect())
     }
 
@@ -1151,16 +1178,19 @@ impl Inbox {
     }
 }
 
-/// As [`Inbox::mark_done`], on the control pool `pool`. A front read
-/// answers on its own task, and that task holds no inbox.
+/// As [`Inbox::mark_done`], on the control pool `pool` with the codecs
+/// `codecs`. A front read answers on its own task, and that task holds no
+/// inbox.
 async fn mark_done_in(
-    pool: &Pool<RuntimeConnection>,
+    (pool, codecs): (&Pool<RuntimeConnection>, &PayloadCodecs),
     id: &str,
     outcome: &InboxOutcome,
     target: Option<ExecutionId>,
     epoch: u64,
 ) -> Result<bool, String> {
-    let outcome = serde_json::to_string(outcome).map_err(|error| format!("inbox done: {error}"))?;
+    let outcome = outcome
+        .sealed_json(codecs)
+        .map_err(|error| format!("inbox done: {error}"))?;
     let id = id.to_owned();
     let target = target.map(|target| target.to_string());
     let epoch = i64::try_from(epoch).unwrap_or(i64::MAX);
@@ -1208,6 +1238,11 @@ enum Pending {
     /// A front op of a newer build: its tag names an op that this build
     /// does not know. The drain answers it with a refusal.
     UnknownFront(String),
+    /// A front op whose payload does not open under the codecs of this
+    /// process, such as a field sealed under a retired key. The drain
+    /// answers it with a refusal, so the front does not wait out its
+    /// deadline.
+    UnopenedFront(String),
     /// A row that holds no op. The drain passes it.
     Unreadable,
 }
@@ -1219,16 +1254,58 @@ enum Pending {
 /// that this build cannot give. The refusal names the op, and the kind of
 /// a generic write. Any other row that does not parse stays
 /// with a warning, as before.
-fn pending_of(id: &str, json: &str) -> Pending {
-    match parse_op(id, json) {
-        Some(Posted::Relay(op)) => return Pending::Relay(op),
-        Some(Posted::Front(op)) => return Pending::Front(op),
-        None => {}
+fn pending_of(codecs: &PayloadCodecs, id: &str, json: &str) -> Pending {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(json) else {
+        tracing::warn!(delivery_id = %id, "an inbox row holds no JSON");
+        return Pending::Unreadable;
+    };
+    if let Err(error) = visit_posted(&mut value, &mut |kind, field| {
+        open_field(codecs, kind, field)
+    }) {
+        let kind = unopened(&error);
+        tracing::warn!(delivery_id = %id, error_kind = kind, "an inbox row does not open");
+        return super::front::op_name(&value).map_or(Pending::Unreadable, Pending::UnopenedFront);
     }
-    serde_json::from_str::<serde_json::Value>(json)
-        .ok()
-        .and_then(|value| super::front::op_name(&value))
-        .map_or(Pending::Unreadable, Pending::UnknownFront)
+    match posted_of(id, value.clone()) {
+        Some(Posted::Relay(op)) => Pending::Relay(op),
+        Some(Posted::Front(op)) => Pending::Front(op),
+        None => super::front::op_name(&value).map_or(Pending::Unreadable, Pending::UnknownFront),
+    }
+}
+
+/// The outcome of the refusal of a front op `front` whose payload does not
+/// open, with no run.
+fn refuse_unopened(front: &str) -> Result<(InboxOutcome, Option<ExecutionId>), String> {
+    front_outcome(super::front::FrontAnswer::unopened_op(front))
+}
+
+/// Call `visit` on each payload field of the JSON form `value` of a relay
+/// op or a front op. Each kind reads its own tag, so one of the two calls
+/// finds no field.
+fn visit_posted(
+    value: &mut serde_json::Value,
+    visit: &mut autumn_harvest_sqlite::FieldVisit<'_>,
+) -> autumn_harvest::error::HarvestResult<usize> {
+    Ok(InboxOp::visit_json(value, visit)? + FrontOp::visit_json(value, visit)?)
+}
+
+/// The JSON text of the relay op or the front op `op`, each payload field
+/// sealed under `codecs`.
+fn sealed_text(
+    codecs: &PayloadCodecs,
+    op: &impl serde::Serialize,
+) -> autumn_harvest::error::HarvestResult<String> {
+    let mut value = serde_json::to_value(op)?;
+    visit_posted(&mut value, &mut |kind, field| {
+        seal_field(codecs, kind, field)
+    })?;
+    Ok(serde_json::to_string(&value)?)
+}
+
+/// The kind of a codec error, for a log line or a refusal. A codec message
+/// can hold any text, so it never leaves the process.
+const fn unopened(error: &autumn_harvest::HarvestError) -> &'static str {
+    autumn_harvest::codec_rotation::sweep_error_kind(error)
 }
 
 /// The outcome of the refusal of a front op `front` that this build does
@@ -1246,9 +1323,28 @@ fn front_outcome(
     Ok((InboxOutcome::Front(value), target))
 }
 
-/// The op of the row `id`, or `None` with a warning when it does not parse.
-fn parse_op(id: &str, json: &str) -> Option<Posted> {
-    serde_json::from_str(json)
+/// The op of the row `id`, each sealed field opened under `codecs`, or
+/// `None` with a warning when it does not open or parse.
+fn parse_op(codecs: &PayloadCodecs, id: &str, json: &str) -> Option<Posted> {
+    let mut value = serde_json::from_str::<serde_json::Value>(json)
+        .inspect_err(|error| {
+            tracing::warn!(delivery_id = %id, %error, "an inbox row holds no JSON");
+        })
+        .ok()?;
+    if let Err(error) = visit_posted(&mut value, &mut |kind, field| {
+        open_field(codecs, kind, field)
+    }) {
+        let kind = unopened(&error);
+        tracing::warn!(delivery_id = %id, error_kind = kind, "an inbox row does not open");
+        return None;
+    }
+    posted_of(id, value)
+}
+
+/// The op of the opened JSON form `value` of the row `id`, or `None` with a
+/// warning when it does not parse.
+fn posted_of(id: &str, value: serde_json::Value) -> Option<Posted> {
+    serde_json::from_value(value)
         .inspect_err(|error| {
             tracing::warn!(delivery_id = %id, %error, "an inbox row holds no op that this build reads");
         })
@@ -2246,6 +2342,153 @@ mod tests {
         );
         assert!(stored.contains("_harvest_erased"), "{stored}");
         driver.shutdown().await;
+    }
+
+    /// A test cipher: it reverses the bytes. So a sealed field holds no
+    /// plain text, and the open gives the value back.
+    #[derive(Debug)]
+    struct Reverse;
+
+    impl autumn_harvest::payload_codec::PayloadCodec for Reverse {
+        fn codec_id(&self) -> &'static str {
+            "reverse"
+        }
+
+        fn encode(&self, raw: &[u8]) -> Result<Vec<u8>, autumn_harvest::payload_codec::CodecError> {
+            Ok(raw.iter().rev().copied().collect())
+        }
+
+        fn decode(
+            &self,
+            encoded: &[u8],
+        ) -> Result<Vec<u8>, autumn_harvest::payload_codec::CodecError> {
+            Ok(encoded.iter().rev().copied().collect())
+        }
+    }
+
+    /// The codecs of [`Reverse`].
+    fn reverse_codecs() -> PayloadCodecs {
+        let mut codecs = PayloadCodecs::default();
+        codecs.set_default(Arc::new(Reverse));
+        codecs
+    }
+
+    /// The text that the sealed rows must not hold in clear.
+    const SEALED_MARKER: &str = "inbox-sealed-marker";
+
+    /// The control database holds a relayed signal payload and the output
+    /// of an await only as codec envelopes. The drain opens them, so the
+    /// signal lands and the relay reads the output. An erasure still
+    /// tombstones the sealed fields, with no codec.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_inbox_seals_each_payload_with_the_codecs_of_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = inbox(dir.path()).await.with_codecs(reverse_codecs());
+        let (harvest, driver) = file(&dir.path().join("slot.harvest.db"), 1);
+        let exec = target(&harvest).await;
+        let go = InboxOp::Signal {
+            target: exec,
+            by_id: false,
+            signal_name: "go".to_owned(),
+            payload: json!({ "secret": SEALED_MARKER }),
+            key: "relay:caller:sealed".to_owned(),
+        };
+        inbox.post("signal", &slot_key(), &go).await.expect("post");
+        let (op, _) = row_of(&inbox, "signal").await;
+        assert!(
+            !op.contains(SEALED_MARKER),
+            "the op holds the payload: {op}"
+        );
+        assert!(
+            op.contains(autumn_harvest::payload_codec::CODEC_ENVELOPE_KEY),
+            "{op}"
+        );
+
+        let await_op = InboxOp::Await {
+            await_id: autumn_harvest::ExternalAwaitId::new(),
+            target: exec,
+        };
+        inbox
+            .post("await", &slot_key(), &await_op)
+            .await
+            .expect("post");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let outcome = loop {
+            inbox.drain(&harvest, &slot_key()).await.expect("drain");
+            if let Some(outcome) = inbox.outcome("await").await.expect("the outcome") {
+                break outcome;
+            }
+            assert!(std::time::Instant::now() < deadline, "the await never ends");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(signals_of(&harvest, exec).await, 1, "the signal landed");
+        let opened = serde_json::to_string(&outcome).unwrap();
+        assert!(
+            opened.contains(SEALED_MARKER),
+            "the relay reads the output: {opened}"
+        );
+        let (_, stored) = row_of(&inbox, "await").await;
+        let stored = stored.expect("a DONE outcome");
+        assert!(
+            !stored.contains(SEALED_MARKER),
+            "the outcome holds the output: {stored}"
+        );
+        assert!(
+            stored.contains(autumn_harvest::payload_codec::CODEC_ENVELOPE_KEY),
+            "{stored}"
+        );
+
+        inbox
+            .erase_outcomes(&[exec.to_string()])
+            .await
+            .expect("the inbox erasure");
+        for id in ["signal", "await"] {
+            let (op, outcome) = row_of(&inbox, id).await;
+            let row = format!("{op} {}", outcome.unwrap_or_default());
+            assert!(
+                !row.contains(autumn_harvest::payload_codec::CODEC_ENVELOPE_KEY),
+                "an erased row keeps an envelope: {row}"
+            );
+        }
+        driver.shutdown().await;
+    }
+
+    /// A front op seals its payload fields by the rule of each field, and a
+    /// drain opens them. The search attributes stay in clear, as the file
+    /// keeps them.
+    #[test]
+    fn a_front_op_seals_its_payload_and_opens_it_again() {
+        let codecs = reverse_codecs();
+        let op: FrontOp = serde_json::from_value(json!({
+            "front": "signal",
+            "exec": ExecutionId::new(),
+            "name": "go",
+            "payload": { "secret": SEALED_MARKER },
+            "idempotency_key": null,
+        }))
+        .expect("a front signal");
+        let sealed = sealed_text(&codecs, &op).expect("the seal");
+        assert!(!sealed.contains(SEALED_MARKER), "{sealed}");
+        let Some(Posted::Front(opened)) = parse_op(&codecs, "front", &sealed) else {
+            panic!("the row opens: {sealed}");
+        };
+        let FrontOp::Signal { payload, .. } = *opened else {
+            panic!("a signal");
+        };
+        assert_eq!(payload, json!({ "secret": SEALED_MARKER }));
+        // A row of an older build holds clear fields. A read takes them.
+        let clear = serde_json::to_string(&op).unwrap();
+        assert!(matches!(
+            parse_op(&codecs, "front", &clear),
+            Some(Posted::Front(_))
+        ));
+        // A process with other keys cannot open the row, so the drain
+        // refuses it and names no codec text.
+        let other = PayloadCodecs::default();
+        assert!(matches!(
+            pending_of(&other, "front", &sealed),
+            Pending::UnopenedFront(name) if name == "signal"
+        ));
     }
 
     /// The op and the outcome JSON of the row `id`, read raw.

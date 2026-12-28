@@ -185,6 +185,7 @@ async fn run_body(
         admission,
         metrics: &metrics,
         worker_build: "",
+        task_outcomes: None,
         write_ledger: None,
         progress: None,
         max_result_bytes: None,

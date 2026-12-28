@@ -223,6 +223,7 @@ async fn served_on(
         admission: &admission,
         metrics,
         worker_build: SERVING_BUILD,
+        task_outcomes: None,
         write_ledger: None,
         progress: None,
         max_result_bytes: None,

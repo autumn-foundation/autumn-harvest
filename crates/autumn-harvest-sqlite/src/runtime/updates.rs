@@ -71,6 +71,8 @@ impl SqliteRuntime {
     /// - [`SqliteError::UpdateRejected`] if the validator rejects `input` or
     ///   panics.
     /// - [`SqliteError::UpdateHandlerNotFound`] if no handler has the name.
+    /// - [`SqliteError::UpdateBuildIncompatible`] if the worker build of
+    ///   this runtime may not run the build of the run.
     /// - [`SqliteError::WorkflowPanicked`] or [`SqliteError::TaskFailed`] if
     ///   the replay that rebuilds the handlers panics or does not settle.
     /// - [`SqliteError::NonDeterministic`] if that replay diverges from the
@@ -166,6 +168,17 @@ impl SqliteRuntime {
         // does not queue it, as on Postgres.
         if store::execution_state(&self.conn, exec)? == crate::pause::PAUSED_STATE {
             return Err(SqliteError::WorkflowPaused { execution_id: exec });
+        }
+        // The handler runs in this process. A run of a build that this
+        // worker may not run takes no handler of this process. A Postgres
+        // workflow task goes only to a compatible worker too.
+        let config = store::run_config(&self.conn, exec)?;
+        if !self.runs_build_of(&config)? {
+            return Err(SqliteError::UpdateBuildIncompatible {
+                execution_id: exec,
+                assigned_build: config.assigned_build().unwrap_or_default().to_owned(),
+                worker_build: self.worker_build.clone(),
+            });
         }
         let workflow_name = store::workflow_name_of(&self.conn, exec)?;
         let handler = *self
