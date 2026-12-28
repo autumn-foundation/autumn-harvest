@@ -204,8 +204,11 @@ breaker skips the rate gate, as on Postgres. The age runs from the later of
 the due time and the schedule time of the task.
 
 **Sampler.** The plugin runs one sampler in each process that drives a
-file. Each sample reads every Harvest file: the control file, each tenant
-file and each slot file. It keeps the maximum age of each queue. In a slot
+file. Each sample reads every Harvest file: the control file, each slot
+file, and with per-tenant Harvest each tenant file that the process drives.
+It keeps the maximum age of each queue. A tenant file that closes during a
+sample drops out of that sample. A closed tenant file is not read until a
+start or a wake opens it again. In a slot
 fleet with many hosts, the owner of a slot of another host answers its
 read. So each process sees the backlog of the whole app, as each Postgres
 replica reads every shard pool. A file that cannot be read fails the
@@ -221,6 +224,7 @@ Postgres actor, route and summary.
 when they create a run, `batch_start`, re-run and fork. The check runs in
 the start transaction, after the manual gates. So a start that a gate
 blocks still gets `503`. An atomic batch of shed items gets `429` with
-`Retry-After`. Starts from inside the engine never shed: schedules,
+`Retry-After`. An atomic batch where a gate also blocks an item gets the
+gate conflict, with each refused item named, as on Postgres. Starts from inside the engine never shed: schedules,
 completion triggers, webhook and connector triggers, agent tools and
 the fire of a held start.

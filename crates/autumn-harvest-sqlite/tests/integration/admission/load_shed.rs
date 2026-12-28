@@ -8,6 +8,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use autumn_harvest::admission_gate::GateScope;
 use autumn_harvest::batch_start::{BatchStartItem, BatchStartItemStatus};
 use autumn_harvest::fork_plan::WorkflowForkRequest;
 use autumn_harvest::load_shed::{LoadShedConfig, LoadShedPolicy, LoadShedder};
@@ -300,6 +301,60 @@ async fn a_batch_rejects_each_shed_item() {
     assert_eq!(rejected.len(), 2);
     assert_eq!(retry_after_secs, Some(7));
     assert_eq!(run_count(&rt, "shed_plain"), 0);
+}
+
+/// Mirrors the gate-first order of the Postgres batch route. In an atomic
+/// batch, an item that a gate and the shedder both refuse gets the gate
+/// error. The batch then gets the conflict answer with no `Retry-After`,
+/// so a caller does not retry an operator block.
+#[tokio::test]
+async fn an_atomic_batch_meets_the_gates_before_the_shedder() {
+    let (mut rt, _clock, _spy, _shedder) = shedding();
+    let gate = rt
+        .create_admission_gate(
+            &GateScope::WorkflowName("shed_plain".to_string()),
+            "freeze",
+            None,
+            "ops",
+            None,
+        )
+        .unwrap();
+    let mut waiting = item("g-2");
+    waiting.workflow_name = "shed_waiting".to_string();
+    let report = rt
+        .batch_start(&BatchStartRequest {
+            items: vec![item("g-1"), waiting],
+            atomic: true,
+        })
+        .unwrap();
+    let BatchStartReport::Rejected {
+        message,
+        rejected,
+        retry_after_secs,
+    } = report
+    else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        message,
+        "2 of 2 items blocked by admission gate; no executions inserted (atomic=true)"
+    );
+    assert_eq!(retry_after_secs, None);
+    assert_eq!(rejected[0].index, 0);
+    assert_eq!(
+        rejected[0].error.as_deref(),
+        Some(format!("admission blocked by gate {}: freeze", gate.id.0).as_str())
+    );
+    assert_eq!(rejected[1].index, 1);
+    assert!(
+        rejected[1]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("load shed on queue 'default'")),
+        "{rejected:?}"
+    );
+    assert_eq!(run_count(&rt, "shed_plain"), 0);
+    assert_eq!(run_count(&rt, "shed_waiting"), 0);
 }
 
 /// A rerun and a fork admit a fresh run, so they shed, as on Postgres.

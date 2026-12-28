@@ -501,7 +501,7 @@ impl SqliteRuntime {
                 Err(error) => return Ok(aborted(at[local], &workflow_id, &error)),
             }
         }
-        if let Some(report) = self.shed_atomic(items.len(), &prepared, at) {
+        if let Some(report) = self.shed_atomic(items.len(), items, &prepared, at)? {
             return Ok(report);
         }
         let mut results = Vec::with_capacity(prepared.len());
@@ -549,25 +549,54 @@ impl SqliteRuntime {
 }
 
 impl SqliteRuntime {
-    /// The `429` answer of an atomic batch when load shedding refuses one
-    /// or more of its `prepared` items, as on Postgres. `None` when no item
-    /// sheds.
+    /// The answer of an atomic batch when load shedding refuses one or more
+    /// of its `prepared` items, as on Postgres. `None` when no item sheds.
+    ///
+    /// Each item meets the admission gates first, so an item that a gate
+    /// and the shedder both refuse gets the gate error. The answer is `429`
+    /// with `Retry-After` only when each refused item sheds. A gate block
+    /// keeps the conflict answer, so a caller does not retry an operator
+    /// block.
     ///
     /// Each item is checked before the transaction, so the answer names
-    /// every shed item. The check in the transaction still decides: a queue
-    /// that trips after this check aborts the batch there.
+    /// every refused item. The checks in the transaction still decide: a
+    /// queue that trips after this check aborts the batch there.
     fn shed_atomic(
         &self,
         count: usize,
+        items: &[BatchStartItem],
         prepared: &[(usize, String, Prepared)],
         at: &[usize],
-    ) -> Option<BatchStartReport> {
-        let shedder = self.load_shedder.as_deref()?;
+    ) -> SqliteResult<Option<BatchStartReport>> {
+        let Some(shedder) = self.load_shedder.as_deref() else {
+            return Ok(None);
+        };
         let mut rejected = Vec::new();
+        let mut blocked = Vec::new();
         let mut last = None;
         for (local, workflow_id, item) in prepared {
-            let checked =
-                super::admission::gate::shed(Some(shedder), &*self.metrics, item.config.queue());
+            let name = items[*local].workflow_name.as_str();
+            let queue = item.config.queue();
+            let run = super::admission::gate::NewRun {
+                workflow_name: name,
+                queue,
+                owner: self.gate_owner(name),
+            };
+            let gate = super::admission::gate::blocking_gate(
+                &self.conn,
+                super::admission::gate::gate_source!(self),
+                run,
+                super::admission::gate::OnUnread::Refuse,
+            )?;
+            if let Some(gate) = gate {
+                let error = SqliteError::AdmissionBlocked {
+                    gate_id: gate.id.0,
+                    reason: gate.reason.clone(),
+                };
+                blocked.push((at[*local], workflow_id.clone(), error, gate));
+                continue;
+            }
+            let checked = super::admission::gate::shed(Some(shedder), &*self.metrics, queue);
             if let Err(error @ SqliteError::LoadShed { .. }) = checked {
                 rejected.push(rejection(
                     at[*local],
@@ -584,17 +613,37 @@ impl SqliteRuntime {
             ..
         }) = last
         else {
-            return None;
+            // No item sheds. The transaction reports a gate block, as
+            // before, and counts it there.
+            return Ok(None);
         };
-        Some(BatchStartReport::Rejected {
+        if blocked.is_empty() {
+            return Ok(Some(BatchStartReport::Rejected {
+                message: format!(
+                    "{} of {count} items shed on queue '{queue}'; no executions inserted \
+                     (atomic=true)",
+                    rejected.len()
+                ),
+                rejected,
+                retry_after_secs: Some(retry_after_secs),
+            }));
+        }
+        // A gate blocks at least one item. The batch gets the conflict
+        // answer, and each refused item is named, as on Postgres.
+        for (index, workflow_id, error, gate) in blocked {
+            super::admission::gate::count_block(&*self.metrics, &gate);
+            rejected.push(rejection(index, Some(workflow_id), error.to_string(), None));
+        }
+        rejected.sort_by_key(|item| item.index);
+        Ok(Some(BatchStartReport::Rejected {
             message: format!(
-                "{} of {count} items shed on queue '{queue}'; no executions inserted \
+                "{} of {count} items blocked by admission gate; no executions inserted \
                  (atomic=true)",
                 rejected.len()
             ),
             rejected,
-            retry_after_secs: Some(retry_after_secs),
-        })
+            retry_after_secs: None,
+        }))
     }
 }
 

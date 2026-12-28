@@ -25,6 +25,7 @@ use autumn_harvest::load_shed::{
 };
 use autumn_harvest::models::NewAuditRecord;
 use autumn_harvest::telemetry::MetricsRecorder;
+use autumn_web::fleet_layout::FleetDbKey;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -134,6 +135,25 @@ fn merge_ages(ages: &mut HashMap<String, f64>, rows: Vec<(String, f64)>) {
     }
 }
 
+/// The tenant files whose driver runs in this process, with per-tenant
+/// Harvest. A slot fleet reads its slots through the fan-out, so it gives
+/// none here. A front process drives no file.
+fn tenant_files(state: &ApiState) -> Vec<(FleetDbKey, HarvestSqlite)> {
+    let Some(fleet) = state
+        .fleet
+        .get()
+        .filter(|fleet| fleet.slot_placement().is_none() && !fleet.is_front())
+    else {
+        return Vec::new();
+    };
+    fleet
+        .running_files()
+        .running
+        .into_iter()
+        .map(|(key, _, handle)| (key, handle))
+        .collect()
+}
+
 /// The Harvest files of one app, read through their handles.
 struct StateFiles {
     state: ApiState,
@@ -161,6 +181,22 @@ impl AgeFiles for StateFiles {
                 .await
                 .map_err(|error| format!("shard {shard_id}: {error}"))?;
             merge_ages(&mut ages, rows);
+        }
+        // Per-tenant Harvest: each tenant file that this process drives.
+        // The fan-out above covers the control file only. A tenant file can
+        // close during the sample. Its driver then stops, so the sample
+        // leaves it out and does not fail.
+        for (key, handle) in tenant_files(&self.state) {
+            let read = ReadOldestPendingAges {
+                queues: queues.to_vec(),
+                circuit_breaker_activities: self.circuit_breaker_activities.clone(),
+            };
+            match handle.forward(read).await {
+                Ok(rows) => merge_ages(&mut ages, rows),
+                Err(error) => {
+                    tracing::debug!(tenant = %key, %error, "load shed sample skips a closed tenant");
+                }
+            }
         }
         Ok(ages)
     }
