@@ -46,6 +46,7 @@ impl HarvestPlugin {
             durable_route_max_chain_steps: crate::durable_route::DEFAULT_MAX_CHAIN_STEPS,
             durable_route_max_streams: crate::durable_route::DEFAULT_MAX_STREAMS,
             cost_deferral: crate::cost::CostDeferral::default(),
+            concurrency_raise_settle_delay: None,
             #[cfg(feature = "sqlite")]
             sqlite_path: None,
             #[cfg(feature = "sqlite")]
@@ -373,6 +374,19 @@ impl HarvestPlugin {
     #[must_use]
     pub const fn cost_hold_recheck(mut self, recheck: std::time::Duration) -> Self {
         self.cost_deferral.recheck = Some(recheck);
+        self
+    }
+
+    /// Set the base wait of the settle passes after a raise of a
+    /// concurrency limit.
+    ///
+    /// Another process applies a new limit only after its cache reloads. A
+    /// run that it starts before then stores the old limit. The settle
+    /// passes raise that run later, at multiples of this wait. The default
+    /// is a little more than the cache lifetime. Both backends use it.
+    #[must_use]
+    pub const fn concurrency_raise_settle_delay(mut self, delay: std::time::Duration) -> Self {
+        self.concurrency_raise_settle_delay = Some(delay);
         self
     }
 

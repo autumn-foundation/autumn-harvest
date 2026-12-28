@@ -708,3 +708,74 @@ async fn distinct_deliveries_sharing_an_upstream_idempotency_key_are_not_collaps
         "the shared upstream Idempotency-Key header must not collapse two distinct orders"
     );
 }
+
+#[webhook(path = "/hooks/queued-orders", starts = "order_flow", queue = "fast")]
+fn map_queued_order(_ctx: &WebhookCtx, evt: OrderEvent) -> Result<WorkflowId, String> {
+    Ok(WorkflowId::new(format!("qorder-{}", evt.order_id)))
+}
+
+/// The queue of a `#[webhook(queue = ..)]` binding reaches the run that it
+/// starts. Twin: `queue_parity::a_webhook_queue_and_a_connector_queue_reach_the_run`
+/// on SQLite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_webhook_queue_reaches_the_run() {
+    #[derive(diesel::QueryableByName)]
+    struct QueueRow {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        queue_name: String,
+    }
+
+    let db = WebhookTestDb::get().await;
+    unsafe {
+        std::env::set_var("AUTUMN_DATABASE__URL", db.url());
+    }
+    autumn_web::migrate::run_pending(db.url(), autumn_web::migrate::FRAMEWORK_MIGRATIONS)
+        .expect("failed to run framework migrations");
+    autumn_web::migrate::run_pending(db.url(), autumn_harvest::MIGRATIONS)
+        .expect("failed to run Harvest migrations");
+
+    let mut config = autumn_web::config::AutumnConfig::default();
+    config.security.webhooks = WebhookConfig {
+        endpoints: vec![
+            WebhookEndpointConfig::generic("queued-orders", "/hooks/queued-orders", SECRET)
+                .without_replay_protection(),
+        ],
+        ..Default::default()
+    };
+    let client = TestApp::new()
+        .config(config)
+        .plugin(
+            HarvestPlugin::new()
+                .workflows(workflows![order_flow])
+                .webhooks(webhooks![map_queued_order])
+                .worker(WorkerConfig::default())
+                .api("/api/harvest"),
+        )
+        .with_db(db.pool())
+        .build();
+
+    let order = uuid::Uuid::new_v4().simple().to_string();
+    let body = serde_json::to_vec(&serde_json::json!({ "order_id": order })).unwrap();
+    let response = client
+        .post("/hooks/queued-orders")
+        .header("X-Webhook-Signature", &sign(&body))
+        .header("X-Webhook-Delivery", &format!("dlv-{order}"))
+        .body(body)
+        .send()
+        .await;
+    response.assert_status(202);
+    let accepted: serde_json::Value = response.json();
+    let exec_id = accepted["workflow_exec_id"]
+        .as_str()
+        .expect("workflow_exec_id present")
+        .to_owned();
+
+    let mut conn = db.pool().get().await.expect("pool conn");
+    let row =
+        diesel::sql_query("SELECT queue_name FROM harvest_workflow_executions WHERE id = $1::uuid")
+            .bind::<diesel::sql_types::Text, _>(&exec_id)
+            .get_result::<QueueRow>(&mut conn)
+            .await
+            .expect("queue query");
+    assert_eq!(row.queue_name, "fast");
+}

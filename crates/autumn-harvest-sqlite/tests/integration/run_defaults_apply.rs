@@ -29,7 +29,9 @@ use autumn_harvest::policy::{RetryPolicy, Schedule, WorkflowSchedule};
 use autumn_harvest::prelude::*;
 use autumn_harvest::quota::{QuotaLimitsPatch, QuotaResource};
 use autumn_harvest::run_default_rules::RunDefaultChange;
-use autumn_harvest::run_defaults::{CapRaise, RUN_DEFAULTS_TTL, RunDefaultPatch, RunDefaultsCache};
+use autumn_harvest::run_defaults::{
+    CapRaise, RECOMPUTE_BATCH, RUN_DEFAULTS_TTL, RunDefaultPatch, RunDefaultsCache,
+};
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::{ParentClosePolicy, UpdateId, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
@@ -1522,6 +1524,28 @@ async fn a_lower_limit_changes_no_run() {
     assert_eq!(raise(&f, None, 2).raised, 0);
     assert_eq!(stored_limit(&f, first), Some(5));
     assert_eq!(stored_limit(&f, second), Some(5));
+}
+
+/// The raise runs in batches and still reaches each open run. Twin:
+/// `the_raise_pass_crosses_a_batch_boundary`.
+#[tokio::test]
+async fn the_raise_pass_crosses_a_batch_boundary() {
+    let mut f = keyed_fixture();
+    f.set("rd_keyed", limit_patch(1));
+    let rows = usize::try_from(RECOMPUTE_BATCH).expect("batch fits") + 1;
+    let runs: Vec<ExecutionId> = (0..rows)
+        .map(|i| keyed_start(&mut f, "rd_keyed", &format!("k{i}")))
+        .collect();
+    f.set("rd_keyed", limit_patch(2));
+
+    let raised = raise(&f, None, 2);
+
+    assert_eq!(raised.raised, u64::try_from(rows).expect("fits"));
+    assert!(!raised.superseded);
+    let first = runs.first().copied().expect("a first run");
+    let last = runs.last().copied().expect("a last run");
+    assert_eq!(stored_limit(&f, first), Some(2));
+    assert_eq!(stored_limit(&f, last), Some(2), "the run past the batch");
 }
 
 /// A newer change stops an older raise, so two changes never undo each
