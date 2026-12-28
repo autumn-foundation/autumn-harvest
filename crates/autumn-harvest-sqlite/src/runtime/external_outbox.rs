@@ -254,7 +254,7 @@ impl SqliteRuntime {
     ) -> SqliteResult<(InboxOutcome, Option<ExecutionId>)> {
         let now = (self.now_fn)().as_millisecond();
         let tx = self.conn.transaction()?;
-        if let Some(stored) = outbox::applied_row(&tx, id)? {
+        if let Some(stored) = outbox::applied_row(&tx, &self.payload_codecs, id)? {
             if !stored.0.is_miss() {
                 return Ok(stored);
             }
@@ -264,7 +264,7 @@ impl SqliteRuntime {
         let outcome = op_in(&tx, op, now, &effects)?;
         let source = source_of(&tx, op, &outcome)?;
         if outcome.is_final() {
-            outbox::record_applied(&tx, id, &outcome, source, now)?;
+            outbox::record_applied(&tx, &self.payload_codecs, id, &outcome, source, now)?;
         }
         tx.commit()?;
         Ok((outcome, source))
@@ -281,7 +281,7 @@ impl SqliteRuntime {
     ///
     /// Returns a persistence error if the read fails, or a corrupt outcome.
     pub fn inbox_applied(&self, id: &str) -> SqliteResult<Option<InboxOutcome>> {
-        Ok(outbox::applied_row(&self.conn, id)?.map(|(outcome, _)| outcome))
+        Ok(outbox::applied_row(&self.conn, &self.payload_codecs, id)?.map(|(outcome, _)| outcome))
     }
 
     /// Record that this file applied the inbox row `id` with `outcome`.
@@ -311,9 +311,16 @@ impl SqliteRuntime {
             None => false,
         };
         if erased {
-            outbox::record_applied(&tx, id, &outcome.erased()?, target, now)?;
+            outbox::record_applied(
+                &tx,
+                &self.payload_codecs,
+                id,
+                &outcome.erased()?,
+                target,
+                now,
+            )?;
         } else {
-            outbox::record_applied(&tx, id, outcome, target, now)?;
+            outbox::record_applied(&tx, &self.payload_codecs, id, outcome, target, now)?;
         }
         tx.commit()?;
         Ok(())
@@ -379,7 +386,7 @@ impl SqliteRuntime {
         }
         let mut applied = 0;
         for (id, op) in rows {
-            if outbox::applied_row(&self.conn, id)?.is_none() {
+            if outbox::applied_row(&self.conn, &self.payload_codecs, id)?.is_none() {
                 self.apply_inbox(id, op)?;
                 applied += 1;
             }

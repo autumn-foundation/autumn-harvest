@@ -103,8 +103,9 @@ pub const ERASURE_TOMBSTONE_KEY: &str = "_harvest_erased";
 ///
 /// These are the same keys used by [`crate::payload_codec`] and
 /// [`crate::history_export`] so all three subsystems agree on what is
-/// considered a payload field.
-const PAYLOAD_FIELDS: &[&str] = &[
+/// considered a payload field. [`tombstone_payload_fields`] tombstones
+/// each of them. A store that seals a copy of an event seals the same keys.
+pub const PAYLOAD_FIELDS: &[&str] = &[
     "input",
     "output",
     "payload",
@@ -1378,11 +1379,17 @@ mod db {
     /// source. And a sealed copy that a rebalance left forwards the
     /// cascade to the live copy, which answers the gate. A legacy child id
     /// that names no shard of the pool was never placed by the relay, so the
-    /// cascade passes over it. Without a pool, such an id is a failure.
+    /// cascade passes over it. Without a pool, the cascade reads the
+    /// installed router and pool instead. A deployment of one shard places
+    /// no child on another shard. A legacy id names no shard of the router.
+    /// So the cascade passes over both. A process with no installed pool
+    /// and no router knows neither, so each such child stays a failure.
+    /// Each other child of another shard is a failure that names it.
     ///
-    /// A purge removes the history of a parent. A summary-only parent then
-    /// keeps its outbox rows only, so a delivered child of a purged parent
-    /// is not reached. Erase that child by its own id.
+    /// A purge removes the history of a parent. The purge keeps each child
+    /// on another shard as a link of the summary, so the cascade still
+    /// reaches a delivered child. A parent purged before the links existed
+    /// has none. Erase a delivered child of such a parent by its own id.
     ///
     /// # Errors
     ///
@@ -2313,12 +2320,17 @@ mod db {
         // now, which a rebalance can change. A child id that names no shard
         // of the pool is a legacy id. The relay never placed such a child.
         let own = own_shard.map_or_else(|| exec_id.shard(), ShardId::new);
-        let started = collect_started_child_ids(conn, exec_id).await?;
-        let unplaced = |child: ExecutionId| {
-            pool.is_some_and(|pool| {
-                pool.exact_pool_for(pool.routed_shard_for_execution(child))
-                    .is_none()
-            })
+        // A purge removes the history. The summary keeps the children on
+        // other shards as links. `remote_children` takes each child once.
+        let mut started = collect_started_child_ids(conn, exec_id).await?;
+        started.extend(crate::summary_child_links::of_parent(conn, exec_id).await?);
+        let deployment = pool.is_none().then(DeploymentShards::installed);
+        let unplaced = |child: ExecutionId| match (pool, &deployment) {
+            (Some(pool), _) => pool
+                .exact_pool_for(pool.routed_shard_for_execution(child))
+                .is_none(),
+            (None, Some(deployment)) => deployment.never_placed(child),
+            (None, None) => false,
         };
         for remote in remote_children(&[], &started, own, |child| {
             visited.contains(&child.as_uuid()) || unplaced(child)
@@ -2351,6 +2363,98 @@ mod db {
         }
 
         Ok((children, skipped_children, failures))
+    }
+
+    /// The shards of the deployment, for an erasure with no pool.
+    ///
+    /// The erasure then cannot reach another shard. It reads the installed
+    /// router and pool to know which child ids name a shard at all.
+    struct DeploymentShards {
+        /// `true` when this process installed a pool or a router. A
+        /// maintenance process with a connection only knows no topology.
+        known: bool,
+        /// `false` when the installed pool and router name at most one
+        /// shard. An unreadable pool lock reads as more than one.
+        multi_shard: bool,
+        /// The installed router, if any.
+        router: Option<crate::shard::ShardRouter>,
+    }
+
+    impl DeploymentShards {
+        /// The shards of the installed router and pool.
+        fn installed() -> Self {
+            let router = crate::external_target_location::global_router_snapshot();
+            // An unreadable pool lock counts as an installed pool, so the
+            // multi-shard answer below decides.
+            let pool = crate::shard::GLOBAL_SHARDED_POOL
+                .read()
+                .map_or(true, |guard| guard.is_some());
+            Self {
+                known: pool || router.is_some(),
+                multi_shard: crate::external_target_location::deployment_is_multi_shard(),
+                router,
+            }
+        }
+
+        /// `true` when no run can live on the shard that `child` names, so
+        /// the relay never placed it on another shard.
+        ///
+        /// A deployment of one shard places no child on another shard. A
+        /// legacy child id carries random high bytes. Such an id names no
+        /// readable shard of the router and no retired one. A process with
+        /// no installed pool and no router cannot tell. A deployment of
+        /// several shards with no router cannot tell either. In both cases
+        /// the child stays a failure that names it.
+        fn never_placed(&self, child: ExecutionId) -> bool {
+            if !self.known {
+                return false;
+            }
+            if !self.multi_shard {
+                return true;
+            }
+            let shard = child.shard();
+            self.router.as_ref().is_some_and(|router| {
+                !shard.is_unencoded()
+                    && !router.readable_shards().contains(&shard)
+                    && !ShardedDbPool::shard_is_retired(shard)
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod deployment_shards_tests {
+        use super::DeploymentShards;
+        use crate::types::{ExecutionId, ShardId};
+
+        #[test]
+        fn an_unknown_topology_places_every_child_somewhere() {
+            let unknown = DeploymentShards {
+                known: false,
+                multi_shard: false,
+                router: None,
+            };
+            assert!(!unknown.never_placed(ExecutionId::new_for_shard(ShardId::new(1))));
+        }
+
+        #[test]
+        fn a_known_single_shard_deployment_places_no_child_elsewhere() {
+            let single = DeploymentShards {
+                known: true,
+                multi_shard: false,
+                router: None,
+            };
+            assert!(single.never_placed(ExecutionId::new_for_shard(ShardId::new(1))));
+        }
+
+        #[test]
+        fn several_shards_with_no_router_keep_the_failure() {
+            let several = DeploymentShards {
+                known: true,
+                multi_shard: true,
+                router: None,
+            };
+            assert!(!several.never_placed(ExecutionId::new_for_shard(ShardId::new(1))));
+        }
     }
 
     /// Where [`erase_on_shard`] erases a child.

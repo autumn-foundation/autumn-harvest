@@ -494,6 +494,9 @@ pub(super) async fn run_local_activity_inline(
     // Issue #1804: the byte-cap breach measured at the decision start, if
     // any. The first cap gate below returns it before the handler runs.
     byte_cap_breach: Option<HistoryCapBreach>,
+    // Where the live chunks of each attempt go, as the chunks of a dispatched
+    // activity go. `None` drops them.
+    progress: Option<std::sync::Arc<dyn crate::activity_progress::ActivityProgressSink>>,
 ) -> HarvestResult<LocalActivityInlineOutcome> {
     let LocalActivityCommandBatch {
         pre_schedule_events,
@@ -758,6 +761,11 @@ pub(super) async fn run_local_activity_inline(
         .with_attempt(attempt)
         .with_max_attempts(max_attempts)
         .with_previous_failure(previous_failure.clone());
+        // A retry gets a new context, so its chunks count from 0 again.
+        let ctx = match &progress {
+            Some(sink) => ctx.with_progress_sink(std::sync::Arc::clone(sink)),
+            None => ctx,
+        };
         // Issue #782: contain a local-activity handler panic. Local activities
         // run inline in the workflow task, so an uncaught panic here would
         // unwind the whole workflow-task dispatch. Catch it and flatten it into

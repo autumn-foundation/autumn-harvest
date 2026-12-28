@@ -312,6 +312,7 @@ impl Server {
             admission: &ADMISSION,
             metrics: &self.metrics,
             worker_build: SERVING_BUILD,
+            task_outcomes: None,
             write_ledger: self.ledger.as_ref(),
             progress: self.progress.clone().map(|sink| {
                 sink as Arc<dyn autumn_harvest::activity_progress::ActivityProgressSink>

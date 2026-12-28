@@ -16,10 +16,7 @@ use autumn_harvest::audit::TARGET_WORKFLOW;
 use autumn_harvest::error::database_error;
 use autumn_harvest::payload_codec::LossyDecodeOutcome;
 use autumn_harvest::queue;
-use autumn_harvest::schema::{
-    harvest_events, harvest_signals, harvest_task_queue, harvest_timers,
-    harvest_workflow_executions,
-};
+use autumn_harvest::schema::{harvest_events, harvest_signals, harvest_task_queue, harvest_timers};
 use autumn_harvest::time::sql::SqlTimestamp;
 use autumn_harvest::types::ShardId;
 use autumn_harvest::{WorkflowEvent, external_task};
@@ -471,33 +468,6 @@ pub(super) async fn get_workflow_stack(
     // rows because parked workflow tasks represent several suspension causes (timers, activities,
     // children, etc.) and would over-report signal waits.
     let pending_signals = Vec::new();
-    let pending_child_workflows = harvest_workflow_executions::table
-        .filter(harvest_workflow_executions::parent_id.eq(Some(exec_uuid)))
-        .filter(harvest_workflow_executions::state.ne_all([
-            "COMPLETED",
-            "FAILED",
-            "CANCELLED",
-            "TIMED_OUT",
-            "CONTINUED_AS_NEW",
-            "TERMINATED",
-        ]))
-        .select((
-            harvest_workflow_executions::id,
-            harvest_workflow_executions::workflow_name,
-            harvest_workflow_executions::state,
-        ))
-        .load::<(uuid::Uuid, String, String)>(&mut conn)
-        .await
-        .map_err(database_error)?
-        .into_iter()
-        .map(
-            |(child_exec_id, child_workflow_name, state)| PendingChildWorkflow {
-                child_exec_id: child_exec_id.to_string(),
-                child_workflow_name,
-                state,
-            },
-        )
-        .collect::<Vec<_>>();
     if decoder.is_some() {
         // One best-effort audit row per stack read that decoded ≥1 envelope; audit_decoded_read
         // no-ops on an untouched outcome.
@@ -517,6 +487,22 @@ pub(super) async fn get_workflow_stack(
         )
         .await;
     }
+    // A child can live on another shard than its parent, so the read asks
+    // every shard. A relay row that waits for its start counts too. The
+    // fan-out takes a connection of each shard, so the handler gives its
+    // own back first. It never holds one slot while it waits for a second
+    // slot of the same pool.
+    drop(conn);
+    let pending_child_workflows =
+        super::open_children::open_children_on_shards(&api_state, exec_id)
+            .await
+            .into_iter()
+            .map(|child| PendingChildWorkflow {
+                child_exec_id: child.exec_id.to_string(),
+                child_workflow_name: child.workflow_name,
+                state: child.state,
+            })
+            .collect::<Vec<_>>();
     Ok(Json(WorkflowStackResponse {
         exec_id: exec_id.to_string(),
         workflow_id: execution.workflow_id,

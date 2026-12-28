@@ -101,6 +101,9 @@ pub fn child_ids(conn: &Connection, exec: ExecutionId) -> SqliteResult<Vec<Execu
 /// the result. The history is append-only, so it still names that child.
 /// The id is not a payload field, so an erased history keeps it. The read
 /// takes the stored text, so no codec key is needed.
+///
+/// A purge removes the history. The summary of the run keeps each started
+/// child as a link, so the links follow the history ids.
 pub fn started_child_ids(conn: &Connection, exec: ExecutionId) -> SqliteResult<Vec<ExecutionId>> {
     let [started, detached] = autumn_harvest::erase::CHILD_START_EVENT_TYPES;
     let mut stmt = conn.prepare_cached(
@@ -117,6 +120,19 @@ pub fn started_child_ids(conn: &Connection, exec: ExecutionId) -> SqliteResult<V
             id.parse()
                 .map_err(|_| SqliteError::corrupt("harvest_events.child_id"))?,
         );
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT child_exec_id FROM harvest_summary_child_links WHERE parent_exec_id = ?1 \
+         ORDER BY child_exec_id",
+    )?;
+    let links = stmt.query_map(params![exec.to_string()], |r| r.get::<_, String>(0))?;
+    for id in links {
+        let child: ExecutionId = id?
+            .parse()
+            .map_err(|_| SqliteError::corrupt("harvest_summary_child_links.child_exec_id"))?;
+        if !children.contains(&child) {
+            children.push(child);
+        }
     }
     Ok(children)
 }

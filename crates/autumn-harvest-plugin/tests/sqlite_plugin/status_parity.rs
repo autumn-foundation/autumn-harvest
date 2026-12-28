@@ -373,6 +373,65 @@ async fn status_aggregates_workers_shards_and_dead_letters() {
     assert_eq!(body["status"], "degraded", "{body}");
 }
 
+/// Add the registry row of another live process that publishes the task
+/// statistics `stats` in the cohort `cohort`.
+fn seed_worker_with_stats(dir: &Path, worker_id: &str, cohort: &str, stats: &Value) {
+    let conn = rusqlite::Connection::open(dir.join("control.db")).expect("control database");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    let now = jiff::Timestamp::now().as_millisecond();
+    conn.execute(
+        "INSERT INTO harvest_fleet_workers \
+         (worker_id, started_at, last_heartbeat_at, queues, shard_assignments, \
+          max_concurrency, in_flight_count, host, version, status, build_id, labels, \
+          max_concurrent_sessions, in_use_sessions, owner, pid, beat, task_stats) \
+         VALUES (?1, ?2, ?2, '[\"default\"]', '[0]', 4, 0, 'elsewhere', '0.0.0', 'Active', \
+          '', '{}', 0, 0, 'elsewhere', 1, 1, ?3)",
+        rusqlite::params![
+            worker_id,
+            now,
+            json!({ "cohort": cohort, "stats": stats }).to_string()
+        ],
+    )
+    .expect("seed a worker row");
+}
+
+/// Twin of the outlier phase of `status_summary_localpg`. Each process
+/// publishes the outcomes of its recent tasks on its registry row. A live
+/// row that fails far more often than its peers of one cohort is an outlier.
+/// A row of another cohort is no peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_fails_more_than_its_peers_is_an_outlier() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    status_until(&client, |body| subsystem(body, "workers")["active"] == 1).await;
+    let good = json!({ "tasks": 40, "failures": 0, "p99_latency_ms": 20 });
+    seed_worker_with_stats(dir.path(), "peer-a", "c1", &good);
+    seed_worker_with_stats(dir.path(), "peer-b", "c1", &good);
+    seed_worker_with_stats(
+        dir.path(),
+        "flaky",
+        "c1",
+        &json!({ "tasks": 40, "failures": 30, "p99_latency_ms": 20 }),
+    );
+    seed_worker_with_stats(
+        dir.path(),
+        "alone",
+        "c2",
+        &json!({ "tasks": 40, "failures": 40, "p99_latency_ms": 20 }),
+    );
+
+    let body = status_until(&client, |body| {
+        subsystem(body, "workers")["outliers_total"] == 1
+    })
+    .await;
+    let workers = subsystem(&body, "workers");
+    let outliers = workers["outliers"].as_array().expect("outliers");
+    assert_eq!(outliers.len(), 1, "{workers}");
+    assert_eq!(outliers[0]["worker_id"], "flaky", "{workers}");
+    assert_eq!(outliers[0]["stats"]["failures"], 30, "{workers}");
+}
+
 /// Twin of phases (e) and (f) of `status_summary_localpg`. A run with no
 /// pending work and no recent event is stalled. A run that sleeps on a
 /// future timer is not.

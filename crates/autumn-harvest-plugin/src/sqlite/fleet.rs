@@ -672,12 +672,10 @@ impl HarvestFleet {
         let targeted: Vec<FleetDbKey> = slots
             .iter()
             .filter(|slot| {
-                registry.schedules.iter().any(|schedule| {
-                    super::slot_schedules::on_slots(schedule)
-                        && autumn_harvest::shard_rules::schedule_targets_shard(
-                            schedule, router, **slot,
-                        )
-                })
+                registry
+                    .schedules
+                    .iter()
+                    .any(|schedule| super::slot_schedules::targets_slot(schedule, router, **slot))
             })
             .filter_map(|slot| super::slots::key_of(slots, *slot))
             .filter(|key| self.shared.fleet.owns(key))

@@ -331,6 +331,7 @@ impl SqliteRuntime {
                 activity_defaults: &activity_defaults,
                 served_queues: self.served_queues.as_deref(),
                 worker_build: &self.worker_build,
+                task_outcomes: self.task_outcomes.as_deref(),
                 shard_label,
                 write_ledger: self.write_ledger.as_ref(),
                 progress,

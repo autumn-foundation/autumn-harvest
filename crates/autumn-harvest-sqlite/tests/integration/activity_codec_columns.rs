@@ -1658,6 +1658,7 @@ fn serve<'a>(
         admission: &ADMISSION,
         metrics: &METRICS,
         worker_build: "",
+        task_outcomes: None,
         write_ledger: None,
         progress: None,
         max_result_bytes: None,

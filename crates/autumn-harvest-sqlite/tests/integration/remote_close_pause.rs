@@ -223,6 +223,7 @@ async fn served_on(
         admission: &admission,
         metrics,
         worker_build: SERVING_BUILD,
+        task_outcomes: None,
         write_ledger: None,
         progress: None,
         max_result_bytes: None,
@@ -1239,6 +1240,7 @@ async fn served_held(
         write_ledger: None,
         progress: None,
         max_result_bytes: None,
+        task_outcomes: None,
     };
     let (result, records) =
         autumn_harvest_sqlite::run_remote_task_held(task, &serve, &mut |_| {}).await;

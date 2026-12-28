@@ -194,7 +194,10 @@ reuse matrix for explicit-`workflow_id` starts whose existing run lives on the
 duplicate). The two placements cannot both be satisfied when the key and the
 `workflow_id` hash to different shards, and #808 scopes dedup as shard-local with
 no cross-shard probe — so the requirement is on the client: pick one
-`workflow_id` shape *and value* per delivery. In a single-shard deployment this
+`workflow_id` shape *and value* per delivery. A retry that sends an empty
+`workflow_id` is not a new identity. On both backends it probes the shard of
+its key for a committed claim, and replays that claim. With no claim it gets
+`400`. In a single-shard deployment this
 is all moot (everything is on one shard).
 
 ### Known limitation — shard drain within the retention window

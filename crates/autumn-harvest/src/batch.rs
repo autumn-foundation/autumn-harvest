@@ -193,7 +193,7 @@ pub struct ListFilters {
 /// Convenience: shape returned by the management list/get endpoints.
 /// Mirrors the issue's response contract:
 /// `{ id, action, filter, status, total, completed, failed, started_at, completed_at, errors[] }`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchJobView {
     pub id: String,
     pub action: String,
