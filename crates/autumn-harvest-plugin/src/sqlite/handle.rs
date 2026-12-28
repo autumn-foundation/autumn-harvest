@@ -494,6 +494,18 @@ impl HarvestSqlite {
         &self,
         command: impl FnOnce(oneshot::Sender<T>) -> Command,
     ) -> Result<T, HarvestSqliteError> {
+        let (answer, durable) = self.call_keeping(command).await?;
+        durable?;
+        Ok(answer)
+    }
+
+    /// As [`call`](Self::call), but a failed ship to the replica comes back
+    /// beside the answer. The write committed in the local file, so a caller
+    /// that must undo it gets what it needs.
+    async fn call_keeping<T>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<T>) -> Command,
+    ) -> Result<(T, Result<(), HarvestSqliteError>), HarvestSqliteError> {
         let (reply, response) = oneshot::channel();
         self.inner
             .sender
@@ -501,8 +513,7 @@ impl HarvestSqlite {
             .await
             .map_err(|_| self.unanswered())?;
         let answer = response.await.map_err(|_| self.unanswered())?;
-        self.await_replica().await?;
-        Ok(answer)
+        Ok((answer, self.await_replica().await))
     }
 
     /// Wait until the replica holds each frame that the driver committed, when
@@ -567,6 +578,20 @@ impl HarvestSqlite {
         job: impl FnOnce(&mut autumn_harvest_sqlite::SqliteRuntime) -> T + Send + 'static,
     ) -> Result<T, HarvestSqliteError> {
         self.call(|reply| {
+            Command::Run(Box::new(move |runtime| {
+                let _ = reply.send(job(runtime));
+            }))
+        })
+        .await
+    }
+
+    /// As [`run`](Self::run), but a failed ship to the replica comes back
+    /// beside the result of `job`, which committed in the local file.
+    pub(crate) async fn run_keeping<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut autumn_harvest_sqlite::SqliteRuntime) -> T + Send + 'static,
+    ) -> Result<(T, Result<(), HarvestSqliteError>), HarvestSqliteError> {
+        self.call_keeping(|reply| {
             Command::Run(Box::new(move |runtime| {
                 let _ = reply.send(job(runtime));
             }))

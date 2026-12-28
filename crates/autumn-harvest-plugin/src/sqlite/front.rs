@@ -105,7 +105,8 @@ pub const CONTROL_KEY: &str = "control";
 /// The inbox key of the control file at `path`: `control/` and the volume
 /// id of that file.
 ///
-/// The id lives in the file `<path>.inbox-key` beside the control file.
+/// The id lives in the file `<path>.inbox-key` beside the control file,
+/// at its canonical path. So two paths of one file share the id.
 /// The first process of the volume writes it. Each later process of that
 /// volume reads the same id. Another volume writes its own id, so no host
 /// applies a row of the control file of another host.
@@ -114,6 +115,7 @@ pub const CONTROL_KEY: &str = "control";
 ///
 /// Returns a message when the file cannot be read or written.
 pub fn control_key_of(path: &std::path::Path) -> Result<String, String> {
+    let path = canonical_file(path);
     let mut name = path.as_os_str().to_owned();
     name.push(".inbox-key");
     let key_file = std::path::PathBuf::from(name);
@@ -139,6 +141,27 @@ pub fn control_key_of(path: &std::path::Path) -> Result<String, String> {
         Ok(()) => Ok(key),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read(&key_file),
         Err(error) => Err(format!("cannot write {}: {error}", key_file.display())),
+    }
+}
+
+/// The canonical path of `path`, as the writer lock reads it. Two paths of
+/// one file then name one key file. A file that does not exist yet
+/// resolves through its directory. A path that does not resolve stays as
+/// it is.
+fn canonical_file(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                parent
+            };
+            std::fs::canonicalize(parent).map_or_else(|_| path.to_path_buf(), |dir| dir.join(name))
+        }
+        _ => path.to_path_buf(),
     }
 }
 
@@ -865,10 +888,15 @@ pub struct ReplaceCompletionTrigger {
 
 /// The answer of a [`ReplaceCompletionTrigger`]: the stored row, and the
 /// row that the write replaced. `None` is a new row.
+///
+/// `not_durable` is the reason when the write committed but did not reach
+/// the replica (`ship_before_ack`). The fan-out then undoes it too.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplacedTrigger {
     pub stored: CompletionTriggerView,
     pub prior: Option<CompletionTriggerView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_durable: Option<String>,
 }
 
 impl Forward for ReplaceCompletionTrigger {
@@ -879,10 +907,18 @@ impl Forward for ReplaceCompletionTrigger {
 
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self { trigger } = self;
-        file.run(move |runtime| runtime.replace_completion_trigger(&trigger))
-            .await?
-            .map(|(stored, prior)| ReplacedTrigger { stored, prior })
-            .map_err(HarvestSqliteError::Sqlite)
+        let (replaced, durable) = file
+            .run_keeping(move |runtime| runtime.replace_completion_trigger(&trigger))
+            .await?;
+        let (stored, prior) = replaced.map_err(HarvestSqliteError::Sqlite)?;
+        Ok(ReplacedTrigger {
+            stored,
+            prior,
+            not_durable: durable.err().map(|error| match error {
+                HarvestSqliteError::NotDurable { reason, .. } => reason,
+                other => other.to_string(),
+            }),
+        })
     }
 }
 
@@ -2264,6 +2300,32 @@ mod tests {
         assert_ne!(control_key_of(&two).unwrap(), first);
         let leftovers = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(leftovers, 2, "one key file per volume, no staged file");
+    }
+
+    /// Two paths of one control file share its key, as they share its
+    /// writer lock. So a front that names a symlink reaches the driver.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_of_the_control_file_shares_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.harvest.db");
+        std::fs::write(&real, b"").unwrap();
+        let alias = dir.path().join("alias.harvest.db");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(dir.path(), &linked).unwrap();
+        let key = control_key_of(&real).unwrap();
+        assert_eq!(control_key_of(&alias).unwrap(), key);
+        assert_eq!(
+            control_key_of(&linked.join("real.harvest.db")).unwrap(),
+            key
+        );
+        let missing = dir.path().join("new.harvest.db");
+        assert_eq!(
+            control_key_of(&linked.join("new.harvest.db")).unwrap(),
+            control_key_of(&missing).unwrap(),
+            "a file that does not exist yet resolves through its directory"
+        );
     }
 
     /// Answers the query `stage`, echoes the args of `echo`, and parks.

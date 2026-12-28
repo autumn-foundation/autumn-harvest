@@ -226,12 +226,29 @@ struct Taken {
 }
 
 impl Taken {
-    /// Record the write on `target`.
-    fn push(&mut self, target: Target, replaced: ReplacedTrigger, control: bool) {
+    /// Record the write on `target`. A write that committed but did not
+    /// reach the replica is recorded too, so a rollback undoes it. Its
+    /// refusal comes back.
+    fn push(
+        &mut self,
+        target: Target,
+        replaced: ReplacedTrigger,
+        control: bool,
+    ) -> Result<(), HarvestSqliteError> {
+        let ReplacedTrigger {
+            stored,
+            prior,
+            not_durable,
+        } = replaced;
+        let refusal = not_durable.map(|reason| HarvestSqliteError::NotDurable {
+            key: target.to_string(),
+            reason,
+        });
         if control || self.answer.is_none() {
-            self.answer = Some(replaced.stored);
+            self.answer = Some(stored);
         }
-        self.files.push((target, replaced.prior));
+        self.files.push((target, prior));
+        refusal.map_or(Ok(()), Err)
     }
 }
 
@@ -267,9 +284,10 @@ async fn create_everywhere(
             Ok(Some(handle)) => handle.forward(write.clone()).await,
             Err(error) => Err(error),
         };
-        match outcome {
-            Ok(replaced) => taken.push(target, replaced, shard_id == control),
-            Err(error) => return Err(rolled_back(state, &taken, id, &target, error).await),
+        let outcome =
+            outcome.and_then(|replaced| taken.push(target.clone(), replaced, shard_id == control));
+        if let Err(error) = outcome {
+            return Err(rolled_back(state, &taken, id, &target, error).await);
         }
     }
     drop(files);
@@ -287,9 +305,9 @@ async fn create_everywhere(
             Ok(Some(handle)) => handle.forward(write.clone()).await,
             Err(error) => Err(error),
         };
-        match outcome {
-            Ok(replaced) => taken.push(target, replaced, false),
-            Err(error) => return Err(rolled_back(state, &taken, id, &target, error).await),
+        let outcome = outcome.and_then(|replaced| taken.push(target.clone(), replaced, false));
+        if let Err(error) = outcome {
+            return Err(rolled_back(state, &taken, id, &target, error).await);
         }
     }
     let answer = taken.answer.clone().ok_or_else(|| {
