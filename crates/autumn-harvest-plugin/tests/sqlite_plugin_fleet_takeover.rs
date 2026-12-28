@@ -29,7 +29,7 @@ use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::types::ShardId;
 use autumn_harvest_plugin::HarvestPlugin;
 use autumn_harvest_plugin::sqlite::{
-    HarvestFleet, HarvestSqlite, HarvestSqliteError, SqliteError, TenantReplica,
+    HarvestFleet, HarvestSqlite, HarvestSqliteError, SqliteError, StartOptions, TenantReplica,
     tenant_harvest_file, tenant_harvest_replica_root,
 };
 use autumn_web::AppState;
@@ -156,6 +156,8 @@ struct Options<'a> {
     url: Option<&'a str>,
     /// Whether each write waits for the replica before it answers.
     ship_before_ack: bool,
+    /// Whether the hosts share one control Harvest file.
+    shared_control: bool,
 }
 
 impl<'a> Options<'a> {
@@ -167,7 +169,14 @@ impl<'a> Options<'a> {
             slots: "0-16383",
             url: None,
             ship_before_ack: false,
+            shared_control: false,
         }
+    }
+
+    /// A host that shares one control Harvest file with the other hosts.
+    const fn sharing_control(mut self) -> Self {
+        self.shared_control = true;
+        self
     }
 
     /// A host whose writes answer only after the replica holds them.
@@ -242,6 +251,21 @@ impl Host {
         .expect("ship task");
     }
 
+    /// The handle of the control file, once this host drives it.
+    async fn control(&self) -> HarvestSqlite {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(handle) = self.client.state().extension::<HarvestSqlite>() {
+                return (*handle).clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the host never drove the control file"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     async fn close_all(&self) {
         self.harvest().database_fleet().close_all().await;
     }
@@ -291,7 +315,9 @@ fn boot_with(
     let control = dir.join(name).join("control.harvest.db");
     std::fs::create_dir_all(control.parent().unwrap()).unwrap();
     let replica = options.replica.then(|| {
-        TenantReplica::new(destination(dir), settings()).ship_before_ack(options.ship_before_ack)
+        TenantReplica::new(destination(dir), settings())
+            .ship_before_ack(options.ship_before_ack)
+            .share_control(options.shared_control)
     });
     let clock = TickingClock::starting_at(
         jiff::Timestamp::now()
@@ -591,6 +617,90 @@ async fn a_trigger_that_does_not_reach_the_replica_leaves_no_row() {
     broken.store(false, Ordering::Release);
     mark(&RELEASED, "breakable");
     a.close_all().await;
+}
+
+/// The event types in the history of `exec` on `harvest`.
+async fn event_types(harvest: &HarvestSqlite, exec: &str) -> Vec<String> {
+    let events = harvest
+        .history(exec.parse().expect("an execution id"))
+        .await
+        .expect("history");
+    serde_json::to_value(&events)
+        .expect("events as JSON")
+        .as_array()
+        .map(|events| {
+            events
+                .iter()
+                .filter_map(|event| event["type"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Wait until the history of `exec` on `harvest` holds an event of `kind`.
+async fn wait_for_event(harvest: &HarvestSqlite, exec: &str, kind: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !event_types(harvest, exec).await.iter().any(|t| t == kind) {
+        assert!(Instant::now() < deadline, "no {kind} event in {exec}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// With a shared control file, the host of the control slot drives the
+/// control file, and the file ships to the replica. A new owner of the
+/// slot restores the file and finishes its runs. The activity of the run
+/// ran on the old host, so the new host does not run it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_control_file_moves_to_the_new_owner_of_its_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), &Options::replicated("host-a").sharing_control());
+    let control = a.control().await;
+    let started = control
+        .start(
+            "takeover_flow",
+            json!({ "token": "shared-control", "wait": true }),
+            StartOptions::default(),
+        )
+        .await
+        .expect("a starts a run in the control file");
+    let exec = started.exec_id.to_string();
+    wait_for_event(&control, &exec, "ActivityCompleted").await;
+    a.ship().await;
+    drop(control);
+
+    let b = boot(
+        dir.path(),
+        &Options::replicated("host-b")
+            .after_the_lease()
+            .sharing_control(),
+    );
+    let control = b.control().await;
+    control
+        .signal(
+            exec.parse().expect("an execution id"),
+            "go",
+            json!(null),
+            None,
+        )
+        .await
+        .expect("b signals the run of the restored control file");
+    wait_for_event(&control, &exec, "WorkflowCompleted").await;
+    let types = event_types(&control, &exec).await;
+    assert_eq!(
+        types.iter().filter(|t| *t == "ActivityCompleted").count(),
+        1,
+        "b does not run the activity again"
+    );
+    assert_replays(&control, &exec).await;
+    let file = dir.path().join("host-b").join("control.harvest.db");
+    assert_eq!(
+        autumn_harvest_sqlite::fleet_epoch::read(&file).unwrap(),
+        2,
+        "b drives the control file under its epoch of the control slot"
+    );
+    drop(control);
+    a.close_all().await;
+    b.close_all().await;
 }
 
 /// A host whose writes wait for the replica loses no acknowledged write to

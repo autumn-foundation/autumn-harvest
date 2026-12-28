@@ -902,7 +902,61 @@ impl HarvestFleet {
     /// before [`release`](Self::release).
     pub(crate) fn flush_replicas(&self, within: Duration) {
         if let Some(replicas) = &self.shared.replicas {
+            replicas.close_control();
             replicas.flush_parked(within);
+        }
+    }
+
+    /// The fleet key of the control slot: the default slot of the slot set.
+    /// `None` outside slot mode.
+    pub(crate) fn control_slot(&self) -> Option<FleetDbKey> {
+        match &self.shared.placement {
+            Placement::Slot { slots, .. } => slots
+                .first()
+                .and_then(|first| super::slots::key_of(slots, *first)),
+            Placement::Tenant => None,
+        }
+    }
+
+    /// Make the shared control file at `path` current, when this host holds
+    /// the control slot. It returns the fence to open the file under, or
+    /// `None` while another host holds the slot. It blocks the thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the fleet has no ownership or no replica, or
+    /// when the restore from the replica fails.
+    pub(crate) fn take_control(&self, path: &Path) -> Result<Option<Arc<FleetWriteFence>>, String> {
+        let slot = self
+            .control_slot()
+            .ok_or("harvest.sqlite.shared_control needs slot mode")?;
+        let ownership = self
+            .shared
+            .fleet
+            .ownership()
+            .cloned()
+            .ok_or("harvest.sqlite.shared_control needs [database.fleet.ownership]")?;
+        let replicas = self
+            .shared
+            .replicas
+            .as_ref()
+            .ok_or("harvest.sqlite.shared_control needs a replica of the slot files")?;
+        let Some(epoch) = ownership.epoch_for(slot.routing_slot()) else {
+            return Ok(None);
+        };
+        replicas.prepare_control(&slot, path, epoch.get())?;
+        Ok(Some(Arc::new(FleetWriteFence::of_slot(
+            ownership,
+            slot.routing_slot(),
+            epoch,
+        ))))
+    }
+
+    /// Ship the shared control file at `path`, which this host opened
+    /// under `epoch`.
+    pub(crate) fn attach_control(&self, path: &Path, epoch: u64) {
+        if let (Some(replicas), Some(slot)) = (&self.shared.replicas, self.control_slot()) {
+            replicas.attach_control(slot, path, epoch);
         }
     }
 

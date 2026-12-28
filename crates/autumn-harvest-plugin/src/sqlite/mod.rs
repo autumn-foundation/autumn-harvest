@@ -1529,8 +1529,13 @@ async fn start(
     let (parts, code_path, per_tenant, tenant_replica, code_slots) = take_start_inputs(slot);
     let tenant_replica = tenant_replica.map(|replica| {
         let on = replica.ships_before_ack() || sqlite_config.ship_before_ack;
-        replica.ship_before_ack(on)
+        let shared = replica.shares_control() || sqlite_config.shared_control;
+        replica.ship_before_ack(on).share_control(shared)
     });
+    let shared = sqlite_config.shared_control
+        || tenant_replica
+            .as_ref()
+            .is_some_and(TenantReplica::shares_control);
     let Some(mut parts) = parts else {
         // A second startup in one process keeps the running driver.
         return Ok(());
@@ -1545,6 +1550,9 @@ async fn start(
         &queues,
     ));
     let files = choose_files(state, choice, &handles.slots).await?;
+    if shared {
+        check_shared_control(state, &files, tenant_replica.is_some())?;
+    }
     let (gate_store, fleet_gates) =
         gate_stores(state, &files, handles, (&path, Arc::clone(&parts.metrics))).await?;
     let audit = parts.audit_store();
@@ -1603,6 +1611,8 @@ async fn start(
     // A front opens no control runtime: it drives no file.
     let runtime = if front {
         None
+    } else if shared {
+        Some(ControlOpen::Shared)
     } else {
         Some(open_control(path.clone(), Arc::clone(&registry), spread.clone()).await?)
     };
@@ -1621,6 +1631,7 @@ async fn start(
         auth_store,
         spread,
         inbox: inbox.clone(),
+        shared,
     };
     let handoff = boot.begin(runtime).await?;
 
@@ -1638,6 +1649,45 @@ async fn start(
     let metrics = Arc::clone(&workers.registry.metrics);
     serve_ramp_guard(slot, handles, api_state, parts.ramp_guard, metrics);
     workers.start(state, slot, handles, api_state).await
+}
+
+/// Refuse a shared control file without the parts that it needs: slot
+/// mode, `[database.fleet.ownership]` and a replica of the slot files.
+///
+/// # Errors
+///
+/// Returns the refusal, which stops the boot.
+fn check_shared_control(
+    state: &AppState,
+    files: &Files,
+    replicated: bool,
+) -> autumn_web::AutumnResult<()> {
+    let owned = state
+        .config()
+        .database
+        .fleet
+        .is_some_and(|fleet| fleet.ownership.is_some());
+    shared_control_gap(matches!(files, Files::Slots(..)), owned, replicated).map_or(
+        Ok(()),
+        |what| {
+            Err(AutumnError::service_unavailable_msg(format!(
+                "harvest.sqlite.shared_control needs {what}"
+            )))
+        },
+    )
+}
+
+/// The first part that a shared control file needs and does not have.
+const fn shared_control_gap(slots: bool, owned: bool, replicated: bool) -> Option<&'static str> {
+    if !slots {
+        Some("slot mode: set harvest.sqlite.slots.shard_count")
+    } else if !owned {
+        Some("[database.fleet.ownership]")
+    } else if !replicated {
+        Some("a replica of the slot files: configure [replication]")
+    } else {
+        None
+    }
 }
 
 /// Spawn the build ramp guard into `slot`, when `config` turns it on.
@@ -2533,6 +2583,9 @@ enum ControlOpen {
     Opened(Box<autumn_harvest_sqlite::SqliteRuntime>),
     /// A sibling process on this volume drives it (issue #2948).
     Sibling,
+    /// The control file is shared between hosts. This process drives it
+    /// only while its host holds the control slot.
+    Shared,
 }
 
 /// Open the control file on a blocking thread, with its code schedules. In
@@ -2557,32 +2610,72 @@ async fn open_control(
             Err(_) if sibling() => return Ok(ControlOpen::Sibling),
             Err(error) => return Err(error),
         };
-        // The control file has no slot, so it still mints `UNENCODED` ids.
-        // The router places a child of a control run on a slot file, as a
-        // slot driver places one, and the relay starts it there.
-        runtime.set_shard_router(
-            spread
-                .occupancy
-                .as_ref()
-                .map(|occupancy| occupancy.router().clone()),
-        );
-        runtime.set_fleet_occupancy(spread.occupancy);
-        // The gates of a fleet live on the control database. Each gate of
-        // an older build moves there once, with its id.
-        if let Some(store) = &registry.fleet_gates {
-            runtime
-                .move_gates_to(store)
-                .map_err(|error| format!("cannot move the admission gates: {error}"))?;
-            runtime.set_gate_store(Some(Arc::clone(store) as _));
-        }
-        if let Some(carried) = &spread.carried {
-            boot_hook::reach(&path, boot_hook::BootStep::ControlLocked);
-            slot_schedules::sync_control_schedules(&mut runtime, &registry, carried)?;
-            boot_hook::reach(&path, boot_hook::BootStep::ControlHandedOff);
-        } else {
-            Driver::upsert_code_schedules(&mut runtime, &registry)?;
-        }
+        set_up_control(&mut runtime, &path, &registry, &spread)?;
         Ok::<_, String>(ControlOpen::Opened(Box::new(runtime)))
+    })
+    .await
+    .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?
+    .map_err(AutumnError::service_unavailable_msg)
+}
+
+/// Set up the control runtime that this process opened: the occupancy
+/// probe, the gate store and the code schedules.
+fn set_up_control(
+    runtime: &mut autumn_harvest_sqlite::SqliteRuntime,
+    path: &Path,
+    registry: &Registry,
+    spread: &ControlSpread,
+) -> Result<(), String> {
+    // The control file has no slot, so it still mints `UNENCODED` ids.
+    // The router places a child of a control run on a slot file, as a
+    // slot driver places one, and the relay starts it there.
+    runtime.set_shard_router(
+        spread
+            .occupancy
+            .as_ref()
+            .map(|occupancy| occupancy.router().clone()),
+    );
+    runtime.set_fleet_occupancy(spread.occupancy.clone());
+    // The gates of a fleet live on the control database. Each gate of
+    // an older build moves there once, with its id.
+    if let Some(store) = &registry.fleet_gates {
+        runtime
+            .move_gates_to(store)
+            .map_err(|error| format!("cannot move the admission gates: {error}"))?;
+        runtime.set_gate_store(Some(Arc::clone(store) as _));
+    }
+    if let Some(carried) = &spread.carried {
+        boot_hook::reach(path, boot_hook::BootStep::ControlLocked);
+        slot_schedules::sync_control_schedules(runtime, registry, carried)?;
+        boot_hook::reach(path, boot_hook::BootStep::ControlHandedOff);
+    } else {
+        Driver::upsert_code_schedules(runtime, registry)?;
+    }
+    Ok(())
+}
+
+/// Open the shared control file on a blocking thread, when this host holds
+/// the control slot. `None` while another host holds it.
+///
+/// The open restores the file from the replica first, when the replica
+/// holds a newer epoch. The runtime opens behind the fence of the control
+/// slot, so a host that lost the slot commits nothing more.
+async fn open_shared_control(
+    path: PathBuf,
+    registry: Arc<Registry>,
+    spread: ControlSpread,
+    fleet: HarvestFleet,
+) -> autumn_web::AutumnResult<Option<(autumn_harvest_sqlite::SqliteRuntime, u64)>> {
+    tokio::task::spawn_blocking(move || {
+        let Some(fence) = fleet.take_control(&path)? else {
+            return Ok(None);
+        };
+        let epoch = autumn_harvest_sqlite::fence::WriteFence::epoch(fence.as_ref())
+            .ok_or("the fence of the control slot has no epoch")?;
+        let mut runtime = Driver::open_fenced(&path, &registry, true, fence)
+            .map_err(|error| error.to_string())?;
+        set_up_control(&mut runtime, &path, &registry, &spread)?;
+        Ok::<_, String>(Some((runtime, epoch)))
     })
     .await
     .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?
@@ -2732,6 +2825,9 @@ struct ControlBoot {
     /// The inbox of the control database. The driver of the control file
     /// applies its rows. A front sends its writes there.
     inbox: Option<Arc<inbox::Inbox>>,
+    /// Whether the hosts share one control file
+    /// (`harvest.sqlite.shared_control`).
+    shared: bool,
 }
 
 impl ControlBoot {
@@ -2765,6 +2861,12 @@ impl ControlBoot {
                         stop,
                         shutdown: self.state.shutdown_token(),
                     }))
+            }
+            // The slot files of a shared control file take no handoff
+            // from a local control file: the slot owner drives the file.
+            Some(ControlOpen::Shared) => {
+                self.stand_by();
+                Ok(None)
             }
             None => self.front().map(|()| None),
         }
@@ -2904,10 +3006,17 @@ impl ControlBoot {
     /// relay gets a front handle of the control file until the takeover.
     /// Returns the stop of the loop, which the shutdown hook fires.
     fn stand_by(&self) -> CancellationToken {
-        tracing::info!(
-            path = %self.path.display(),
-            "a sibling process drives the control Harvest file: this process stands by"
-        );
+        if self.shared {
+            tracing::info!(
+                path = %self.path.display(),
+                "the control Harvest file is shared: this process drives it while its host holds the control slot"
+            );
+        } else {
+            tracing::info!(
+                path = %self.path.display(),
+                "a sibling process drives the control Harvest file: this process stands by"
+            );
+        }
         if let (Some(relay), Some(front)) = (&self.registry.relay, self.front_handle()) {
             relay.set_control_front(front);
         }
@@ -2927,16 +3036,24 @@ impl ControlBoot {
                 () = stop.cancelled() => return,
                 () = tokio::time::sleep(self.tick) => {}
             }
-            let opened = open_control(
-                self.path.clone(),
-                Arc::clone(&self.registry),
-                self.spread.clone(),
-            )
-            .await;
-            let taken = match opened {
-                Ok(ControlOpen::Opened(runtime)) => self.drive(*runtime).await,
-                Ok(ControlOpen::Sibling) => continue,
-                Err(error) => Err(error),
+            let taken = if self.shared {
+                match self.take_shared().await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => continue,
+                    Err(error) => Err(error),
+                }
+            } else {
+                let opened = open_control(
+                    self.path.clone(),
+                    Arc::clone(&self.registry),
+                    self.spread.clone(),
+                )
+                .await;
+                match opened {
+                    Ok(ControlOpen::Opened(runtime)) => self.drive(*runtime).await,
+                    Ok(ControlOpen::Sibling | ControlOpen::Shared) => continue,
+                    Err(error) => Err(error),
+                }
             };
             match taken {
                 Ok(()) => {
@@ -2951,6 +3068,35 @@ impl ControlBoot {
                 }
             }
         }
+    }
+}
+
+impl ControlBoot {
+    /// Drive the shared control file once this host holds the control
+    /// slot. `false` while the slot fleet has not started, or while
+    /// another host holds the slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the restore, of the open, or of the driver
+    /// start.
+    async fn take_shared(&self) -> autumn_web::AutumnResult<bool> {
+        let Some(fleet) = self.handles.fleet.get().cloned() else {
+            return Ok(false);
+        };
+        let opened = open_shared_control(
+            self.path.clone(),
+            Arc::clone(&self.registry),
+            self.spread.clone(),
+            fleet.clone(),
+        )
+        .await?;
+        let Some((runtime, epoch)) = opened else {
+            return Ok(false);
+        };
+        self.drive(runtime).await?;
+        fleet.attach_control(&self.path, epoch);
+        Ok(true)
     }
 }
 
@@ -3450,6 +3596,18 @@ const fn driver_check(explicit: Option<bool>, worker_default: bool) -> DriverChe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shared control file needs slot mode, the fleet ownership and a
+    /// replica. The boot names the first part that is missing.
+    #[test]
+    fn a_shared_control_file_names_the_part_that_it_lacks() {
+        assert_eq!(shared_control_gap(true, true, true), None);
+        let gap =
+            |slots, owned, replicated| shared_control_gap(slots, owned, replicated).expect("a gap");
+        assert!(gap(false, true, true).contains("slot mode"));
+        assert!(gap(true, false, true).contains("ownership"));
+        assert!(gap(true, true, false).contains("replica"));
+    }
 
     /// An archiver that accepts each document.
     struct NullArchiver;

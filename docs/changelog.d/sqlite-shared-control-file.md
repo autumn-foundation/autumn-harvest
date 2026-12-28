@@ -1,0 +1,12 @@
+## SQLite slot fleets — one shared control file (issue #3195)
+
+### Added
+
+- **`shared_control` (off by default).** `[harvest.sqlite] shared_control =
+  true`, `AUTUMN_HARVEST_SQLITE__SHARED_CONTROL=true` or
+  `TenantReplica::share_control(true)` makes the hosts of a slot fleet share
+  one control Harvest file. The host of the control slot drives it. The file
+  ships to the replica under the epoch of that slot. A host that takes the
+  slot restores the file and goes on with its runs. The setting needs slot
+  mode, `[database.fleet.ownership]` and a replica, or the boot stops.
+  Control routes on the other hosts still use their own volume.

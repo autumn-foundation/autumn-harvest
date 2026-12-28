@@ -1089,7 +1089,34 @@ retry then applies it once. A host that cannot read the control database
 fails closed, as each producer does on Postgres. See
 [Admission gates](sqlite-backend.md#admission-gates).
 
-A fork or a rerun with a caller-chosen `workflow_id` reads every other slot
+#### Shared control file
+
+`shared_control = true` in `[harvest.sqlite]`, or
+`AUTUMN_HARVEST_SQLITE__SHARED_CONTROL=true`, makes the hosts share one
+control Harvest file. `TenantReplica::share_control(true)` turns it on in
+code. It is off by default. It needs slot mode, `[database.fleet.ownership]`
+and a replica of the slot files. Without one of them, the boot stops and
+names the missing part.
+
+- The host that holds the control slot drives the control file. The
+  control slot is the default slot, the first slot of the set.
+- The control file ships to the replica under `control/harvest` in the
+  replica root of the slot fleet, under the epoch of the control slot.
+- A host that takes the control slot restores the control file before it
+  drives it. It restores when its own copy is missing, or when its copy
+  is from an older epoch than the replica holds. Then the runs of the
+  control file go on there. A takeover loses up to `rpo_secs` of control
+  file writes.
+- The control file opens behind the write fence of the control slot. A
+  host that lost the slot commits nothing more to it.
+- A host that does not hold the control slot drives no control file.
+
+The control routes of a host that does not hold the control slot still
+read and write the control file of its own volume. So send control routes
+to the host of the control slot. The code schedules of a control file
+from before slot mode keep no pause state when this setting is on.
+
+
 file for a live run of that key, as Postgres reads every other shard. A slot
 file of another host cannot be read. So with ownership on, such a request
 answers `409` and names the slots that it could not check. Leave out
