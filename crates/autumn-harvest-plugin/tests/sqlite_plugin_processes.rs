@@ -742,6 +742,26 @@ async fn local_where_flow(ctx: &WorkflowContext, _input: Value) -> Result<String
         .map_err(|e| e.to_string())
 }
 
+/// A local activity that sends two live chunks. It waits first, so that a
+/// stream subscriber is in place.
+#[activity(local = true)]
+async fn local_speak(ctx: &ActivityContext, _n: i64) -> Result<String, String> {
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    ctx.publish_progress(json!({ "text": "hel" }))
+        .map_err(|e| e.to_string())?;
+    ctx.publish_progress(json!({ "text": "lo" }))
+        .map_err(|e| e.to_string())?;
+    Ok(format!("pid-{}", std::process::id()))
+}
+
+/// Runs [`local_speak`] once as a local activity.
+#[workflow]
+async fn local_speak_flow(ctx: &WorkflowContext, _input: Value) -> Result<String, String> {
+    ctx.execute_local_activity(&local_speak_info(), 0)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// The worker knobs of one process.
 #[derive(Default)]
 struct Knobs {
@@ -860,7 +880,8 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             remote_run_budget,
             remote_ledger_flow,
             remote_where_flow,
-            local_where_flow
+            local_where_flow,
+            local_speak_flow
         ])
         .workflows(vec![email_flow_with_schema()])
         .signals(vec![schema_go()])
@@ -885,7 +906,8 @@ fn plugin(dir: &Path, scheduled: bool, knobs: &Knobs) -> HarvestPlugin {
             remote_llm_step,
             remote_ledger_step,
             remote_whereami,
-            local_whereami
+            local_whereami,
+            local_speak
         ])
         .dags(dags![proc_dag, fail_dag])
         .sqlite_path(control_file(dir))
@@ -2891,6 +2913,54 @@ async fn a_standby_reads_a_whole_lineage() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+/// A standby pauses a queue in each file, the control file included. A
+/// sibling drives the control file, so the write reaches it through the
+/// relay of the standby. Before, the control shard failed with `Stopped`,
+/// and the pause answered `partial`. The resume reaches each file too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_pauses_a_queue_in_the_control_file_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let _sibling = Sibling::spawn(dir.path(), "drive", &[]);
+    let client = boot(dir.path(), false);
+    assert!(
+        client.state().extension::<HarvestSqlite>().is_none(),
+        "the sibling drives the control file, so this process stands by"
+    );
+    let every: Vec<i64> = fleet_slot_shards(N)
+        .unwrap()
+        .iter()
+        .map(|slot| i64::from(slot.as_i32()))
+        .chain([0xFFFF])
+        .collect();
+    let shard_ids = |body: &Value| -> Vec<i64> {
+        let mut ids: Vec<i64> = body["shards"]
+            .as_array()
+            .map(|shards| {
+                shards
+                    .iter()
+                    .filter_map(|shard| shard["shard_id"].as_i64())
+                    .collect()
+            })
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids
+    };
+
+    for (path, body) in [
+        (
+            "/harvest/admin/queues/default/pause",
+            json!({ "reason": "drill" }),
+        ),
+        ("/harvest/admin/queues/default/resume", json!({})),
+    ] {
+        let (status, answer) = call(&client, path, &body).await;
+        assert_eq!(status, 200, "{path}: {answer}");
+        assert_eq!(answer["status"], "complete", "{path}: {answer}");
+        assert_eq!(shard_ids(&answer), every, "{path}: {answer}");
+    }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
 // ── Erasure of the inbox copies ──────────────────────────────────────────────
 
 /// The input and the signal payload that the front erasure test looks for.
@@ -3801,6 +3871,80 @@ async fn a_remote_activity_chunk_reaches_a_stream_of_its_driver() {
     assert_eq!(frames[0]["_harvest_activity"]["attempt"], 1);
     assert_eq!(frames[1]["_harvest_activity"]["index"], 1);
     assert_replays(history_in(&file, &exec), remote_speak_flow_info()).await;
+    fleet.database_fleet().close_all().await;
+}
+
+/// A sibling decides a run of the `slow` queue, which the driver does not
+/// serve. The local activity of the cycle runs on the sibling. The decision
+/// claim writes its live chunks to the market row. The driver of the file
+/// relays them, as it relays the chunks of a remote activity. So a
+/// subscriber of `GET /workflows/{id}/stream` on the driver gets both
+/// chunks, in order, as `activity` frames. Inline twin:
+/// `remote_progress::an_inline_local_activity_hands_its_chunks_to_its_sink`.
+/// Postgres twin, where `NOTIFY` reaches each process:
+/// `activity_progress_db_tests::a_local_activity_sends_its_live_chunks`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_decided_local_activity_chunk_reaches_a_stream_of_its_driver() {
+    use autumn_web::reexports::axum;
+    use tower::ServiceExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let fleet = fleet_of(&client);
+    let decider = Sibling::spawn_with(dir.path(), "drive", &[], &[(QUEUES_VAR, "default,slow")]);
+    let slot = fleet_slot_shards(N).unwrap()[2];
+    let response = client
+        .post("/harvest/workflows/local_speak_flow/start")
+        .json(&json!({
+            "workflow_id": id_on("local_speak_flow", slot, "lspeak"),
+            "input": null,
+            "queue": "slow",
+        }))
+        .send()
+        .await;
+    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    assert_eq!(response.status.as_u16(), 201, "{body}");
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+    let file = slot_file(&client, slot);
+    let app = client.into_router();
+    let resp = app
+        .oneshot(
+            axum::http::Request::get(format!("/harvest/workflows/{exec}/stream"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let body = tokio::time::timeout(
+        Duration::from_secs(30),
+        axum::body::to_bytes(resp.into_body(), usize::MAX),
+    )
+    .await
+    .expect("the stream ends with its run")
+    .unwrap();
+    let body = String::from_utf8_lossy(&body);
+
+    completes(&file, &exec, Duration::from_secs(30)).await;
+    assert_eq!(
+        output_in(&file, &exec),
+        json!(format!("pid-{}", decider.child.id())),
+        "the sibling runs the local activity"
+    );
+    let frames = activity_frames(&body);
+    let texts: Vec<&Value> = frames.iter().map(|frame| &frame["data"]).collect();
+    assert_eq!(
+        texts,
+        [&json!({ "text": "hel" }), &json!({ "text": "lo" })],
+        "body: {body}"
+    );
+    assert_eq!(
+        frames[0]["_harvest_activity"]["activity_type"],
+        "local_speak"
+    );
+    assert_eq!(frames[0]["_harvest_activity"]["attempt"], 1);
+    assert_eq!(frames[1]["_harvest_activity"]["index"], 1);
+    assert_replays(history_in(&file, &exec), local_speak_flow_info()).await;
     fleet.database_fleet().close_all().await;
 }
 
@@ -7234,6 +7378,235 @@ async fn a_remote_decided_run_with_no_decider_diagnoses_workflow_no_worker() {
     assert_eq!(body["blocked_on"]["type"], "workflow_no_worker", "{body}");
     assert_eq!(body["blocked_on"]["queue"], "slow", "{body}");
     assert_eq!(body["health"], "stalled", "{body}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The diagnosis of `exec` until `done` holds, or the last one after 30 s.
+async fn diagnosis_until(client: &TestClient, exec: &str, done: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let body = diagnosis_of(client, exec).await;
+        if done(&body) || Instant::now() >= deadline {
+            return body;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// A remote task pinned to the build `v1` waits while the one serving
+/// process runs `v2`. That process serves the queue, but its build may not
+/// claim the task, so the run has no live worker. A compat pair from `v2`
+/// to `v1` then counts as cover, and the run is healthy again. Twin of
+/// `stall_diagnosis_integration::task_requiring_an_absent_build_reports_no_worker_despite_queue_coverage`
+/// and `declared_build_compatibility_counts_as_coverage`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_activity_pinned_to_an_absent_build_diagnoses_no_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot_knobs(dir.path(), false, &build_v1());
+    pin_default_to_v1(&client).await;
+    drive_every_slot(&client).await;
+    let newer = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &[
+            (QUEUES_VAR, "default,remote"),
+            (BEAT_VAR, "1000"),
+            (SLEEP_VAR, "600000"),
+            (BUILD_VAR, "v2"),
+        ],
+    );
+    let (exec, file) = start_driven(&client, "remote_flow", 0, "absent", Value::Null).await;
+    published(dir.path(), "pid_step").await;
+    stays_waiting(&file, &exec, Duration::from_secs(2)).await;
+    ran_no_body(&newer, "PROBE:BODY");
+
+    let body = diagnosis_of(&client, &exec).await;
+    assert_eq!(body["blocked_on"]["type"], "activity_no_worker", "{body}");
+    assert_eq!(body["blocked_on"]["queue"], REMOTE, "{body}");
+    assert_eq!(body["health"], "stalled", "{body}");
+
+    let added = call(
+        &client,
+        "/harvest/admin/build-routing/compat",
+        &json!({ "build_id": "v2", "compatible_with": "v1" }),
+    )
+    .await;
+    assert!(added.0 < 300, "{added:?}");
+    let body = diagnosis_until(&client, &exec, |body| body["health"] == "healthy").await;
+    assert_eq!(body["health"], "healthy", "{body}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The decision of a run pinned to the build `new` waits in the market.
+/// The driver runs `old`. It serves the queue and registers the type, but
+/// its build may not claim the decision, so the run has no live worker.
+/// Twin of the build half of
+/// `stall_diagnosis_integration::claimed_workflow_task_on_a_dead_queue_reports_workflow_no_worker`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_decision_pinned_to_an_absent_build_diagnoses_workflow_no_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let knobs = Knobs {
+        build_id: Some("old".to_owned()),
+        ..Knobs::default()
+    };
+    let client = boot_knobs(dir.path(), false, &knobs);
+    let pinned = call(
+        &client,
+        "/harvest/admin/build-routing/policies",
+        &json!({ "queue_name": "default", "build_id": "new" }),
+    )
+    .await;
+    assert_eq!(pinned.0, 200, "{pinned:?}");
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let exec = start_with(
+        &client,
+        "mixed_built_flow",
+        &id_on("mixed_built_flow", slot, "absent"),
+        Value::Null,
+    )
+    .await;
+    eventually(Duration::from_secs(30), "a published decision", || {
+        decision_rows(dir.path(), "PENDING") == 1
+    })
+    .await;
+
+    let body = diagnosis_of(&client, &exec).await;
+    assert_eq!(body["blocked_on"]["type"], "workflow_no_worker", "{body}");
+    assert_eq!(body["blocked_on"]["queue"], "default", "{body}");
+    assert_eq!(body["health"], "stalled", "{body}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The worker detail of a serving process lists the market row that it
+/// claimed, as a Postgres worker lists each row that it claimed. The task
+/// runs on a file that the serving process does not drive, so only the
+/// market names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_worker_detail_of_a_serving_process_lists_its_market_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let server = Sibling::spawn_with(dir.path(), "drive", &[], &serving("200", "600000"));
+    let (_exec, _file) = start_driven(&client, "remote_flow", 0, "detail", Value::Null).await;
+    server.wait_for("PROBE:BODY", Duration::from_secs(30));
+    let (claimant, task_id): (String, String) = {
+        let conn = rusqlite::Connection::open(dir.path().join("control.db")).expect("control");
+        conn.query_row(
+            "SELECT claimant, task_id FROM harvest_fleet_tasks \
+             WHERE kind = 'activity' AND state = 'RUNNING'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("a claimed market row")
+    };
+
+    let (status, detail) = driver_get(&client, &format!("/harvest/workers/{claimant}")).await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["active_task_ids"], json!([task_id]), "{detail}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+// ── Replicas: what one process sees of its peers ────────────────────────────
+
+/// Add the live registry row of a peer process that serves `queues` on the
+/// build `build`. No process runs behind it, so it claims nothing. Its row
+/// names no handler, so it counts for each type.
+fn seed_peer(dir: &Path, worker_id: &str, queues: &[&str], build: &str) {
+    let conn = rusqlite::Connection::open(dir.join("control.db")).expect("the control database");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    conn.execute(
+        "INSERT INTO harvest_fleet_workers \
+         (worker_id, started_at, last_heartbeat_at, queues, shard_assignments, \
+          max_concurrency, in_flight_count, host, version, status, build_id, labels, \
+          max_concurrent_sessions, in_use_sessions, owner, pid, beat) \
+         VALUES (?1, ?2, ?2, ?3, '[]', 4, 0, 'elsewhere', '0.0.0', 'Active', ?4, '{}', \
+          0, 0, 'elsewhere', 1, 1)",
+        rusqlite::params![
+            worker_id,
+            jiff::Timestamp::now().as_millisecond(),
+            json!(queues).to_string(),
+            build
+        ],
+    )
+    .expect("seed a peer row");
+}
+
+/// The breaker of the driver is forced open. A peer process also serves
+/// the queue of the remote task, and its breaker is out of sight. So the
+/// forced breaker is no block of the task. Twin of
+/// `stall_diagnosis_integration::open_circuit_is_not_reported_when_a_peer_replica_could_also_dispatch`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forced_breaker_of_the_driver_is_no_block_while_a_peer_serves_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    drive_every_slot(&client).await;
+    let forced = call(
+        &client,
+        "/harvest/admin/circuits/remote_breaker_step/force-open",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(forced.0, 200, "{forced:?}");
+    seed_peer(dir.path(), "worker-peer-replica", &[REMOTE], "");
+    let (exec, _file) =
+        start_driven(&client, "remote_breaker_flow", 0, "peer-breaker", json!(3)).await;
+    published(dir.path(), "remote_breaker_step").await;
+
+    let body = diagnosis_of(&client, &exec).await;
+    assert_ne!(
+        body["blocked_on"]["type"], "activity_circuit_open",
+        "{body}"
+    );
+    assert_ne!(body["health"], "stalled", "{body}");
+    let reasons = body["contributing_reason_codes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !reasons.iter().any(|code| code == "circuit_open"),
+        "no reason code claims a block that the verdict declined: {body}"
+    );
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A front runs no worker, so it drives no breaker. A breaker that holds a
+/// run on the driver is the answer of the driver, not of the front. Twin
+/// of `stall_diagnosis_integration::open_circuit_is_not_reported_by_an_api_replica_with_no_local_worker`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_reads_no_breaker_as_the_block_of_a_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let forced = call(
+        &client,
+        "/harvest/admin/circuits/front_breaker_step/force-open",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(forced.0, 200, "{forced:?}");
+    let target = fleet_slot_shards(N).unwrap()[2];
+    let id = id_on("front_breaker_flow", target, "api-replica");
+    let exec = start_with(&client, "front_breaker_flow", &id, json!(5)).await;
+    let path = slot_file(&client, target);
+    eventually(Duration::from_secs(15), "a breaker deferral", || {
+        deferred_in(&path, &exec)
+    })
+    .await;
+
+    let from_driver = diagnosis_of(&client, &exec).await;
+    assert_eq!(
+        from_driver["blocked_on"]["type"], "activity_circuit_open",
+        "{from_driver}"
+    );
+    let path = format!("/harvest/workflows/{exec}/diagnose");
+    let (status, from_front) = front.call("GET", &path, &Value::Null);
+    assert_eq!(status, 200, "{from_front}");
+    assert_ne!(
+        from_front["blocked_on"]["type"], "activity_circuit_open",
+        "a front breaker gates no dispatch: {from_front}"
+    );
     fleet_of(&client).database_fleet().close_all().await;
 }
 

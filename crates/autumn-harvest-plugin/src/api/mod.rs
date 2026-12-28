@@ -51,6 +51,7 @@ mod list_filters;
 pub(crate) mod list_keys;
 mod list_query;
 mod metrics;
+pub(crate) mod open_children;
 mod parsing;
 mod progress_stream;
 mod queue_pause;

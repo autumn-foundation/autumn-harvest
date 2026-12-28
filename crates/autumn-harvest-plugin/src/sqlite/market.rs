@@ -1185,13 +1185,15 @@ impl Market {
         Ok(())
     }
 
-    /// Hand the new live chunks of the activity `row` to its driver `own`.
+    /// Hand the new live chunks of the claimed `row` to its driver `own`.
+    /// An activity row holds the chunks of its body. A decision row holds
+    /// the chunks of the local activity of its cycle.
     ///
     /// A chunk is best-effort, as on Postgres. A batch that does not parse,
     /// or a driver that is gone, hands over nothing and keeps the cursor.
     async fn relay(&self, row: &Row, own: &mpsc::WeakSender<Command>) {
         // A row that waits for a claim holds no live attempt.
-        if row.kind != ACTIVITY || !matches!(row.state.as_str(), "RUNNING" | "DONE") {
+        if !matches!(row.state.as_str(), "RUNNING" | "DONE") {
             return;
         }
         let Some(sealed) = row
@@ -2043,11 +2045,14 @@ impl Market {
         Ok(changed > 0)
     }
 
-    /// Write the live chunks `batch` of `claim`, sealed with `codecs`.
-    /// Returns `false` when the claim is no longer current.
+    /// Write the live chunks `batch` of the claim `fence`, sealed with
+    /// `codecs`. Returns `false` when the claim is no longer current.
+    ///
+    /// An activity claim writes the chunks of its body. A decision claim
+    /// writes the chunks of the local activity of its cycle.
     async fn relay_progress(
         &self,
-        claim: &Claim,
+        fence: &ClaimFence<'_>,
         batch: &[autumn_harvest::activity_progress::ActivityProgress],
         codecs: &PayloadCodecs,
     ) -> Result<bool, String> {
@@ -2060,7 +2065,7 @@ impl Market {
             .bind::<Text, _>(sealed.to_string())
             .bind::<BigInt, _>(now_ms());
         let mut conn = self.conn().await?;
-        let changed = fenced(query, &claim.fence())
+        let changed = fenced(query, fence)
             .execute(&mut conn)
             .await
             .map_err(|error| format!("task market progress: {error}"))?;
@@ -2518,18 +2523,19 @@ async fn apply_decision_on(
     }
 }
 
-/// Write the waiting live chunks of `claim` to its row on `market`, if any
-/// came since the last write. A failed write keeps them for the next flush.
+/// Write the waiting live chunks of the claim `fence` to its row on
+/// `market`, if any came since the last write. A failed write keeps them for
+/// the next flush.
 async fn flush_progress(
     market: &Market,
-    claim: &Claim,
+    fence: &ClaimFence<'_>,
     relay: &ProgressRelay,
     codecs: &PayloadCodecs,
 ) {
     let Some(batch) = relay.pending() else {
         return;
     };
-    match market.relay_progress(claim, &batch, codecs).await {
+    match market.relay_progress(fence, &batch, codecs).await {
         Ok(_) => relay.sent(&batch),
         Err(error) => {
             tracing::warn!(%error, "harvest-sqlite task market progress write failed");
@@ -2633,6 +2639,9 @@ pub struct Serving {
     pub metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
     /// The build of this process, the `build_id` label of each attempt.
     pub worker_build: String,
+    /// The outlier window of this process. Each remote attempt counts in
+    /// it, as a Postgres worker counts each task that it runs.
+    pub task_outcomes: Arc<autumn_harvest::worker_outlier::TaskOutcomeWindow>,
     /// `HarvestBuilder::write_ledger`. A body stages its entries under it,
     /// and the driver stores them with the completion.
     pub write_ledger: Option<Arc<autumn_harvest::write_ledger::WriteLedgerConfig>>,
@@ -2725,18 +2734,34 @@ impl Serving {
     /// The beat runs in the task that polls the decision. So a body that
     /// blocks its thread stops the beat too, and the driver cuts the claim.
     /// `None` at a stop, at the drain deadline, or when the claim is gone.
+    ///
+    /// The stream hub of the run lives on the driver of its file. So the
+    /// live chunks of the local activity of the cycle wait in a relay. Each
+    /// beat writes them to the row, and the last chunks go before the
+    /// verdict, as the chunks of a remote activity go.
     async fn decide_beating(
         &self,
         decider: &mut SqliteRuntime,
         claim: &Arc<DecisionClaim>,
         stop: &CancellationToken,
     ) -> Option<RemoteVerdict> {
-        let decide = self.scoped_to(&claim.target_key, decider.decide_remote(&claim.decision));
+        let relay = Arc::new(ProgressRelay::default());
+        let decide = self.scoped_to(
+            &claim.target_key,
+            decider.decide_remote_relaying(
+                &claim.decision,
+                Some(Arc::clone(&relay) as Arc<dyn ActivityProgressSink>),
+            ),
+        );
         let halt = self.halted(stop);
-        beat_beside(decide, halt, self.market.decision_beat, || {
+        let codecs = Arc::new(self.codecs.clone());
+        let beside = beat_beside(decide, halt, self.market.decision_beat, || {
             let market = Arc::clone(&self.market);
             let claim = Arc::clone(claim);
+            let relay = Arc::clone(&relay);
+            let codecs = Arc::clone(&codecs);
             async move {
+                flush_progress(&market, &claim.fence(), &relay, &codecs).await;
                 match market.beat_decision(&claim).await {
                     Ok(true) => true,
                     Ok(false) => {
@@ -2753,8 +2778,15 @@ impl Serving {
                 }
             }
         })
-        .await
-        .out
+        .await;
+        let verdict = beside.out?;
+        // A beat in flight ends first. Its older chunks then never land
+        // after the last chunks.
+        if let Some(write) = beside.writing {
+            let _ = write.await;
+        }
+        flush_progress(&self.market, &claim.fence(), &relay, &self.codecs).await;
+        Some(verdict)
     }
 
     /// End at `stop` or at the drain deadline.
@@ -3042,6 +3074,7 @@ impl Serving {
             admission,
             metrics: &self.metrics,
             worker_build: &self.worker_build,
+            task_outcomes: Some(&self.task_outcomes),
             write_ledger: self.write_ledger.as_ref(),
             progress: Some(Arc::clone(&relay) as Arc<dyn ActivityProgressSink>),
             max_result_bytes: self.result_caps.get(&claim.task.name).copied(),
@@ -3064,7 +3097,7 @@ impl Serving {
             let latest = Arc::clone(&latest);
             let codecs = Arc::clone(&codecs);
             async move {
-                flush_progress(&market, &claim, &relay, &codecs).await;
+                flush_progress(&market, &claim.fence(), &relay, &codecs).await;
                 let details = latest
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -3103,7 +3136,7 @@ impl Serving {
         }
         // The last chunks go before the result, so the driver relays them
         // before it applies the result.
-        flush_progress(&self.market, claim, &relay, &self.codecs).await;
+        flush_progress(&self.market, &claim.fence(), &relay, &self.codecs).await;
         let posted = self
             .post_until_settled(stop, || self.market.post(claim, &result, &self.codecs))
             .await;
@@ -3564,7 +3597,7 @@ mod tests {
         let codecs = PayloadCodecs::default();
         assert!(
             market
-                .relay_progress(&claim, std::slice::from_ref(&chunk), &codecs)
+                .relay_progress(&claim.fence(), std::slice::from_ref(&chunk), &codecs)
                 .await
                 .unwrap()
         );
@@ -3581,7 +3614,7 @@ mod tests {
         };
         assert!(
             !market
-                .relay_progress(&stale, &[chunk], &codecs)
+                .relay_progress(&stale.fence(), &[chunk], &codecs)
                 .await
                 .unwrap()
         );

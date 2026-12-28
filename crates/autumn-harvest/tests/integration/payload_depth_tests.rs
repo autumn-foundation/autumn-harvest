@@ -73,11 +73,13 @@ fn chain_depth(mut value: &Value) -> usize {
     depth
 }
 
-/// An in-memory blob store that keeps every blob.
+/// An in-memory blob store that keeps every blob. A store that is `down`
+/// refuses each upload.
 #[derive(Default)]
 struct MemStore {
     blobs: Mutex<HashMap<String, Vec<u8>>>,
     puts: AtomicUsize,
+    down: bool,
 }
 
 impl MemStore {
@@ -93,6 +95,9 @@ impl PayloadStore for MemStore {
     }
 
     fn put(&self, bytes: &[u8]) -> PayloadStoreFuture<'_, String> {
+        if self.down {
+            return Box::pin(async { Err(PayloadStoreError("the store is down".to_string())) });
+        }
         let n = self.puts.fetch_add(1, Ordering::SeqCst);
         let key = format!("blob-{n}");
         self.blobs
@@ -198,6 +203,18 @@ fn unsealable_local(_ctx: &ActivityContext, _input: Value) -> BoxFut<'_> {
     Box::pin(async move {
         UNSEALABLE_BODIES.fetch_add(1, Ordering::SeqCst);
         Ok(json!(UNSEALABLE))
+    })
+}
+
+/// The count of the bodies of [`offloaded_local`] that ran.
+static OFFLOADED_BODIES: AtomicUsize = AtomicUsize::new(0);
+
+/// A local activity whose output is over each offload threshold of these
+/// tests.
+fn offloaded_local(_ctx: &ActivityContext, _input: Value) -> BoxFut<'_> {
+    Box::pin(async move {
+        OFFLOADED_BODIES.fetch_add(1, Ordering::SeqCst);
+        Ok(json!("x".repeat(4 * 1024)))
     })
 }
 
@@ -349,6 +366,7 @@ fn registry(config: Config) -> Arc<HandlerRegistry> {
             activity("deep_result", deep_result, false),
             activity("deep_local", deep_local, true),
             activity("unsealable_local", unsealable_local, true),
+            activity("offloaded_local", offloaded_local, true),
             activity("deep_transactional", deep_transactional, false),
             activity("heartbeat_probe", heartbeat_probe, false),
         ],
@@ -712,6 +730,56 @@ async fn a_local_result_that_does_not_encode_fails_the_run() {
             .any(|e| matches!(e, WorkflowEvent::LocalActivityCompleted { .. })),
         "the output is never stored: {history:?}"
     );
+}
+
+// A local result never goes to the payload store on Postgres. The worker
+// appends it inline under the codecs. So a store outage cannot fail the
+// attempt, and the body runs once. `SQLite` offloads a large local result:
+// `remote_local_seal::an_inline_attempt_whose_upload_fails_never_runs_its_body_again`
+// shows that an upload failure there fails the run and never runs the body again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_result_skips_the_payload_store() {
+    let _serial = SERIAL.lock().await;
+    let mut run = Run::new().await;
+    let store = Arc::new(MemStore {
+        down: true,
+        ..MemStore::default()
+    });
+    let registry = registry(Config {
+        offload: Some((store, 256)),
+        ..Config::default()
+    });
+    let worker = build_runtime_worker("worker-depth-probe", 2, 4, registry);
+    let handle = spawn_test_worker(Arc::clone(&worker), build_test_pool(&run.database_url));
+    let workflow_id: &'static str =
+        Box::leak(format!("depth-offload-down-{}", uuid::Uuid::new_v4()).into_boxed_str());
+    let input = json!({ "activity": "offloaded_local", "local": true });
+    let exec_id =
+        insert_named_execution(&mut run.conn, "depth_probe", workflow_id, input.clone()).await;
+    enqueue_started_workflow_task(&mut run.conn, exec_id, input).await;
+    wait_for_execution_state_with_timeout(
+        &run.database_url,
+        exec_id,
+        "COMPLETED",
+        Duration::from_secs(30),
+    )
+    .await;
+    // A later dispatch would run the body again, so give it the time.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    worker.shutdown();
+    let _ = handle.await;
+
+    assert_eq!(
+        AtomicUsize::load(&OFFLOADED_BODIES, Ordering::SeqCst),
+        1,
+        "the body runs once"
+    );
+    let history = run.history(exec_id).await;
+    let inline = history.iter().any(|e| {
+        matches!(e, WorkflowEvent::LocalActivityCompleted { output, .. }
+            if output.as_str().is_some_and(|s| s.len() >= 4096))
+    });
+    assert!(inline, "the output is stored inline: {history:?}");
 }
 
 // A local result at the cap completes.

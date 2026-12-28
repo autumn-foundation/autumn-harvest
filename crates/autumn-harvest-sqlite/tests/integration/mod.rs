@@ -160,6 +160,7 @@ mod start_provenance;
 mod statement_reuse;
 mod store_open_wal;
 mod subsecond_timer;
+mod task_outcomes;
 mod terminal_drain;
 mod tls_policy;
 mod unknown_execution_id;

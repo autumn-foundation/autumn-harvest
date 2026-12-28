@@ -3409,36 +3409,46 @@ of the Postgres `cross_shard_child` module:
   on its target shard, with the status `PendingStart` in the children read
   and the state `PENDING_START` in the tree read, as on Postgres. The
   children filter `?status=PendingStart` selects these rows only. Each
-  other status value leaves them out. Each level of the tree read reads
-  at most one row past the remaining `max_nodes` budget of these rows
-  from each file, as Postgres reads each shard. A full window makes the
-  tree `truncated` with the reason `max_nodes`. Only a target file whose
-  window came back full can have cut such a child. So each level asks
-  each such file for the children of the rows that it does not list, with
-  one read for each file. A row whose child the file holds drops, as on
-  Postgres. A row stays as `PENDING_START` when the window of its target
-  file was not full, or when that file cannot answer. The level reads its
-  files in slot order, and the relay can create a child between two of
-  those reads. So such a row can name a child that exists already. A file
-  that cannot answer makes the tree `partial`. A children page reads
-  these rows newest record first, past its cursor, with its status and
-  name filters, at most one row past the page size from each file. A row
-  whose child a file holds already drops, and only then does the page
-  read the next window of that file. One read for each target file reads
-  the runs of the rows that no child read listed. A run takes the place
-  of its row when it passes the filters and the cursor of the page, as on
-  Postgres. So a child that the relay creates between two reads of the
-  page shows with its own status. Such a run counts toward the window of
-  its file, and the page keeps at most one window of these runs from each
-  file. A run that the cursor or a status filter leaves out does not
-  count, as on Postgres. So a page with a cursor, or with
-  `?status=PendingStart`, can read many windows of a backlog of rows whose
-  runs exist. A `?depth` read keeps such a row as `PendingStart`, as a tree
-  level does.
+  other status value leaves them out.
+- Each lineage read gets the relay rows first and the child runs second,
+  as on Postgres. So a child that the relay creates between the two reads
+  never goes missing. A row whose child the read lists already drops.
+- Each level of the tree read reads at most one row past the remaining
+  `max_nodes` budget of these rows from each file, as Postgres reads each
+  shard. A full window makes the tree `truncated` with the reason
+  `max_nodes`. Only a target file whose window came back full can have cut
+  such a child. So each level asks each such file for the children of the
+  rows that it does not list, with one read for each file. A row whose
+  child the file holds drops, as on Postgres. A row stays as
+  `PENDING_START` when the window of its target file was not full, or when
+  that file cannot answer. A file that cannot answer makes the tree
+  `partial`.
+- The tree read asks each file for the summary rows of retention whose
+  parent the tree holds. It names each such parent in
+  `retained_summary_parent_ids`, as on Postgres.
+- A level reads the files of this host one after another. It sends the
+  reads of the files of other hosts at the same time. So a level waits at
+  most one deadline, however many hosts are down.
+- A children page reads these rows newest record first, past its cursor,
+  with its status and name filters, at most one row past the page size
+  from each file. One read for each target file reads the runs of the rows
+  that no child read listed. A run takes the place of its row when it
+  passes the filters and the cursor of the page, as on Postgres. Such a run
+  counts toward the window of its file. A run that the cursor or a status
+  filter leaves out does not count, and the page reads the next window. A
+  `?depth` read follows the same rules on each level. A page reads at most
+  eight windows from one file. A backlog past that cap makes the page
+  `partial`, with the reason of the cap, as on Postgres.
+- The stack, the diagnosis and the UI detail list the children of a run
+  from every slot file. The stack and the diagnosis also list each relay
+  row that waits for its start, as on Postgres.
 - A child that ends while no relay runs leaves the row in place. The next
   relay pulls the terminal from the file of the child, so no wake is lost.
 - A failed step waits five seconds for each failure, up to thirty seconds,
-  as on Postgres.
+  as on Postgres. A start or a settle that the file of the child refuses,
+  or cannot answer, counts as a failure. The row records the attempt and
+  the error. A file whose host does not claim the op yet counts no
+  failure, and the row waits for the next pass.
 - An erasure of the parent reaches each child in the file of its slot, as
   a Postgres erasure with a pool reaches each shard. The relay row names a
   child until the relay delivers its result. The history of the parent
@@ -3458,9 +3468,13 @@ of the Postgres `cross_shard_child` module:
   parent. A reset and a fork copy the start event of each child of their
   source, so an erasure of the copy leaves the child of the source, as on
   Postgres.
-- A purge removes the history of a parent. So an erasure of a purged parent
-  does not reach a child whose result was delivered, on either backend.
-  Erase that child by its own id.
+- A purge removes the history of a parent. A purge with a summary policy
+  keeps each started child as a link of the summary, in the transaction of
+  the delete, and the summary GC removes the links with the summary. So an
+  erasure of a purged parent still reaches a child whose result was
+  delivered, as on Postgres. A parent purged before the links existed has
+  none, on either backend. Erase a delivered child of such a parent by its
+  own id.
 
 A runtime with no fleet cannot relay. The cycle of a child of another slot
 then fails closed with `SqliteError::ShardUnavailable`, and the run waits
@@ -4372,8 +4386,10 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   with `NOTIFY`, so a reader in any process gets it. Here, as for an inline
   chunk, only a reader on the driver of the file gets it. A chunk arrives up
   to one flush interval late. A local activity that a remote decider runs
-  gets no sink, as an inline local activity on either backend gets none.
-  So its live chunks drop.
+  sends its chunks the same way. `SqliteRuntime::decide_remote_relaying`
+  takes a relay sink, and each beat of the decision claim writes the
+  waiting chunks to the decision row. The last chunks go before the
+  verdict. A chunk arrives up to one decision beat late.
 - **A compat change applies to a waiting row.** Each sync writes the
   builds that may claim a `PENDING` row now over the snapshot of its
   publish.
@@ -5054,11 +5070,13 @@ on Postgres. They write nothing. SQLite has no `NOTIFY`, so a
 - Each committed cycle with a durable chunk calls `wake_durable` once.
   That is the wake of the durable stream.
 - An activity attempt gets the sink as its `ActivityProgressSink`. Its
-  chunks carry the attempt number and an index from 0. A local activity
-  gets no sink, as on Postgres, so its chunks drop. A remote decider runs
-  a local activity with no sink too. An attempt that the task market
-  serves for another process sends its chunks through the market row. The
-  driver of the file hands them to its sink, see
+  chunks carry the attempt number and an index from 0. An inline local
+  activity gets the same sink, as a Postgres local activity sends its
+  chunks with `pg_notify`. A remote decider gives a local activity the sink
+  of `decide_remote_relaying`, or its own sink with `decide_remote`. An
+  attempt that the task market serves for another process sends its chunks
+  through the market row, and so does the local activity of a remote
+  decision. The driver of the file hands them to its sink, see
   [the task market](#the-task-market-issue-2948).
 
 The plugin installs a sink that feeds an in-process hub. The chunks and

@@ -1211,9 +1211,10 @@ pub use crate::operator::{
     QueueDemand, QueueTaskCounts, RemoteTaskRow, TimedEvent,
 };
 pub use crate::outbox::{
-    AwaitAnswer, CancelAnswer, ChildAnswer, ExternalRequest, ExternalRequestKind, InboxOp,
-    InboxOutcome, SignalAnswer, grace_expired, tombstone_fields, tombstone_listed,
-    tombstone_pointer,
+    AwaitAnswer, CancelAnswer, ChildAnswer, ExternalRequest, ExternalRequestKind, FieldVisit,
+    InboxField, InboxOp, InboxOutcome, SignalAnswer, erase_field, grace_expired, open_field,
+    seal_field, tombstone_fields, tombstone_listed, tombstone_pointer, visit_event, visit_fields,
+    visit_listed, visit_pointer,
 };
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]

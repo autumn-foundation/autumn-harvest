@@ -432,13 +432,14 @@ fn local_live_step(ctx: &ActivityContext, _input: Value) -> BoxFut<'_> {
     })
 }
 
-/// A local activity runs inline in the workflow task, and its context has
-/// no progress sink. So its chunks drop, and the progress channel of the
-/// run stays quiet. SQLite twins, inline and on a remote decider:
-/// `remote_progress::an_inline_local_activity_hands_no_chunk_to_its_sink` and
-/// `remote_progress::a_remote_decided_local_activity_hands_no_chunk_to_a_sink`.
+/// A local activity runs inline in the workflow task. Its chunks go to the
+/// progress channel of the run, on the pool of the claim, as the chunks of
+/// a dispatched activity go. Nothing is stored. SQLite twins, inline and on
+/// a remote decider:
+/// `remote_progress::an_inline_local_activity_hands_its_chunks_to_its_sink` and
+/// `remote_progress::a_remote_decided_local_activity_hands_its_chunks_to_the_relay`.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_local_activity_sends_no_live_chunk() {
+async fn a_local_activity_sends_its_live_chunks() {
     let (url, _container) = setup_test_database_url_or_env().await;
     let queue = unique_queue("live-local");
     let registry = registry(
@@ -464,6 +465,18 @@ async fn a_local_activity_sends_no_live_chunk() {
         async move { worker.run(&pool).await }
     });
 
+    let first = next_chunk(&mut listener).await;
+    let second = next_chunk(&mut listener).await;
+    assert_eq!(
+        first[ACTIVITY_PROGRESS_KEY]["activity_type"],
+        "local_live_step"
+    );
+    assert_eq!(first[ACTIVITY_PROGRESS_KEY]["attempt"], 1);
+    assert_eq!(first[ACTIVITY_PROGRESS_KEY]["index"], 0);
+    assert_eq!(second[ACTIVITY_PROGRESS_KEY]["index"], 1);
+    assert_eq!(first["data"]["n"], 0);
+    assert_eq!(second["data"]["text"], LIVE_MARKER);
+
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while state(&mut conn, exec_id).await != "COMPLETED" {
         assert!(
@@ -472,14 +485,88 @@ async fn a_local_activity_sends_no_live_chunk() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let outcome = listener
-        .wait_for_progress_timeout(Duration::from_secs(1))
-        .await;
     handle.abort();
-    assert!(
-        matches!(outcome, Ok(ProgressWaitOutcome::TimedOut)),
-        "a local activity sends no chunk: {outcome:?}"
+    let chunks = count(
+        &mut conn,
+        "SELECT count(*) AS n FROM harvest_stream_chunks WHERE workflow_exec_id = $1",
+        exec_id,
+    )
+    .await;
+    assert_eq!(chunks, 0, "a live chunk is never stored");
+    let stored = count(
+        &mut conn,
+        &format!(
+            "SELECT count(*) AS n FROM harvest_events \
+              WHERE workflow_exec_id = $1 AND event_data::text LIKE '%{LIVE_MARKER}%'"
+        ),
+        exec_id,
+    )
+    .await;
+    assert_eq!(stored, 0, "no event holds the live text");
+}
+
+fn wf_local_flaky(ctx: &WorkflowContext, _input: Value) -> BoxFut<'_> {
+    Box::pin(async move {
+        let retry = RetryPolicy::exponential(2, Duration::from_millis(100));
+        ctx.execute_local_activity_raw("flaky_local_live_step", json!({}), Some(retry), None)
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Sends a chunk from a local activity, and fails its first attempt.
+fn flaky_local_live_step(ctx: &ActivityContext, _input: Value) -> BoxFut<'_> {
+    Box::pin(async move {
+        let attempt = ctx.info().attempt;
+        ctx.publish_progress(json!({"attempt_seen": attempt}))
+            .map_err(|e| e.to_string())?;
+        if attempt == 1 {
+            return Err("a transient fault".to_owned());
+        }
+        Ok(json!("done"))
+    })
+}
+
+/// A retry of a local body gets a new attempt number, and its chunks count
+/// from 0 again. SQLite twin:
+/// `remote_progress::a_retried_local_attempt_tags_its_chunks_with_the_new_attempt`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retried_local_attempt_tags_its_chunks_with_the_new_attempt() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let queue = unique_queue("live-local-retry");
+    let registry = registry(
+        vec![wf_info("activity_progress_local_retry", wf_local_flaky)],
+        vec![activity_info(
+            "flaky_local_live_step",
+            queue,
+            true,
+            None,
+            flaky_local_live_step,
+        )],
     );
+    let mut conn = connect(&url).await;
+    let exec_id = start(&mut conn, "activity_progress_local_retry", queue).await;
+    let mut listener = WorkflowProgressListener::connect(&url, exec_id.as_uuid())
+        .await
+        .expect("listen");
+    let pool = build_pool(&url);
+    let worker = worker(queue, registry);
+    let handle = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        let pool = pool.clone();
+        async move { worker.run(&pool).await }
+    });
+
+    let first = next_chunk(&mut listener).await;
+    let second = next_chunk(&mut listener).await;
+    handle.abort();
+    assert_eq!(first[ACTIVITY_PROGRESS_KEY]["attempt"], 1);
+    assert_eq!(second[ACTIVITY_PROGRESS_KEY]["attempt"], 2);
+    assert_eq!(
+        second[ACTIVITY_PROGRESS_KEY]["index"], 0,
+        "a retry counts from 0"
+    );
+    assert_eq!(second["data"]["attempt_seen"], 2);
 }
 
 // ── the Postgres sink ────────────────────────────────────────────────────────

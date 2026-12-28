@@ -1509,10 +1509,15 @@ async fn start(
         relay: relay::Relay::of_slots(&files, handles, &parts.worker_config, market_pool),
         served_queues: served_without_market(&queues),
         worker_build: parts.worker_config.build_id.clone(),
+        task_outcomes: Arc::new(
+            autumn_harvest::worker_outlier::TaskOutcomeWindow::for_heartbeat(
+                parts.worker_config.worker_heartbeat_interval,
+            ),
+        ),
     });
     let spread = ControlSpread::of(&files);
     let workers = WorkersBoot::of(&parts.worker_config, &registry, &path, front, &queues);
-    let inbox = control_inbox(state).await?;
+    let inbox = control_inbox(state, &registry.codecs).await?;
     handles.keep_inbox(inbox.as_ref());
     // A front opens no control runtime: it drives no file.
     let runtime = if front {
@@ -1681,10 +1686,13 @@ impl WorkersBoot {
                     .collect(),
             })
             .ok(),
+            // A driver with no task market and no queue list claims each
+            // queue of its files. Its row names only the known queues.
+            every_queue: registry.own().is_none(),
+            task_stats: None,
         };
-        self.serve_market(&registry, slot, handles);
         let heartbeat = workers::Heartbeat {
-            workers: registry,
+            workers: Arc::clone(&registry),
             state: api::ApiState {
                 handle: Arc::clone(&handles.control),
                 fleet: Arc::clone(&handles.fleet),
@@ -1703,7 +1711,12 @@ impl WorkersBoot {
                 .as_ref()
                 .and_then(|relay| relay.market())
                 .cloned(),
+            task_outcomes: Arc::clone(&self.registry.task_outcomes),
+            metrics: Arc::clone(&self.registry.metrics),
         };
+        // The window enters its cohort before the market serves a task.
+        heartbeat.seed_cohort();
+        self.serve_market(&registry, slot, handles);
         let stop = CancellationToken::new();
         let task = tokio::spawn(heartbeat.run(stop.clone()));
         slot.lock()
@@ -1814,6 +1827,7 @@ impl WorkersBoot {
             breakers,
             metrics: Arc::clone(&self.registry.metrics),
             worker_build: self.registry.worker_build.clone(),
+            task_outcomes: Arc::clone(&self.registry.task_outcomes),
             write_ledger: self.registry.write_ledger.clone(),
             result_caps: self
                 .registry
@@ -2224,12 +2238,16 @@ async fn slot_replicas(
 /// Slot mode relays its external requests through it, and a front process
 /// sends its writes through it. A DONE row stays for `rpo_secs +
 /// lease_secs`, so the first open of a takeover can re-apply it. The
-/// defaults of the app config fill a missing section.
+/// defaults of the app config fill a missing section. Each payload field of
+/// a row is sealed under `codecs`, as a row of the task market is.
 ///
 /// # Errors
 ///
 /// Returns the error of the inbox table DDL.
-async fn control_inbox(state: &AppState) -> autumn_web::AutumnResult<Option<Arc<inbox::Inbox>>> {
+async fn control_inbox(
+    state: &AppState,
+    codecs: &autumn_harvest::payload_codec::PayloadCodecs,
+) -> autumn_web::AutumnResult<Option<Arc<inbox::Inbox>>> {
     let Some(pool) = state.pool() else {
         return Ok(None);
     };
@@ -2247,7 +2265,8 @@ async fn control_inbox(state: &AppState) -> autumn_web::AutumnResult<Option<Arc<
     let keep = Duration::from_secs(rpo.saturating_add(lease));
     let inbox = inbox::Inbox::open(pool.clone(), keep)
         .await
-        .map_err(AutumnError::service_unavailable_msg)?;
+        .map_err(AutumnError::service_unavailable_msg)?
+        .with_codecs(codecs.clone());
     Ok(Some(Arc::new(inbox)))
 }
 
@@ -2450,7 +2469,15 @@ async fn open_control(
             Err(_) if sibling() => return Ok(ControlOpen::Sibling),
             Err(error) => return Err(error),
         };
-        // No router goes in: the control file mints its own ids.
+        // The control file has no slot, so it still mints `UNENCODED` ids.
+        // The router places a child of a control run on a slot file, as a
+        // slot driver places one, and the relay starts it there.
+        runtime.set_shard_router(
+            spread
+                .occupancy
+                .as_ref()
+                .map(|occupancy| occupancy.router().clone()),
+        );
         runtime.set_fleet_occupancy(spread.occupancy);
         // The gates of a fleet live on the control database. Each gate of
         // an older build moves there once, with its id.
