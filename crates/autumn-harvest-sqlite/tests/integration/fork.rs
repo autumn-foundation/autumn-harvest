@@ -450,6 +450,8 @@ async fn override_replaces_a_recorded_result() {
 }
 
 /// An activity with a result cap of 3 MiB, over the default cap of 2 MiB.
+// The `#[activity]` macro needs an `async fn`.
+#[allow(clippy::unused_async)]
 #[activity(max_result_bytes = "3MiB")]
 async fn fork_capped(_ctx: &ActivityContext, input: Value) -> Result<Value, String> {
     Ok(input)

@@ -1516,6 +1516,7 @@ impl std::fmt::Debug for HandlerRegistry {
         );
         d.field("owner_entity_sql", &self.owner_entity_sql);
         d.field("run_defaults", &self.run_defaults);
+        d.field("kept_local_attempts", &self.kept_local_attempts);
         #[cfg(feature = "owner-disk-cache")]
         d.field(
             "owner_disk_cache_open",

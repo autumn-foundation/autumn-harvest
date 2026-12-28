@@ -51,9 +51,18 @@ pub struct KeptLocalAttempt {
 }
 
 /// The kept results of one worker process. See the module docs.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct KeptLocalAttempts {
     entries: Mutex<HashMap<AttemptKey, (Instant, KeptLocalAttempt)>>,
+}
+
+/// Show the count of the kept results only. A result can hold user data.
+impl std::fmt::Debug for KeptLocalAttempts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeptLocalAttempts")
+            .field("count", &self.len())
+            .finish()
+    }
 }
 
 impl KeptLocalAttempts {
@@ -81,7 +90,6 @@ impl KeptLocalAttempts {
     }
 
     /// The count of the results that the store holds now.
-    #[cfg(test)]
     fn len(&self) -> usize {
         self.lock().len()
     }
@@ -113,8 +121,7 @@ impl KeptLocalAttempts {
         key: AttemptKey,
         activity_name: &str,
     ) -> Option<KeptLocalAttempt> {
-        let mut entries = self.lock();
-        let (at, kept) = entries.remove(&key)?;
+        let (at, kept) = self.lock().remove(&key)?;
         (now.saturating_duration_since(at) < KEPT_LOCAL_TTL && kept.activity_name == activity_name)
             .then_some(kept)
     }
