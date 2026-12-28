@@ -230,7 +230,7 @@ pub(super) fn schedule_local_activity(
     };
     // The deciding process of a remote cycle runs the body, so the driver
     // needs no registration of it.
-    if !remote && !activities.contains_key(&run.name) {
+    if !remote && super::activity_spec(activities, &run.name).is_none() {
         return Err(SqliteError::unregistered(&run.name));
     }
     if let WorkflowCommand::RunLocalActivity {

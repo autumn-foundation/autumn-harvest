@@ -174,7 +174,8 @@ pub enum DagInputBinding {
 pub struct DagMergeSource {
     /// The JSON object key this source's output is inserted under — either an
     /// explicit alias (from [`DagTaskRef::input_from_aliased`]) or the
-    /// upstream's activity name (from [`DagTaskRef::input_from_all`]).
+    /// upstream's node name (from [`DagTaskRef::input_from_all`]): the
+    /// part after [`NODE_ID_MARK`], or the whole activity name.
     pub key: String,
     /// The global task index of the upstream node whose output supplies the
     /// value.
@@ -200,6 +201,18 @@ struct PendingDagTask {
     compensate: Option<String>,
 }
 
+impl PendingDagTask {
+    /// The node name: the signal name of a gate, else [`node_label`] of the
+    /// activity name.
+    fn node(&self) -> &str {
+        if self.signal.is_some() {
+            &self.activity_name
+        } else {
+            node_label(&self.activity_name)
+        }
+    }
+}
+
 impl fmt::Debug for PendingDagTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingDagTask")
@@ -218,6 +231,29 @@ impl fmt::Debug for PendingDagTask {
             .field("compensate", &self.compensate)
             .finish()
     }
+}
+
+/// The mark between an activity name and a node id in a dispatched name
+/// (issue #3235).
+///
+/// A DAG node `fetch` that runs the activity `san_mateo_proxy` dispatches the
+/// name `san_mateo_proxy@fetch`. A worker that serves `san_mateo_proxy` runs
+/// it. So one DAG can run one activity in many nodes, and each node keeps a
+/// unique name in history.
+pub const NODE_ID_MARK: char = '@';
+
+/// The activity part of a dispatched name: the text before the first
+/// [`NODE_ID_MARK`], or the whole name.
+#[must_use]
+pub fn base_activity_name(name: &str) -> &str {
+    name.split_once(NODE_ID_MARK).map_or(name, |(base, _)| base)
+}
+
+/// The node part of a dispatched name: the text after the first
+/// [`NODE_ID_MARK`], or the whole name.
+#[must_use]
+pub fn node_label(name: &str) -> &str {
+    name.split_once(NODE_ID_MARK).map_or(name, |(_, id)| id)
 }
 
 /// Immutable task definition produced by [`DagBuilder::build`].
@@ -276,6 +312,17 @@ pub struct DagTask {
 }
 
 impl DagTask {
+    /// The node name: the signal name of a gate, else [`node_label`] of the
+    /// activity name (issue #3235).
+    #[must_use]
+    pub fn node_name(&self) -> &str {
+        if self.signal.is_some() {
+            &self.activity_name
+        } else {
+            node_label(&self.activity_name)
+        }
+    }
+
     /// Compute the dispatch decision for this task.
     ///
     /// `statuses` and `outputs` are indexed by global task index.
@@ -658,11 +705,12 @@ impl DagTaskRef {
     }
 
     /// Bind this task's activity input to a JSON object merging every
-    /// `upstream`'s output, keyed by each upstream's activity name (issue #702).
+    /// `upstream`'s output, keyed by each upstream's node name (issue #702).
     ///
-    /// Dependency edges are added automatically. Keys are the upstreams'
-    /// activity names in the given order. Two upstreams that share an activity
-    /// name give a [`DagBuildError::DuplicateInputBindingKey`] at build time.
+    /// Dependency edges are added automatically. Keys are the upstreams' node
+    /// names in the given order. A node name is the activity name, or the
+    /// part after [`NODE_ID_MARK`] (issue #3235). Two upstreams that share a
+    /// node name give a [`DagBuildError::DuplicateInputBindingKey`] at build time.
     /// Use [`input_from_aliased`](Self::input_from_aliased) to disambiguate. An
     /// empty `upstreams` slice is a [`DagBuildError::EmptyInputBinding`].
     ///
@@ -693,7 +741,7 @@ impl DagTaskRef {
             upstreams
                 .iter()
                 .map(|up| DagMergeSource {
-                    key: tasks[up.index].activity_name.clone(),
+                    key: tasks[up.index].node().to_owned(),
                     upstream_index: up.index,
                 })
                 .collect()
@@ -1265,7 +1313,7 @@ impl DagBuilder {
 /// the slice that the walk passes to the condition.
 #[cfg(feature = "stored-dags")]
 fn compile_conditions(tasks: &mut [PendingDagTask]) -> Result<(), DagBuildError> {
-    let names: Vec<String> = tasks.iter().map(|t| t.activity_name.clone()).collect();
+    let names: Vec<String> = tasks.iter().map(|t| t.node().to_owned()).collect();
     for task in tasks.iter_mut() {
         let Some(source) = task.when.take() else {
             continue;

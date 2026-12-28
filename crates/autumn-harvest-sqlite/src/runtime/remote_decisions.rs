@@ -1260,7 +1260,7 @@ impl SqliteRuntime {
             if autumn_harvest::is_reserved_session_activity_name(name) {
                 continue;
             }
-            let Some(spec) = self.activities.get(name) else {
+            let Some(spec) = super::activity_spec(&self.activities, name) else {
                 continue;
             };
             let call = ScheduleCall {
@@ -1299,7 +1299,7 @@ impl SqliteRuntime {
         if check_batch_shape(commands).is_err() {
             return Ok(None);
         }
-        if !self.activities.contains_key(&run.name) {
+        if super::activity_spec(&self.activities, &run.name).is_none() {
             return Err(format!(
                 "local activity {} is not registered on this worker",
                 run.name
@@ -1329,7 +1329,7 @@ impl SqliteRuntime {
             progress,
             ..
         } = decided;
-        let Some(spec) = self.activities.get(&run.name) else {
+        let Some(spec) = super::activity_spec(&self.activities, &run.name) else {
             return RecordedLocal {
                 activity_id: run.activity_id,
                 attempts: Vec::new(),

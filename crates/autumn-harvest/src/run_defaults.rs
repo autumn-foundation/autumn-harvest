@@ -501,13 +501,21 @@ impl RunDefaultsCache {
         )
     }
 
-    /// The override of one activity in the current snapshot, if any.
+    /// The override of one activity in the current snapshot, if any. A DAG
+    /// node name `<activity>@<id>` reads the override of its activity.
     #[must_use]
     pub fn activity(&self, activity_name: &str) -> Option<ActivityDefaultFields> {
-        self.snapshot
-            .read()
-            .ok()
-            .and_then(|snapshot| snapshot.activities.get(activity_name).copied())
+        self.snapshot.read().ok().and_then(|snapshot| {
+            snapshot
+                .activities
+                .get(activity_name)
+                .or_else(|| {
+                    snapshot
+                        .activities
+                        .get(crate::dag::base_activity_name(activity_name))
+                })
+                .copied()
+        })
     }
 
     /// Replace the activity overrides with `overrides`.

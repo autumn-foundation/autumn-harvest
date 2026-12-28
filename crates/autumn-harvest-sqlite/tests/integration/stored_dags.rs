@@ -265,6 +265,45 @@ async fn a_stored_dag_branches_maps_and_waits_for_a_signal() {
     assert_replays(rt.load_history(exec).unwrap()).await;
 }
 
+/// Issue #3235: two nodes run one activity under their own ids.
+#[tokio::test]
+async fn nodes_with_ids_run_one_activity_twice() {
+    let mut rt = runtime();
+    let dag = checked(&json!({
+        "harvest_dag": 1,
+        "name": "twice",
+        "tasks": [
+            {"activity": "sd_fetch"},
+            {"id": "first", "activity": "sd_echo", "input_from": "sd_fetch"},
+            {"id": "second", "activity": "sd_echo", "input_from": "first",
+             "when": "first.echo.items.len() == 3"},
+            {"id": "skipped", "activity": "sd_echo", "upstream": ["first"],
+             "when": "first.echo.items.len() == 0"}
+        ]
+    }));
+    let exec = start(&mut rt, &dag, json!({}));
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(&state, RunState::Completed(_)), "{state:?}");
+
+    let history = rt.load_history(exec).unwrap();
+    let scheduled: Vec<String> = history
+        .iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::ActivityScheduled { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(scheduled, ["sd_fetch", "sd_echo@first", "sd_echo@second"]);
+    let outs = outputs(&rt, exec);
+    assert_eq!(
+        outs.last(),
+        Some(&json!({ "echo": { "echo": { "items": [1, 2, 3] } } }))
+    );
+    // The skip marker names the task index of `skipped`.
+    assert_eq!(markers(&rt, exec), ["dag_skip:3"]);
+    assert_replays(history).await;
+}
+
 #[tokio::test]
 async fn a_failed_stored_dag_runs_its_compensations() {
     let mut rt = runtime();

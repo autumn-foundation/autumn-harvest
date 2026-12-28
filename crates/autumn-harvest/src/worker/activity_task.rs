@@ -247,7 +247,7 @@ pub(super) async fn process_activity_task(
         return result.map(|_| ());
     }
 
-    let Some(activity) = registry.activities.get(activity_name) else {
+    let Some(activity) = registry.activity(activity_name) else {
         // Issue #804 (AC2): as on the workflow path. Return the typed
         // capability-miss error un-failed, so the dispatch path can release
         // this claim for a capable peer. It does not terminally fail the owning

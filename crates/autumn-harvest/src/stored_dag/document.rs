@@ -67,6 +67,12 @@ pub struct StoredDagDocument {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoredTask {
+    /// The node name of an activity node, when it is not the activity name
+    /// (issue #3235). Two nodes can then run one activity. The node
+    /// dispatches the name `<activity>@<id>`, and a worker that serves the
+    /// activity runs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// The registered activity name. Empty for a gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
@@ -110,14 +116,29 @@ pub struct StoredTask {
 }
 
 impl StoredTask {
-    /// The node name: the activity name, or the signal name of a gate.
+    /// The node name: the `id`, else the activity name, or the signal name
+    /// of a gate.
     #[must_use]
     pub fn node_name(&self) -> Option<&str> {
         match (&self.activity, &self.signal_gate) {
-            (Some(name), None) => Some(name),
+            (Some(name), None) => Some(self.id.as_deref().unwrap_or(name)),
             (None, Some(gate)) => Some(&gate.signal),
             _ => None,
         }
+    }
+
+    /// The name that an activity node dispatches: `<activity>@<id>` with an
+    /// `id`, else the activity name. `None` for a gate.
+    #[must_use]
+    pub fn dispatch_name(&self) -> Option<String> {
+        let activity = self.activity.as_deref()?;
+        if self.signal_gate.is_some() {
+            return None;
+        }
+        Some(self.id.as_deref().map_or_else(
+            || activity.to_string(),
+            |id| format!("{activity}{}{id}", crate::dag::NODE_ID_MARK),
+        ))
     }
 }
 

@@ -330,3 +330,108 @@ async fn the_guards_refuse_a_rewrite() {
         .unwrap();
     assert_eq!(active.hash, dag.hash());
 }
+
+// ── A run on a real worker ──────────────────────────────────────────────────
+
+#[autumn_harvest::prelude::activity]
+#[allow(clippy::unused_async, reason = "an activity must be async")]
+async fn sdw_fetch(_ctx: &autumn_harvest::ActivityContext) -> Result<serde_json::Value, String> {
+    Ok(json!({ "items": [1, 2, 3] }))
+}
+
+#[autumn_harvest::prelude::activity]
+#[allow(clippy::unused_async, reason = "an activity must be async")]
+async fn sdw_echo(
+    _ctx: &autumn_harvest::ActivityContext,
+    input: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    Ok(json!({ "echo": input }))
+}
+
+/// Issue #3235: two nodes run one activity under their own ids on a Postgres
+/// worker. Each node dispatches `<activity>@<id>`, and the worker resolves
+/// the name to the registered activity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_runs_one_activity_in_two_nodes_with_ids() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::stored_dag::{STORED_DAG_WORKFLOW, StoredDagStart, workflow_info};
+    use autumn_harvest::worker::{HandlerRegistry, Worker};
+    use autumn_harvest::{ExecutionId, StartWorkflowParams, start_or_load_workflow_execution};
+
+    use crate::integration_e2e::{
+        build_test_pool, load_history_from_url, runtime_config, spawn_test_worker,
+        wait_for_execution_state_with_timeout,
+    };
+
+    let (url, _container) = setup_db().await;
+    let queue = format!("sdw-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let text = json!({
+        "harvest_dag": 1,
+        "name": unique("twice"),
+        "default_queue": queue,
+        "tasks": [
+            {"activity": "sdw_fetch"},
+            {"id": "first", "activity": "sdw_echo", "input_from": "sdw_fetch"},
+            {"id": "second", "activity": "sdw_echo", "input_from": "first",
+             "when": "first.echo.items.len() == 3"}
+        ]
+    });
+    let catalog = ActivityCatalog::from_activity_infos(&[sdw_fetch_info(), sdw_echo_info()]);
+    let dag = check_document(&text.to_string(), &catalog).expect("valid document");
+
+    let registry = Arc::new(HandlerRegistry::new(
+        vec![workflow_info()],
+        vec![sdw_fetch_info(), sdw_echo_info()],
+    ));
+    let mut config = runtime_config("w-sdw", 2, 4, Duration::from_secs(10));
+    config.queues = vec![queue.clone()];
+    let handle = spawn_test_worker(
+        Arc::new(Worker::new(config, registry).expect("worker")),
+        build_test_pool(&url),
+    );
+
+    let start = StoredDagStart::new(dag.document().clone(), json!({})).expect("start input");
+    let mut conn = connect(&url).await;
+    let exec_id = start_or_load_workflow_execution(
+        &mut conn,
+        StartWorkflowParams::new(
+            STORED_DAG_WORKFLOW,
+            &unique("sdw-run"),
+            ExecutionId::new(),
+            start.to_value().expect("start json"),
+            &queue,
+        ),
+        None,
+    )
+    .await
+    .expect("start")
+    .exec_id;
+    wait_for_execution_state_with_timeout(&url, exec_id, "COMPLETED", Duration::from_secs(30))
+        .await;
+    handle.abort();
+
+    let history = load_history_from_url(&url, exec_id).await;
+    let scheduled: Vec<String> = history
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::ActivityScheduled { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        scheduled,
+        ["sdw_fetch", "sdw_echo@first", "sdw_echo@second"]
+    );
+    let last = history.events.iter().rev().find_map(|event| match event {
+        WorkflowEvent::ActivityCompleted { output, .. } => Some(output.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        last,
+        Some(json!({ "echo": { "echo": { "items": [1, 2, 3] } } }))
+    );
+}

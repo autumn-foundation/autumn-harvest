@@ -737,7 +737,8 @@ pub async fn apply_remote(
         opened: &opened,
     };
     // The serving process ran the body, so its cap wins, as inline.
-    let registered = activities.get(&task.name).map(|spec| &spec.dispatch);
+    let registered =
+        crate::runtime::activity_spec(activities, &task.name).map(|spec| &spec.dispatch);
     task.dispatch = task.dispatch.with_remote_cap(result.result_cap, registered);
     // An open `FailFast` breaker fails the task at once, as inline.
     let max_attempts = if result.short_circuit {
@@ -1489,7 +1490,7 @@ fn claim_in_tx<'a>(
         // The row stays `PENDING` and a later registration in the SAME runtime
         // can claim it, with no DB reopen. The error still surfaces from the
         // drive loop, as the non-determinism gate does.
-        let Some(spec) = scan.activities.get(&task.name) else {
+        let Some(spec) = crate::runtime::activity_spec(scan.activities, &task.name) else {
             drop(tx);
             return Err(crate::error::SqliteError::unregistered(&task.name));
         };

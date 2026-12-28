@@ -113,6 +113,7 @@ pub use pause::{
 pub use progress::ProgressSink;
 pub use rate_gauges::RateGaugeBoard;
 pub use rerun::SqliteRerunRequest;
+pub use spec::activity_spec;
 pub use spec::chain_deadline_at;
 pub use spec::child_run_config;
 pub use spec::{

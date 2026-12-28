@@ -656,3 +656,105 @@ proptest! {
         }
     }
 }
+
+fn two_proxy_calls() -> Value {
+    json!({
+        "harvest_dag": 1,
+        "name": "sweep",
+        "tasks": [
+            {"id": "list_stale", "activity": "proxy"},
+            {"id": "close_stale", "activity": "proxy", "input_from": "list_stale",
+             "when": "list_stale.len() > 0"},
+            {"activity": "report", "input_from": ["list_stale", "close_stale"]}
+        ]
+    })
+}
+
+#[test]
+fn node_ids_let_one_activity_run_in_many_nodes() {
+    let def = compile(&two_proxy_calls()).unwrap();
+    let tasks = def.tasks();
+    assert_eq!(tasks[0].activity_name, "proxy@list_stale");
+    assert_eq!(tasks[1].activity_name, "proxy@close_stale");
+    assert_eq!(tasks[0].node_name(), "list_stale");
+    assert_eq!(tasks[2].node_name(), "report");
+    assert_eq!(tasks[1].input_from, Some(DagInputBinding::Single(0)));
+    assert_eq!(
+        tasks[1].condition.as_ref().and_then(|c| c.source()),
+        Some("list_stale.len() > 0")
+    );
+    let Some(DagInputBinding::Merged(sources)) = &tasks[2].input_from else {
+        panic!("expected a merged binding");
+    };
+    let keys: Vec<&str> = sources.iter().map(|s| s.key.as_str()).collect();
+    assert_eq!(keys, ["list_stale", "close_stale"]);
+}
+
+#[test]
+fn node_ids_round_trip_through_an_export() {
+    let original = doc(&two_proxy_calls());
+    let def = original.compile().unwrap();
+    let exported = StoredDagDocument::from_definition("sweep", None, &def).unwrap();
+    assert_eq!(exported.tasks[0].id.as_deref(), Some("list_stale"));
+    assert_eq!(exported.tasks[0].activity.as_deref(), Some("proxy"));
+    assert_eq!(exported.tasks[2].id, None);
+    assert_eq!(shape(&exported.compile().unwrap()), shape(&def));
+}
+
+#[test]
+fn a_document_without_ids_keeps_its_canonical_form() {
+    let document = doc(&full_document());
+    assert!(document.tasks.iter().all(|t| t.id.is_none()));
+    assert!(!document.canonical_json().unwrap().contains("\"id\""));
+}
+
+#[test]
+fn bad_node_ids_are_refused() {
+    let with = |task: Value| refused(&one(&task));
+    assert!(matches!(
+        with(json!({"id": "a@b", "activity": "proxy"})),
+        StoredDagError::InvalidName {
+            kind: "node id",
+            ..
+        }
+    ));
+    assert!(matches!(
+        with(json!({"activity": "pro@xy"})),
+        StoredDagError::InvalidName {
+            kind: "activity",
+            ..
+        }
+    ));
+    assert!(matches!(
+        with(json!({"id": "", "activity": "proxy"})),
+        StoredDagError::InvalidName { .. }
+    ));
+    assert!(matches!(
+        with(json!({"id": "x", "signal_gate": {"signal": "go"}})),
+        StoredDagError::GateField { field: "id", .. }
+    ));
+    let duplicate = json!({
+        "harvest_dag": 1,
+        "name": "d",
+        "tasks": [
+            {"id": "same", "activity": "a"},
+            {"id": "same", "activity": "b"}
+        ]
+    });
+    assert!(matches!(
+        refused(&duplicate),
+        StoredDagError::DuplicateNode { .. }
+    ));
+}
+
+#[test]
+fn the_upload_check_reads_the_activity_of_a_node_with_an_id() {
+    let text = two_proxy_calls().to_string();
+    let catalog = ActivityCatalog::from_names(["proxy", "report"]);
+    assert!(check_document(&text, &catalog).is_ok());
+    let missing = ActivityCatalog::from_names(["report"]);
+    assert!(matches!(
+        check_document(&text, &missing),
+        Err(StoredDagError::UnknownActivity { activity, .. }) if activity == "proxy"
+    ));
+}

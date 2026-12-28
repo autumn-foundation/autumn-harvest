@@ -201,7 +201,7 @@ impl SqliteRuntime {
             tx.commit()?;
             return Ok(RemoteAdmit::Withdrawn);
         }
-        let spec = self.activities.get(&task.name);
+        let spec = super::activity_spec(&self.activities, &task.name);
         // The serving process checked the labels of its claim. The gate
         // counts the concurrency key here, as a Postgres claim counts it. A
         // full key withdraws the claim with no strike and no attempt.
@@ -580,7 +580,7 @@ impl Publisher<'_> {
         deferred: &mut Vec<String>,
     ) -> SqliteResult<Option<RemoteTask>> {
         let now = self.now;
-        let spec = self.activities.get(&task.name);
+        let spec = super::activity_spec(self.activities, &task.name);
         match spec {
             Some(spec) => worker::freeze_defaults_at_claim(
                 tx,

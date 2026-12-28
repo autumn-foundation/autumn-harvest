@@ -56,11 +56,13 @@ builder fails the build with `DagBuildError::InvalidCondition`.
 ### Node fields
 
 Each node is an activity node (`activity`), a mapped node (`activity` and
-`map_over`) or a gate (`signal_gate`). The node name is the activity name,
-or the signal name for a gate. Node names are unique in a document.
+`map_over`) or a gate (`signal_gate`). The node name is the `id`, else the
+activity name, or the signal name for a gate. Node names are unique in a
+document.
 
 | Field | Meaning |
 |---|---|
+| `id` | The node name, when it is not the activity name. Two nodes can then run one activity. See [Node ids](#node-ids). |
 | `activity` | A registered activity name. |
 | `map_over` | The node whose output array this node maps over. The activity runs once for each item. |
 | `signal_gate` | `{"signal": "<name>", "timeout": "<duration>", "on_timeout": "fail" \| "continue"}`. The node waits for the signal. |
@@ -78,6 +80,30 @@ A duration is a whole number and one unit: `ms`, `s`, `m`, `h` or `d`,
 for example `"250ms"` or `"4h"`. An unknown field refuses the document.
 
 A gate takes only `upstream`, `trigger_rule` and `when`.
+
+### Node ids
+
+Give a node an `id` to run one activity in more than one node:
+
+```json
+{"harvest_dag": 1, "name": "sweep", "tasks": [
+  {"id": "list_stale", "activity": "proxy"},
+  {"id": "close_stale", "activity": "proxy", "input_from": "list_stale",
+   "when": "list_stale.len() > 0"}
+]}
+```
+
+The other fields, `when` and the merged input keys use the `id`. The node
+dispatches the activity name `proxy@list_stale`. A worker that serves
+`proxy` runs it, with the timeouts, caps and handler of `proxy`. History, the
+run graph and retry-from-node show the full name, so each node stays apart.
+
+The `@` mark splits the name, so an activity name and an `id` cannot hold
+`@`. A gate has no `id`: its signal name is its node name.
+
+Some settings match the whole dispatched name, not the activity: a pause,
+a rate limit and a circuit breaker on `proxy` do not cover `proxy@list_stale`.
+Set them on the full name of each node.
 
 ## Conditions
 
