@@ -156,7 +156,7 @@ measured = "unmeasured"
 driver = "per_request"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_events"]
+tables = ["harvest_events", "harvest_summary_child_links"]
 measured = "unmeasured"
 
 ["stored_parent"]

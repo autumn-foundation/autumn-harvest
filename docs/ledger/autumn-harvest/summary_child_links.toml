@@ -1,0 +1,13 @@
+["keep"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_events", "harvest_summary_child_links"]
+measured = "unmeasured"
+
+["of_parent"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_summary_child_links"]
+measured = "unmeasured"
