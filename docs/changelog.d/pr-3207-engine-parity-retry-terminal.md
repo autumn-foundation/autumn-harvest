@@ -1,0 +1,18 @@
+## Engine parity: retry, timeout and terminal metrics (issue #3195, part)
+
+- SQLite: a dispatched activity retry takes the seeded jitter of Postgres.
+  The seed comes from the run id and the activity id.
+- SQLite: a start-to-close overrun retries per the retry policy, as ADR 0005
+  says. The last attempt records `ActivityTimedOut { StartToClose }`.
+- Postgres: `reset_failed_workflow_task` waits a bounded, jittered backoff:
+  100 ms, doubled per claim attempt, capped at 5 s. The timeout reset keeps
+  its `scheduled_at`.
+- Postgres: a local attempt that fails while a pause lands keeps its
+  backoff. The resumed cycle waits the rest of it.
+- SQLite: a parent-close cascade records the terminal of each child that it
+  closes and reports the unfinished update handlers of the child.
+- Both backends: a session task whose input is not a session id records the
+  `failed` terminal of the run.
+
+No new `WorkflowEvent` variant and no migration. Tests: SQLite integration
+and unit tests, and Postgres DB tests for each item.
