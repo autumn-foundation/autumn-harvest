@@ -601,12 +601,11 @@ pub(super) async fn run_local_activity_inline(
     // frames up, before the caller commits the batch's sibling side effects.
     // This lookup still yields the `&ActivityInfo`, so it stays as the backstop
     // that keeps the two honest.
-    // Both consult `registry.activities`, so they cannot disagree about
+    // Both consult `registry.activity`, so they cannot disagree about
     // *whether* a handler exists; only about how much work happened first.
     let activity =
         registry
-            .activities
-            .get(&run.name)
+            .activity(&run.name)
             .ok_or_else(|| HarvestError::HandlerNotRegistered {
                 kind: CapabilityMissKind::Activity.as_str(),
                 name: run.name.clone(),

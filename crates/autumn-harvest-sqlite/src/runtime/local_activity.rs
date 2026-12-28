@@ -52,9 +52,7 @@ impl SqliteRuntime {
             config.fired_timeout(now).unwrap_or((at, kind))
         };
         for attempt in run.failed_attempts.saturating_add(1)..=run.max_attempts() {
-            let spec = self
-                .activities
-                .get(&run.name)
+            let spec = super::activity_spec(&self.activities, &run.name)
                 .ok_or_else(|| SqliteError::unregistered(&run.name))?;
             // Issue #2029: an attempt stops at the first deadline. A run past
             // it ends `TIMED_OUT`, and the attempt records no result.
