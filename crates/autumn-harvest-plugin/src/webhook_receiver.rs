@@ -992,8 +992,10 @@ mod tests {
     async fn a_sqlite_delivery_before_startup_is_a_503() {
         let api_state = HarvestApiState::new();
         api_state.set_sqlite_backend();
+        let headers = axum::http::HeaderMap::new();
         let response = sqlite_dispatch(
             &api_state,
+            &headers,
             WebhookTarget::Starts { workflow: "orders" },
             "/hooks/orders",
             &WorkflowId::new("o-1"),
@@ -1016,6 +1018,7 @@ mod tests {
         assert!(
             sqlite_dispatch(
                 &postgres,
+                &headers,
                 WebhookTarget::Starts { workflow: "orders" },
                 "/hooks/orders",
                 &WorkflowId::new("o-1"),
