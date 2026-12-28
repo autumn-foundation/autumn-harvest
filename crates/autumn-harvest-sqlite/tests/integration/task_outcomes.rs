@@ -190,3 +190,26 @@ async fn a_remote_attempt_counts_on_the_serving_process_only() {
     )
     .await;
 }
+
+/// A remote body that ends past the total deadline of its publish records
+/// no attempt metric on the serving process: the driver records it by the
+/// deadline in force. The outlier window still counts the body on the
+/// serving process, because only that process ran it.
+#[tokio::test]
+async fn a_remote_body_past_its_publish_deadline_still_counts_on_the_serving_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let on_driver = Arc::new(TaskOutcomeWindow::default());
+    let on_server = TaskOutcomeWindow::default();
+    let mut rt = runtime(&dir, &on_driver);
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+
+    let exec = rt.start_workflow("to_remote", json!(3)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let mut task = next_task(&mut rt);
+    task.schedule_to_close_at = Some(1);
+    let late = serve(&task, &on_server).await;
+    assert!(late.past_publish_close, "{late:?}");
+
+    assert_eq!(counts(&on_server), (1, 1), "the first attempt fails");
+    assert_eq!(counts(&on_driver), (0, 0), "the driver ran no body");
+}

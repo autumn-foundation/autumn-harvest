@@ -551,6 +551,13 @@ pub async fn run_remote_task(
         }
     }
     if past_publish_close {
+        // The driver records the attempt metric by the deadline in force.
+        // The outlier window still counts the body here, because only this
+        // process ran it. A slow body past its deadline then still counts
+        // against this process.
+        if let Some(window) = serve.task_outcomes {
+            window.record(outcome.is_err(), elapsed);
+        }
         ticket.cancel();
     } else {
         ticket.finish_and_record(

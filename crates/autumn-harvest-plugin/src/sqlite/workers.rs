@@ -798,6 +798,17 @@ pub struct Heartbeat {
     pub metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
 }
 
+/// The task id of a held market row, as `GET /workers/{id}` lists it.
+///
+/// An activity row has a UUID id. The id of a decision row ends with the
+/// UUID of its publish, after its run and its tail. That UUID names the
+/// decision, as a Postgres workflow task row has its own UUID.
+fn claim_uuid(id: &str) -> Option<uuid::Uuid> {
+    id.parse()
+        .ok()
+        .or_else(|| id.rsplit(':').next().and_then(|tail| tail.parse().ok()))
+}
+
 /// The dimensions on which `worker_id` is an outlier against the live rows
 /// of its own cohort. A process with no live row is no outlier.
 pub(super) fn outlier_verdict(
@@ -1230,7 +1241,7 @@ async fn detail(
     let held = super::market::claim_state::held_by(&workers, &worker_id, ACTIVE_TASK_LIMIT)
         .await
         .map_err(AutumnError::internal_server_error_msg)?;
-    ids.extend(held.iter().filter_map(|id| id.parse::<uuid::Uuid>().ok()));
+    ids.extend(held.iter().filter_map(|id| claim_uuid(id)));
     ids.sort_unstable();
     ids.dedup();
     row.active_task_ids = ids;
@@ -1724,5 +1735,16 @@ mod tests {
         assert_eq!(outlier_verdict("a", &rows), Vec::new());
         assert_eq!(outlier_verdict("far", &rows), Vec::new());
         assert_eq!(outlier_verdict("gone", &rows), Vec::new());
+    }
+
+    /// An activity claim lists its own id. A decision claim lists the UUID
+    /// of its publish. Any other id lists nothing.
+    #[test]
+    fn a_held_claim_lists_its_uuid() {
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(claim_uuid(&id.to_string()), Some(id));
+        let exec = uuid::Uuid::new_v4();
+        assert_eq!(claim_uuid(&format!("decision:{exec}:7:{id}")), Some(id));
+        assert_eq!(claim_uuid("decision:broken"), None);
     }
 }

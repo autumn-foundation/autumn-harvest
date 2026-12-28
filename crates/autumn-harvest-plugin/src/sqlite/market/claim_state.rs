@@ -252,12 +252,23 @@ impl ClaimStates {
 
     /// The builds that may claim each row of the read, by the build that
     /// the row requires. A row that each build may claim is not in the map.
+    ///
+    /// The publisher keeps the list of each `PENDING` row current with the
+    /// compat pairs, and leaves a held row with the list of its claim. So a
+    /// `PENDING` row gives the list of its key. A held row gives it only
+    /// when no `PENDING` row requires the same build.
     pub(in crate::sqlite) fn allowed_builds(&self) -> HashMap<String, Vec<String>> {
-        self.rows
-            .values()
-            .filter_map(StateRow::builds)
-            .filter_map(|builds| Some((builds.first()?.clone(), builds)))
-            .collect()
+        let mut allowed = HashMap::new();
+        let (pending, held): (Vec<&StateRow>, Vec<&StateRow>) =
+            self.rows.values().partition(|row| row.state == "PENDING");
+        for row in held.into_iter().chain(pending) {
+            if let Some(builds) = row.builds()
+                && let Some(required) = builds.first().cloned()
+            {
+                allowed.insert(required, builds);
+            }
+        }
+        allowed
     }
 
     /// The newest decision that the market holds for the run of this read.

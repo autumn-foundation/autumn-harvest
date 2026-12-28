@@ -263,6 +263,22 @@ fn the_builds_of_a_row_parse_and_key_by_the_required_build() {
     );
 }
 
+/// A held row keeps the build list of its claim, while the publisher
+/// refreshes each `PENDING` row. So the list of a `PENDING` row wins for
+/// its key, whatever the order of the read.
+#[test]
+fn a_pending_row_gives_the_build_list_of_its_key() {
+    let mut held = row("t1", "activity", "RUNNING", Some("w1"), true);
+    held.builds = Some(r#"["v1"]"#.to_owned());
+    let mut pending = row("t2", "activity", "PENDING", None, false);
+    pending.builds = Some(r#"["v1","v2"]"#.to_owned());
+    let expected = HashMap::from([("v1".to_owned(), vec!["v1".to_owned(), "v2".to_owned()])]);
+    let read = states(vec![held.clone(), pending.clone()], &["w1"], &[]);
+    assert_eq!(read.allowed_builds(), expected);
+    let read = states(vec![pending, held], &["w1"], &[]);
+    assert_eq!(read.allowed_builds(), expected);
+}
+
 /// A stored handler set parses, and a value that does not parse counts as
 /// no set.
 #[test]
