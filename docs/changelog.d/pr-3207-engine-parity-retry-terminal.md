@@ -13,7 +13,9 @@
   closes and reports the unfinished update handlers of the child.
 - Postgres: a parent-close cascade on one shard records the terminal of
   each detached child that it closes: `cancelled` for `RequestCancel`,
-  `terminated` for `Terminate`. The cross-shard cascade already did.
+  `terminated` for `Terminate`. The cross-shard cascade already did. A
+  race loser cancel records the terminal of each grandchild that its
+  cascade closes, too.
 - API change: the deferred handler checks are now
   `execution::DeferredCheck` values, not `(ExecutionId, String)` pairs.
   `check_and_report_unfinished_handlers_batch` takes `&[DeferredCheck]`.

@@ -583,3 +583,65 @@ async fn a_terminate_cascade_records_the_terminated_terminal_of_its_child() {
         ]
     );
 }
+
+/// The spy behind a shared handle, for a registry that owns its recorder.
+struct SharedSpy(Arc<Spy>);
+
+impl MetricsRecorder for SharedSpy {
+    fn record_workflow_terminal(&self, workflow_name: &str, queue: &str, outcome: WorkflowStatus) {
+        self.0
+            .record_workflow_terminal(workflow_name, queue, outcome);
+    }
+}
+
+/// A race loser cancel closes an awaited child. The cascade of that cancel
+/// closes the detached grandchild, and records its terminal too.
+#[tokio::test]
+async fn a_race_loser_cancel_records_the_terminal_of_a_cascaded_grandchild() {
+    let (mut conn, _container) = connect().await;
+    let (parent, _) = running_row_with_unfinished_update(&mut conn).await;
+    let (child, _) = running_row_with_unfinished_update(&mut conn).await;
+    diesel::update(harvest_workflow_executions::table.find(child.as_uuid()))
+        .set(harvest_workflow_executions::parent_id.eq(Some(parent.as_uuid())))
+        .execute(&mut conn)
+        .await
+        .expect("make the row an awaited child");
+    let (grandchild, workflow) = detached_child(&mut conn, child, "terminate").await;
+    let spy = Arc::new(Spy::default());
+    let telemetry = Arc::new(
+        autumn_harvest::telemetry::TelemetryConfig::builder()
+            .metrics(Arc::new(SharedSpy(Arc::clone(&spy))) as Arc<dyn MetricsRecorder>)
+            .build(),
+    );
+    let registry = HandlerRegistry::with_state_and_telemetry(
+        vec![],
+        vec![],
+        autumn_harvest::context::empty_shared_state(),
+        telemetry,
+    );
+    let mut next_event_id = store::load_history_undecoded(&mut conn, parent)
+        .await
+        .expect("load the parent history")
+        .next_event_id;
+
+    autumn_harvest::worker::apply_race_loser_cancellations(
+        &mut conn,
+        parent,
+        &[autumn_harvest::WorkflowCommand::CancelRaceLosers {
+            reason: autumn_harvest::context::LoserCancelReason::RaceLoser,
+            activities: vec![],
+            children: vec![child],
+            timers: vec![],
+        }],
+        &mut next_event_id,
+        &registry,
+    )
+    .await
+    .expect("cancel the losing child");
+
+    assert_eq!(state_of(&mut conn, grandchild).await, "FAILED");
+    assert_eq!(
+        spy.calls_for(&workflow),
+        vec![terminal(&workflow, WorkflowStatus::Terminated)]
+    );
+}
