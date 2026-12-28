@@ -1120,6 +1120,7 @@ and names the missing part.
   the driver of the file and each loop that works through it, such as the
   outbox relay and the audit export. It ships nothing more, and its control
   routes answer `503`. It drives the file again when it gets the slot back.
+  Its connector consumers do not start again until the process restarts.
 - A host that does not hold the control slot drives no control file.
 
 A host that does not hold the control slot has no control Harvest. Its
