@@ -1188,9 +1188,23 @@ impl IntoResponse for Rendered {
     fn into_response(self) -> Response {
         match self {
             Self::Problem { .. } => self.into_error().into_response(),
-            Self::Body { status, body } => (status_of(status), Json(body)).into_response(),
+            Self::Body { status, body } => shed_answer(status, &body)
+                .unwrap_or_else(|| (status_of(status), Json(body)).into_response()),
         }
     }
+}
+
+/// The whole `429` of a load shed refusal that crossed the inbox, or
+/// `None` for another body. The wire form keeps no header, so this puts
+/// `Retry-After` back from the body.
+fn shed_answer(status: u16, body: &Value) -> Option<Response> {
+    if status != StatusCode::TOO_MANY_REQUESTS.as_u16() || body["error"] != "load shed" {
+        return None;
+    }
+    let queue = body["queue"].as_str()?;
+    let age = body["oldest_pending_age_secs"].as_u64()?;
+    let retry = body["retry_after_secs"].as_u64()?;
+    Some(crate::api::load_shed_response(queue, age, retry))
 }
 
 /// The `AutumnError` of a rendered problem.
@@ -1350,5 +1364,27 @@ mod tests {
                 "the error form of error {index}"
             );
         }
+    }
+
+    /// A load shed refusal crosses the inbox with its body. The front
+    /// answers the `Retry-After` header of the driver too, so a caller of
+    /// a forwarded fork or rerun gets the retry guidance.
+    #[tokio::test]
+    async fn a_rendered_load_shed_refusal_keeps_its_retry_after() {
+        let driver = crate::api::load_shed_response("default", 120, 7);
+        let rendered = across(&Rendered::of(driver).await);
+        let response = rendered.into_response();
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("7")
+        );
+        let (status, body) = body_of(response).await;
+        assert_eq!(status, 429);
+        assert_eq!(body["error"], "load shed");
+        assert_eq!(body["queue"], "default");
+        assert_eq!(body["retry_after_secs"], 7);
     }
 }
