@@ -140,6 +140,30 @@ async fn blocking<T: Send + 'static>(
         .map_err(|error| HarvestError::Database(format!("a store task: {error}")))?
 }
 
+/// The control database that holds the overrides of a fleet with
+/// ownership on, or `None` when the control file holds them.
+fn fleet_store(state: &ApiState) -> Option<std::path::PathBuf> {
+    state
+        .handle
+        .get()
+        .and_then(|handle| handle.catalog().fleet_store.clone())
+}
+
+/// Run `f` on a connection to the fleet override store at `path`, on the
+/// blocking pool.
+async fn on_fleet_store<T: Send + 'static>(
+    path: std::path::PathBuf,
+    f: impl FnOnce(&autumn_harvest_sqlite::Connection) -> Result<T, HarvestError> + Send + 'static,
+) -> Result<T, HarvestError> {
+    tokio::task::spawn_blocking(move || {
+        let conn =
+            autumn_harvest_sqlite::run_defaults::open_fleet_store(&path).map_err(harvest_error)?;
+        f(&conn)
+    })
+    .await
+    .map_err(|error| HarvestError::Database(format!("a store task: {error}")))?
+}
+
 /// Every stored run-default override of the control file, by workflow
 /// name.
 ///
@@ -153,6 +177,12 @@ async fn blocking<T: Send + 'static>(
 pub(super) async fn stored_overrides(
     state: &ApiState,
 ) -> Result<Vec<autumn_harvest::run_defaults::RunDefaultOverride>, HarvestError> {
+    if let Some(path) = fleet_store(state) {
+        return on_fleet_store(path, |conn| {
+            autumn_harvest_sqlite::run_defaults::load_rows(conn).map_err(harvest_error)
+        })
+        .await;
+    }
     let store = state.flags.sqlite_auth_store().ok_or_else(|| {
         HarvestError::Database("harvest storage pool is not configured".to_owned())
     })?;
@@ -191,12 +221,19 @@ async fn get_run_defaults(
     let handle = control(&state)?;
     let (code, policies, _) =
         registered(&handle, &workflow_name).ok_or_else(|| not_registered(&workflow_name))?;
-    let store = store(&state)?;
     let name = workflow_name.clone();
-    let stored = blocking(&store, move |store| {
-        store.run_default_override(&name).map_err(harvest_error)
-    })
-    .await
+    let stored = if let Some(path) = fleet_store(&state) {
+        on_fleet_store(path, move |conn| {
+            autumn_harvest_sqlite::run_defaults::get_row(conn, &name).map_err(harvest_error)
+        })
+        .await
+    } else {
+        let store = store(&state)?;
+        blocking(&store, move |store| {
+            store.run_default_override(&name).map_err(harvest_error)
+        })
+        .await
+    }
     .map_err(crate::api::map_error)?;
     Ok(Json(view(
         &workflow_name,
@@ -279,12 +316,30 @@ async fn audit_refusal(store: &Arc<SqliteAuthStore>, caller: &Arc<Caller>, summa
 
 /// Store the change of `request` and its success audit row in one writer
 /// turn. A failed audit insert rolls the change back.
+///
+/// With a fleet store, the change goes to the control database, which every
+/// host shares. Its write turn stays open while the audit row commits in the
+/// control file. A failed audit insert then rolls the change back too.
 fn commit_change(
     store: &SqliteAuthStore,
+    fleet: Option<&std::path::Path>,
     caller: &Caller,
     request: &RunDefaultsPatchRequest,
 ) -> Result<Option<autumn_harvest::run_defaults::RunDefaultOverride>, HarvestError> {
     let change = request.change(&caller.target_id, &caller.actor);
+    if let Some(path) = fleet {
+        return autumn_harvest_sqlite::run_defaults::write_in_fleet_store(
+            path,
+            |conn| autumn_harvest_sqlite::run_defaults::write(conn, &change),
+            || {
+                store
+                    .insert_audit(&caller.row(STATUS_SUCCEEDED, None))
+                    .map(|_| ())
+            },
+        )
+        .map_err(harvest_error)?
+        .map_err(harvest_error);
+    }
     let mut stored = None;
     store
         .write_tx(|conn| {
@@ -334,8 +389,15 @@ async fn patch_run_defaults(
         return Err(AutumnError::bad_request_msg(summary));
     }
 
-    let turn = (Arc::clone(&caller), Arc::clone(&request));
-    let committed = blocking(&store, move |store| commit_change(store, &turn.0, &turn.1)).await;
+    let turn = (
+        Arc::clone(&caller),
+        Arc::clone(&request),
+        fleet_store(&state),
+    );
+    let committed = blocking(&store, move |store| {
+        commit_change(store, turn.2.as_deref(), &turn.0, &turn.1)
+    })
+    .await;
     let stored = match committed {
         Ok(stored) => stored,
         Err(error) => {
@@ -731,6 +793,12 @@ async fn settle_on_every_file(
 pub(super) async fn stored_activity_overrides(
     state: &ApiState,
 ) -> Result<Vec<ActivityDefaultOverride>, HarvestError> {
+    if let Some(path) = fleet_store(state) {
+        return on_fleet_store(path, |conn| {
+            autumn_harvest_sqlite::run_defaults::load_activity_rows(conn).map_err(harvest_error)
+        })
+        .await;
+    }
     let store = state.flags.sqlite_auth_store().ok_or_else(|| {
         HarvestError::Database("harvest storage pool is not configured".to_owned())
     })?;
@@ -758,14 +826,22 @@ async fn get_activity_defaults(
     let handle = control(&state)?;
     let code = activity_code(&handle, &activity_name)
         .ok_or_else(|| activity_not_registered(&activity_name))?;
-    let store = store(&state)?;
     let name = activity_name.clone();
-    let stored = blocking(&store, move |store| {
-        store
-            .activity_default_override(&name)
-            .map_err(harvest_error)
-    })
-    .await
+    let stored = if let Some(path) = fleet_store(&state) {
+        on_fleet_store(path, move |conn| {
+            autumn_harvest_sqlite::run_defaults::get_activity_row(conn, &name)
+                .map_err(harvest_error)
+        })
+        .await
+    } else {
+        let store = store(&state)?;
+        blocking(&store, move |store| {
+            store
+                .activity_default_override(&name)
+                .map_err(harvest_error)
+        })
+        .await
+    }
     .map_err(crate::api::map_error)?;
     Ok(Json(activity_view(
         &activity_name,
@@ -786,12 +862,29 @@ enum ChangeFailure {
 
 /// Store the change of `request` and its success audit row in one writer
 /// turn. A failed audit insert rolls the change back.
+///
+/// With a fleet store, the change goes to the control database, as
+/// [`commit_change`] describes.
 fn commit_activity_change(
     store: &SqliteAuthStore,
+    fleet: Option<&std::path::Path>,
     caller: &Caller,
     request: &ActivityDefaultsPatchRequest,
 ) -> Result<Option<ActivityDefaultOverride>, ChangeFailure> {
     let change = request.change(&caller.target_id, &caller.actor);
+    if let Some(path) = fleet {
+        return autumn_harvest_sqlite::run_defaults::write_in_fleet_store(
+            path,
+            |conn| autumn_harvest_sqlite::run_defaults::write_activity(conn, &change),
+            || {
+                store
+                    .insert_audit(&caller.row(STATUS_SUCCEEDED, None))
+                    .map(|_| ())
+            },
+        )
+        .map_err(|error| ChangeFailure::Write(harvest_error(error)))?
+        .map_err(|error| ChangeFailure::Audit(harvest_error(error)));
+    }
     let mut stored = None;
     let mut audit_failed = false;
     store
@@ -854,9 +947,18 @@ async fn patch_activity_defaults(
         return Err(AutumnError::bad_request_msg(summary));
     }
 
-    let turn = (Arc::clone(&caller), Arc::clone(&request));
+    let turn = (
+        Arc::clone(&caller),
+        Arc::clone(&request),
+        fleet_store(&state),
+    );
     let committed = blocking(&store, move |store| {
-        Ok(commit_activity_change(store, &turn.0, &turn.1))
+        Ok(commit_activity_change(
+            store,
+            turn.2.as_deref(),
+            &turn.0,
+            &turn.1,
+        ))
     })
     .await
     .map_err(crate::api::map_error)?;

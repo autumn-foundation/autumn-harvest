@@ -65,6 +65,31 @@ use tower::ServiceExt;
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
 
+// The activities of the activity list test. Their bodies never run.
+// A `#[activity]` must be `async`, even with no `.await`.
+#[allow(clippy::unused_async)]
+mod catalog {
+    use autumn_harvest::prelude::*;
+
+    /// A remote activity on the default queue.
+    #[activity]
+    pub async fn ops_hung(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+        Ok(n)
+    }
+
+    /// A second remote activity, which no hold holds.
+    #[activity]
+    pub async fn ops_flaky(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+        Ok(n)
+    }
+
+    /// A local activity, so the list reports `is_local`.
+    #[activity(local = true)]
+    pub async fn ops_local(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+        Ok(n)
+    }
+}
+
 type HarvestApiApp = axum::Router;
 
 /// Actor identity sent as `x-harvest-actor` — the header the default
@@ -1204,6 +1229,106 @@ async fn seed_pending_activity_task(pool: &DbPool, activity: &str) {
     .execute(&mut conn)
     .await
     .expect("insert task");
+}
+
+/// The app of the activity list test: three registered activities, and an
+/// admin gate when `boundary` is `false`.
+fn build_catalog_app(pool: &DbPool, boundary: bool) -> HarvestApiApp {
+    let api_state = HarvestApiState::new();
+    api_state.set_admin_auth_boundary(boundary);
+    api_state.install_storage_pool(HarvestDbPool::from(pool.clone()));
+    api_state.install(HarvestApiRuntime::new(
+        Arc::new(HandlerRegistry::new(
+            vec![],
+            vec![
+                catalog::ops_hung_info(),
+                catalog::ops_flaky_info(),
+                catalog::ops_local_info(),
+            ],
+        )),
+        Arc::new(DagCatalog::default()),
+        Arc::new(Vec::new()),
+        Some("queue-pause-test".to_string()),
+        vec!["default".to_string()],
+        SchedulerMonitor::offline(),
+        HarvestRetentionRuntime::disabled(autumn_harvest::RetentionConfig::default()),
+        ShardRouter::default(),
+    ));
+    harvest_api_router(api_state)
+}
+
+/// The status of a `GET` of `uri` with no admin header.
+async fn get_status_unauthenticated(app: &HarvestApiApp, uri: &str) -> StatusCode {
+    app.clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .expect("GET request")
+        .status()
+}
+
+/// `GET /activities` merges the registered catalog with the holds, and a
+/// hold of an unregistered name is listed too. `GET /activities/{name}`
+/// answers one entry. Both reads need admin. The SQLite twin has the same
+/// name.
+#[tokio::test]
+async fn the_activity_list_merges_the_catalog_with_the_holds() {
+    let (url, _c) = setup_database().await;
+    let pool = build_pool(&url);
+    let app = build_catalog_app(&pool, true);
+    let (status, held) = post_json(
+        &app,
+        "/activities/ops_hung/pause",
+        json!({ "reason": "downstream down" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{held}");
+    let (status, ghost) = post_json(&app, "/activities/ghost/pause", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{ghost}");
+
+    let (status, list) = get_json(&app, "/activities").await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let names = wire_contract::activity_list_shape(&list);
+    assert_eq!(names, ["ghost", "ops_flaky", "ops_hung", "ops_local"]);
+    let entry = |name: &str| {
+        list["activities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["activity_name"] == name)
+            .cloned()
+            .unwrap()
+    };
+    let hung = entry("ops_hung");
+    assert_eq!(hung["registered"], true);
+    assert_eq!(hung["paused"], true);
+    assert_eq!(hung["paused_reason"], "downstream down");
+    assert_eq!(hung["effective_scope"], "fleet");
+    assert_eq!(hung["queue_name"], "default");
+    let flaky = entry("ops_flaky");
+    assert_eq!(flaky["paused"], false);
+    assert_eq!(flaky["held_task_count"], 0);
+    assert_eq!(entry("ops_local")["is_local"], true);
+    assert_eq!(entry("ghost")["registered"], false);
+
+    let (status, one) = get_json(&app, "/activities/ops_hung").await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    wire_contract::activity_read_shape(&one);
+    assert_eq!(one["activity"], hung);
+    assert_eq!(one["status"], "complete");
+    let (status, missing) = get_json(&app, "/activities/nope").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    let (status, padded) = get_json(&app, "/activities/%20ops_hung%20").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{padded}");
+
+    let guarded = build_catalog_app(&pool, false);
+    assert_eq!(
+        get_status_unauthenticated(&guarded, "/activities").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get_status_unauthenticated(&guarded, "/activities/ops_hung").await,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 /// A pause holds an activity type until the resume. Both answers keep the

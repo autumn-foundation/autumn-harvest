@@ -17,6 +17,14 @@
 //!   type that it registers. So a read route asks it whether a live process
 //!   can run a remote task. An older build writes no value, so its row
 //!   counts for each type.
+//! - `every_queue` is `1` when the process claims each queue of the files
+//!   that it drives. A driver with no task market and no queue list does
+//!   that. Its `queues` list names only the queues that the code knows, so
+//!   the queue reads read this flag for each other queue.
+//! - `task_stats` holds the cohort key of the process and a snapshot of its
+//!   recent activity attempts, as JSON. The status summary compares each
+//!   live process with the peers of its cohort. An older build writes no
+//!   value, so its row has no statistics.
 //!
 //! A reader compares `beat` on its own monotonic clock. So a wall clock step
 //! on the writer or the reader never makes a live worker stale. See
@@ -32,7 +40,7 @@ use autumn_web::db::RuntimeConnection;
 
 /// DDL of the registry table on the control database.
 ///
-/// The table has 22 columns. It keeps the Diesel width rule, although no
+/// The table has 24 columns. It keeps the Diesel width rule, although no
 /// `table!` reads it.
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS harvest_fleet_workers (
@@ -58,8 +66,27 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_workers (
     beat                    BIGINT  NOT NULL DEFAULT 0,
     driven_files            TEXT    NOT NULL DEFAULT '[]',
     scheduler               INTEGER NOT NULL DEFAULT 1,
-    handlers                TEXT
+    handlers                TEXT,
+    every_queue             INTEGER NOT NULL DEFAULT 0,
+    task_stats              TEXT
 );";
+
+/// The columns that a later build added, with the DDL of each add. A
+/// table of an older build lacks them.
+const ADDED_COLUMNS: [(&str, &str); 2] = [
+    (
+        "every_queue",
+        "ALTER TABLE harvest_fleet_workers ADD COLUMN every_queue INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "task_stats",
+        "ALTER TABLE harvest_fleet_workers ADD COLUMN task_stats TEXT",
+    ),
+];
+
+/// Whether the registry table has the column `?`.
+const HAS_COLUMN_SQL: &str = "SELECT COUNT(*) AS n \
+     FROM pragma_table_info('harvest_fleet_workers') WHERE name = ?";
 
 /// Whether the table has the `driven_files` column. A table from an older
 /// build has none.
@@ -93,8 +120,8 @@ const BEAT_SQL: &str = "INSERT INTO harvest_fleet_workers \
      (worker_id, started_at, last_heartbeat_at, queues, shard_assignments, max_concurrency, \
       in_flight_count, host, version, build_id, deployment_name, labels, \
       max_concurrent_sessions, in_use_sessions, owner, pid, beat, driven_files, scheduler, \
-      handlers) \
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?) \
+      handlers, every_queue, task_stats) \
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?) \
      ON CONFLICT (worker_id) DO UPDATE SET \
       last_heartbeat_at = excluded.last_heartbeat_at, \
       queues = excluded.queues, \
@@ -106,15 +133,18 @@ const BEAT_SQL: &str = "INSERT INTO harvest_fleet_workers \
       in_use_sessions = excluded.in_use_sessions, \
       scheduler = excluded.scheduler, \
       handlers = excluded.handlers, \
+      every_queue = excluded.every_queue, \
+      task_stats = excluded.task_stats, \
       beat = harvest_fleet_workers.beat + 1";
 
 /// The columns that a route reads. `pid` is for an operator who reads the
 /// table, so no route reads it. The shard health report reads `owner` and
-/// `scheduler`. The queue and diagnose reads read `handlers`.
+/// `scheduler`. The queue and diagnose reads read `handlers`, and the queue
+/// reads read `every_queue`. The status summary reads `task_stats`.
 const COLUMNS: &str = "worker_id, started_at, last_heartbeat_at, queues, shard_assignments, \
      max_concurrency, in_flight_count, host, version, status, drain_deadline_at, build_id, \
      deployment_name, labels, max_concurrent_sessions, in_use_sessions, owner, beat, driven_files, \
-     scheduler, handlers";
+     scheduler, handlers, every_queue, task_stats";
 
 /// Mark a row `Draining` with a deadline. A `Stopped` row stays.
 const DRAIN_SQL: &str = "UPDATE harvest_fleet_workers \
@@ -182,6 +212,13 @@ pub struct Stored {
     /// build.
     #[diesel(sql_type = Nullable<Text>)]
     pub handlers: Option<String>,
+    /// `1` when the process claims each queue of the files that it drives.
+    #[diesel(sql_type = Integer)]
+    pub every_queue: i32,
+    /// The JSON of the cohort and the task statistics of the process. `None`
+    /// from an older build.
+    #[diesel(sql_type = Nullable<Text>)]
+    pub task_stats: Option<String>,
 }
 
 impl Stored {
@@ -190,6 +227,30 @@ impl Stored {
     pub const fn fires_schedules(&self) -> bool {
         self.scheduler != 0
     }
+
+    /// Whether the process of the row claims each queue of its files.
+    #[must_use]
+    pub const fn serves_every_queue(&self) -> bool {
+        self.every_queue != 0
+    }
+
+    /// The published task statistics of the row. A row of an older build,
+    /// or a value that does not parse, has none.
+    #[must_use]
+    pub fn published_stats(&self) -> Option<PublishedStats> {
+        self.task_stats
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+    }
+}
+
+/// What the `task_stats` column of a row holds.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PublishedStats {
+    /// The cohort key of the process. Only peers with the same key compare.
+    pub cohort: String,
+    /// The snapshot of the recent activity attempts of the process.
+    pub stats: autumn_harvest::worker_outlier::WorkerTaskStats,
 }
 
 /// What one heartbeat writes.
@@ -217,6 +278,10 @@ pub struct Beat {
     pub scheduler: bool,
     /// The JSON of the activity and workflow types of the process.
     pub handlers: Option<String>,
+    /// Whether the process claims each queue of the files that it drives.
+    pub every_queue: bool,
+    /// The JSON of [`PublishedStats`]. `None` publishes no statistics.
+    pub task_stats: Option<String>,
 }
 
 /// The registry table on one control database.
@@ -247,6 +312,11 @@ impl WorkerRegistry {
         }
         if !has_handlers_column(&mut conn).await? {
             add_missing_handlers_column(&mut conn).await?;
+        }
+        for (column, ddl) in ADDED_COLUMNS {
+            if !has_column(&mut conn, column).await? {
+                add_missing_column(&mut conn, column, ddl).await?;
+            }
         }
         drop(conn);
         Ok(Self { pool })
@@ -296,6 +366,8 @@ impl WorkerRegistry {
             .bind::<Text, _>(beat.driven_files.clone())
             .bind::<Integer, _>(i32::from(beat.scheduler))
             .bind::<Nullable<Text>, _>(beat.handlers.clone())
+            .bind::<Integer, _>(i32::from(beat.every_queue))
+            .bind::<Nullable<Text>, _>(beat.task_stats.clone())
             .execute(&mut conn)
             .await
             .map_err(|error| format!("worker heartbeat: {error}"))?;
@@ -478,6 +550,38 @@ async fn add_missing_handlers_column(conn: &mut RuntimeConnection) -> Result<(),
     }
 }
 
+/// Whether the registry table has the column `column`.
+async fn has_column(conn: &mut RuntimeConnection, column: &str) -> Result<bool, String> {
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = BigInt)]
+        n: i64,
+    }
+    let found: Vec<Count> = diesel::sql_query(HAS_COLUMN_SQL)
+        .bind::<Text, _>(column)
+        .load(conn)
+        .await
+        .map_err(|error| format!("worker registry: {error}"))?;
+    Ok(found.first().is_some_and(|count| count.n > 0))
+}
+
+/// Add the column `column` with `ddl`, after a check found it missing. A
+/// failed add is a success when another process added the column first.
+async fn add_missing_column(
+    conn: &mut RuntimeConnection,
+    column: &str,
+    ddl: &str,
+) -> Result<(), String> {
+    let Err(error) = conn.batch_execute(ddl).await else {
+        return Ok(());
+    };
+    if has_column(conn, column).await? {
+        Ok(())
+    } else {
+        Err(format!("worker registry: {error}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,6 +644,8 @@ INSERT INTO harvest_fleet_workers
             driven_files: driven_files.to_owned(),
             scheduler,
             handlers: None,
+            every_queue: false,
+            task_stats: None,
         }
     }
 
@@ -653,5 +759,60 @@ INSERT INTO harvest_fleet_workers
             .unwrap()
             .expect("the row");
         assert_eq!(stored.handlers.as_deref(), Some(handlers));
+    }
+
+    /// A beat writes the queue rule and the task statistics of the process.
+    /// A row of an older build serves only its listed queues and has no
+    /// statistics. Each add of a later column tolerates a racing open.
+    #[tokio::test]
+    async fn the_later_columns_add_tolerates_a_racing_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = control(dir.path());
+        let mut conn = pool.get().await.expect("a connection");
+        conn.batch_execute(OLDER_SCHEMA_SQL)
+            .await
+            .expect("the older table");
+        for (column, ddl) in ADDED_COLUMNS {
+            assert!(!has_column(&mut conn, column).await.unwrap(), "{column}");
+            add_missing_column(&mut conn, column, ddl)
+                .await
+                .expect("the first add");
+            add_missing_column(&mut conn, column, ddl)
+                .await
+                .expect("an add that finds the column in place succeeds");
+            assert!(has_column(&mut conn, column).await.unwrap(), "{column}");
+        }
+        drop(conn);
+
+        let registry = WorkerRegistry::open(pool).await.expect("the registry");
+        let older = registry.row("older").await.unwrap().expect("the row");
+        assert!(!older.serves_every_queue());
+        assert_eq!(older.published_stats(), None);
+        let published = PublishedStats {
+            cohort: "c".to_owned(),
+            stats: autumn_harvest::worker_outlier::WorkerTaskStats {
+                tasks: 4,
+                failures: 1,
+                p99_latency_ms: Some(30),
+            },
+        };
+        let stored = registry
+            .beat(&Beat {
+                every_queue: true,
+                task_stats: Some(serde_json::to_string(&published).unwrap()),
+                ..beat("new", "[]", true)
+            })
+            .await
+            .unwrap()
+            .expect("the row");
+        assert!(stored.serves_every_queue());
+        assert_eq!(stored.published_stats(), Some(published));
+        let narrowed = registry
+            .beat(&beat("new", "[]", true))
+            .await
+            .unwrap()
+            .expect("the row");
+        assert!(!narrowed.serves_every_queue(), "each beat writes the rule");
+        assert_eq!(narrowed.published_stats(), None);
     }
 }

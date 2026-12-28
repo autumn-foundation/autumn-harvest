@@ -78,6 +78,14 @@ pub struct RunConfig {
     pub queue_name: Option<String>,
     /// The worker build of the run.
     pub build: RunBuild,
+    /// The claim priority of the run, as `Priority::as_i32` gives it. A
+    /// fresh start sets it. A successor and a child start at `0`, as on
+    /// Postgres.
+    pub priority: i32,
+    /// The fairness key of the run. `None` stores no key, and the run then
+    /// reads its quota key. A config read from a row holds the key that the
+    /// row resolves, so a successor and a child copy it, as on Postgres.
+    pub fairness_key: Option<String>,
 }
 
 /// The worker build of a new run, as the Postgres start paths pick it.
@@ -127,9 +135,10 @@ pub fn insert_execution_with_config(
         "INSERT INTO harvest_executions (exec_id, workflow_name, workflow_id, input_json, state, \
            execution_timeout_ms, deadline_at, start_at, workflow_attempt, retry_policy_json, \
            retry_of_exec_id, sla_ms, sla_deadline_at, tenant, start_pending, \
-           chain_execution_timeout_ms, chain_deadline_at, queue_name, assigned_build_id) \
+           chain_execution_timeout_ms, chain_deadline_at, queue_name, assigned_build_id, \
+           priority, fairness_key) \
          VALUES (?1, ?2, ?3, harvest_encode_column(?4), 'RUNNING', ?5, ?6, ?7, ?8, ?9, ?10, ?11, \
-           ?12, ?13, 1, ?14, ?15, COALESCE(?16, 'default'), ?17)",
+           ?12, ?13, 1, ?14, ?15, COALESCE(?16, 'default'), ?17, ?18, ?19)",
     )?
     .execute(params![
         exec_id.to_string(),
@@ -149,6 +158,8 @@ pub fn insert_execution_with_config(
         config.chain_deadline_at,
         config.queue_name,
         build,
+        config.priority,
+        config.fairness_key,
     ])?;
     Ok(())
 }
@@ -186,6 +197,17 @@ impl RunConfig {
         Self {
             tenant: tenant.map(str::to_owned),
             queue_name: queue.map(str::to_owned),
+            ..self
+        }
+    }
+
+    /// This config with the claim priority and the fairness key of a caller
+    /// start. The run stores both.
+    #[must_use]
+    pub fn with_claim_order(self, priority: i32, fairness_key: Option<&str>) -> Self {
+        Self {
+            priority,
+            fairness_key: fairness_key.map(str::to_owned),
             ..self
         }
     }
@@ -297,7 +319,7 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
              parent_exec_id, sla_ms, sla_deadline_at, start_pending, tenant, \
              chain_execution_timeout_ms, \
              chain_deadline_at, started_at, harvest_decode_column(context_headers), queue_name, \
-             assigned_build_id \
+             assigned_build_id, priority, fairness_key, quota_key \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -318,6 +340,9 @@ pub fn cycle_row(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<CycleR
                     r.get::<_, Option<i64>>(19)?,
                     r.get::<_, String>(22)?,
                     r.get::<_, Option<String>>(23)?,
+                    r.get::<_, i32>(24)?,
+                    r.get::<_, Option<String>>(25)?,
+                    r.get::<_, Option<String>>(26)?,
                 ),
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<i64>>(9)?,
@@ -501,6 +526,9 @@ type RunConfigColumns = (
     Option<i64>,
     String,
     Option<String>,
+    i32,
+    Option<String>,
+    Option<String>,
 );
 
 /// Build a [`RunConfig`] from its stored columns.
@@ -520,6 +548,9 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         chain_deadline_at,
         queue_name,
         assigned_build_id,
+        priority,
+        fairness_key,
+        quota_key,
     ) = columns;
     let retry_of = retry_of
         .map(|id| {
@@ -542,6 +573,11 @@ fn run_config_of(columns: RunConfigColumns) -> SqliteResult<RunConfig> {
         chain_deadline_at,
         queue_name: Some(queue_name),
         build: RunBuild::Kept(assigned_build_id),
+        priority,
+        fairness_key: autumn_harvest::queue_fairness::fairness_key_for(
+            fairness_key.as_deref(),
+            quota_key.as_deref(),
+        ),
     })
 }
 
@@ -552,7 +588,7 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
             "SELECT execution_timeout_ms, deadline_at, start_at, workflow_attempt, \
              retry_policy_json, retry_of_exec_id, local_retry_at, sla_ms, sla_deadline_at, \
              tenant, chain_execution_timeout_ms, chain_deadline_at, queue_name, \
-             assigned_build_id \
+             assigned_build_id, priority, fairness_key, quota_key \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec_id.to_string()], |r| {
@@ -571,6 +607,9 @@ pub fn run_config(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<RunCo
                 r.get::<_, Option<i64>>(11)?,
                 r.get::<_, String>(12)?,
                 r.get::<_, Option<String>>(13)?,
+                r.get::<_, i32>(14)?,
+                r.get::<_, Option<String>>(15)?,
+                r.get::<_, Option<String>>(16)?,
             ))
         })
         .optional()?
@@ -2130,6 +2169,8 @@ mod tests {
             chain_deadline_at: Some(61_000),
             queue_name: Some("bulk".to_string()),
             build: super::RunBuild::Kept(Some("v7".to_string())),
+            priority: 0,
+            fairness_key: Some("tenant-a".to_string()),
         };
         super::insert_execution(&conn, parent, "wf", "order-1", &json!({"n": 1})).unwrap();
         super::insert_child_execution(&conn, child, "kid", &json!([2]), (parent, None), &config)

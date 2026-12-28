@@ -367,6 +367,30 @@ impl Forward for ClearFairnessWeight {
     }
 }
 
+/// The priority of one task, as `PATCH /tasks/{id}` sets it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetTaskPriority {
+    pub task_id: String,
+    pub priority: autumn_harvest::types::Priority,
+}
+
+impl Forward for SetTaskPriority {
+    type Output = autumn_harvest_sqlite::TaskPriorityWrite;
+
+    /// A missing slot file holds no task.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(autumn_harvest_sqlite::TaskPriorityWrite::Missing)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { task_id, priority } = self;
+        on_driver(file, move |runtime| {
+            runtime.set_task_priority(&task_id, priority)
+        })
+        .await
+    }
+}
+
 // ── Build routing ────────────────────────────────────────────────────────────
 
 /// The base build of a queue. A write on a missing slot file creates it, so

@@ -512,13 +512,11 @@ impl HarvestFleet {
     }
 
     /// A front handle of the slot file that another host owns, for a start
-    /// surface with no client to redirect.
+    /// surface.
     ///
-    /// An HTTP start route answers `421` for such a slot, so the client
-    /// retries on the owner. A broker connector, a webhook or an MCP tool
-    /// start has no such client. So its start goes through the inbox, and
-    /// the owner of the slot applies it. The owner restores the file before
-    /// it applies the op.
+    /// An HTTP start, a broker connector, a webhook or an MCP tool start
+    /// goes through the inbox, and the owner of the slot applies it. The
+    /// owner restores the file before it applies the op.
     ///
     /// # Errors
     ///
@@ -672,12 +670,10 @@ impl HarvestFleet {
         let targeted: Vec<FleetDbKey> = slots
             .iter()
             .filter(|slot| {
-                registry.schedules.iter().any(|schedule| {
-                    super::slot_schedules::on_slots(schedule)
-                        && autumn_harvest::shard_rules::schedule_targets_shard(
-                            schedule, router, **slot,
-                        )
-                })
+                registry
+                    .schedules
+                    .iter()
+                    .any(|schedule| super::slot_schedules::targets_slot(schedule, router, **slot))
             })
             .filter_map(|slot| super::slots::key_of(slots, *slot))
             .filter(|key| self.shared.fleet.owns(key))
@@ -1402,15 +1398,36 @@ impl Shared {
         }
         let catalog = Arc::clone(&self.catalog);
         let handle = HarvestSqlite::new(sender, reader, path, catalog, retention, hub)
-            .for_tenant(key.clone())
             .with_schedule_slot(schedule_slot)
             .fenced_by(fence);
+        let handle = self.tenant_handle(&key, handle);
         // Each change stream follows the file before any command reaches
         // it, and before the inbox drain below writes to it.
         self.change_feeds.opened(&key, generation, &handle);
         self.spawn_pumps(db, &handle, &stop, export, callbacks);
         self.drain_inbox(&key, &handle);
         Ok(handle)
+    }
+
+    /// `handle` as the handle of the file of `key`, held to the replica when
+    /// it ships before the answer.
+    ///
+    /// Such a replica holds the answer of each driver call until the replica
+    /// holds its frames. A weak link: the handle lives inside the fleet that
+    /// owns the shippers.
+    fn tenant_handle(&self, key: &FleetDbKey, handle: HarvestSqlite) -> HarvestSqlite {
+        let handle = handle.for_tenant(key.clone());
+        let Some(replicas) = self.replicas.as_ref().filter(|r| r.ships_before_ack()) else {
+            return handle;
+        };
+        let replicas = Arc::downgrade(replicas);
+        let ship_key = key.clone();
+        handle.durable_by(Arc::new(move || {
+            replicas
+                .upgrade()
+                .ok_or_else(|| "the Harvest replica has stopped".to_owned())?
+                .ship_now(&ship_key)
+        }))
     }
 
     /// Spawn the pumps of a tenant file: the write ledger pump with an

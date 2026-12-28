@@ -348,6 +348,10 @@ pub struct SqliteRuntime {
     /// The build id of the worker of this runtime. Empty by default. See
     /// [`set_worker_build`](Self::set_worker_build).
     worker_build: String,
+    /// The outlier window of the process of this runtime. `None`, the
+    /// default, keeps no window. See
+    /// [`set_task_outcomes`](Self::set_task_outcomes).
+    task_outcomes: Option<std::sync::Arc<autumn_harvest::worker_outlier::TaskOutcomeWindow>>,
     /// The decision cycles of the runs of unserved queues. See
     /// [`set_decision_market`](Self::set_decision_market).
     remote_decisions: remote_decisions::Decisions,

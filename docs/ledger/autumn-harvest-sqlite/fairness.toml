@@ -23,3 +23,38 @@ kind = ["read", "write"]
 tables = ["harvest_fairness_weights"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/fairness.md"
+
+["run_fairness_key"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
+["run_priority"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
+["set_task_priority"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+
+["task_claim_order"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions", "harvest_tasks"]
+measured = "unmeasured"
+
+["weight_of_key"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_fairness_weights"]
+measured = "unmeasured"

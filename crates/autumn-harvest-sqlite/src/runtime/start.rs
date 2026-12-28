@@ -193,8 +193,12 @@ impl SqliteRuntime {
             start_source_ref,
             idempotency_key,
             load_shed,
+            priority,
+            fairness_key,
         } = options;
         let fields = RunFields {
+            priority: priority.unwrap_or_default().as_i32(),
+            fairness_key: fairness_key.as_deref(),
             memo: memo.as_ref(),
             search_attrs: (!search_attributes.is_empty()).then_some(&search_attributes),
             tenant: tenant.as_deref(),
@@ -346,7 +350,8 @@ impl SqliteRuntime {
         let now = (self.now_fn)().as_millisecond();
         let config = self
             .start_config(workflow_name, now)?
-            .of_caller(fields.tenant, fields.queue);
+            .of_caller(fields.tenant, fields.queue)
+            .with_claim_order(fields.priority, fields.fairness_key);
         let window = self.start_idempotency_window_ms;
         let tx = self.conn.transaction()?;
         if let Some(key) = key {
@@ -537,6 +542,7 @@ impl SqliteRuntime {
 /// tenant is valid.
 pub(super) fn check_options(options: &StartOptions) -> SqliteResult<()> {
     check_tenant(options.tenant.as_deref())?;
+    check_fairness_key(options.fairness_key.as_deref())?;
     for (key, value) in &options.search_attributes {
         if value.is_object() || value.is_array() {
             return Err(SqliteError::InvalidSearchAttribute(format!(
@@ -558,6 +564,19 @@ pub(super) fn check_options(options: &StartOptions) -> SqliteResult<()> {
         }
     }
     Ok(())
+}
+
+/// Refuse a fairness key that
+/// [`validate_fairness_key`](autumn_harvest::queue_fairness::validate_fairness_key)
+/// rejects, with the text of the Postgres `HarvestError::Config`.
+pub(super) fn check_fairness_key(key: Option<&str>) -> SqliteResult<()> {
+    match key.map(autumn_harvest::queue_fairness::validate_fairness_key) {
+        Some(Err(error)) => Err(SqliteError::InvalidFairnessKey(match error {
+            autumn_harvest::HarvestError::Config(message) => message,
+            other => other.to_string(),
+        })),
+        _ => Ok(()),
+    }
 }
 
 /// Refuse a tenant that [`validate_tenant`](autumn_harvest::tenant::validate_tenant)

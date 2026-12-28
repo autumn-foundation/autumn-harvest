@@ -256,13 +256,11 @@ rt.clear_schedule_override("nightly_report")?;
 - The override is stored in `harvest_schedule_overrides`. It wins over the
   code value, and survives a reopen that upserts new code. A field with no
   override follows code.
-- The backend can override each field that a Postgres override sets,
-  except `queue_name` (#2948). That includes `input`, the catch-up policy,
-  the jitter, the calendar and `max_runs`. The stored jitter is whole
-  seconds, as on Postgres. An override of `queue_name` returns
-  `SqliteError::Unsupported`, which names the field, and writes nothing.
-  An `input` nested past the depth cap returns
-  `SqliteError::PayloadTooDeep` first.
+- The backend can override each field that a Postgres override sets.
+  That includes `queue_name`, `input`, the catch-up policy, the jitter,
+  the calendar and `max_runs`. The next run goes to the new queue. The
+  stored jitter is whole seconds, as on Postgres. An `input` nested past
+  the depth cap returns `SqliteError::PayloadTooDeep` and writes nothing.
 - Deleting a schedule deletes its override.
 - A schedule row from before #2390 has no stored code value until its next
   upsert. An override of it returns `SqliteError::InvalidSchedule`.

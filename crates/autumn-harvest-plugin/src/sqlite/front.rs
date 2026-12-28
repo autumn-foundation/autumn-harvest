@@ -72,14 +72,15 @@ use std::time::{Duration, Instant};
 use autumn_harvest::completion_callback::DeliveryRedriveOutcome;
 use autumn_harvest::completion_trigger::{CompletionTrigger, CompletionTriggerView};
 use autumn_harvest::dlq_model::{BulkDlqFilter, BulkDlqResult, RedriveFilter, RedriveResult};
+use autumn_harvest::error::HarvestResult;
 use autumn_harvest::info::SchemaViolation;
 use autumn_harvest::quota::QuotaResource;
 use autumn_harvest::types::ExternalActivityToken;
 use autumn_harvest::{ExecutionId, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
-    Admission, AdmittedUpdate, DeadLetterSelection, InboxOutcome, SignalDelivery,
-    SignalWithStartOutcome, SqliteError, StartOptions, StartOutcome, UpdateWithStartOutcome,
-    tombstone_fields, tombstone_listed,
+    Admission, AdmittedUpdate, DeadLetterSelection, FieldVisit, InboxField, InboxOutcome,
+    SignalDelivery, SignalWithStartOutcome, SqliteError, StartOptions, StartOutcome,
+    UpdateWithStartOutcome, erase_field, visit_fields, visit_listed,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -95,7 +96,75 @@ use super::inbox::Inbox;
 
 /// The inbox key of the control file. A fleet key name holds a colon, so
 /// no fleet file shares it.
+///
+/// Each volume has its own control file, but each host drains the shared
+/// control database. So a control file with a file path takes the key of
+/// [`control_key_of`]. A driver also drains this key, for the rows of a
+/// process that runs an older build.
 pub const CONTROL_KEY: &str = "control";
+
+/// The inbox key of the control file at `path`: `control/` and the volume
+/// id of that file.
+///
+/// The id lives in the file `<path>.inbox-key` beside the control file,
+/// at its canonical path. So two paths of one file share the id.
+/// The first process of the volume writes it. Each later process of that
+/// volume reads the same id. Another volume writes its own id, so no host
+/// applies a row of the control file of another host.
+///
+/// # Errors
+///
+/// Returns a message when the file cannot be read or written.
+pub fn control_key_of(path: &std::path::Path) -> Result<String, String> {
+    let path = canonical_file(path);
+    let mut name = path.as_os_str().to_owned();
+    name.push(".inbox-key");
+    let key_file = std::path::PathBuf::from(name);
+    let read = |file: &std::path::Path| {
+        std::fs::read_to_string(file)
+            .map(|text| text.trim().to_owned())
+            .map_err(|error| format!("cannot read {}: {error}", file.display()))
+    };
+    if key_file.exists() {
+        return read(&key_file);
+    }
+    let key = format!("{CONTROL_KEY}/{}", uuid::Uuid::new_v4());
+    let mut staged = key_file.as_os_str().to_owned();
+    staged.push(format!(".{}", uuid::Uuid::new_v4()));
+    let staged = std::path::PathBuf::from(staged);
+    std::fs::write(&staged, &key)
+        .map_err(|error| format!("cannot write {}: {error}", staged.display()))?;
+    // A hard link never replaces a file. So when two processes start at
+    // once, the first link wins, and both read its id.
+    let linked = std::fs::hard_link(&staged, &key_file);
+    let _ = std::fs::remove_file(&staged);
+    match linked {
+        Ok(()) => Ok(key),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read(&key_file),
+        Err(error) => Err(format!("cannot write {}: {error}", key_file.display())),
+    }
+}
+
+/// The canonical path of `path`, as the writer lock reads it. Two paths of
+/// one file then name one key file. A file that does not exist yet
+/// resolves through its directory. A path that does not resolve stays as
+/// it is.
+fn canonical_file(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                parent
+            };
+            std::fs::canonicalize(parent).map_or_else(|_| path.to_path_buf(), |dir| dir.join(name))
+        }
+        _ => path.to_path_buf(),
+    }
+}
 
 /// How long a front waits for the answer of the driver.
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -153,6 +222,14 @@ pub struct WireStartOptions {
     /// sheds no start, as the older build did.
     #[serde(default)]
     load_shed: bool,
+    /// A row of an older build has no priority. It reads as `None`, the
+    /// default priority that the older build ran.
+    #[serde(default)]
+    priority: Option<autumn_harvest::types::Priority>,
+    /// A row of an older build has no key. It reads as `None`, so the run
+    /// reads its quota key, as the older build did.
+    #[serde(default)]
+    fairness_key: Option<String>,
 }
 
 impl From<StartOptions> for WireStartOptions {
@@ -170,6 +247,8 @@ impl From<StartOptions> for WireStartOptions {
             start_source_ref,
             idempotency_key,
             load_shed,
+            priority,
+            fairness_key,
         } = options;
         Self {
             workflow_id,
@@ -184,6 +263,8 @@ impl From<StartOptions> for WireStartOptions {
             start_source_ref,
             idempotency_key,
             load_shed,
+            priority,
+            fairness_key,
         }
     }
 }
@@ -203,6 +284,8 @@ impl From<WireStartOptions> for StartOptions {
             start_source_ref,
             idempotency_key,
             load_shed,
+            priority,
+            fairness_key,
         } = wire;
         Self {
             workflow_id,
@@ -217,6 +300,8 @@ impl From<WireStartOptions> for StartOptions {
             start_source_ref,
             idempotency_key,
             load_shed,
+            priority,
+            fairness_key,
         }
     }
 }
@@ -540,6 +625,8 @@ front_writes! {
     SetFairnessWeight(forwarded::SetFairnessWeight),
     /// `DELETE /admin/queues/{queue_name}/fairness/{fairness_key}`.
     ClearFairnessWeight(forwarded::ClearFairnessWeight),
+    /// `PATCH /tasks/{id}`, for each file.
+    SetTaskPriority(forwarded::SetTaskPriority),
     /// `POST /admin/build-routing/policies`, for each file.
     SetBuildPolicy(forwarded::SetBuildPolicy),
     /// `POST /admin/build-routing/ramp`, for each file.
@@ -608,8 +695,18 @@ front_writes! {
     BatchStart(super::batch::BatchStart),
     /// The checks of a slot-mode batch start on the control file.
     BatchStartRejections(super::batch::BatchStartRejections),
-    /// `POST /batch-operations`.
+    /// `POST /batch-operations`, or its copy for one slot file.
     SubmitBatchJob(super::batch::SubmitBatchJob),
+    /// The check of a retry of a slot-mode batch job on the control file.
+    BatchJobMatches(super::batch::BatchJobMatches),
+    /// `GET /batch-operations/{id}`, for each file of the fleet.
+    ReadBatchJob(super::batch::ReadBatchJob),
+    /// `GET /batch-operations`, for each file of the fleet.
+    ListBatchJobs(super::batch::ListBatchJobs),
+    /// The dry run of `POST /batch-operations`, for each file of the fleet.
+    PreviewBatchTargets(super::batch::PreviewBatchTargets),
+    /// The canary runs of one slot file, for `GET /admin/canary`.
+    ReadCanaryRuns(super::canary::ReadCanaryRuns),
     /// `POST /workflows/{id}/reset`, its dry run and a DAG run retry.
     ResetRun(super::reset::ResetRun),
     /// `POST /workflows/{id}/fork`.
@@ -666,6 +763,9 @@ front_writes! {
     ReadLineageLevel(super::lineage_reads::ReadLineageLevel),
     /// The probe of the unexpanded leaves of a tree read, in each file.
     ProbeLineage(super::lineage_reads::ProbeLineage),
+    /// The parents of one file with a child that retention demoted into a
+    /// summary row.
+    ProbeSummaryChildren(super::lineage_reads::ProbeSummaryChildren),
     /// One more window of the relay rows of a children page, in one file.
     ReadPendingStarts(super::lineage_reads::ReadPendingStarts),
     /// The runs that one file holds of the unlisted relay children of a
@@ -830,10 +930,15 @@ pub struct ReplaceCompletionTrigger {
 
 /// The answer of a [`ReplaceCompletionTrigger`]: the stored row, and the
 /// row that the write replaced. `None` is a new row.
+///
+/// `not_durable` is the reason when the write committed but did not reach
+/// the replica (`ship_before_ack`). The fan-out then undoes it too.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplacedTrigger {
     pub stored: CompletionTriggerView,
     pub prior: Option<CompletionTriggerView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_durable: Option<String>,
 }
 
 impl Forward for ReplaceCompletionTrigger {
@@ -844,10 +949,18 @@ impl Forward for ReplaceCompletionTrigger {
 
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
         let Self { trigger } = self;
-        file.run(move |runtime| runtime.replace_completion_trigger(&trigger))
-            .await?
-            .map(|(stored, prior)| ReplacedTrigger { stored, prior })
-            .map_err(HarvestSqliteError::Sqlite)
+        let (replaced, durable) = file
+            .run_keeping(move |runtime| runtime.replace_completion_trigger(&trigger))
+            .await?;
+        let (stored, prior) = replaced.map_err(HarvestSqliteError::Sqlite)?;
+        Ok(ReplacedTrigger {
+            stored,
+            prior,
+            not_durable: durable.err().map(|error| match error {
+                HarvestSqliteError::NotDurable { reason, .. } => reason,
+                other => other.to_string(),
+            }),
+        })
     }
 }
 
@@ -1025,31 +1138,49 @@ impl FrontOp {
     /// still parses. A signal by key holds its payload, and a query its
     /// args. A generic write lists its payload fields in `erase`.
     pub fn erase_json(op: &mut Value) -> usize {
+        Self::visit_json(op, &mut erase_field).unwrap_or_default()
+    }
+
+    /// Call `visit` on each payload field that the JSON form `op` of a
+    /// front op holds, as [`erase_json`](Self::erase_json) reads them.
+    /// Returns how many fields `visit` changed.
+    ///
+    /// The input of a start takes the event rule, as its started event
+    /// does. Its memo and its context headers take the column rule. Its
+    /// search attributes stay in clear, as the file keeps them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error of `visit`.
+    pub fn visit_json(op: &mut Value, visit: &mut FieldVisit<'_>) -> HarvestResult<usize> {
         match op.get("front").and_then(Value::as_str) {
             Some("start") => {
-                let mut changed = tombstone_fields(op, &["input"]);
+                let mut changed = visit_fields(op, &["input"], InboxField::Event, visit)?;
                 if let Some(options) = op.get_mut("options") {
-                    changed += tombstone_fields(options, &["memo"]);
+                    changed += visit_fields(options, &["memo"], InboxField::Column, visit)?;
                     if options["search_attributes"]
                         .as_object()
                         .is_some_and(|attributes| !attributes.is_empty())
                     {
-                        changed += tombstone_fields(options, &["search_attributes"]);
+                        changed += visit_fields(
+                            options,
+                            &["search_attributes"],
+                            InboxField::Clear,
+                            visit,
+                        )?;
                     }
-                    if let Some(headers) = options.get_mut("context_headers")
-                        && !headers.is_null()
-                    {
-                        *headers = Value::Null;
-                        changed += 1;
-                    }
+                    changed +=
+                        visit_fields(options, &["context_headers"], InboxField::Headers, visit)?;
                 }
-                changed
+                Ok(changed)
             }
-            Some("signal" | "signal_by_key") => tombstone_fields(op, &["payload"]),
-            Some("update") => tombstone_fields(op, &["input"]),
-            Some("query") => tombstone_fields(op, &["args"]),
-            Some("write") => tombstone_listed(op, "erase"),
-            _ => 0,
+            Some("signal" | "signal_by_key") => {
+                visit_fields(op, &["payload"], InboxField::Event, visit)
+            }
+            Some("update") => visit_fields(op, &["input"], InboxField::Event, visit),
+            Some("query") => visit_fields(op, &["args"], InboxField::Event, visit),
+            Some("write") => visit_listed(op, "erase", visit),
+            _ => Ok(0),
         }
     }
 
@@ -1195,6 +1326,20 @@ pub enum FrontAnswer {
 }
 
 impl FrontAnswer {
+    /// The answer to a front op whose payload does not open under the
+    /// codecs of the driver. The front then gets a refusal, not a wait to
+    /// its deadline. The text names no codec message.
+    pub fn unopened_op(front: &str) -> Self {
+        Self::Refused(WireError::Status {
+            status: 500,
+            message: format!(
+                "the driver of the file cannot open the payload of the front op '{front}' with \
+                 its payload codecs; check that each process holds the same codec keys"
+            ),
+            refusal: None,
+        })
+    }
+
     /// The answer to a front op that this build does not know: the op of
     /// a newer front. The newer front then gets a refusal, not a wait to
     /// its deadline.
@@ -2266,6 +2411,47 @@ mod tests {
     use super::super::inbox::ControlInbox;
     use super::*;
 
+    // Each process of one volume reads one key. Another volume has its own.
+    #[test]
+    fn each_volume_has_its_own_control_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("one.harvest.db");
+        let two = dir.path().join("two.harvest.db");
+        let first = control_key_of(&one).unwrap();
+        assert!(first.starts_with("control/"), "{first}");
+        assert!(!first.contains(':'), "no fleet key name shares it: {first}");
+        assert_eq!(control_key_of(&one).unwrap(), first);
+        assert_ne!(control_key_of(&two).unwrap(), first);
+        let leftovers = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(leftovers, 2, "one key file per volume, no staged file");
+    }
+
+    /// Two paths of one control file share its key, as they share its
+    /// writer lock. So a front that names a symlink reaches the driver.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_of_the_control_file_shares_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.harvest.db");
+        std::fs::write(&real, b"").unwrap();
+        let alias = dir.path().join("alias.harvest.db");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(dir.path(), &linked).unwrap();
+        let key = control_key_of(&real).unwrap();
+        assert_eq!(control_key_of(&alias).unwrap(), key);
+        assert_eq!(
+            control_key_of(&linked.join("real.harvest.db")).unwrap(),
+            key
+        );
+        let missing = dir.path().join("new.harvest.db");
+        assert_eq!(
+            control_key_of(&linked.join("new.harvest.db")).unwrap(),
+            control_key_of(&missing).unwrap(),
+            "a file that does not exist yet resolves through its directory"
+        );
+    }
+
     /// Answers the query `stage`, echoes the args of `echo`, and parks.
     #[workflow]
     async fn queried(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
@@ -2754,7 +2940,9 @@ mod tests {
             .start_source(autumn_harvest::StartSource::Api)
             .start_source_ref("ref-1")
             .idempotency_key("key-1")
-            .shed_on_load();
+            .shed_on_load()
+            .priority(autumn_harvest::types::Priority::High)
+            .fairness_key("acme");
         let op = FrontOp::Start {
             workflow_name: "flow".to_owned(),
             input: Value::Null,
@@ -2778,6 +2966,8 @@ mod tests {
             start_source_ref,
             idempotency_key,
             load_shed,
+            priority,
+            fairness_key,
         } = options.into();
         assert_eq!(workflow_id, sent.workflow_id);
         assert_eq!(reuse_policy, sent.reuse_policy);
@@ -2791,6 +2981,8 @@ mod tests {
         assert_eq!(start_source_ref, sent.start_source_ref);
         assert_eq!(idempotency_key, sent.idempotency_key);
         assert_eq!(load_shed, sent.load_shed);
+        assert_eq!(priority, sent.priority);
+        assert_eq!(fairness_key, sent.fairness_key);
     }
 
     /// Stands in for the durable agent: it takes one entity op and ends.

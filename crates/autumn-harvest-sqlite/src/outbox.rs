@@ -16,6 +16,8 @@
 //! candidate set, not an authority. Each resolve checks the row again in
 //! its own transaction.
 
+use autumn_harvest::error::HarvestResult;
+use autumn_harvest::payload_codec::{PayloadCodecs, is_codec_envelope};
 use autumn_harvest::types::{
     ExternalAwaitId, ExternalCancelId, ExternalSignalId, ExternalTarget, ParentClosePolicy,
 };
@@ -513,38 +515,159 @@ impl InboxOp {
     /// names and the keys stay, so the op still parses. A re-apply after a
     /// takeover then delivers the tombstone.
     pub fn erase_json(op: &mut Value) -> usize {
+        Self::visit_json(op, &mut erase_field).unwrap_or_default()
+    }
+
+    /// Call `visit` on each payload field that the JSON form `op` of an op
+    /// holds, as [`erase_json`](Self::erase_json) reads them. Returns how
+    /// many fields `visit` changed.
+    ///
+    /// A field that is missing, `null` or a tombstone gets no call.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error of `visit`.
+    pub fn visit_json(op: &mut Value, visit: &mut FieldVisit<'_>) -> HarvestResult<usize> {
         match op.get("op").and_then(Value::as_str) {
-            Some("signal") => tombstone_fields(op, &["payload"]),
-            Some("start_child") => op.get_mut("spec").map_or(0, |spec| {
-                tombstone_fields(spec, &["input", "context_headers"])
-            }),
-            _ => 0,
+            Some("signal") => visit_fields(op, &["payload"], InboxField::Event, visit),
+            Some("start_child") => match op.get_mut("spec") {
+                Some(spec) => Ok(visit_fields(spec, &["input"], InboxField::Event, visit)?
+                    + visit_fields(spec, &["context_headers"], InboxField::Event, visit)?),
+                None => Ok(0),
+            },
+            _ => Ok(0),
         }
     }
 }
 
-/// Replace the field at the JSON pointer `pointer` in `value` with the
-/// erasure tombstone. Returns 1 when the field changed, else 0.
-///
-/// The pointer names one object field, as RFC 6901 writes it. A pointer
-/// to a missing field, to an array item or to the root changes nothing.
-pub fn tombstone_pointer(value: &mut Value, pointer: &str) -> usize {
-    let Some((parent, key)) = pointer.rsplit_once('/') else {
-        return 0;
-    };
-    let key = key.replace("~1", "/").replace("~0", "~");
-    value
-        .pointer_mut(parent)
-        .map_or(0, |parent| tombstone_fields(parent, &[key.as_str()]))
+impl InboxOp {
+    /// The JSON text of this op, each payload field sealed under `codecs`
+    /// by the rule of [`visit_json`](Self::visit_json).
+    ///
+    /// # Errors
+    ///
+    /// Returns the codec error when a field does not encode.
+    pub fn sealed_json(&self, codecs: &PayloadCodecs) -> HarvestResult<String> {
+        let mut value = serde_json::to_value(self)?;
+        Self::visit_json(&mut value, &mut |kind, field| {
+            seal_field(codecs, kind, field)
+        })?;
+        Ok(serde_json::to_string(&value)?)
+    }
+
+    /// The op of the stored JSON text `text`, each sealed field opened
+    /// under `codecs`. A row of an older build holds clear fields, and they
+    /// stay as they are.
+    ///
+    /// # Errors
+    ///
+    /// Returns the codec error when a field does not decode, or the error of
+    /// a text that holds no op.
+    pub fn open_json(codecs: &PayloadCodecs, text: &str) -> HarvestResult<Self> {
+        let mut value: Value = serde_json::from_str(text)?;
+        Self::visit_json(&mut value, &mut |kind, field| {
+            open_field(codecs, kind, field)
+        })?;
+        Ok(serde_json::from_value(value)?)
+    }
 }
 
-/// Tombstone each field that the array `pointers` of `value` names, as
-/// [`tombstone_pointer`] does. Returns how many fields changed.
+/// How the store of a run keeps one payload field of an inbox row.
+///
+/// The seal of a row follows the rule of the field, as the market rows do.
+/// So the control database never holds a payload that the file of the run
+/// encodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InboxField {
+    /// A value that the file keeps in an event, such as a signal payload or
+    /// an output. The active codec always encodes it.
+    Event,
+    /// A value that the file keeps in a codec column, such as a memo. It
+    /// follows the column switch of the codecs.
+    Column,
+    /// The context headers of a start. They follow the column switch. An
+    /// erasure clears them, as it clears the headers column of a run.
+    Headers,
+    /// A value that the file keeps in clear, such as the search attributes
+    /// of a start. An erasure still tombstones it.
+    Clear,
+}
+
+/// A call on one payload field of an inbox row. It returns whether it
+/// changed the field.
+pub type FieldVisit<'a> = dyn FnMut(InboxField, &mut Value) -> HarvestResult<bool> + 'a;
+
+/// Call `visit` on each field of `keys` in the object `value`, as a field
+/// of the kind `kind`. Returns how many fields `visit` changed.
+///
+/// A field that is missing, `null` or a tombstone gets no call.
+///
+/// # Errors
+///
+/// Returns the first error of `visit`.
+pub fn visit_fields(
+    value: &mut Value,
+    keys: &[&str],
+    kind: InboxField,
+    visit: &mut FieldVisit<'_>,
+) -> HarvestResult<usize> {
+    let Some(object) = value.as_object_mut() else {
+        return Ok(0);
+    };
+    let mut changed = 0;
+    for key in keys {
+        if let Some(field) = object.get_mut(*key)
+            && !field.is_null()
+            && !autumn_harvest::erase::is_erasure_tombstone(field)
+            && visit(kind, field)?
+        {
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// Call `visit` on the field at the JSON pointer `pointer` in `value`, as
+/// [`visit_fields`] does. Returns 1 when `visit` changed it, else 0.
+///
+/// The pointer names one object field, as RFC 6901 writes it. A pointer
+/// to a missing field, to an array item or to the root gets no call.
+///
+/// # Errors
+///
+/// Returns the error of `visit`.
+pub fn visit_pointer(
+    value: &mut Value,
+    pointer: &str,
+    kind: InboxField,
+    visit: &mut FieldVisit<'_>,
+) -> HarvestResult<usize> {
+    let Some((parent, key)) = pointer.rsplit_once('/') else {
+        return Ok(0);
+    };
+    let key = key.replace("~1", "/").replace("~0", "~");
+    value.pointer_mut(parent).map_or(Ok(0), |parent| {
+        visit_fields(parent, &[key.as_str()], kind, visit)
+    })
+}
+
+/// Call `visit` on each field that the array `pointers` of `value` names,
+/// as [`visit_pointer`] does, as an event field. Returns how many fields
+/// `visit` changed.
 ///
 /// A generic front write lists its own payload fields in that array. So an
-/// erasure finds them with no table of write kinds, also in the row of a
-/// newer build.
-pub fn tombstone_listed(value: &mut Value, pointers: &str) -> usize {
+/// erasure and a seal find them with no table of write kinds, also in the
+/// row of a newer build.
+///
+/// # Errors
+///
+/// Returns the first error of `visit`.
+pub fn visit_listed(
+    value: &mut Value,
+    pointers: &str,
+    visit: &mut FieldVisit<'_>,
+) -> HarvestResult<usize> {
     let listed: Vec<String> = value
         .get(pointers)
         .and_then(Value::as_array)
@@ -556,10 +679,116 @@ pub fn tombstone_listed(value: &mut Value, pointers: &str) -> usize {
                 .collect()
         })
         .unwrap_or_default();
-    listed
-        .iter()
-        .map(|pointer| tombstone_pointer(value, pointer))
-        .sum()
+    let mut changed = 0;
+    for pointer in &listed {
+        changed += visit_pointer(value, pointer, InboxField::Event, visit)?;
+    }
+    Ok(changed)
+}
+
+/// Call `visit` on each payload field of the JSON form `event` of a
+/// workflow event, as an event field. Returns how many fields `visit`
+/// changed.
+///
+/// The fields are those that
+/// [`tombstone_payload_fields`](autumn_harvest::erase::tombstone_payload_fields)
+/// tombstones. A `null` field gets a call too, as that tombstone covers it.
+/// A tombstone gets no call.
+///
+/// # Errors
+///
+/// Returns the first error of `visit`.
+pub fn visit_event(event: &mut Value, visit: &mut FieldVisit<'_>) -> HarvestResult<usize> {
+    let Some(data) = event.get_mut("data").and_then(Value::as_object_mut) else {
+        return Ok(0);
+    };
+    let mut changed = 0;
+    for key in autumn_harvest::erase::PAYLOAD_FIELDS {
+        if let Some(field) = data.get_mut(*key)
+            && !autumn_harvest::erase::is_erasure_tombstone(field)
+            && visit(InboxField::Event, field)?
+        {
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// The erasure of one field: the tombstone, or `null` for the context
+/// headers. It never fails.
+///
+/// # Errors
+///
+/// None. The type fits [`FieldVisit`].
+pub fn erase_field(kind: InboxField, field: &mut Value) -> HarvestResult<bool> {
+    if kind == InboxField::Headers {
+        let changed = !field.is_null();
+        *field = Value::Null;
+        return Ok(changed);
+    }
+    *field = autumn_harvest::erase::erasure_tombstone();
+    Ok(true)
+}
+
+/// The seal of one field under `codecs`, by the rule of `kind`. A `null`
+/// field and a clear field stay as they are.
+///
+/// # Errors
+///
+/// Returns the codec error when the codec cannot encode the value.
+pub fn seal_field(
+    codecs: &PayloadCodecs,
+    kind: InboxField,
+    field: &mut Value,
+) -> HarvestResult<bool> {
+    if field.is_null() {
+        return Ok(false);
+    }
+    let sealed = match kind {
+        InboxField::Event => codecs.encode_payload(field)?,
+        InboxField::Column | InboxField::Headers => codecs.encode_column(field)?,
+        InboxField::Clear => return Ok(false),
+    };
+    let changed = sealed != *field;
+    *field = sealed;
+    Ok(changed)
+}
+
+/// Undo [`seal_field`]. A value that is not an envelope stays as it is:
+/// a row of an older build, or a tombstone.
+///
+/// # Errors
+///
+/// Returns the codec error when the codec cannot decode the value.
+pub fn open_field(
+    codecs: &PayloadCodecs,
+    kind: InboxField,
+    field: &mut Value,
+) -> HarvestResult<bool> {
+    if kind == InboxField::Clear || !is_codec_envelope(field) {
+        return Ok(false);
+    }
+    *field = codecs.decode_payload(field)?;
+    Ok(true)
+}
+
+/// Replace the field at the JSON pointer `pointer` in `value` with the
+/// erasure tombstone. Returns 1 when the field changed, else 0.
+///
+/// The pointer names one object field, as RFC 6901 writes it. A pointer
+/// to a missing field, to an array item or to the root changes nothing.
+pub fn tombstone_pointer(value: &mut Value, pointer: &str) -> usize {
+    visit_pointer(value, pointer, InboxField::Event, &mut erase_field).unwrap_or_default()
+}
+
+/// Tombstone each field that the array `pointers` of `value` names, as
+/// [`tombstone_pointer`] does. Returns how many fields changed.
+///
+/// A generic front write lists its own payload fields in that array. So an
+/// erasure finds them with no table of write kinds, also in the row of a
+/// newer build.
+pub fn tombstone_listed(value: &mut Value, pointers: &str) -> usize {
+    visit_listed(value, pointers, &mut erase_field).unwrap_or_default()
 }
 
 /// Replace each field of `keys` in the object `value` with the erasure
@@ -568,20 +797,7 @@ pub fn tombstone_listed(value: &mut Value, pointers: &str) -> usize {
 /// A field that is missing, `null` or a tombstone already stays. So a
 /// second call changes nothing.
 pub fn tombstone_fields(value: &mut Value, keys: &[&str]) -> usize {
-    let Some(object) = value.as_object_mut() else {
-        return 0;
-    };
-    let mut changed = 0;
-    for key in keys {
-        if let Some(field) = object.get_mut(*key)
-            && !field.is_null()
-            && !autumn_harvest::erase::is_erasure_tombstone(field)
-        {
-            *field = autumn_harvest::erase::erasure_tombstone();
-            changed += 1;
-        }
-    }
-    changed
+    visit_fields(value, keys, InboxField::Event, &mut erase_field).unwrap_or_default()
 }
 
 /// What the target file answers to an [`InboxOp`].
@@ -670,29 +886,72 @@ impl InboxOutcome {
     /// test there pins each path. The error text of an update stays, as a
     /// failure text does.
     pub fn erase_json(outcome: &mut Value) -> usize {
-        match outcome.get("answer").and_then(Value::as_str) {
-            Some("await") => outcome
-                .pointer_mut("/value/outcome")
-                .map_or(0, autumn_harvest::erase::tombstone_payload_fields),
-            Some("child") => outcome
-                .pointer_mut("/value/settled/event")
-                .map_or(0, autumn_harvest::erase::tombstone_payload_fields),
+        Self::visit_json(outcome, &mut erase_field).unwrap_or_default()
+    }
+
+    /// Call `visit` on each payload field that the JSON form `outcome` of
+    /// an outcome holds, as [`erase_json`](Self::erase_json) reads them.
+    /// Returns how many fields `visit` changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error of `visit`.
+    pub fn visit_json(outcome: &mut Value, visit: &mut FieldVisit<'_>) -> HarvestResult<usize> {
+        let event = match outcome.get("answer").and_then(Value::as_str) {
+            Some("await") => "/value/outcome",
+            Some("child") => "/value/settled/event",
             Some("front") => {
                 let Some(value) = outcome.get_mut("value") else {
-                    return 0;
+                    return Ok(0);
                 };
-                if value.get("answer").and_then(Value::as_str) == Some("query") {
-                    return tombstone_fields(value, &["result"]);
-                }
-                if value.get("answer").and_then(Value::as_str) == Some("wrote") {
-                    return tombstone_listed(value, "erase");
-                }
-                value
-                    .pointer_mut("/update/result")
-                    .map_or(0, |result| tombstone_fields(result, &["Ok"]))
+                return match value.get("answer").and_then(Value::as_str) {
+                    Some("query") => visit_fields(value, &["result"], InboxField::Event, visit),
+                    Some("wrote") => visit_listed(value, "erase", visit),
+                    _ => value.pointer_mut("/update/result").map_or(Ok(0), |result| {
+                        visit_fields(result, &["Ok"], InboxField::Event, visit)
+                    }),
+                };
             }
-            _ => 0,
-        }
+            _ => return Ok(0),
+        };
+        outcome
+            .pointer_mut(event)
+            .map_or(Ok(0), |event| visit_event(event, visit))
+    }
+}
+
+impl InboxOutcome {
+    /// The JSON text of this outcome, each payload field sealed under
+    /// `codecs` by the rule of [`visit_json`](Self::visit_json).
+    ///
+    /// An outcome with no payload field, such as a miss, gives the same text
+    /// on each call. The inbox compares such a text in SQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns the codec error when a field does not encode.
+    pub fn sealed_json(&self, codecs: &PayloadCodecs) -> HarvestResult<String> {
+        let mut value = serde_json::to_value(self)?;
+        Self::visit_json(&mut value, &mut |kind, field| {
+            seal_field(codecs, kind, field)
+        })?;
+        Ok(serde_json::to_string(&value)?)
+    }
+
+    /// The outcome of the stored JSON text `text`, each sealed field opened
+    /// under `codecs`. A row of an older build holds clear fields, and they
+    /// stay as they are.
+    ///
+    /// # Errors
+    ///
+    /// Returns the codec error when a field does not decode, or the error of
+    /// a text that holds no outcome.
+    pub fn open_json(codecs: &PayloadCodecs, text: &str) -> HarvestResult<Self> {
+        let mut value: Value = serde_json::from_str(text)?;
+        Self::visit_json(&mut value, &mut |kind, field| {
+            open_field(codecs, kind, field)
+        })?;
+        Ok(serde_json::from_value(value)?)
     }
 }
 
@@ -711,13 +970,15 @@ impl InboxOutcome {
 }
 
 /// The stored outcome of the inbox row `id`, when this file applied it,
-/// and the run whose data the outcome holds.
+/// and the run whose data the outcome holds. Each sealed field opens under
+/// `codecs`.
 ///
 /// # Errors
 ///
 /// Returns a persistence error if the read fails, or a corrupt row.
 pub fn applied_row(
     conn: &Connection,
+    codecs: &PayloadCodecs,
     id: &str,
 ) -> SqliteResult<Option<(InboxOutcome, Option<ExecutionId>)>> {
     let row: Option<(String, Option<String>)> = conn
@@ -726,7 +987,10 @@ pub fn applied_row(
         .optional()?;
     row.map(|(json, target)| {
         let corrupt = || SqliteError::corrupt("harvest_inbox_applied");
-        let outcome = serde_json::from_str(&json).map_err(|_| corrupt())?;
+        let outcome = InboxOutcome::open_json(codecs, &json).map_err(|error| match error {
+            autumn_harvest::HarvestError::Serialization(_) => corrupt(),
+            other => crate::codec::user_error(other).into(),
+        })?;
         let target = target
             .map(|target| target.parse().map_err(|_| corrupt()))
             .transpose()?;
@@ -739,23 +1003,32 @@ pub fn applied_row(
 /// `at_ms` epoch milliseconds. `target` names the run whose data the
 /// outcome holds, if any. Call it in the transaction of the apply.
 ///
+/// Each payload field of the outcome is sealed under `codecs`, as the
+/// history of the run seals it. So the applied set holds no payload that
+/// the file encodes.
+///
 /// # Errors
 ///
-/// Returns a persistence error if the write fails.
+/// Returns a persistence error if the write fails, or the codec error of a
+/// field that does not encode.
 pub fn record_applied(
     conn: &Connection,
+    codecs: &PayloadCodecs,
     id: &str,
     outcome: &InboxOutcome,
     target: Option<ExecutionId>,
     at_ms: i64,
 ) -> SqliteResult<()> {
+    let sealed = outcome
+        .sealed_json(codecs)
+        .map_err(crate::codec::user_error)?;
     conn.prepare_cached(
         "INSERT INTO harvest_inbox_applied (delivery_id, outcome, applied_at, target) \
          VALUES (?1, ?2, ?3, ?4)",
     )?
     .execute(params![
         id,
-        serde_json::to_string(outcome)?,
+        sealed,
         at_ms,
         target.map(|target| target.to_string())
     ])?;
@@ -1062,6 +1335,7 @@ mod tests {
     use rusqlite::{Connection, StatementStatus, params};
 
     use autumn_harvest::ExecutionId;
+    use autumn_harvest::payload_codec::PayloadCodecs;
 
     use super::{
         BACKFILL, InboxOp, InboxOutcome, applied_row, erase_applied, grace_expired, install,
@@ -1226,12 +1500,30 @@ mod tests {
                 "update": { "update_id": "u-1", "result": { "Ok": { "secret": "update" } } },
             }))
         };
-        record_applied(&conn, "front:a", &answer(erased), Some(erased), 1).unwrap();
-        record_applied(&conn, "front:b", &answer(kept), Some(kept), 1).unwrap();
+        record_applied(
+            &conn,
+            &PayloadCodecs::default(),
+            "front:a",
+            &answer(erased),
+            Some(erased),
+            1,
+        )
+        .unwrap();
+        record_applied(
+            &conn,
+            &PayloadCodecs::default(),
+            "front:b",
+            &answer(kept),
+            Some(kept),
+            1,
+        )
+        .unwrap();
 
         assert_eq!(erase_applied(&conn, erased).unwrap(), 1);
         assert_eq!(erase_applied(&conn, erased).unwrap(), 0, "a second pass");
-        let (outcome, target) = applied_row(&conn, "front:a").unwrap().unwrap();
+        let (outcome, target) = applied_row(&conn, &PayloadCodecs::default(), "front:a")
+            .unwrap()
+            .unwrap();
         assert_eq!(target, Some(erased));
         let InboxOutcome::Front(value) = outcome else {
             panic!("not a front answer: {outcome:?}");
@@ -1241,7 +1533,9 @@ mod tests {
             serde_json::json!({ "_harvest_erased": true })
         );
         assert_eq!(value["update"]["update_id"], "u-1");
-        let (outcome, _) = applied_row(&conn, "front:b").unwrap().unwrap();
+        let (outcome, _) = applied_row(&conn, &PayloadCodecs::default(), "front:b")
+            .unwrap()
+            .unwrap();
         assert!(serde_json::to_string(&outcome).unwrap().contains("secret"));
     }
 

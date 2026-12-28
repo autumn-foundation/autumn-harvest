@@ -25,7 +25,7 @@
 //! signal, cancel and await events of a mixed batch first. Replay accepts
 //! both orders, because it drains external events wherever they sit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use autumn_harvest::types::{
     ExternalAwaitId, ExternalCancelId, ExternalSignalId, ExternalTarget, ParentClosePolicy, ShardId,
@@ -104,7 +104,11 @@ impl Delivery {
 /// `SignalExternalWorkflow`, `RequestCancelExternalWorkflow` or
 /// `AwaitExternalWorkflow`. Any other command writes nothing.
 ///
-/// Returns `true` when the command changed durable state.
+/// `starts` holds the history of the run. Pass the same value for each
+/// command of a batch.
+///
+/// Returns `true` when the command changed durable state. A start command that
+/// returns `false` wrote nothing at all.
 ///
 /// # Errors
 ///
@@ -114,10 +118,11 @@ pub fn apply_command(
     conn: &Connection,
     registry: &Registry<'_>,
     exec: ExecutionId,
-    history: &[WorkflowEvent],
+    starts: &mut RecordedStarts<'_>,
     cmd: &WorkflowCommand,
     now: i64,
 ) -> SqliteResult<bool> {
+    let history = starts.history;
     match cmd {
         WorkflowCommand::StartChildWorkflow {
             child_id,
@@ -128,7 +133,7 @@ pub fn apply_command(
             conn,
             registry,
             exec,
-            history,
+            starts,
             *child_id,
             workflow_name,
             input,
@@ -144,7 +149,7 @@ pub fn apply_command(
             conn,
             registry,
             exec,
-            history,
+            starts,
             *child_id,
             workflow_name,
             input,
@@ -216,7 +221,7 @@ pub fn apply_command(
 /// the cycle clock in epoch milliseconds, so its deadline counts from there.
 ///
 /// A re-drive of an in-progress child re-emits its command with the recorded
-/// id. That id is in `history` or has a row, so the call writes nothing.
+/// id. That id is in `starts` or has a row, so the call writes nothing.
 ///
 /// Returns `true` when it started a child.
 ///
@@ -231,14 +236,14 @@ pub fn start_child(
     conn: &Connection,
     registry: &Registry<'_>,
     parent: ExecutionId,
-    history: &[WorkflowEvent],
+    starts: &mut RecordedStarts<'_>,
     child_id: ExecutionId,
     workflow_name: &str,
     input: &Value,
     policy: Option<ParentClosePolicy>,
     now: i64,
 ) -> SqliteResult<bool> {
-    if child_recorded(history, child_id) || store::execution_exists(conn, child_id)? {
+    if starts.contains(child_id) || store::execution_exists(conn, child_id)? {
         return Ok(false);
     }
     // The type that a remote verdict froze wins, see `frozen_or`. Only a
@@ -297,6 +302,9 @@ pub fn start_child(
     config.tenant = parent_config.tenant;
     config.queue_name = parent_config.queue_name;
     config.build = parent_config.build;
+    // A child keeps the fairness key that its parent resolves, as the
+    // Postgres child task does. It starts at the default priority.
+    config.fairness_key = parent_config.fairness_key;
     if cross_slot {
         // The parent transaction writes its own file only. The relay
         // creates the child in its file from this row.
@@ -396,12 +404,12 @@ fn child_start_event(
 pub fn record_abandoned_child(
     conn: &Connection,
     parent: ExecutionId,
-    history: &[WorkflowEvent],
+    starts: &mut RecordedStarts<'_>,
     child_id: ExecutionId,
     workflow_name: &str,
     input: &Value,
 ) -> SqliteResult<()> {
-    if child_recorded(history, child_id) || store::execution_exists(conn, child_id)? {
+    if starts.contains(child_id) || store::execution_exists(conn, child_id)? {
         return Ok(());
     }
     store::append_event(
@@ -426,16 +434,49 @@ pub fn record_abandoned_child(
     )
 }
 
-/// True if `history` already records a start of `child_id`.
-fn child_recorded(history: &[WorkflowEvent], child_id: ExecutionId) -> bool {
-    history.iter().any(|e| {
-        matches!(
-            e,
-            WorkflowEvent::ChildWorkflowStarted { child_id: id, .. }
-                | WorkflowEvent::ChildWorkflowSpawnedDetached { child_id: id, .. }
-                if *id == child_id
-        )
-    })
+/// The child starts that a history records, for the commands of one batch.
+///
+/// A parent that parks on K open children emits K start commands again on
+/// each cycle, in the order of their recorded starts. So each lookup goes on
+/// from the last start that it found. The whole batch then reads the history
+/// about once, not once per child.
+#[derive(Debug)]
+pub struct RecordedStarts<'a> {
+    history: &'a [WorkflowEvent],
+    /// The position after the last start found.
+    next: usize,
+}
+
+impl<'a> RecordedStarts<'a> {
+    #[must_use]
+    pub const fn new(history: &'a [WorkflowEvent]) -> Self {
+        Self { history, next: 0 }
+    }
+
+    /// True if the history already records a start of `child_id`.
+    ///
+    /// The search wraps around, so the order of the calls never changes an
+    /// answer.
+    fn contains(&mut self, child_id: ExecutionId) -> bool {
+        let starts_child = |event: &WorkflowEvent| {
+            matches!(
+                event,
+                WorkflowEvent::ChildWorkflowStarted { child_id: id, .. }
+                    | WorkflowEvent::ChildWorkflowSpawnedDetached { child_id: id, .. }
+                    if *id == child_id
+            )
+        };
+        let (before, after) = self.history.split_at(self.next);
+        let found = after
+            .iter()
+            .position(starts_child)
+            .map(|at| self.next + at)
+            .or_else(|| before.iter().position(starts_child));
+        if let Some(at) = found {
+            self.next = at + 1;
+        }
+        found.is_some()
+    }
 }
 
 /// Settle what a closed run owes other runs.
@@ -1268,17 +1309,23 @@ fn await_failed(
     }
 }
 
-/// The live runs that a parked `commands` batch waits on, in command order.
+/// The live run that the driver drives next for a parked `commands` batch.
 ///
-/// Each is an awaited child or an await target. The driver can drive these
+/// It is an awaited child or an await target. The driver can drive these
 /// runs itself, so this check comes before the signal and timer checks. A
 /// `PAUSED` run is live too. A drive of it returns
 /// [`RunState::Paused`](crate::RunState::Paused), so the waiter stays blocked.
-pub fn awaited_running_runs(
+///
+/// The answer is the first live run, in command order, that is not in
+/// `blocked`. If each live run is in `blocked`, it is the first live run. The
+/// search stops at its answer, so a wide fan-out does not read the state of
+/// each child on each cycle.
+pub fn next_awaited_run(
     conn: &Connection,
     commands: &[WorkflowCommand],
-) -> SqliteResult<Vec<ExecutionId>> {
-    let mut running = Vec::new();
+    blocked: &HashSet<ExecutionId>,
+) -> SqliteResult<Option<ExecutionId>> {
+    let mut first = None;
     for cmd in commands {
         let current = match cmd {
             WorkflowCommand::StartChildWorkflow { child_id, .. } => {
@@ -1289,10 +1336,54 @@ pub fn awaited_running_runs(
         };
         if let Some((id, state)) = current
             && crate::pause::is_live(&state)
-            && !running.contains(&id)
         {
-            running.push(id);
+            if !blocked.contains(&id) {
+                return Ok(Some(id));
+            }
+            first.get_or_insert(id);
         }
     }
-    Ok(running)
+    Ok(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn start(child_id: ExecutionId, detached: bool) -> WorkflowEvent {
+        let policy = detached.then_some(ParentClosePolicy::Abandon);
+        child_start_event(child_id, "child", &json!(1), policy)
+    }
+
+    #[test]
+    fn a_recorded_start_is_found_in_any_order() {
+        let ids: Vec<ExecutionId> = (0..5).map(|_| ExecutionId::new()).collect();
+        let history: Vec<WorkflowEvent> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| start(*id, i % 2 == 1))
+            .collect();
+        let missing = ExecutionId::new();
+        for order in [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0], [2, 2, 0, 4, 1]] {
+            let mut starts = RecordedStarts::new(&history);
+            for at in order {
+                assert!(starts.contains(ids[at]), "{order:?} at {at}");
+                assert!(!starts.contains(missing));
+            }
+        }
+        assert!(!RecordedStarts::new(&[]).contains(missing));
+    }
+
+    #[test]
+    fn a_row_of_re_parked_starts_moves_forward_only() {
+        let ids: Vec<ExecutionId> = (0..4).map(|_| ExecutionId::new()).collect();
+        let history: Vec<WorkflowEvent> = ids.iter().map(|id| start(*id, false)).collect();
+        let mut starts = RecordedStarts::new(&history);
+        for (at, id) in ids.iter().enumerate() {
+            assert!(starts.contains(*id));
+            assert_eq!(starts.next, at + 1);
+        }
+    }
 }

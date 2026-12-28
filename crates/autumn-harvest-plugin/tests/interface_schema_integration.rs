@@ -1554,6 +1554,7 @@ async fn uws_committed_keyed_replay_after_running_short_circuits_before_validati
         StatusCode::OK,
         "committed keyed replay must return the cached admission (200): {body}"
     );
+    wire_contract::update_with_start_shape(&body);
     assert_eq!(
         body["update_id"],
         json!(update_id.to_string()),

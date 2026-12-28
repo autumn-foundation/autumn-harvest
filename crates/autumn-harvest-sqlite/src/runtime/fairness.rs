@@ -46,4 +46,21 @@ impl SqliteRuntime {
     ) -> SqliteResult<bool> {
         crate::fairness::clear(&self.conn, queue_name, fairness_key)
     }
+
+    /// Set the priority of the task `task_id`, as the Postgres
+    /// `PATCH /tasks/{id}` does. A `PENDING` or a `RUNNING` task changes. A
+    /// running task keeps its claim, and its next attempt claims with the
+    /// new value. A task that the market holds takes the new value at its
+    /// next publish.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error if the write fails.
+    pub fn set_task_priority(
+        &mut self,
+        task_id: &str,
+        priority: autumn_harvest::types::Priority,
+    ) -> SqliteResult<crate::fairness::TaskPriorityWrite> {
+        crate::fairness::set_task_priority(&self.conn, task_id, priority)
+    }
 }

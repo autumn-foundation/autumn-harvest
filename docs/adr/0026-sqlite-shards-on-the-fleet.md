@@ -6,12 +6,8 @@ Accepted. The owner accepted it on 2026-12-27. Issues #2949 and #2948,
 epic #2019. It replaces the shared-file draft of the earlier plan for issue
 #2948. Acceptance sets the design, not the build. Slot mode builds each
 decision below, with two limits. Decision 8 does not cover the control file across
-hosts, as the last paragraph of this section states. Decision 9 is only
-partly built. The registry and the task market live on the control
-database. Each Harvest file keeps its own fairness weights and build
-routing, as each Postgres shard does. A weight or routing write reaches
-each file, and a write that misses a file answers `207`. The market claim
-reads no fairness weight. Issue #3195 tracks both limits of decision 9.
+hosts, as the last paragraph of this section states. Decision 9 is built
+as amendment 1 states it.
 
 Tenant mode builds each decision that applies to a tenant file, with the
 limits of decision 9. A per-tenant deployment has no task market, so its
@@ -102,13 +98,36 @@ Harvest file has no takeover across hosts yet. Issue #2948 tracks it.
    `PRAGMA data_version` of the control database. A commit there wakes
    the inbox drain, the relay and each waiting front. The tick stays the
    floor.
-9. **The registry, the task market, build routing and the fairness weights
-   live on the control database.** Queues stay a column in each file. A
-   decision or a task of an unserved queue goes through the market. The
-   driver applies a remote decision only on an unchanged history tail.
+9. **The registry and the task market live on the control database.**
+   Queues stay a column in each file. A decision or a task of an unserved
+   queue goes through the market. The driver applies a remote decision
+   only on an unchanged history tail. Build routing and the fairness
+   weights stay in each file. See amendment 1.
 10. **`worker_enabled = false` gives a front process.** It drives no file.
 11. **`shard_count` is a power of two.** A doubling keeps each slot. A
     narrowing and a mode change are refused.
+
+### Amendment 1: weights and build routing stay in each file
+
+The first text of decision 9 put the fairness weights and build routing on
+the control database. The build keeps them in each Harvest file instead.
+
+- Each file is one shard. A Postgres shard keeps its own weights and its
+  own routing, so the admin routes keep one answer on both backends. A
+  write reaches each file, and a write that misses a file answers `207`.
+- The driver of a file resolves the claim order of a task when it
+  publishes the task: the priority, the fairness key of the run and the
+  weight of that key in the file. The market row carries all three.
+- With `fairness_keys` on, a market claim orders by priority, then by
+  the fair lag of the key. The fair state of each queue and key lives on
+  the control database, in `harvest_fleet_fairness`, because the claims
+  of every process share it.
+- A weight write reaches a market row at its next publish. A row that
+  waits keeps the weight that it carried.
+
+A move of the weights to the control database would give a second store
+of the same setting and a second write path. A per-tenant deployment has
+no control-database market, so it would still need the per-file copy.
 
 ## Why it is safe
 

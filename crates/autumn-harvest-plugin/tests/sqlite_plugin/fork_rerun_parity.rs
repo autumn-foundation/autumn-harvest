@@ -275,6 +275,7 @@ async fn fork_route_creates_a_recorded_fork_and_leaves_the_source() {
     )
     .await;
     assert_eq!(forked.status, 201, "{forked:?}");
+    super::wire_contract::fork_shape(&forked.body);
     for field in [
         "new_exec_id",
         "workflow_id",
@@ -428,6 +429,7 @@ async fn rerun_completed_source_creates_new_execution() {
 
     let rerun = post(&client, &rerun_path(&source), &json!({})).await;
     assert_eq!(rerun.status, 201, "{rerun:?}");
+    super::wire_contract::rerun_shape(&rerun.body);
     let new_exec = rerun.body["execution_id"].as_str().unwrap().to_owned();
     assert_ne!(new_exec, source, "a rerun makes a new run");
     assert_eq!(rerun.body["ok"], true);

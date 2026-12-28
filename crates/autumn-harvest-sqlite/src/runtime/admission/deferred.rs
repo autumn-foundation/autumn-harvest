@@ -63,6 +63,14 @@ pub(super) struct StoredOptions {
     /// A row held before this field records none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) start_source_ref: Option<String>,
+    /// The claim priority of the start. A row held before this field runs
+    /// at the default priority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) priority: Option<autumn_harvest::types::Priority>,
+    /// The fairness key of the start. A row held before this field reads
+    /// the quota key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) fairness_key: Option<String>,
 }
 
 /// The callback targets of two admissions of one held start: the targets

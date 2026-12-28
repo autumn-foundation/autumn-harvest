@@ -28,7 +28,7 @@ non-terminally:
 - **SQLite blocks the same way.** The SQLite runtime has no workflow task.
   It sets `local_retry_at` to the end of the backoff, so a drive runs no
   cycle before it. It stamps the same columns and diagnostic, with no
-  `build_id`, because this backend has no build id. See
+  `build_id`, because the drive passes no worker build. See
   `docs/sqlite-backend.md`.
 - **Parents are not notified.** A blocked child workflow never delivers
   `ChildWorkflowFailed`; its parent simply stays suspended and resumes when
@@ -50,9 +50,8 @@ non-terminally:
   ```
   Lists every RUNNING execution currently blocked, with the diagnostic columns
   on each row. Composes with the other list filters (`workflow_name=`,
-  `no_progress_minutes=`, pagination). The SQLite list serves the same filter
-  and the same row fields. It refuses `no_progress_minutes=` with a `400`, so
-  use `workflow_name=`, `state=` and pagination there.
+  `no_progress_minutes=`, pagination). The SQLite list serves the same filters
+  and the same row fields.
 
 ## Identify the offending build
 

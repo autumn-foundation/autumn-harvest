@@ -179,6 +179,7 @@ async fn admin_metrics_renders_the_queue_families() {
     seed_task(&conn, "queue\"\\\\a", "PENDING", now - 5_000);
 
     let response = client.get("/harvest/admin/metrics").send().await;
+    super::wire_contract::prometheus_text_shape(&String::from_utf8_lossy(&response.body));
     assert_eq!(response.status.as_u16(), 200);
     assert_eq!(
         response.header("content-type"),
@@ -371,6 +372,32 @@ mod scrape {
             "execution.id leaked into scrape:\n{body}"
         );
         assert!(body.contains("autumn_http_requests_total"));
+    }
+
+    /// Each heartbeat sets the outlier gauge of the process, as the Postgres
+    /// heartbeat does. A process with no peer is no outlier, so each
+    /// dimension reads `0`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_heartbeat_sets_the_outlier_gauge_of_the_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = boot(dir.path(), plugin().with_metrics_scrape());
+        let expected = [
+            "harvest_worker_outlier{dimension=\"failure_ratio\"} 0",
+            "harvest_worker_outlier{dimension=\"latency_p99\"} 0",
+        ];
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let body = loop {
+            let body = scrape(&client).await;
+            if expected.iter().all(|line| body.contains(line))
+                || std::time::Instant::now() >= deadline
+            {
+                break body;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        for line in expected {
+            assert!(body.contains(line), "missing `{line}` in:\n{body}");
+        }
     }
 
     /// A breach shows once in the scrape, with the `default` queue.

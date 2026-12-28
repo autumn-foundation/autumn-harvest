@@ -1,0 +1,22 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/api/open_children.rs`. See `docs/ledger/README.md`.
+
+["direct_runs_on_shard"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+
+["existing_runs_on_shard"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+
+["open_runs_on_shard"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"

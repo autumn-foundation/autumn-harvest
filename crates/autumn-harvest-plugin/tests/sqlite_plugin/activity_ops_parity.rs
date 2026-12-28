@@ -515,6 +515,7 @@ async fn pending_handoff_can_be_listed_completed_and_retried_idempotently() {
 
     let list = get(&client, "/admin/external-handoffs?state=PENDING").await;
     assert_eq!(list.status, 200, "{list:?}");
+    wire_contract::external_handoff_list_shape(&list.body);
     assert_eq!(list.body["status"], "ok");
     assert_eq!(list.body["items"].as_array().unwrap().len(), 1);
     let item = &list.body["items"][0];
@@ -539,6 +540,7 @@ async fn pending_handoff_can_be_listed_completed_and_retried_idempotently() {
 
     let detail = get(&client, &format!("/admin/external-handoffs/{token}")).await;
     assert_eq!(detail.status, 200, "{detail:?}");
+    wire_contract::external_handoff_detail_shape(&detail.body);
     assert_eq!(detail.body["item"]["token"], token.as_str());
     assert_eq!(detail.body["status"], "ok");
 
@@ -559,7 +561,7 @@ async fn pending_handoff_can_be_listed_completed_and_retried_idempotently() {
     )
     .await;
     assert_eq!(ack.status, 200, "{ack:?}");
-    assert_eq!(ack.body["ok"], true);
+    wire_contract::external_ack_shape(&ack.body);
     assert_eq!(ack.body["newly_resolved"], true);
     assert_eq!(ack.body["status"], "completed");
     assert_eq!(ack.body["current_state"], "COMPLETED");
@@ -576,6 +578,7 @@ async fn pending_handoff_can_be_listed_completed_and_retried_idempotently() {
     )
     .await;
     assert_eq!(retry.status, 200, "{retry:?}");
+    wire_contract::external_ack_shape(&retry.body);
     assert_eq!(retry.body["newly_resolved"], false);
     assert_eq!(retry.body["status"], "already_terminal");
     assert_eq!(retry.body["current_state"], "COMPLETED");
@@ -690,14 +693,7 @@ async fn the_activity_list_merges_the_catalog_with_the_holds() {
 
     let list = get(&client, "/activities").await;
     assert_eq!(list.status, 200, "{list:?}");
-    assert_eq!(list.body["status"], "complete");
-    assert_eq!(list.body["unavailable_shards"], json!([]));
-    let names: Vec<&str> = list.body["activities"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a["activity_name"].as_str().unwrap())
-        .collect();
+    let names = wire_contract::activity_list_shape(&list.body);
     assert_eq!(names, ["ghost", "ops_flaky", "ops_hung", "ops_local"]);
     let entry = |name: &str| {
         list.body["activities"]
@@ -722,6 +718,7 @@ async fn the_activity_list_merges_the_catalog_with_the_holds() {
 
     let one = get(&client, "/activities/ops_hung").await;
     assert_eq!(one.status, 200, "{one:?}");
+    wire_contract::activity_read_shape(&one.body);
     assert_eq!(one.body["activity"], hung);
     assert_eq!(one.body["status"], "complete");
     let missing = get(&client, "/activities/nope").await;
