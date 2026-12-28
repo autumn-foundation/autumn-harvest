@@ -33,7 +33,7 @@
 //!
 //! # Values
 //!
-//! JSON maps to Rhai values: an object is a map, an array is an array,
+//! JSON maps to Rhai values. An object is a map, and an array is an array.
 //! `null` is `()`, an integer is an `i64`, and a decimal is an `f64`. An
 //! integer above `i64::MAX` becomes an `f64`. Rhai compares an integer with
 //! a float by the float value.
