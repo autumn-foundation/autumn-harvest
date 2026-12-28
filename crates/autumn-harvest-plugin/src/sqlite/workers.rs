@@ -72,6 +72,7 @@ use autumn_harvest::audit::{OP_WORKER_DRAIN, STATUS_FAILED, STATUS_SUCCEEDED, TA
 use autumn_harvest::models::HarvestWorker;
 use autumn_harvest::payload_codec::{advertise_codec_capability, string_valued_labels};
 use autumn_harvest::types::ShardId;
+use autumn_harvest::worker_outlier::CohortEpoch;
 use autumn_harvest::workers::{
     DrainOutcome, DrainPreviewItem, DrainResponse, PinnedExecutionRow, WorkerFilters, WorkerHealth,
     WorkerRow, WorkerStatus, apply_worker_filters, drain_outcome_for, preview_item_from_row,
@@ -778,6 +779,30 @@ pub(super) fn control_shard(state: &ApiState) -> i32 {
 
 // ── The heartbeat ────────────────────────────────────────────────────────────
 
+/// Snapshot `window` in the cohort that `cohort_key` reads, and read the
+/// key again after the snapshot.
+///
+/// The snapshot counts only when the second read gives the same key and
+/// epoch. Otherwise it can hold a task of a newer cohort. Returns `None`
+/// when the key changes after each snapshot.
+fn capture_stats(
+    window: &autumn_harvest::worker_outlier::TaskOutcomeWindow,
+    cohort_key: impl Fn() -> (String, CohortEpoch),
+) -> Option<(String, autumn_harvest::worker_outlier::WorkerTaskStats)> {
+    // Codec changes are operator actions, so a few reads settle.
+    const MAX_CAPTURES: usize = 5;
+    let (mut cohort, mut epoch) = cohort_key();
+    for _ in 0..MAX_CAPTURES {
+        let stats = window.snapshot_in_cohort_at(&cohort, epoch);
+        let (now, now_epoch) = cohort_key();
+        if now == cohort && now_epoch == epoch {
+            return Some((cohort, stats));
+        }
+        (cohort, epoch) = (now, now_epoch);
+    }
+    None
+}
+
 /// The heartbeat task of one process.
 pub struct Heartbeat {
     pub workers: Arc<Workers>,
@@ -899,7 +924,11 @@ impl Heartbeat {
     /// backend has no fairness key, no weights and no dispatch channel, so
     /// those parts do not apply. Each beat reads the codec keys again, so a
     /// key change starts a new cohort, as on Postgres.
-    fn cohort(&self) -> String {
+    ///
+    /// The key and the epoch of the last codec change come from one read of
+    /// the codec registry. The window then keeps a task dispatched after the
+    /// change, also when the beat sees the change later.
+    fn cohort_and_epoch(&self) -> (String, CohortEpoch) {
         let mut queues: Vec<String> =
             serde_json::from_str(&self.template.queues).unwrap_or_default();
         queues.sort_unstable();
@@ -912,10 +941,15 @@ impl Heartbeat {
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok())
             .unwrap_or(Value::Null);
-        let mut codecs = self.state.flags.payload_codecs().registered_key_ids();
+        let state = self.state.flags.payload_codecs().key_state();
+        let mut codecs = state.registered;
         codecs.sort_unstable();
+        let epoch = CohortEpoch {
+            generation: state.epoch.generation,
+            changed_at: state.epoch.changed_at,
+        };
         let window = autumn_harvest::worker_outlier::window_max_age(self.interval);
-        json!({
+        let key = json!({
             "queues": queues,
             "every_queue": self.template.every_queue,
             "build_id": self.template.build_id,
@@ -925,15 +959,29 @@ impl Heartbeat {
             "sessions": self.template.max_concurrent_sessions,
             "outcome_window_ms": u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
             "codecs": codecs,
+            "active_codec": state.active,
         })
-        .to_string()
+        .to_string();
+        (key, epoch)
+    }
+
+    /// Enter the window into the cohort of the process, before any task
+    /// runs. A codec change before the first beat then drops the samples
+    /// of the old policy.
+    pub fn seed_cohort(&self) {
+        let (cohort, epoch) = self.cohort_and_epoch();
+        self.task_outcomes.enter_cohort_at(&cohort, epoch);
     }
 
     /// The `task_stats` value of the next beat: the cohort key and a
     /// snapshot of the window in that cohort.
+    ///
+    /// A codec change can land between the key read and the snapshot. A
+    /// task of the new policy would then go out under the old key. So the
+    /// beat reads the key again after each snapshot, as the Postgres
+    /// capture does. It publishes nothing when the key does not hold.
     fn task_stats(&self) -> Option<String> {
-        let cohort = self.cohort();
-        let stats = self.task_outcomes.snapshot_in_cohort(&cohort);
+        let (cohort, stats) = capture_stats(&self.task_outcomes, || self.cohort_and_epoch())?;
         serde_json::to_string(&PublishedStats { cohort, stats }).ok()
     }
 
@@ -1735,6 +1783,54 @@ mod tests {
         assert_eq!(outlier_verdict("a", &rows), Vec::new());
         assert_eq!(outlier_verdict("far", &rows), Vec::new());
         assert_eq!(outlier_verdict("gone", &rows), Vec::new());
+    }
+
+    /// The capture takes the epoch of a codec change from the key read. A
+    /// task dispatched after the change and before the beat stays. A task
+    /// of the old policy goes. A change back to the same key still counts.
+    #[test]
+    fn the_capture_keeps_a_task_dispatched_after_a_codec_change() {
+        use autumn_harvest::worker_outlier::TaskOutcomeWindow;
+        let window = TaskOutcomeWindow::default();
+        let first = CohortEpoch::default();
+        assert!(capture_stats(&window, || ("k".to_owned(), first)).is_some());
+        let base = Instant::now();
+        window.record_at(base, true, Duration::from_millis(5));
+        window.record_at(
+            base + Duration::from_millis(200),
+            true,
+            Duration::from_millis(5),
+        );
+        let back = CohortEpoch {
+            generation: 2,
+            changed_at: Some(base + Duration::from_millis(100)),
+        };
+        let (cohort, stats) =
+            capture_stats(&window, || ("k".to_owned(), back)).expect("a settled key");
+        assert_eq!(cohort, "k");
+        assert_eq!((stats.tasks, stats.failures), (1, 1));
+    }
+
+    /// A key that changes after the snapshot sends the capture round again.
+    /// A key that never holds publishes nothing.
+    #[test]
+    fn the_capture_publishes_only_a_key_that_holds() {
+        use autumn_harvest::worker_outlier::TaskOutcomeWindow;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let window = TaskOutcomeWindow::default();
+        let reads = AtomicU64::new(0);
+        let settles = || {
+            let n = reads.fetch_add(1, Ordering::SeqCst).min(2);
+            (format!("k{n}"), CohortEpoch::default())
+        };
+        let (cohort, _) = capture_stats(&window, settles).expect("a settled key");
+        assert_eq!(cohort, "k2");
+        let moving = AtomicU64::new(0);
+        let never = || {
+            let n = moving.fetch_add(1, Ordering::SeqCst);
+            (format!("m{n}"), CohortEpoch::default())
+        };
+        assert!(capture_stats(&window, never).is_none());
     }
 
     /// An activity claim lists its own id. A decision claim lists the UUID

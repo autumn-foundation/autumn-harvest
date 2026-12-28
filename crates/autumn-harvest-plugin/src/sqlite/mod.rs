@@ -1689,9 +1689,8 @@ impl WorkersBoot {
             every_queue: registry.own().is_none(),
             task_stats: None,
         };
-        self.serve_market(&registry, slot, handles);
         let heartbeat = workers::Heartbeat {
-            workers: registry,
+            workers: Arc::clone(&registry),
             state: api::ApiState {
                 handle: Arc::clone(&handles.control),
                 fleet: Arc::clone(&handles.fleet),
@@ -1713,6 +1712,9 @@ impl WorkersBoot {
             task_outcomes: Arc::clone(&self.registry.task_outcomes),
             metrics: Arc::clone(&self.registry.metrics),
         };
+        // The window enters its cohort before the market serves a task.
+        heartbeat.seed_cohort();
+        self.serve_market(&registry, slot, handles);
         let stop = CancellationToken::new();
         let task = tokio::spawn(heartbeat.run(stop.clone()));
         slot.lock()

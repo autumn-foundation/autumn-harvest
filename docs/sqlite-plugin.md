@@ -1004,7 +1004,9 @@ The workers block lists outliers, as on Postgres. Each process keeps a
 window of the outcomes of the tasks that it ran. Its heartbeat writes the
 window to its registry row, in `task_stats`, with a cohort key. The key
 names the queues, the build, the labels, the handlers, the slots and the
-codec keys of the process. The block compares the healthy `Active` rows of
+codec keys of the process, with the active key. A codec key change starts
+a new cohort. The window then keeps only the tasks dispatched after the
+change, as on Postgres. The block compares the healthy `Active` rows of
 one cohort, so a process of another shape is no peer. A task counts only
 on the process that ran its body. A driver that records a remote task for
 a serving process does not count it. Each heartbeat also sets the
