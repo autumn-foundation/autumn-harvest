@@ -1014,6 +1014,19 @@ fn boot_full(
         .build()
 }
 
+/// Boot a driver process on the volume `volume`, beside the control
+/// database `control_db` that another volume shares.
+fn boot_volume(volume: &Path, control_db: &Path) -> TestClient {
+    let mut config = AutumnConfig::default();
+    config.database.url = Some(format!("sqlite://{}", control_db.display()));
+    TestApp::new()
+        .config(config)
+        .profile("dev")
+        .with_db(control_pool(control_db))
+        .plugin(plugin(volume, false, &Knobs::default()))
+        .build()
+}
+
 fn fleet_of(client: &TestClient) -> HarvestFleet {
     (*client
         .state()
@@ -2054,6 +2067,41 @@ async fn worker_enabled_false_boots_and_its_start_runs_on_the_driver_process() {
     })
     .await;
     assert_replays(history_in(&file, &exec), park_flow_info()).await;
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// A control write of a front reaches the control file of its own volume.
+///
+/// Two hosts share one control database, and each drives the control file
+/// of its own volume. Each host drains the inbox of its control file. So a
+/// row for the control file of one volume must not reach the other host,
+/// which would apply it to its own control file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_control_write_stays_on_its_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let other = dir.path().join("other-host");
+    std::fs::create_dir_all(&other).unwrap();
+    let other_host = boot_volume(&other, &dir.path().join("control.db"));
+    let mut front = Sibling::spawn(dir.path(), "front", &[]);
+    let names: Vec<String> = (0..8).map(|n| format!("volume-days-{n}")).collect();
+    for name in &names {
+        let (status, body) = front.call("POST", "/harvest/calendars", &json!({ "name": name }));
+        assert_eq!(status, 201, "{name}: {body}");
+    }
+    for name in &names {
+        assert_eq!(
+            calendar_dates(&control_file(dir.path()), name),
+            Some(Vec::new()),
+            "{name}: the control file of the front volume holds the calendar"
+        );
+        assert_eq!(
+            calendar_dates(&control_file(&other), name),
+            None,
+            "{name}: the control file of the other host holds no calendar"
+        );
+    }
+    fleet_of(&other_host).database_fleet().close_all().await;
     fleet_of(&client).database_fleet().close_all().await;
 }
 

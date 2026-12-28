@@ -158,7 +158,7 @@ enum Located {
 
 /// The inbox address of a file that another process or host drives.
 struct Remote {
-    /// The inbox key: a fleet key name, or [`CONTROL_KEY`].
+    /// The inbox key: a fleet key name, or the control key of the inbox.
     name: String,
     /// The routing slot of the file, or -1 for the control file.
     slot: i64,
@@ -173,10 +173,10 @@ impl Remote {
         }
     }
 
-    /// The control file.
-    fn control() -> Self {
+    /// The control file, at the inbox key `name`.
+    fn control(name: &str) -> Self {
         Self {
-            name: CONTROL_KEY.to_owned(),
+            name: name.to_owned(),
             slot: -1,
         }
     }
@@ -264,9 +264,13 @@ impl Relay {
 
     /// The place of the control file.
     fn control_place(&self) -> Located {
+        let key = self
+            .inbox
+            .get()
+            .map_or(CONTROL_KEY, |inbox| inbox.control_key());
         self.control_handle()
             .map_or(Located::Uninspected, |control| {
-                Located::of(control.clone(), Remote::control)
+                Located::of(control.clone(), || Remote::control(key))
             })
     }
 

@@ -1574,7 +1574,7 @@ async fn start(
     });
     let spread = ControlSpread::of(&files);
     let workers = WorkersBoot::of(&parts.worker_config, &registry, &path, front, &queues);
-    let inbox = control_inbox(state).await?;
+    let inbox = control_inbox(state, &path).await?;
     handles.keep_inbox(inbox.as_ref());
     // A front opens no control runtime: it drives no file.
     let runtime = if front {
@@ -2284,14 +2284,18 @@ async fn slot_replicas(
 /// The inbox on the control database, or `None` with no control database.
 ///
 /// Slot mode relays its external requests through it, and a front process
-/// sends its writes through it. A DONE row stays for `rpo_secs +
+/// sends its writes through it. The rows of the control file carry the key
+/// of its volume, so a host drains only the rows of its own control file. A DONE row stays for `rpo_secs +
 /// lease_secs`, so the first open of a takeover can re-apply it. The
 /// defaults of the app config fill a missing section.
 ///
 /// # Errors
 ///
 /// Returns the error of the inbox table DDL.
-async fn control_inbox(state: &AppState) -> autumn_web::AutumnResult<Option<Arc<inbox::Inbox>>> {
+async fn control_inbox(
+    state: &AppState,
+    control_file: &std::path::Path,
+) -> autumn_web::AutumnResult<Option<Arc<inbox::Inbox>>> {
     let Some(pool) = state.pool() else {
         return Ok(None);
     };
@@ -2310,7 +2314,12 @@ async fn control_inbox(state: &AppState) -> autumn_web::AutumnResult<Option<Arc<
     let inbox = inbox::Inbox::open(pool.clone(), keep)
         .await
         .map_err(AutumnError::service_unavailable_msg)?;
-    Ok(Some(Arc::new(inbox)))
+    let key = control_file.to_path_buf();
+    let key = tokio::task::spawn_blocking(move || front::control_key_of(&key))
+        .await
+        .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?
+        .map_err(AutumnError::service_unavailable_msg)?;
+    Ok(Some(Arc::new(inbox.for_control(key))))
 }
 
 /// The fleet of a front process. It opens no file, runs no loop and
@@ -2832,7 +2841,7 @@ impl ControlBoot {
     fn front_handle(&self) -> Option<HarvestSqlite> {
         let inbox = self.inbox.as_ref()?;
         let registry = &self.registry;
-        let front = front::Front::new(Arc::clone(inbox), front::CONTROL_KEY.to_owned(), -1);
+        let front = front::Front::new(Arc::clone(inbox), inbox.control_key().to_owned(), -1);
         Some(HarvestSqlite::front(
             self.path.clone(),
             Arc::clone(&self.catalog),

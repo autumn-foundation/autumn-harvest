@@ -25,6 +25,14 @@ each of these already.
   the control database. Each host copies new rows into its own control file
   at each tick. A refused write restores each file and fails the create.
 
+- **A control file write stays on its volume.** Every host drained the
+  inbox rows of the key `control`. So with two hosts on one control
+  database, a host could apply a write of a front of another volume to
+  its own control file. Each volume now writes its own key to
+  `<control file>.inbox-key`, and a host drains only that key and the
+  older shared key. Upgrade the driver process of a volume before its
+  fronts.
+
 The control Harvest file still has no takeover across hosts.
 
 No migration of a Harvest file. The control database gains two override
@@ -40,5 +48,7 @@ Tests: `sqlite_plugin_slots` (`a_start_for_a_slot_of_another_host_goes_to_its_ow
 `host_writes::a_recompute_on_another_host_reads_the_shared_override`,
 `host_writes::a_completion_trigger_of_one_host_reaches_another`), the config
 unit test `sqlite_ship_before_ack_is_off_by_default_and_set_by_file_or_env`
-and `completion_trigger::tests::the_fleet_triggers_list_each_write_after_a_read`.
+`completion_trigger::tests::the_fleet_triggers_list_each_write_after_a_read`,
+`sqlite_plugin_processes::a_front_control_write_stays_on_its_volume` and
+`front::tests::each_volume_has_its_own_control_key`.
 Each new test failed before its fix.

@@ -95,7 +95,52 @@ use super::inbox::Inbox;
 
 /// The inbox key of the control file. A fleet key name holds a colon, so
 /// no fleet file shares it.
+///
+/// Each volume has its own control file, but each host drains the shared
+/// control database. So a control file with a file path takes the key of
+/// [`control_key_of`]. A driver also drains this key, for the rows of a
+/// process that runs an older build.
 pub const CONTROL_KEY: &str = "control";
+
+/// The inbox key of the control file at `path`: `control/` and the volume
+/// id of that file.
+///
+/// The id lives in the file `<path>.inbox-key` beside the control file.
+/// The first process of the volume writes it. Each later process of that
+/// volume reads the same id. Another volume writes its own id, so no host
+/// applies a row of the control file of another host.
+///
+/// # Errors
+///
+/// Returns a message when the file cannot be read or written.
+pub fn control_key_of(path: &std::path::Path) -> Result<String, String> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".inbox-key");
+    let key_file = std::path::PathBuf::from(name);
+    let read = |file: &std::path::Path| {
+        std::fs::read_to_string(file)
+            .map(|text| text.trim().to_owned())
+            .map_err(|error| format!("cannot read {}: {error}", file.display()))
+    };
+    if key_file.exists() {
+        return read(&key_file);
+    }
+    let key = format!("{CONTROL_KEY}/{}", uuid::Uuid::new_v4());
+    let mut staged = key_file.as_os_str().to_owned();
+    staged.push(format!(".{}", uuid::Uuid::new_v4()));
+    let staged = std::path::PathBuf::from(staged);
+    std::fs::write(&staged, &key)
+        .map_err(|error| format!("cannot write {}: {error}", staged.display()))?;
+    // A hard link never replaces a file. So when two processes start at
+    // once, the first link wins, and both read its id.
+    let linked = std::fs::hard_link(&staged, &key_file);
+    let _ = std::fs::remove_file(&staged);
+    match linked {
+        Ok(()) => Ok(key),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read(&key_file),
+        Err(error) => Err(format!("cannot write {}: {error}", key_file.display())),
+    }
+}
 
 /// How long a front waits for the answer of the driver.
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -2205,6 +2250,21 @@ mod tests {
     use super::super::handle::Catalog;
     use super::super::inbox::ControlInbox;
     use super::*;
+
+    // Each process of one volume reads one key. Another volume has its own.
+    #[test]
+    fn each_volume_has_its_own_control_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("one.harvest.db");
+        let two = dir.path().join("two.harvest.db");
+        let first = control_key_of(&one).unwrap();
+        assert!(first.starts_with("control/"), "{first}");
+        assert!(!first.contains(':'), "no fleet key name shares it: {first}");
+        assert_eq!(control_key_of(&one).unwrap(), first);
+        assert_ne!(control_key_of(&two).unwrap(), first);
+        let leftovers = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(leftovers, 2, "one key file per volume, no staged file");
+    }
 
     /// Answers the query `stage`, echoes the args of `echo`, and parks.
     #[workflow]

@@ -559,6 +559,15 @@ directory `app.harvest-slots`.
   terminate or an update to the driver process through the inbox. A front start keeps each start
   option, the queue included. A write with no answer in ten seconds
   answers `503` with `Retry-After`.
+- **A control file write stays on its volume.** Each volume has its own
+  control file, and each host drains the shared control database. So the
+  inbox rows of a control file carry the key of its volume. The first
+  process of a volume writes that key to `<control file>.inbox-key`, and
+  each later process of the volume reads it. A host then applies only the
+  rows of its own control file. A driver also applies the rows that a
+  process of an older build posts with the shared key `control`. A front
+  of a new build needs a driver of a new build, so upgrade the driver
+  process of a volume first.
 - **A front forwards these writes too.** Each one runs on the driver
   process through the same code as a request there. The answer, the
   effect on the run and the audit row match those of the driver process:
