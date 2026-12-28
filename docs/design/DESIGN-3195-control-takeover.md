@@ -107,3 +107,10 @@ slot again. Test: `a_host_that_loses_the_control_slot_lets_the_control_file_go`.
 Known limits until later stages: control routes on other hosts use their own volume (stages 3 and 4); the
 close ships before the control driver stops, so the last writes of a clean
 shutdown can stay local until the next owner.
+
+## Carried over from PR 3208 review (fourth round)
+
+- A write forwarded through the inbox that fails its replica ship comes back
+  as `HarvestSqliteError::Remote` (`WireError::of` / `into_error`), so the
+  `503` loses `Retry-After`. Carry `NotDurable` structurally on the wire in
+  the follow-up PR, with a test through a front.
