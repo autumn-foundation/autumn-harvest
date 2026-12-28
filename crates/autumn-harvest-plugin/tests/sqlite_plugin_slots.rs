@@ -870,7 +870,8 @@ async fn a_by_id_lookup_with_an_uninspected_slot_answers_503_not_404() {
 }
 
 /// A route to a run on a slot that another host owns answers `421`, the
-/// status of the fleet fence.
+/// status of the fleet fence. A start on that slot goes to its owner
+/// through the inbox instead, as a webhook start does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slot_that_another_host_owns_answers_421() {
     let dir = tempfile::tempdir().unwrap();
@@ -885,13 +886,48 @@ async fn a_slot_that_another_host_owns_answers_421() {
         .send()
         .await
         .assert_status(421);
-    // A start of an id that hashes to the slot of host b is refused here.
-    a.client
-        .post("/harvest/workflows/slot_flow/start")
-        .json(&json!({ "workflow_id": id_on(2, "slot_flow", slot(8192), "again"), "input": false }))
-        .send()
-        .await
-        .assert_status(421);
+    // A start of an id that hashes to the slot of host b goes to host b.
+    let again = id_on(2, "slot_flow", slot(8192), "again");
+    let forwarded = start(&a.client, "slot_flow", &again, json!(false)).await;
+    assert_eq!(
+        forwarded.parse::<ExecutionId>().unwrap().shard(),
+        slot(8192)
+    );
+    wait_for(
+        &b.client,
+        &format!("/harvest/workflows/{forwarded}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// An HTTP start on a slot of another host reaches the owner through the
+/// inbox. It answers as on the owner, and a retry with the same idempotency
+/// key starts no second run. Postgres starts on any shard from any process.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_for_a_slot_of_another_host_goes_to_its_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), "a", 2, Some(("host-a", "0-8191")));
+    let b = boot(dir.path(), "b", 2, Some(("host-b", "8192-16383")));
+    let on_b = id_on(2, "slot_flow", slot(8192), "keyed");
+    let send = || {
+        a.client
+            .post("/harvest/workflows/slot_flow/start")
+            .header("Idempotency-Key", "forwarded-once")
+            .json(&json!({ "workflow_id": on_b, "input": true }))
+            .send()
+    };
+    let first = send().await;
+    first.assert_status(201);
+    let first: Value = first.json();
+    let exec = first["execution_id"].as_str().unwrap().to_owned();
+    assert_eq!(exec.parse::<ExecutionId>().unwrap().shard(), slot(8192));
+    assert_eq!(state_of(&b.client, &exec).await, "RUNNING");
+    let retry: Value = send().await.json();
+    assert_eq!(retry["execution_id"], exec.as_str(), "{retry}");
+
     a.close_all().await;
     b.close_all().await;
 }
@@ -953,13 +989,11 @@ async fn harvest_slots_spread_over_two_ownership_ranges() {
             let exec = start(&host.client, "slot_flow", &workflow_id, json!(false)).await;
             assert_eq!(exec.parse::<ExecutionId>().unwrap().shard(), slot(raw));
         }
+        // A start on a slot of the other host goes to that host.
         for raw in other {
-            host.client
-                .post("/harvest/workflows/slot_flow/start")
-                .json(&json!({ "workflow_id": id_on(4, "slot_flow", slot(raw), "spread"), "input": false }))
-                .send()
-                .await
-                .assert_status(421);
+            let workflow_id = id_on(4, "slot_flow", slot(raw), "spread-far");
+            let exec = start(&host.client, "slot_flow", &workflow_id, json!(false)).await;
+            assert_eq!(exec.parse::<ExecutionId>().unwrap().shard(), slot(raw));
         }
     }
     a.close_all().await;

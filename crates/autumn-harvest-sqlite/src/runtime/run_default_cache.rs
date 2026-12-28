@@ -41,6 +41,8 @@ impl SqliteRuntime {
 
     /// Reload the run-default cache from this file when it is older than
     /// [`RUN_DEFAULTS_TTL`](autumn_harvest::run_defaults::RUN_DEFAULTS_TTL), or never loaded.
+    /// With a store set by [`Self::set_run_default_store`], it reads the
+    /// store instead.
     ///
     /// Returns whether it sent a query. A warm cache sends none. The owner
     /// of an installed cache calls it on the file that holds the overrides.
@@ -50,7 +52,28 @@ impl SqliteRuntime {
     /// A failed read of the override table. The cache then keeps its last
     /// snapshot.
     pub fn refresh_run_defaults(&self) -> SqliteResult<bool> {
-        crate::run_defaults::refresh_if_stale(self.run_defaults(), &self.conn)
+        let Some(store) = self.workflow_policies.store() else {
+            return crate::run_defaults::refresh_if_stale(self.run_defaults(), &self.conn);
+        };
+        let cache = self.run_defaults();
+        if !cache.is_stale(autumn_harvest::run_defaults::RUN_DEFAULTS_TTL) {
+            return Ok(false);
+        }
+        if let Some(conn) = open_control(Some(store))? {
+            crate::run_defaults::refresh(cache, &conn)?;
+        }
+        Ok(true)
+    }
+
+    /// Read the overrides from the database at `store`, not from this file.
+    ///
+    /// A fleet with many hosts keeps its overrides on its control database,
+    /// which every host shares. Each runtime of the fleet then reloads its
+    /// cache from there, and each batch of a recompute or a raise checks the
+    /// override there. So a change on one host reaches every host. `None`
+    /// reads this file again, or the path that a batch names.
+    pub fn set_run_default_store(&mut self, store: Option<std::path::PathBuf>) {
+        self.workflow_policies.set_store(store);
     }
 
     /// Move one batch of the in-flight runs of `workflow_name` on this file
@@ -72,7 +95,7 @@ impl SqliteRuntime {
         code_sla: Option<std::time::Duration>,
         sla: Option<std::time::Duration>,
     ) -> SqliteResult<Option<u64>> {
-        let store = open_control(control)?;
+        let store = open_control(self.workflow_policies.store().or(control))?;
         crate::run_defaults::recompute_batch(
             &self.conn,
             store.as_ref(),
@@ -101,7 +124,7 @@ impl SqliteRuntime {
         code_cap: u32,
         cap: u32,
     ) -> SqliteResult<Option<u64>> {
-        let store = open_control(control)?;
+        let store = open_control(self.workflow_policies.store().or(control))?;
         crate::run_defaults::cap_rewrite_batch(
             &self.conn,
             store.as_ref(),
@@ -130,7 +153,7 @@ impl SqliteRuntime {
         code: autumn_harvest::concurrency::ConcurrencyPolicy,
         limit: u32,
     ) -> SqliteResult<Option<u64>> {
-        let store = open_control(control)?;
+        let store = open_control(self.workflow_policies.store().or(control))?;
         crate::run_defaults::raise_batch(&self.conn, store.as_ref(), workflow_name, code, limit)
     }
 

@@ -151,6 +151,8 @@ struct Options<'a> {
     /// The spelling of the control database URL in the config of the host,
     /// or `None` for `sqlite://<dir>/control.db`.
     url: Option<&'a str>,
+    /// Whether each write waits for the replica before it answers.
+    ship_before_ack: bool,
 }
 
 impl<'a> Options<'a> {
@@ -161,7 +163,14 @@ impl<'a> Options<'a> {
             ahead: Duration::ZERO,
             slots: "0-16383",
             url: None,
+            ship_before_ack: false,
         }
+    }
+
+    /// A host whose writes answer only after the replica holds them.
+    const fn shipping_before_ack(mut self) -> Self {
+        self.ship_before_ack = true;
+        self
     }
 
     /// A host whose config spells the control database URL as `url`. The
@@ -278,9 +287,9 @@ fn boot_with(
     );
     let control = dir.join(name).join("control.harvest.db");
     std::fs::create_dir_all(control.parent().unwrap()).unwrap();
-    let replica = options
-        .replica
-        .then(|| TenantReplica::new(destination(dir), settings()));
+    let replica = options.replica.then(|| {
+        TenantReplica::new(destination(dir), settings()).ship_before_ack(options.ship_before_ack)
+    });
     let clock = TickingClock::starting_at(
         jiff::Timestamp::now()
             .checked_add(options.ahead)
@@ -459,6 +468,71 @@ async fn a_lapsed_host_slot_is_restored_and_completed_by_the_new_owner() {
     );
     assert_replays(&harvest, &exec).await;
     drop(harvest);
+    mark(&RELEASED, token);
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// A host whose writes wait for the replica loses no acknowledged write to
+/// a takeover. Host `a` never runs a ship tick here: the sync interval is an
+/// hour. Its start still reaches the replica before it answers, so host `b`
+/// restores the run and completes it. Postgres loses no acknowledged write
+/// either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_keeps_each_write_that_shipped_before_its_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(
+        dir.path(),
+        &Options::replicated("host-a").shipping_before_ack(),
+    );
+    let (slot, key) = slot_key();
+    let token = "acked";
+    let exec = start(
+        &a.client,
+        &id_on(slot, "acked"),
+        json!({ "block_on": "host-a", "token": token }),
+    )
+    .await;
+    assert!(
+        !harvest_objects(dir.path(), &key).is_empty(),
+        "the start shipped before it answered"
+    );
+
+    let b = boot(dir.path(), &Options::replicated("host-b").after_the_lease());
+    assert_eq!(
+        completed(&b.client, &exec).await["who"],
+        "host-b",
+        "b restores the acknowledged start and completes the run"
+    );
+    mark(&RELEASED, token);
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// Without the option, a takeover loses an acknowledged write that no tick
+/// shipped. This is the limit that the option removes.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_ship_before_ack_a_takeover_loses_an_unshipped_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), &Options::replicated("host-a"));
+    let (slot, key) = slot_key();
+    let token = "unshipped";
+    let exec = start(
+        &a.client,
+        &id_on(slot, "unshipped"),
+        json!({ "block_on": "host-a", "token": token }),
+    )
+    .await;
+    assert!(
+        harvest_objects(dir.path(), &key).is_empty(),
+        "no tick shipped the start"
+    );
+    let b = boot(dir.path(), &Options::replicated("host-b").after_the_lease());
+    b.client
+        .get(&format!("/harvest/workflows/{exec}"))
+        .send()
+        .await
+        .assert_status(404);
     mark(&RELEASED, token);
     a.close_all().await;
     b.close_all().await;

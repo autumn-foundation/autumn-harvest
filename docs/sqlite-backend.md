@@ -66,8 +66,9 @@ when** you need many writers on one database, a crash takeover across servers
 that loses no acknowledged write, high throughput on one data set, or a
 management route that this backend does not serve yet. The SQLite plugin
 shards runs over slot files, and its task market shares queues across
-processes. Its takeover across hosts can lose up to `rpo_secs` of
-acknowledged writes. The control Harvest file has no takeover across hosts
+processes. By default its takeover across hosts can lose up to `rpo_secs`
+of acknowledged writes. `ship_before_ack` loses none, at the cost of one
+ship for each write. The control Harvest file has no takeover across hosts
 (#2948).
 `HarvestPlugin` serves the core management routes on this backend: see
 [`sqlite-plugin.md`](sqlite-plugin.md) (epic #2466).
@@ -4781,8 +4782,11 @@ the epoch of the open, and while the fleet does not close the tenant. A fenced t
 the fleet does for a slot that another host owns. Its driver stops, and the
 plugin closes the tenant. The next open needs a held epoch.
 
-A takeover across hosts can lose up to `rpo_secs` of acknowledged writes:
-the new owner restores the last shipped generation. Postgres loses none.
+By default a takeover across hosts can lose up to `rpo_secs` of
+acknowledged writes: the new owner restores the last shipped generation.
+Postgres loses none. With `ship_before_ack`, each write answers only after
+the replica holds it, so a takeover loses no acknowledged write. See
+[Ship before the answer](sqlite-plugin.md#ship-before-the-answer).
 Without a replica, the new owner starts from its own copy of each file, or
 from none. The plugin warns at boot when ownership is on and the tenant or
 slot Harvest files have no replica. The boot refuses nothing.
@@ -4808,9 +4812,8 @@ missing slot file at its first open. The wake sweep opens an owned slot
 with due work, so a run on a slot of a lapsed host goes on with no
 request. See [Slot mode](sqlite-plugin.md#ownership).
 
-A broker connector, a webhook or an MCP tool start on a slot of another
-host goes through the control inbox, and the owner applies it. An HTTP
-start route answers `421` for such a slot.
+A broker connector, a webhook, an MCP tool or an HTTP start on a slot of
+another host goes through the control inbox, and the owner applies it.
 
 ---
 

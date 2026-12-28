@@ -25,7 +25,8 @@
 //! No route deletes a trigger, on either backend.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use autumn_harvest::completion_trigger::{
     CompletionTrigger, CompletionTriggerRequest, CompletionTriggerView, TriggerRequestError,
@@ -41,6 +42,8 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use super::api::{ApiState, map_error};
 use super::fanout::{self, ShardFile};
@@ -289,9 +292,90 @@ async fn create_everywhere(
             Err(error) => return Err(rolled_back(state, &taken, id, &target, error).await),
         }
     }
-    taken
-        .answer
-        .ok_or_else(|| AutumnError::internal_server_error_msg("no Harvest file took the trigger"))
+    let answer = taken.answer.clone().ok_or_else(|| {
+        AutumnError::internal_server_error_msg("no Harvest file took the trigger")
+    })?;
+    if let Err(error) = share(state, &answer).await {
+        let target = Target::Shard(control);
+        return Err(rolled_back(state, &taken, id, &target, error).await);
+    }
+    Ok(answer)
+}
+
+/// Copy `view` to the shared store of a fleet with ownership on.
+///
+/// Each host keeps its own control file, and the fan-out writes only the
+/// control file of this host. The sync loop of each other host copies the
+/// row from the shared store into its control file. Without a shared store
+/// this does nothing.
+async fn share(state: &ApiState, view: &CompletionTriggerView) -> Result<(), HarvestSqliteError> {
+    let Some(store) = state
+        .handle
+        .get()
+        .and_then(|handle| handle.catalog().fleet_store.clone())
+    else {
+        return Ok(());
+    };
+    let view = view.clone();
+    tokio::task::spawn_blocking(move || {
+        autumn_harvest_sqlite::completion_trigger::put_fleet_trigger(&store, &view)
+    })
+    .await
+    .map_err(|error| HarvestSqliteError::Read(error.to_string()))?
+    .map_err(HarvestSqliteError::Sqlite)
+}
+
+/// Copy the shared route triggers into the control file of `control`, each
+/// `every` until `stop`.
+///
+/// A create on another host writes its row to the shared store at `store`.
+/// Each pass reads the rows after the last pass and seeds them, so an older
+/// row of the control file takes the newer row. A failed pass logs and
+/// reads the same rows again at the next pass.
+pub(super) fn spawn_sync(
+    control: HarvestSqlite,
+    store: PathBuf,
+    every: Duration,
+    stop: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut seen = 0;
+        loop {
+            match sync_once(&control, &store, seen).await {
+                Ok(last) => seen = last,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot copy the shared completion triggers");
+                }
+            }
+            tokio::select! {
+                () = stop.cancelled() => break,
+                () = tokio::time::sleep(every) => {}
+            }
+        }
+    })
+}
+
+/// Seed the shared rows after `seen` into `control`. Returns the last `seq`.
+async fn sync_once(
+    control: &HarvestSqlite,
+    store: &Path,
+    seen: i64,
+) -> Result<i64, HarvestSqliteError> {
+    let path = store.to_path_buf();
+    let (rows, last) = tokio::task::spawn_blocking(move || {
+        autumn_harvest_sqlite::completion_trigger::fleet_triggers_since(&path, seen)
+    })
+    .await
+    .map_err(|error| HarvestSqliteError::Read(error.to_string()))?
+    .map_err(HarvestSqliteError::Sqlite)?;
+    if rows.is_empty() {
+        return Ok(last);
+    }
+    control
+        .run(move |runtime| runtime.seed_completion_triggers(&rows))
+        .await?
+        .map_err(HarvestSqliteError::Sqlite)?;
+    Ok(last)
 }
 
 /// Restore each file of `taken`, and return the error of the failed file

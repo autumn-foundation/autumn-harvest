@@ -268,6 +268,9 @@ struct Slot {
     /// The drain of the inbox rows of the control file, while this process
     /// drives it, and its stop token.
     control_inbox: Option<Relay>,
+    /// The copy of the shared route completion triggers into the control
+    /// file, while this process drives it, and its stop token.
+    trigger_sync: Option<Relay>,
     /// The write ledger pump of the control file (issue #3074).
     ledger_pump: Option<Relay>,
     /// The completion-callback delivery pump of the control file.
@@ -817,18 +820,20 @@ async fn stop(slot: &Mutex<Slot>) {
         );
         crate::plugin::stop_connectors(loops).await;
     }
-    let (tls_refresh, inbox_sweep, control_inbox) = {
+    let (tls_refresh, inbox_sweep, control_inbox, trigger_sync) = {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         (
             slot.tls_refresh.take(),
             slot.inbox_sweep.take(),
             slot.control_inbox.take(),
+            slot.trigger_sync.take(),
         )
     };
     stop_loop(tls_refresh, "TLS policy refresh").await;
     // The inbox sweeps apply through the drivers, so they stop first.
     stop_loop(inbox_sweep, "inbox sweep").await;
     stop_loop(control_inbox, "control inbox").await;
+    stop_loop(trigger_sync, "completion trigger sync").await;
     let (driver, fleet, relay, wake_sweep, ledger_pump, audit_pump, fleet_loops) = {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         (
@@ -1388,6 +1393,60 @@ async fn fleet_gate_store(
     Ok(Some(Arc::new(store.with_metrics(metrics))))
 }
 
+/// The shared store of a fleet with ownership on: its control database.
+///
+/// Each host keeps its own control file. So the run-default and activity
+/// overrides live on the control database, which every host shares, as
+/// they live on the one default shard of Postgres. The route completion
+/// triggers get a copy there too. The open adds the override
+/// tables. The first host copies the overrides of its control file there,
+/// so a deployment that turns ownership on keeps them. `None` without
+/// ownership or without a control database file.
+///
+/// # Errors
+///
+/// Returns the refusal of the open or of the copy.
+async fn shared_fleet_store(
+    state: &AppState,
+    files: &Files,
+    control_file: &std::path::Path,
+) -> autumn_web::AutumnResult<Option<PathBuf>> {
+    // The slot fleet joins the ownership of the app only at its start, so
+    // the config decides here.
+    let ownership = state
+        .config()
+        .database
+        .fleet
+        .as_ref()
+        .is_some_and(|config| config.ownership.is_some());
+    let Some(pool) = state
+        .pool()
+        .filter(|_| ownership && files.fleet().is_some())
+    else {
+        return Ok(None);
+    };
+    let Some(path) = control_watch::control_file(pool)
+        .await
+        .map_err(AutumnError::service_unavailable_msg)?
+    else {
+        return Ok(None);
+    };
+    let control_file = control_file.to_path_buf();
+    let store = path.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = autumn_harvest_sqlite::run_defaults::open_fleet_store(&store)?;
+        autumn_harvest_sqlite::run_defaults::adopt_into_fleet_store(&conn, &control_file)
+    })
+    .await
+    .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?
+    .map_err(|error| {
+        AutumnError::service_unavailable_msg(format!(
+            "cannot open the run-default overrides on the control database: {error}"
+        ))
+    })?;
+    Ok(Some(path))
+}
+
 /// The gate stores of a start: the store that each file reads beside its
 /// own gates, and the fleet store on the control database.
 ///
@@ -1449,6 +1508,10 @@ async fn start(
     // The check above refused a front with no control database.
     let front = runtime_config.worker_enabled == Some(false);
     let (parts, code_path, per_tenant, tenant_replica, code_slots) = take_start_inputs(slot);
+    let tenant_replica = tenant_replica.map(|replica| {
+        let on = replica.ships_before_ack() || sqlite_config.ship_before_ack;
+        replica.ship_before_ack(on)
+    });
     let Some(mut parts) = parts else {
         // A second startup in one process keeps the running driver.
         return Ok(());
@@ -1490,6 +1553,7 @@ async fn start(
         run_ceilings: parts.run_ceilings,
         start_idempotency_window: parts.start_idempotency_window,
         run_defaults: Arc::default(),
+        fleet_store: shared_fleet_store(state, &files, &path).await?,
         worker_id: uuid::Uuid::new_v4().to_string(),
         effective_config: Some(effective_config),
         codecs: parts.codecs,
@@ -2732,6 +2796,15 @@ impl ControlBoot {
                 .unwrap_or_else(PoisonError::into_inner)
                 .control_inbox = Some((stop, task));
         }
+        if let Some(store) = registry.fleet_store.clone() {
+            let stop = CancellationToken::new();
+            let task =
+                completion_triggers::spawn_sync(handle.clone(), store, self.tick, stop.clone());
+            self.slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .trigger_sync = Some((stop, task));
+        }
         start_audit_export(
             &self.slot,
             self.audit_export.clone(),
@@ -3048,10 +3121,15 @@ async fn replica_from_config(state: &AppState) -> Option<TenantReplica> {
     })
     .await;
     match built {
-        Ok(Ok(runtime)) => Some(TenantReplica::new(
-            Arc::clone(runtime.replicator.destination()),
-            runtime.settings,
-        )),
+        Ok(Ok(runtime)) => Some(
+            TenantReplica::new(
+                Arc::clone(runtime.replicator.destination()),
+                runtime.settings,
+            )
+            .ship_before_ack(
+                HarvestSqliteConfig::load().is_ok_and(|config| config.ship_before_ack),
+            ),
+        ),
         Ok(Err(autumn_web::replication::SetupError::Disabled)) => None,
         Ok(Err(error)) => {
             tracing::warn!(%error, "cannot build the tenant Harvest replica from [replication]");

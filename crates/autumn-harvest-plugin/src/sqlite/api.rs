@@ -490,6 +490,7 @@ async fn slot_scope(
             };
             let handle = super::slots::dag_file(fleet, &control, &dag_name)
                 .await
+                .or_else(|refusal| fleet.forward_to_owner(refusal))
                 .map_err(map_error);
             (request, handle)
         }
@@ -556,7 +557,17 @@ async fn start_route_file(
         Some(control) => Some(super::slots::start_file(fleet, control, workflow_name, route).await),
         None => super::slots::start_slot_file(fleet, workflow_name, route).await,
     };
-    opened.map_or_else(|| Err(no_control()), |opened| opened.map_err(map_error))
+    // A slot of another host takes the start through the inbox, and its
+    // owner applies it, as a webhook start does. The client gets the answer
+    // of the owner, so it needs no retry on another host.
+    opened.map_or_else(
+        || Err(no_control()),
+        |opened| {
+            opened
+                .or_else(|refusal| fleet.forward_to_owner(refusal))
+                .map_err(map_error)
+        },
+    )
 }
 
 /// The core routes, on the control Harvest or on one tenant.
@@ -805,7 +816,10 @@ fn sqlite_error(error: HarvestSqliteError) -> Result<SqliteError, AutumnError> {
         }
         // No driver answered a front write in time, or the file is between
         // two drivers. The client retries.
+        // A write that waits for the replica committed here, but the replica
+        // does not hold it yet. The client retries.
         HarvestSqliteError::FrontTimeout { .. }
+        | HarvestSqliteError::NotDurable { .. }
         | HarvestSqliteError::DrivenElsewhere { retry: true, .. } => {
             let _ = RETRY_AFTER.try_with(|retry| retry.set(Some(super::front::RETRY_AFTER_SECS)));
             AutumnError::service_unavailable_msg(error.to_string())
