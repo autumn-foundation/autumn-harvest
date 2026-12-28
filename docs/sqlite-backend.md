@@ -3947,6 +3947,14 @@ rt.run_until_blocked(exec).await?;
 The SQLite crate turns on `autumn-harvest/unified-dag-execution`, so a
 `#[dag]` in an app on this backend always lowers.
 
+A stored DAG (issue #3202) is a DAG in a JSON document. It runs on this
+backend with no new build. Register `autumn_harvest::stored_dag::workflow_info()`
+and the activities, and start `harvest_stored_dag` with a `StoredDagStart`.
+`SqliteDagStore` keeps the versions and the active pointer, as the Postgres
+store does. Its `open`, `open_in_memory` and `with_connector` work as those
+of `SqliteOverlayLog`. It needs the `stored-dags` feature of this crate. See
+[`docs/stored-dags.md`](stored-dags.md).
+
 The plugin serves a retry from a node,
 `POST /dags/{dag_name}/runs/{run_exec_id}/retry`. It forks the failed run
 through the reset above, with the Postgres plan and texts.

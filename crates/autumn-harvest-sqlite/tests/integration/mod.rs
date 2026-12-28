@@ -159,6 +159,7 @@ mod start_idempotency;
 mod start_provenance;
 mod statement_reuse;
 mod store_open_wal;
+mod stored_dags;
 mod subsecond_timer;
 mod task_outcomes;
 mod terminal_drain;

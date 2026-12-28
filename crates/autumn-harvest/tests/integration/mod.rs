@@ -486,6 +486,8 @@ mod start_source_tests;
 mod sticky_default_tests;
 mod sticky_routing_tests;
 #[cfg(feature = "db")]
+mod stored_dag_store_db_tests;
+#[cfg(feature = "db")]
 mod stream_append_count_perf;
 mod supply_chain_ci;
 #[cfg(feature = "db")]

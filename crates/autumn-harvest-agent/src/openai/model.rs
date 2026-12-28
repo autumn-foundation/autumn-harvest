@@ -282,7 +282,9 @@ mod tests {
             "[DONE]".to_owned(),
         ]
         .iter()
-        .fold(String::new(), |all, data| all + "data: " + data + "\n\n");
+        .fold(String::new(), |all, data| {
+            all + "data: " + data.as_str() + "\n\n"
+        });
         let (url, _) = serve(vec![(200, wire)]).await;
         let model = OpenAiModel::new(&url, "m").unwrap();
         let seen = std::sync::Mutex::new(String::new());

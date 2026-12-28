@@ -217,7 +217,7 @@ mod tests {
             json!({"type": "message_stop"}),
         ];
         let wire = events.iter().fold(String::new(), |wire, e| {
-            wire + "data: " + &e.to_string() + "\n\n"
+            wire + "data: " + e.to_string().as_str() + "\n\n"
         });
         let url = serve(vec![(200, wire)]).await;
         let seen = std::sync::Mutex::new(String::new());

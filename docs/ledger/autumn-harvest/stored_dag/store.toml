@@ -1,0 +1,50 @@
+# Ledger profiles for `crates/autumn-harvest/src/stored_dag/store.rs`. See `docs/ledger/README.md`.
+
+["pg::activate_dag_definition"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_dag_definition_activations", "harvest_dag_definition_heads", "harvest_dag_definitions"]
+measured = "unmeasured"
+
+["pg::active_dag_definition"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_dag_definition_heads", "harvest_dag_definitions"]
+measured = "unmeasured"
+
+["pg::active_dag_definitions"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_dag_definition_heads", "harvest_dag_definitions"]
+measured = "unmeasured"
+
+["pg::dag_definition_activations"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_dag_definition_activations"]
+measured = "unmeasured"
+
+["pg::get_dag_definition"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_dag_definitions"]
+measured = "unmeasured"
+
+["pg::list_dag_definitions"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_dag_definitions"]
+measured = "unmeasured"
+
+["pg::publish_dag_definition"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_dag_definitions"]
+measured = "unmeasured"
