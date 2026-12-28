@@ -158,7 +158,7 @@ fn checked(document: &Value) -> CheckedDag {
 
 /// Start a run of `checked` with `input`.
 fn start(rt: &mut SqliteRuntime, checked: &CheckedDag, input: Value) -> ExecutionId {
-    let start = StoredDagStart::new(checked.document.clone(), input).unwrap();
+    let start = StoredDagStart::new(checked.document().clone(), input).unwrap();
     rt.start_workflow(STORED_DAG_WORKFLOW, start.to_value().unwrap())
         .unwrap()
 }
@@ -322,7 +322,7 @@ async fn a_run_keeps_its_version_after_a_new_activation() {
     store.publish(&v1, "ops").unwrap();
     store.publish(&v2, "ops").unwrap();
     store
-        .activate("pinned", &v1.hash, Expected::Empty, "ops")
+        .activate("pinned", v1.hash(), Expected::Empty, "ops")
         .unwrap();
 
     let row = store.active("pinned").unwrap().unwrap();
@@ -332,10 +332,10 @@ async fn a_run_keeps_its_version_after_a_new_activation() {
     rt.run_until_blocked(first).await.unwrap();
 
     let moved = store
-        .activate("pinned", &v2.hash, Expected::Hash(&v1.hash), "ops")
+        .activate("pinned", v2.hash(), Expected::Hash(v1.hash()), "ops")
         .unwrap();
     assert!(
-        matches!(moved, ActivateOutcome::Activated { from: Some(h), epoch: 2 } if h == v1.hash)
+        matches!(moved, ActivateOutcome::Activated { from: Some(h), epoch: 2 } if h == v1.hash())
     );
     let row = store.active("pinned").unwrap().unwrap();
     let second = rt
@@ -357,7 +357,7 @@ async fn a_run_keeps_its_version_after_a_new_activation() {
 async fn a_tampered_start_input_fails_the_run() {
     let mut rt = runtime();
     let dag = checked(&one_node("t", "sd_v1"));
-    let mut input = StoredDagStart::new(dag.document, Value::Null)
+    let mut input = StoredDagStart::new(dag.document().clone(), Value::Null)
         .unwrap()
         .to_value()
         .unwrap();
@@ -398,11 +398,11 @@ fn publish_is_idempotent_by_hash() {
     let rows = store.list("p").unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].published_by, "alice", "the first publisher stays");
-    assert_eq!(rows[0].hash, dag.hash);
-    assert_eq!(rows[0].document, dag.canonical_json);
+    assert_eq!(rows[0].hash, dag.hash());
+    assert_eq!(rows[0].document, dag.canonical_json());
     assert_eq!(rows[0].schema_version, 1);
-    assert_eq!(rows[0].parse_document().unwrap(), dag.document);
-    assert_eq!(store.get("p", &dag.hash).unwrap(), Some(rows[0].clone()));
+    assert_eq!(rows[0].parse_document().unwrap(), *dag.document());
+    assert_eq!(store.get("p", dag.hash()).unwrap(), Some(rows[0].clone()));
     assert_eq!(store.get("p", &"0".repeat(64)).unwrap(), None);
     assert!(store.active("p").unwrap().is_none());
 }
@@ -424,13 +424,13 @@ fn activation_is_a_compare_and_swap_with_a_log() {
     );
     assert_eq!(
         store
-            .activate("cas", &a.hash, Expected::Hash(&b.hash), "ops")
+            .activate("cas", a.hash(), Expected::Hash(b.hash()), "ops")
             .unwrap(),
         ActivateOutcome::Conflict { actual: None }
     );
     assert_eq!(
         store
-            .activate("cas", &a.hash, Expected::Empty, "alice")
+            .activate("cas", a.hash(), Expected::Empty, "alice")
             .unwrap(),
         ActivateOutcome::Activated {
             from: None,
@@ -439,38 +439,38 @@ fn activation_is_a_compare_and_swap_with_a_log() {
     );
     assert_eq!(
         store
-            .activate("cas", &a.hash, Expected::Any, "alice")
+            .activate("cas", a.hash(), Expected::Any, "alice")
             .unwrap(),
         ActivateOutcome::Unchanged
     );
     assert_eq!(
         store
-            .activate("cas", &b.hash, Expected::Empty, "bob")
+            .activate("cas", b.hash(), Expected::Empty, "bob")
             .unwrap(),
         ActivateOutcome::Conflict {
-            actual: Some(a.hash.clone())
+            actual: Some(a.hash().to_owned())
         }
     );
     assert_eq!(
         store
-            .activate("cas", &b.hash, Expected::Hash(&a.hash), "bob")
+            .activate("cas", b.hash(), Expected::Hash(a.hash()), "bob")
             .unwrap(),
         ActivateOutcome::Activated {
-            from: Some(a.hash.clone()),
+            from: Some(a.hash().to_owned()),
             epoch: 2
         }
     );
     // A rollback is one more move.
     assert_eq!(
         store
-            .activate("cas", &a.hash, Expected::Any, "carol")
+            .activate("cas", a.hash(), Expected::Any, "carol")
             .unwrap(),
         ActivateOutcome::Activated {
-            from: Some(b.hash.clone()),
+            from: Some(b.hash().to_owned()),
             epoch: 3
         }
     );
-    assert_eq!(store.active("cas").unwrap().unwrap().hash, a.hash);
+    assert_eq!(store.active("cas").unwrap().unwrap().hash, a.hash());
 
     let log = store.activations("cas").unwrap();
     let moves: Vec<(Option<&str>, &str, &str)> = log
@@ -480,9 +480,9 @@ fn activation_is_a_compare_and_swap_with_a_log() {
     assert_eq!(
         moves,
         [
-            (None, a.hash.as_str(), "alice"),
-            (Some(a.hash.as_str()), b.hash.as_str(), "bob"),
-            (Some(b.hash.as_str()), a.hash.as_str(), "carol"),
+            (None, a.hash(), "alice"),
+            (Some(a.hash()), b.hash(), "bob"),
+            (Some(b.hash()), a.hash(), "carol"),
         ]
     );
     assert!(log.windows(2).all(|w| w[0].seq < w[1].seq));
@@ -496,7 +496,7 @@ fn a_version_of_another_name_is_unknown() {
     store.publish(&a, "ops").unwrap();
     assert_eq!(
         store
-            .activate("second", &a.hash, Expected::Any, "ops")
+            .activate("second", a.hash(), Expected::Any, "ops")
             .unwrap(),
         ActivateOutcome::UnknownVersion
     );
@@ -509,7 +509,7 @@ fn active_all_lists_one_row_per_name() {
         let dag = checked(&one_node(name, "sd_v1"));
         store.publish(&dag, "ops").unwrap();
         store
-            .activate(name, &dag.hash, Expected::Any, "ops")
+            .activate(name, dag.hash(), Expected::Any, "ops")
             .unwrap();
     }
     let names: Vec<String> = store
@@ -529,7 +529,7 @@ fn the_guards_refuse_a_rewrite() {
     let dag = checked(&one_node("g", "sd_v1"));
     store.publish(&dag, "ops").unwrap();
     store
-        .activate("g", &dag.hash, Expected::Any, "ops")
+        .activate("g", dag.hash(), Expected::Any, "ops")
         .unwrap();
     drop(store);
 
@@ -565,7 +565,7 @@ fn the_guards_refuse_a_rewrite() {
 
     // The file keeps the store across opens.
     let store = SqliteDagStore::open(&path).unwrap();
-    assert_eq!(store.active("g").unwrap().unwrap().hash, dag.hash);
+    assert_eq!(store.active("g").unwrap().unwrap().hash, dag.hash());
 }
 
 #[test]
@@ -577,8 +577,8 @@ fn a_connector_store_keeps_no_connection() {
     let dag = checked(&one_node("c", "sd_v1"));
     store.publish(&dag, "ops").unwrap();
     store
-        .activate("c", &dag.hash, Expected::Any, "ops")
+        .activate("c", dag.hash(), Expected::Any, "ops")
         .unwrap();
-    assert_eq!(store.active("c").unwrap().unwrap().hash, dag.hash);
+    assert_eq!(store.active("c").unwrap().unwrap().hash, dag.hash());
     assert!(format!("{store:?}").contains("SqliteDagStore"));
 }

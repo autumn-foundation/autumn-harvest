@@ -71,18 +71,48 @@ impl ActivityCatalog {
 }
 
 /// A document that passed [`check_document`].
+///
+/// Only [`check_document`] makes one, so its parts always agree: the store
+/// can trust the name, the canonical JSON and the hash.
 #[derive(Debug, Clone)]
 pub struct CheckedDag {
+    document: StoredDagDocument,
+    canonical_json: String,
+    hash: String,
+    definition: DagDefinition,
+    warnings: Vec<DagWarning>,
+}
+
+impl CheckedDag {
     /// The parsed document.
-    pub document: StoredDagDocument,
+    #[must_use]
+    pub const fn document(&self) -> &StoredDagDocument {
+        &self.document
+    }
+
     /// Its canonical JSON form. The store keeps this text.
-    pub canonical_json: String,
+    #[must_use]
+    pub fn canonical_json(&self) -> &str {
+        &self.canonical_json
+    }
+
     /// The SHA-256 of the canonical form.
-    pub hash: String,
+    #[must_use]
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+
     /// The built definition.
-    pub definition: DagDefinition,
+    #[must_use]
+    pub const fn definition(&self) -> &DagDefinition {
+        &self.definition
+    }
+
     /// Findings of the DAG linter. They do not refuse the upload.
-    pub warnings: Vec<DagWarning>,
+    #[must_use]
+    pub fn warnings(&self) -> &[DagWarning] {
+        &self.warnings
+    }
 }
 
 /// The linter rules of an upload: a missing retry, a missing timeout, a

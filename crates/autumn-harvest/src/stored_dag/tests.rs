@@ -481,16 +481,16 @@ fn the_upload_check_uses_the_catalog_and_the_linter() {
     assert!(catalog.contains("unpost"));
     assert_eq!(catalog.names().count(), 6);
     let checked = check_document(&text, &catalog).unwrap();
-    assert_eq!(checked.hash, hash_text(&checked.canonical_json));
-    assert_eq!(checked.hash, checked.document.content_hash().unwrap());
-    assert_eq!(checked.definition.tasks().len(), 6);
+    assert_eq!(checked.hash(), hash_text(checked.canonical_json()));
+    assert_eq!(checked.hash(), checked.document().content_hash().unwrap());
+    assert_eq!(checked.definition().tasks().len(), 6);
     assert!(
         checked
-            .warnings
+            .warnings()
             .iter()
             .any(|w| w.rule_name.contains("Retry") || w.message.contains("retry")),
         "{:?}",
-        checked.warnings
+        checked.warnings()
     );
     assert!(matches!(
         check_document("{", &catalog),

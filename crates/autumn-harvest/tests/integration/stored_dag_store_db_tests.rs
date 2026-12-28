@@ -72,11 +72,11 @@ async fn publish_is_idempotent_by_hash() {
     let rows = list_dag_definitions(&mut conn, &name).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].published_by, "alice", "the first publisher stays");
-    assert_eq!(rows[0].hash, dag.hash);
-    assert_eq!(rows[0].document, dag.canonical_json);
+    assert_eq!(rows[0].hash, dag.hash());
+    assert_eq!(rows[0].document, dag.canonical_json());
     assert_eq!(rows[0].schema_version, 1);
-    assert_eq!(rows[0].parse_document().unwrap(), dag.document);
-    let got = get_dag_definition(&mut conn, &name, &dag.hash)
+    assert_eq!(rows[0].parse_document().unwrap(), *dag.document());
+    let got = get_dag_definition(&mut conn, &name, dag.hash())
         .await
         .unwrap();
     assert_eq!(got, Some(rows[0].clone()));
@@ -111,13 +111,13 @@ async fn activation_is_a_compare_and_swap_with_a_log() {
         ActivateOutcome::UnknownVersion
     );
     assert_eq!(
-        activate_dag_definition(c, &name, &a.hash, Expected::Hash(&b.hash), "ops")
+        activate_dag_definition(c, &name, a.hash(), Expected::Hash(b.hash()), "ops")
             .await
             .unwrap(),
         ActivateOutcome::Conflict { actual: None }
     );
     assert_eq!(
-        activate_dag_definition(c, &name, &a.hash, Expected::Empty, "alice")
+        activate_dag_definition(c, &name, a.hash(), Expected::Empty, "alice")
             .await
             .unwrap(),
         ActivateOutcome::Activated {
@@ -126,39 +126,39 @@ async fn activation_is_a_compare_and_swap_with_a_log() {
         }
     );
     assert_eq!(
-        activate_dag_definition(c, &name, &a.hash, Expected::Any, "alice")
+        activate_dag_definition(c, &name, a.hash(), Expected::Any, "alice")
             .await
             .unwrap(),
         ActivateOutcome::Unchanged
     );
     assert_eq!(
-        activate_dag_definition(c, &name, &b.hash, Expected::Empty, "bob")
+        activate_dag_definition(c, &name, b.hash(), Expected::Empty, "bob")
             .await
             .unwrap(),
         ActivateOutcome::Conflict {
-            actual: Some(a.hash.clone())
+            actual: Some(a.hash().to_owned())
         }
     );
     assert_eq!(
-        activate_dag_definition(c, &name, &b.hash, Expected::Hash(&a.hash), "bob")
+        activate_dag_definition(c, &name, b.hash(), Expected::Hash(a.hash()), "bob")
             .await
             .unwrap(),
         ActivateOutcome::Activated {
-            from: Some(a.hash.clone()),
+            from: Some(a.hash().to_owned()),
             epoch: 2
         }
     );
     assert_eq!(
-        activate_dag_definition(c, &name, &a.hash, Expected::Any, "carol")
+        activate_dag_definition(c, &name, a.hash(), Expected::Any, "carol")
             .await
             .unwrap(),
         ActivateOutcome::Activated {
-            from: Some(b.hash.clone()),
+            from: Some(b.hash().to_owned()),
             epoch: 3
         }
     );
     let active = active_dag_definition(c, &name).await.unwrap().unwrap();
-    assert_eq!(active.hash, a.hash);
+    assert_eq!(active.hash, a.hash());
 
     let log = dag_definition_activations(c, &name).await.unwrap();
     let moves: Vec<(Option<&str>, &str, &str)> = log
@@ -168,9 +168,9 @@ async fn activation_is_a_compare_and_swap_with_a_log() {
     assert_eq!(
         moves,
         [
-            (None, a.hash.as_str(), "alice"),
-            (Some(a.hash.as_str()), b.hash.as_str(), "bob"),
-            (Some(b.hash.as_str()), a.hash.as_str(), "carol"),
+            (None, a.hash(), "alice"),
+            (Some(a.hash()), b.hash(), "bob"),
+            (Some(b.hash()), a.hash(), "carol"),
         ]
     );
     assert!(log.windows(2).all(|w| w[0].seq < w[1].seq));
@@ -188,7 +188,7 @@ async fn a_version_of_another_name_is_unknown() {
     let outcome = activate_dag_definition(
         &mut conn,
         &unique("second"),
-        &dag.hash,
+        dag.hash(),
         Expected::Any,
         "ops",
     )
@@ -210,18 +210,18 @@ async fn of_racing_compare_and_swaps_exactly_one_moves_the_pointer() {
             .await
             .unwrap();
     }
-    activate_dag_definition(&mut setup, &name, &base.hash, Expected::Empty, "ops")
+    activate_dag_definition(&mut setup, &name, base.hash(), Expected::Empty, "ops")
         .await
         .unwrap();
 
     let mut tasks = Vec::new();
     for round in 0..8 {
         let target = if round % 2 == 0 {
-            left.hash.clone()
+            left.hash().to_owned()
         } else {
-            right.hash.clone()
+            right.hash().to_owned()
         };
-        let (url, name, from) = (url.clone(), name.clone(), base.hash.clone());
+        let (url, name, from) = (url.clone(), name.clone(), base.hash().to_owned());
         tasks.push(tokio::spawn(async move {
             let mut conn = connect(&url).await;
             activate_dag_definition(&mut conn, &name, &target, Expected::Hash(&from), "racer")
@@ -260,7 +260,7 @@ async fn active_definitions_list_one_row_per_name() {
         publish_dag_definition(&mut conn, &dag, "ops")
             .await
             .unwrap();
-        activate_dag_definition(&mut conn, name, &dag.hash, Expected::Any, "ops")
+        activate_dag_definition(&mut conn, name, dag.hash(), Expected::Any, "ops")
             .await
             .unwrap();
     }
@@ -283,7 +283,7 @@ async fn the_guards_refuse_a_rewrite() {
     publish_dag_definition(&mut conn, &dag, "ops")
         .await
         .unwrap();
-    activate_dag_definition(&mut conn, &name, &dag.hash, Expected::Any, "ops")
+    activate_dag_definition(&mut conn, &name, dag.hash(), Expected::Any, "ops")
         .await
         .unwrap();
 
@@ -328,5 +328,5 @@ async fn the_guards_refuse_a_rewrite() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(active.hash, dag.hash);
+    assert_eq!(active.hash, dag.hash());
 }

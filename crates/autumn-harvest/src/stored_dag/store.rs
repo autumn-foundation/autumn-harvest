@@ -288,7 +288,7 @@ mod pg {
         checked: &CheckedDag,
         published_by: &str,
     ) -> HarvestResult<PublishOutcome> {
-        let schema = i32::try_from(checked.document.harvest_dag)
+        let schema = i32::try_from(checked.document().harvest_dag)
             .map_err(|_| HarvestError::Config("the schema version is out of range".to_string()))?;
         let rows: Vec<Inserted> = diesel::sql_query(
             "INSERT INTO harvest_dag_definitions
@@ -297,10 +297,10 @@ mod pg {
              ON CONFLICT (name, hash) DO NOTHING
              RETURNING TRUE AS inserted",
         )
-        .bind::<Text, _>(&checked.document.name)
-        .bind::<Text, _>(&checked.hash)
+        .bind::<Text, _>(&checked.document().name)
+        .bind::<Text, _>(checked.hash())
         .bind::<Integer, _>(schema)
-        .bind::<Text, _>(&checked.canonical_json)
+        .bind::<Text, _>(checked.canonical_json())
         .bind::<Text, _>(published_by)
         .load(conn)
         .await

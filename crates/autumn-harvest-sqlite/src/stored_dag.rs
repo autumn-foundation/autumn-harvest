@@ -194,10 +194,10 @@ impl SqliteDagStore {
                  WHERE NOT EXISTS (SELECT 1 FROM harvest_dag_definitions
                                    WHERE name = ?1 AND hash = ?2)",
                 params![
-                    checked.document.name,
-                    checked.hash,
-                    checked.document.harvest_dag,
-                    checked.canonical_json,
+                    checked.document().name,
+                    checked.hash(),
+                    checked.document().harvest_dag,
+                    checked.canonical_json(),
                     published_by,
                     Timestamp::now().as_millisecond(),
                 ],
