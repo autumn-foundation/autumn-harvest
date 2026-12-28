@@ -71,7 +71,7 @@ pub async fn apply_race_loser_cancellations(
     // The checks of the cancel of each losing child. A check for a detached
     // grandchild that the cascade of that cancel closed carries its terminal.
     // The terminals take the same deferral as `child_terminal_metrics`.
-    let mut cascade_checks: Vec<crate::execution::DeferredCheck> = Vec::new();
+    let mut cascade: Vec<crate::execution::DeferredCheck> = Vec::new();
 
     for cmd in commands {
         let WorkflowCommand::CancelRaceLosers {
@@ -155,7 +155,7 @@ pub async fn apply_race_loser_cancellations(
             {
                 Ok((_, mut starts, checks, terminal_metric)) => {
                     deferred.append(&mut starts);
-                    cascade_checks.extend(checks);
+                    cascade.extend(checks);
                     if let Some((child_workflow_name, queue_name)) = terminal_metric {
                         // Issue #1247: defer the metric past the reload
                         // below. `emit_workflow_terminal` has no undo.
@@ -229,12 +229,8 @@ pub async fn apply_race_loser_cancellations(
     // unique violation on it rolls back and re-drives the task, and the
     // re-drive cancels the same losers again. Emit only now, so a failed
     // attempt records nothing.
-    emit_race_loser_metrics(registry, &child_terminal_metrics, &activity_loser_metrics);
-    let metrics: &(dyn crate::telemetry::MetricsRecorder + Send + Sync) =
-        registry.telemetry().metrics.as_ref();
-    for check in &cascade_checks {
-        check.emit_cascade_terminal(Some(metrics));
-    }
+    let losers = (&child_terminal_metrics[..], &activity_loser_metrics[..]);
+    emit_race_loser_metrics(registry, losers, &cascade);
 
     // Issue #1247: return every event this call durably appended. Child
     // terminals come first — appended inline, mid-loop, so they hold the
@@ -278,21 +274,33 @@ async fn reload_race_loser_events(
     Ok(child_terminal_events)
 }
 
+/// The `(workflow, queue)` pairs of the losing children, then of the losing
+/// activities.
+type LoserMetrics<'a> = (&'a [(String, String)], &'a [(String, String)]);
+
 /// Emit the child-cancellation and activity-loser metrics that
 /// `apply_race_loser_cancellations` deferred (issues #1247, #1787).
 ///
 /// The caller runs this after its last fallible step. A failure before
 /// that point rolls back the transaction with no metric recorded.
+///
+/// It also records the terminal of each grandchild that the cascade of a
+/// losing child closed.
 fn emit_race_loser_metrics(
     registry: &HandlerRegistry,
-    child_terminal_metrics: &[(String, String)],
-    activity_loser_metrics: &[(String, String)],
+    (child_terminal_metrics, activity_loser_metrics): LoserMetrics<'_>,
+    cascade_checks: &[crate::execution::DeferredCheck],
 ) {
+    let metrics: &(dyn crate::telemetry::MetricsRecorder + Send + Sync) =
+        registry.telemetry().metrics.as_ref();
     crate::telemetry::emit_race_loser_metrics(
-        registry.telemetry().metrics.as_ref(),
+        metrics,
         child_terminal_metrics,
         activity_loser_metrics,
     );
+    for check in cascade_checks {
+        check.emit_cascade_terminal(Some(metrics));
+    }
 }
 
 /// Detect a same-batch collision between a LIVE cancellable arm and a classic
