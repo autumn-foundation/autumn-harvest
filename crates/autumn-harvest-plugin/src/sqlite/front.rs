@@ -598,8 +598,18 @@ front_writes! {
     BatchStart(super::batch::BatchStart),
     /// The checks of a slot-mode batch start on the control file.
     BatchStartRejections(super::batch::BatchStartRejections),
-    /// `POST /batch-operations`.
+    /// `POST /batch-operations`, or its copy for one slot file.
     SubmitBatchJob(super::batch::SubmitBatchJob),
+    /// The check of a retry of a slot-mode batch job on the control file.
+    BatchJobMatches(super::batch::BatchJobMatches),
+    /// `GET /batch-operations/{id}`, for each file of the fleet.
+    ReadBatchJob(super::batch::ReadBatchJob),
+    /// `GET /batch-operations`, for each file of the fleet.
+    ListBatchJobs(super::batch::ListBatchJobs),
+    /// The dry run of `POST /batch-operations`, for each file of the fleet.
+    PreviewBatchTargets(super::batch::PreviewBatchTargets),
+    /// The canary runs of one slot file, for `GET /admin/canary`.
+    ReadCanaryRuns(super::canary::ReadCanaryRuns),
     /// `POST /workflows/{id}/reset`, its dry run and a DAG run retry.
     ResetRun(super::reset::ResetRun),
     /// `POST /workflows/{id}/fork`.

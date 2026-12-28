@@ -2891,6 +2891,54 @@ async fn a_standby_reads_a_whole_lineage() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+/// A standby pauses a queue in each file, the control file included. A
+/// sibling drives the control file, so the write reaches it through the
+/// relay of the standby. Before, the control shard failed with `Stopped`,
+/// and the pause answered `partial`. The resume reaches each file too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_pauses_a_queue_in_the_control_file_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let _sibling = Sibling::spawn(dir.path(), "drive", &[]);
+    let client = boot(dir.path(), false);
+    assert!(
+        client.state().extension::<HarvestSqlite>().is_none(),
+        "the sibling drives the control file, so this process stands by"
+    );
+    let every: Vec<i64> = fleet_slot_shards(N)
+        .unwrap()
+        .iter()
+        .map(|slot| i64::from(slot.as_i32()))
+        .chain([0xFFFF])
+        .collect();
+    let shard_ids = |body: &Value| -> Vec<i64> {
+        let mut ids: Vec<i64> = body["shards"]
+            .as_array()
+            .map(|shards| {
+                shards
+                    .iter()
+                    .filter_map(|shard| shard["shard_id"].as_i64())
+                    .collect()
+            })
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids
+    };
+
+    for (path, body) in [
+        (
+            "/harvest/admin/queues/default/pause",
+            json!({ "reason": "drill" }),
+        ),
+        ("/harvest/admin/queues/default/resume", json!({})),
+    ] {
+        let (status, answer) = call(&client, path, &body).await;
+        assert_eq!(status, 200, "{path}: {answer}");
+        assert_eq!(answer["status"], "complete", "{path}: {answer}");
+        assert_eq!(shard_ids(&answer), every, "{path}: {answer}");
+    }
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
 // ── Erasure of the inbox copies ──────────────────────────────────────────────
 
 /// The input and the signal payload that the front erasure test looks for.

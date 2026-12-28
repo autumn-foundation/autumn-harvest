@@ -445,3 +445,41 @@ async fn a_lapsed_worker_pins_no_run() {
     assert_eq!(pinned, json!([]));
     host.close_all().await;
 }
+
+/// The workers page shows a queue pause of every slot file as fleet-wide.
+/// No file reads as unreadable. Twin of the Postgres workers page, which
+/// reads the holds of each shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_workers_page_shows_a_pause_of_every_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot_beating(dir.path(), 4, None);
+    let page = host.client.get("/harvest/ui/workers").send().await;
+    page.assert_ok();
+    let html = String::from_utf8(page.body.clone()).unwrap();
+    assert!(
+        !html.contains("Queue dispatch paused"),
+        "no hold yet: {html}"
+    );
+
+    let response = host
+        .client
+        .post("/harvest/admin/queues/default/pause")
+        .json(&json!({ "reason": "drill" }))
+        .send()
+        .await;
+    response.assert_ok();
+    let page = host.client.get("/harvest/ui/workers").send().await;
+    page.assert_ok();
+    let html = String::from_utf8(page.body.clone()).unwrap();
+    assert!(html.contains("Queue dispatch paused"), "the banner: {html}");
+    assert!(html.contains("drill"), "the reason: {html}");
+    assert!(
+        !html.contains("PARTIALLY applied"),
+        "the pause reaches each file: {html}"
+    );
+    assert!(
+        !html.contains("Queue pause state incomplete"),
+        "each file reads: {html}"
+    );
+    host.close_all().await;
+}

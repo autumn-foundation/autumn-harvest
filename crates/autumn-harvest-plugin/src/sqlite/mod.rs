@@ -2448,7 +2448,15 @@ async fn open_control(
             Err(_) if sibling() => return Ok(ControlOpen::Sibling),
             Err(error) => return Err(error),
         };
-        // No router goes in: the control file mints its own ids.
+        // The control file has no slot, so it still mints `UNENCODED` ids.
+        // The router places a child of a control run on a slot file, as a
+        // slot driver places one, and the relay starts it there.
+        runtime.set_shard_router(
+            spread
+                .occupancy
+                .as_ref()
+                .map(|occupancy| occupancy.router().clone()),
+        );
         runtime.set_fleet_occupancy(spread.occupancy);
         // The gates of a fleet live on the control database. Each gate of
         // an older build moves there once, with its id.
