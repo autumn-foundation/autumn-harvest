@@ -3422,13 +3422,18 @@ SqliteAuthStore::open("app.harvest.db")?.insert_token(&NewToken {
 
 ### Where auth differs
 
-- **An audit row is best effort.** A start, a signal, a signal-with-start,
-  an update-with-start, a cancel, a terminate, a pause and the operator
-  routes write the Postgres rows. A failed write logs a warning, and the
-  call keeps its answer. On Postgres a start or a signal that cannot write
-  its succeeded row answers an error, although the write took effect.
-- **A webhook or connector start writes no audit row.** On Postgres the
-  trigger calls the start route, which writes one (#2947).
+- **The audit rows of the workflow writes match Postgres.** A start, a
+  signal, a signal-with-start, an update-with-start, a cancel and a
+  terminate answer `503` when their `succeeded` row cannot be written,
+  although the write took effect. A failed row, the row of a keyed replay,
+  a pause and the operator routes stay best effort: a failed write logs a
+  warning, and the call keeps its answer.
+- **A webhook or connector start writes the row of the route that it
+  stands in for.** On Postgres the trigger calls the start or the
+  signal-with-start route, which writes a `workflow.start` or a
+  `workflow.signal_with_start` row. The SQLite trigger writes the same row,
+  with the actor of the trigger and the shard of the file that took the
+  start, beside its `webhook.trigger` row.
 - The token, audit and audit export routes serve the control Harvest. No
   `/tenants/{key}/..` route serves them.
 

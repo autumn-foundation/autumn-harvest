@@ -354,6 +354,183 @@ async fn a_connector_signal_with_start_dedupes_a_redelivery() {
     assert_eq!(signals, 1, "one signal for two deliveries: {history}");
 }
 
+// ── Audit rows of the delegated routes ───────────────────────────────────────
+//
+// On Postgres a webhook or connector calls the start or the
+// signal-with-start route, and that route writes its own row. These tests
+// check the same rows on SQLite: the action, status, target, route, shard
+// and key, and the actor of the trigger.
+
+/// The route of a start row.
+const START_ROUTE: &str = "POST /workflows/{workflow_name}/start";
+
+/// The route of a signal-with-start row.
+const SWS_ROUTE: &str = "POST /workflows/{workflow_name}/signal-with-start";
+
+/// The audit rows of `operation`, oldest first.
+async fn rows_of(client: &TestClient, operation: &str) -> Vec<Value> {
+    let response = client
+        .get(&format!("/harvest/admin/audit?operation={operation}"))
+        .send()
+        .await;
+    response.assert_ok();
+    let body: Value = response.json();
+    let mut rows = body.as_array().cloned().expect("audit rows");
+    rows.reverse();
+    rows
+}
+
+/// Check that `row` is a succeeded row of `route` on `exec`, on shard 0,
+/// with `key`.
+fn check_delegated(row: &Value, route: &str, exec: &str, key: Option<&str>) {
+    assert_eq!(row["status"], "succeeded", "{row}");
+    assert_eq!(row["route_or_command"], route, "{row}");
+    assert_eq!(row["target_type"], "workflow", "{row}");
+    assert_eq!(row["target_id"], exec, "{row}");
+    assert_eq!(row["shard_id"], 0, "{row}");
+    assert_eq!(row["idempotency_key"], json!(key), "{row}");
+    assert_eq!(row["error_summary"], Value::Null, "{row}");
+    assert_eq!(row["source"], "api", "{row}");
+}
+
+/// A webhook start writes the row of the start route on its run, with the
+/// actor of the dispatch row. A redelivery attaches and writes another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webhook_start_writes_the_start_route_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = TestApp::new()
+        .config(hook_config(dir.path()))
+        .profile("dev")
+        .plugin(base().webhooks(webhooks![map_order, map_approval]))
+        .build();
+
+    let event = json!({ "id": "dlv-audit", "order_id": "o-audit" });
+    let first = post_hook(&client, "/hooks/orders", "dlv-audit", &event).await;
+    first.assert_status(202);
+    let first: Value = first.json();
+    let exec = first["workflow_exec_id"].as_str().unwrap().to_owned();
+    let again = post_hook(&client, "/hooks/orders", "dlv-audit", &event).await;
+    again.assert_status(200);
+
+    let rows = rows_of(&client, "workflow.start").await;
+    assert_eq!(rows.len(), 2, "one row for each dispatch: {rows:?}");
+    for row in &rows {
+        check_delegated(row, START_ROUTE, &exec, None);
+    }
+    let dispatch = rows_of(&client, "webhook.trigger").await;
+    assert_eq!(rows[0]["actor"], dispatch[0]["actor"], "{dispatch:?}");
+}
+
+/// A webhook signal-with-start writes the row of its route, with the
+/// namespaced delivery key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webhook_signal_with_start_writes_its_route_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = TestApp::new()
+        .config(hook_config(dir.path()))
+        .profile("dev")
+        .plugin(base().webhooks(webhooks![map_order, map_approval]))
+        .build();
+
+    let event = json!({ "id": "dlv-sws", "decision": "yes" });
+    let first = post_hook(&client, "/hooks/approvals", "dlv-sws", &event).await;
+    first.assert_status(202);
+    let first: Value = first.json();
+    let exec = first["workflow_exec_id"].as_str().unwrap().to_owned();
+
+    let rows = rows_of(&client, "workflow.signal_with_start").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    check_delegated(
+        &rows[0],
+        SWS_ROUTE,
+        &exec,
+        Some("/hooks/approvals:approval:dlv-sws"),
+    );
+}
+
+/// A connector start and a connector signal-with-start each write the row
+/// of their route.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connector_call_writes_its_route_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let orders = Arc::new(MockSource::new("orders"));
+    let approvals = Arc::new(MockSource::new("approvals"));
+    let starts = SourceBinding::starts("orders", "orders", "order_flow")
+        .map_raw(order_mapper)
+        .idempotency_mode(IdempotencyMode::WorkflowId);
+    let signals =
+        SourceBinding::signals_with_start("approvals", "approvals", "approval_flow", "approval")
+            .map_raw(|ctx: &MessageCtx| {
+                let payload: Value = serde_json::from_slice(&ctx.raw_body)
+                    .map_err(|e| MappingError::Deserialize(e.to_string()))?;
+                Ok(MappedMessage {
+                    workflow_id: WorkflowId::new("approval-audit"),
+                    payload,
+                })
+            });
+    let client = TestApp::new()
+        .config(super::config(dir.path()))
+        .profile("dev")
+        .plugin(
+            base()
+                .connector(starts, Arc::clone(&orders) as _)
+                .connector(signals, Arc::clone(&approvals) as _),
+        )
+        .build();
+
+    orders.push_kafka(0, 5, br#"{"order_id":"o-conn"}"#);
+    let exec = the_run_after_acks(&client, &orders, "order_flow", 1).await;
+    let rows = rows_of(&client, "workflow.start").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    check_delegated(&rows[0], START_ROUTE, &exec, None);
+
+    approvals.push_kafka(1, 9, br#"{"decision":"go"}"#);
+    let exec = the_run_after_acks(&client, &approvals, "approval_flow", 1).await;
+    let rows = rows_of(&client, "workflow.signal_with_start").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let key = rows[0]["idempotency_key"].as_str().map(str::to_owned);
+    assert!(key.is_some(), "the row keeps the derived key: {rows:?}");
+    check_delegated(&rows[0], SWS_ROUTE, &exec, key.as_deref());
+}
+
+/// A webhook start whose start row fails answers `503`, as the Postgres
+/// start route does. The run exists, and the dispatch row records the
+/// failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webhook_start_whose_start_row_fails_answers_503() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = TestApp::new()
+        .config(hook_config(dir.path()))
+        .profile("dev")
+        .plugin(base().webhooks(webhooks![map_order, map_approval]))
+        .build();
+    // The boot makes the audit table. A first delivery waits for the boot.
+    let warm = json!({ "id": "dlv-warm", "order_id": "o-warm" });
+    post_hook(&client, "/hooks/orders", "dlv-warm", &warm)
+        .await
+        .assert_status(202);
+    let conn = rusqlite::Connection::open(dir.path().join("app.harvest.db")).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER refuse_start BEFORE INSERT ON harvest_audit_log \
+         WHEN NEW.operation = 'workflow.start' AND NEW.status = 'succeeded' \
+         BEGIN SELECT RAISE(ABORT, 'the audit insert is refused'); END;",
+    )
+    .unwrap();
+
+    let event = json!({ "id": "dlv-503", "order_id": "o-503" });
+    let refused = post_hook(&client, "/hooks/orders", "dlv-503", &event).await;
+    refused.assert_status(503);
+    let runs = runs_of(&client, "order_flow").await;
+    assert!(
+        runs.iter().any(|run| run["workflow_id"] == "order-o-503"),
+        "the start took effect: {runs:?}"
+    );
+    let dispatch = rows_of(&client, "webhook.trigger").await;
+    let last = dispatch.last().expect("a dispatch row");
+    assert_eq!(last["status"], "failed", "{last}");
+}
+
 // ── Start provenance ─────────────────────────────────────────────────────────
 
 /// The `start_source` and the `start_source_ref` of the run `exec`, as the
