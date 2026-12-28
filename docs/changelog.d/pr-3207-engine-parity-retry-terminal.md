@@ -1,7 +1,9 @@
 ## Engine parity: retry, timeout and terminal metrics (issue #3195, part)
 
 - SQLite: a dispatched activity retry takes the seeded jitter of Postgres.
-  The seed comes from the run id and the activity id.
+  The seed comes from the run id and the activity id. A positive policy
+  delay that jitter cuts below 1 ms waits 1 ms, so the run still blocks on
+  its backoff.
 - SQLite: a start-to-close overrun retries per the retry policy, as ADR 0005
   says. The last attempt records `ActivityTimedOut { StartToClose }`.
 - Postgres: `reset_failed_workflow_task` waits a bounded, jittered backoff:

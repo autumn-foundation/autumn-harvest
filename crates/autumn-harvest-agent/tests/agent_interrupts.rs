@@ -66,7 +66,12 @@ fn history(rt: &SqliteRuntime, agent: &AgentId) -> Vec<WorkflowEvent> {
     rt.load_history(exec).unwrap()
 }
 
-/// Drive the agent with its clock `secs` ahead, so a retry backoff ends.
+/// Drive the agent with its clock fixed at `secs` from now.
+///
+/// With `secs` at 0, it is the first drive of a test. The backoff of the
+/// model retry has jitter and can be a few milliseconds. A wall-clock drive
+/// reads the clock again for each cycle and can run that retry at once. A
+/// fixed clock keeps the run in its backoff.
 async fn drive_later(rt: &mut SqliteRuntime, agent: &AgentId, secs: i64) -> RunState {
     let exec = sqlite::current_run(rt, agent).unwrap().unwrap();
     let later = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(secs);
@@ -82,7 +87,7 @@ async fn an_interrupt_during_a_model_call_cancels_it_and_records_it() {
     let mut rt = runtime(&db, harness);
     let agent = id("int-1");
     sqlite::send(&mut rt, &agent, &AgentOp::message("a long question"), None).unwrap();
-    sqlite::drive(&mut rt, &agent).await.unwrap();
+    drive_later(&mut rt, &agent, 0).await;
     assert_eq!(model.calls(), 1, "the first attempt ran and failed");
 
     let stop = AgentOp::urgent("stop, answer this instead", "m-2", Urgency::Interrupt);
@@ -113,7 +118,7 @@ async fn an_interrupted_history_replays() {
     let mut rt = runtime(&db, harness);
     let agent = id("int-3");
     sqlite::send(&mut rt, &agent, &AgentOp::message("before"), None).unwrap();
-    sqlite::drive(&mut rt, &agent).await.unwrap();
+    drive_later(&mut rt, &agent, 0).await;
     let stop = AgentOp::urgent("now this", "m-2", Urgency::Interrupt);
     sqlite::send(&mut rt, &agent, &stop, Some("m-2")).unwrap();
     sqlite::delete(&mut rt, &agent, None).unwrap();
@@ -211,7 +216,7 @@ async fn a_steer_joins_the_running_op_and_its_own_op_does_nothing() {
     let mut rt = runtime(&db, harness);
     let agent = id("steer-1");
     sqlite::send(&mut rt, &agent, &AgentOp::message("check the order"), None).unwrap();
-    sqlite::drive(&mut rt, &agent).await.unwrap();
+    drive_later(&mut rt, &agent, 0).await;
 
     let steer = AgentOp::urgent("also check the invoice", "s-1", Urgency::Steer);
     sqlite::send(&mut rt, &agent, &steer, Some("s-1")).unwrap();
@@ -257,7 +262,7 @@ async fn a_steer_of_another_end_user_runs_as_its_own_op() {
     let agent = id("steer-9");
     let first = AgentOp::message("check the order").acting_for(Principal::end_user("u-a"));
     sqlite::send(&mut rt, &agent, &first, None).unwrap();
-    sqlite::drive(&mut rt, &agent).await.unwrap();
+    drive_later(&mut rt, &agent, 0).await;
 
     // Issue #2954: a steer of user B never joins the op of user A.
     let steer = AgentOp::urgent("also check the invoice", "s-9", Urgency::Steer)
@@ -301,7 +306,7 @@ async fn a_steer_taken_by_a_failed_op_runs_later_as_its_own_op() {
     let mut rt = runtime(&db, harness);
     let agent = id("steer-3");
     sqlite::send(&mut rt, &agent, &AgentOp::message("check the order"), None).unwrap();
-    sqlite::drive(&mut rt, &agent).await.unwrap();
+    drive_later(&mut rt, &agent, 0).await;
     let steer = AgentOp::urgent("also check the invoice", "s-3", Urgency::Steer);
     sqlite::send(&mut rt, &agent, &steer, Some("s-3")).unwrap();
     drive_later(&mut rt, &agent, 60).await;

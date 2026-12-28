@@ -3656,7 +3656,7 @@ fn requeue_for_retry(
             Some(task.activity_id.as_uuid()),
         );
         let delay = autumn_harvest::policy::compute_retry_delay_with_seed(p, attempt_num, seed);
-        let delay_ms = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+        let delay_ms = retry_backoff_millis(p, delay);
         if delay_ms == 0 {
             now
         } else {
@@ -3820,6 +3820,23 @@ pub fn finalize_timeout_within_tx(
     )?;
     queue::finish_task(conn, &task.task_id)?;
     Ok(())
+}
+
+/// The backoff of a retry in whole milliseconds.
+///
+/// Only a zero-delay policy gives 0, the immediate retry in the same drain
+/// pass. Full jitter can cut a positive policy delay below 1 ms. That retry
+/// waits 1 ms, so the run still blocks on its backoff.
+fn retry_backoff_millis(
+    policy: &autumn_harvest::policy::RetryPolicy,
+    delay: std::time::Duration,
+) -> i64 {
+    let millis = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+    if millis == 0 && !policy.initial_interval.is_zero() {
+        1
+    } else {
+        millis
+    }
 }
 
 /// Finalize a silent attempt in a **single transaction** (AC7).
@@ -4295,6 +4312,22 @@ mod tests {
     use crate::queue::{self, ClaimedTask};
     use crate::runtime::ActivitySpec;
     use crate::{schema, store};
+
+    #[test]
+    fn a_jittered_zero_backoff_of_a_positive_policy_waits_one_millisecond() {
+        let positive = RetryPolicy::fixed(3, Duration::from_secs(2));
+        assert_eq!(super::retry_backoff_millis(&positive, Duration::ZERO), 1);
+        assert_eq!(
+            super::retry_backoff_millis(&positive, Duration::from_micros(900)),
+            1
+        );
+        assert_eq!(
+            super::retry_backoff_millis(&positive, Duration::from_millis(7)),
+            7
+        );
+        let immediate = RetryPolicy::fixed(3, Duration::ZERO);
+        assert_eq!(super::retry_backoff_millis(&immediate, Duration::ZERO), 0);
+    }
 
     /// A `PENDING`, claimable activity task with `scheduled_at == run_at == 0`,
     /// the raw seed for [`drain_ready`] tests. [`seed_running_task`] instead
