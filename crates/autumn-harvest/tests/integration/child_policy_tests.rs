@@ -1,8 +1,9 @@
 // Integration tests for ParentClosePolicy and detached child workflow spawns
-// (issue #347). All tests use testcontainers so the `db` feature is required.
+// (issue #347). All tests need a Postgres database (`TestPg`), so the `db` feature is required.
 #![cfg(feature = "db")]
 #![allow(clippy::items_after_statements)]
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::schema::harvest_task_queue_ext;
 use autumn_harvest::table_split::SetExt;
 use autumn_harvest::time::sql::{NullableTimestamp, ToPgInterval};
@@ -31,33 +32,11 @@ use diesel_async::SimpleAsyncConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use jiff::Timestamp;
 use serde_json::Value;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
-}
-
-async fn setup_test_db_url() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container
-        .get_host()
-        .await
-        .expect("failed to get container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get container port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+async fn setup_test_db_url() -> (String, TestPg) {
+    let db = TestPg::migrated("child_policy").await;
+    let url = db.url().to_owned();
+    (url, db)
 }
 
 fn build_pool(url: &str) -> DbPool {

@@ -525,7 +525,8 @@ pub fn format_queue_coverage_table(value: &Value) -> String {
     // excluded from `items`/`uncovered` (see the endpoint's docs). It must
     // still surface here. Unpausing it without a worker would make it
     // uncovered at once. `--json` is the only other way to see this list.
-    let paused_note = queue_coverage_paused_note(value) + &queue_coverage_unpolled_note(value);
+    let paused_note =
+        queue_coverage_paused_note(value) + queue_coverage_unpolled_note(value).as_str();
 
     let Some(items) = value.get("items").and_then(Value::as_array) else {
         return format!(

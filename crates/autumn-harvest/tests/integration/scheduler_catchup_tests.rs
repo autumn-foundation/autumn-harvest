@@ -5,6 +5,7 @@
 //! fired after downtime, and that dropped counts are persisted to the
 //! `last_catchup_dropped` / `last_catchup_at` columns.
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::schema::harvest_schedules_ext;
 use autumn_harvest::table_split::Ext;
 use std::sync::Arc;
@@ -19,14 +20,9 @@ use diesel::prelude::*;
 use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
-use diesel_async::SimpleAsyncConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use jiff::Timestamp;
 use jiff_diesel::ToDiesel;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
 // ── Unit tests (no DB) ─────────────────────────────────────────────────────
@@ -86,20 +82,11 @@ fn catchup_policy_from_db_unknown_falls_back_to_bool() {
 
 // ── Integration test helpers ───────────────────────────────────────────────
 
-async fn setup_db() -> (AsyncPgConnection, String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migration");
-    (conn, url, container)
+async fn setup_db() -> (AsyncPgConnection, String, TestPg) {
+    let db = TestPg::migrated("scheduler_catchup").await;
+    let conn = db.connect().await;
+    let url = db.url().to_owned();
+    (conn, url, db)
 }
 
 fn noop_handler<'a>(

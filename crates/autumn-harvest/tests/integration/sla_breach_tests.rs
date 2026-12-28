@@ -14,6 +14,7 @@
 //!   is. PAUSED rows are excluded (pause suspends the SLA clock). NULL-sla is
 //!   never selected.
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::schema::harvest_workflow_executions_ext;
 use autumn_harvest::time::sql::SqlTimestamp;
 use jiff_diesel::ToDiesel;
@@ -27,31 +28,15 @@ use autumn_harvest::telemetry::MetricsRecorder;
 use autumn_harvest::timeout;
 use autumn_harvest::types::ExecutionId;
 use diesel::prelude::*;
-use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
-use diesel_async::SimpleAsyncConnection;
 use jiff::{SignedDuration, Timestamp};
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-async fn setup_db() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migration");
-    (conn, container)
+async fn setup_db() -> (AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("sla_breach").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
 /// Counts every `record_workflow_sla_breach` call so we can assert exactly-once.

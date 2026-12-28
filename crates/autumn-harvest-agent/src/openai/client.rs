@@ -299,7 +299,9 @@ mod tests {
             "[DONE]".to_owned(),
         ]
         .iter()
-        .fold(String::new(), |all, data| all + "data: " + data + "\n\n");
+        .fold(String::new(), |all, data| {
+            all + "data: " + data.as_str() + "\n\n"
+        });
         let (url, seen) = serve(200, wire.as_bytes()).await;
         let body = client(&url)
             .stream(json!({"model": "m"}), true, &|_| {})

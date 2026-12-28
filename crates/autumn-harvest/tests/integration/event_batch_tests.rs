@@ -9,17 +9,13 @@
     clippy::significant_drop_tightening
 )]
 
+use crate::test_postgres::TestPg;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
-use diesel_async::SimpleAsyncConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::time::Duration;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 use autumn_harvest::debounce::DebounceStartOptions;
 use autumn_harvest::event_batch::{AdmitBatchParams, admit_batched_start, fire_due_event_batches};
@@ -28,33 +24,10 @@ use autumn_harvest::telemetry::NoOpMetrics;
 use autumn_harvest::types::ShardId;
 use autumn_harvest::worker::DbPool;
 
-async fn setup_db() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-
-    let mut conn = <AsyncPgConnection as diesel_async::AsyncConnection>::establish(&url)
-        .await
-        .expect("connect");
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migrations");
-
-    (conn, container)
-}
-
-/// Derive a running container's own Postgres URL (issue #1362). Needed to
-/// build a `DbPool` aimed at the same physical database `setup_db` already
-/// connected to, for the multi-shard test below.
-async fn container_url(container: &ContainerAsync<Postgres>) -> String {
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    format!("postgresql://postgres:postgres@{host}:{port}/postgres")
+async fn setup_db() -> (AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("event_batch").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
 /// Build a connection pool for a database URL (issue #1362), to construct a
@@ -687,7 +660,7 @@ async fn fire_due_event_batches_fires_each_assigned_shards_own_due_row() {
         .await
         .unwrap();
 
-    let url = container_url(&container).await;
+    let url = container.url().to_owned();
     let mut pools = BTreeMap::new();
     pools.insert(ShardId::new(0), build_test_pool(&url));
     pools.insert(ShardId::new(1), build_test_pool(&url));

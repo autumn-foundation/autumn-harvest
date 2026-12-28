@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 
+use crate::test_postgres::TestPg;
+
 use autumn_harvest::aead_codec::{AeadCodec, DataKey};
 use autumn_harvest::payload_codec::is_codec_envelope;
 use autumn_harvest::types::ExecutionId;
@@ -19,9 +21,6 @@ use autumn_web::reexports::axum;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
 /// A string that must never appear in an object when the codec is on.
@@ -73,15 +72,8 @@ async fn send(app: &axum::Router, method: &str, uri: &str) -> (StatusCode, Strin
 pub async fn retention_archive_reads_back_through_api_and_vantage<B: ObjectBackend>(
     backend: Arc<B>,
 ) {
-    let pg = Postgres::default()
-        .with_init_sql(autumn_harvest::test_init_sql().as_bytes().to_vec())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("start postgres");
-    let host = pg.get_host().await.expect("pg host");
-    let port = pg.get_host_port_ipv4(5432).await.expect("pg port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+    let pg = TestPg::migrated("object_store_e2e").await;
+    let url = pg.url().to_owned();
 
     let codec = AeadCodec::new("k-e2e", &DataKey::generate()).expect("codec");
     let builder = autumn_harvest::HarvestBuilder::new()

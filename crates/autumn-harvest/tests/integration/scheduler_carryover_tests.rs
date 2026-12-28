@@ -13,6 +13,7 @@
 //! deterministically in the `WorkflowStarted` event. Skipped and manual starts
 //! never advance carryover.
 
+use crate::test_postgres::TestPg;
 use jiff_diesel::ToDiesel;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,15 +33,10 @@ use diesel::prelude::*;
 use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
-use diesel_async::SimpleAsyncConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
 // ── Domain types ──────────────────────────────────────────────────────────────
@@ -90,23 +86,14 @@ fn recovery_aware_handler<'a>(
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-async fn setup_db() -> (AsyncPgConnection, String, ContainerAsync<Postgres>) {
+async fn setup_db() -> (AsyncPgConnection, String, TestPg) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migration");
-    (conn, url, container)
+    let db = TestPg::migrated("scheduler_carryover").await;
+    let conn = db.connect().await;
+    let url = db.url().to_owned();
+    (conn, url, db)
 }
 
 /// Force the schedule's `next_run_at` to `secs_ago` seconds in the past so the next

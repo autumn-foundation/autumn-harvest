@@ -14,6 +14,7 @@
 //! - A threshold of 0 disables quarantine (legacy requeue-forever behaviour).
 //! - A row that another session locks does not stall the pass (issue #1876).
 
+use crate::test_postgres::TestPg;
 use std::sync::Mutex;
 
 use autumn_harvest::dlq::DeadLetterReason;
@@ -22,16 +23,11 @@ use autumn_harvest::poison_pill::{
 };
 use autumn_harvest::telemetry::MetricsRecorder;
 use diesel::prelude::*;
-use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use jiff_diesel::ToDiesel;
 
 use diesel_async::RunQueryDsl;
 use diesel_async::SimpleAsyncConnection;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
 #[derive(Debug, Default)]
@@ -66,25 +62,10 @@ impl MetricsRecorder for RecordingMetrics {
     }
 }
 
-async fn setup_db() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let mut conn = connect(&container).await;
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migration");
-    (conn, container)
-}
-
-/// Open a new session on the database in `container`.
-async fn connect(container: &ContainerAsync<Postgres>) -> AsyncPgConnection {
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-    AsyncPgConnection::establish(&url).await.expect("connect")
+async fn setup_db() -> (AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("poison_pill").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
 /// Insert a RUNNING workflow execution and return its id.
@@ -1253,12 +1234,8 @@ const NO_STALL: std::time::Duration = std::time::Duration::from_secs(10);
 ///
 /// The session stands in for a partitioned worker. Run `ROLLBACK` on it to
 /// release the lock.
-async fn hold_row_lock(
-    container: &ContainerAsync<Postgres>,
-    table: &str,
-    id: Uuid,
-) -> AsyncPgConnection {
-    let mut zombie = connect(container).await;
+async fn hold_row_lock(container: &TestPg, table: &str, id: Uuid) -> AsyncPgConnection {
+    let mut zombie = container.connect().await;
     zombie.batch_execute("BEGIN").await.expect("begin");
     diesel::sql_query(format!("SELECT 1 FROM {table} WHERE id = $1 FOR UPDATE"))
         .bind::<diesel::sql_types::Uuid, _>(id)

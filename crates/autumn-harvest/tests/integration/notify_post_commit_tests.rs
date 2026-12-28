@@ -5,6 +5,7 @@
 //! same name in the `notify_fail` schema raises an error, and the session puts
 //! that schema before `pg_catalog` in its `search_path`.
 
+use crate::test_postgres::TestPg;
 use std::time::{Duration, Instant};
 
 use autumn_harvest::error::HarvestError;
@@ -14,9 +15,6 @@ use autumn_harvest::worker::DbPool;
 use autumn_harvest::{ExecutionId, WorkflowEvent, store};
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
-use testcontainers::{ContainerAsync, ImageExt};
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
 /// SQL that installs a `pg_notify` that always fails.
@@ -28,23 +26,14 @@ const SHADOW_SQL: &str = "CREATE SCHEMA IF NOT EXISTS notify_fail; \
 const SHADOW_SEARCH_PATH: &str = "notify_fail, pg_catalog, public";
 
 /// Start a migrated Postgres with the failing `pg_notify` installed.
-async fn setup() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
+async fn setup() -> (String, TestPg) {
+    let db = TestPg::migrated("notify_post_commit").await;
+    db.connect()
         .await
-        .expect("postgres start");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migrations");
-    conn.batch_execute(SHADOW_SQL)
+        .batch_execute(SHADOW_SQL)
         .await
         .expect("shadow pg_notify");
-    (url, container)
+    (db.url().to_owned(), db)
 }
 
 /// Open a connection on which every `pg_notify` call fails.

@@ -9,6 +9,8 @@
 // The `#[workflow]` macro reads the unused input parameter.
 #![allow(clippy::used_underscore_binding)]
 
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,9 +26,6 @@ use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::deadpool::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde_json::{Value, json};
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 /// Waits for a signal that never comes.
 #[workflow]
@@ -55,18 +54,8 @@ struct Id {
 // AC-90
 #[tokio::test(flavor = "multi_thread")]
 async fn the_start_publishes_its_dispatch_hint() {
-    let container = Postgres::default()
-        .with_init_sql(autumn_harvest::test_init_sql().into_bytes())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container.get_host().await.expect("container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("container port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+    let container = test_postgres::TestPg::migrated("durable_route_dispatch").await;
+    let url = container.url().to_owned();
     autumn_web::migrate::run_pending(&url, autumn_web::migrate::FRAMEWORK_MIGRATIONS)
         .expect("failed to run framework migrations");
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(&url);

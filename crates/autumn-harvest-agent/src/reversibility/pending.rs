@@ -689,7 +689,7 @@ mod tests {
     fn the_notice_cut_keeps_the_signal() {
         use crate::harness::{REASON_CUT_BYTES, cut_bytes};
         let tool = "t".repeat(64);
-        let id = "toolu_".to_owned() + &"x".repeat(58);
+        let id = "toolu_".to_owned() + "x".repeat(58).as_str();
         let signal = reconcile_signal(u32::MAX, usize::MAX, &id);
         let mut map = Unresolveds::new();
         let entry = Unresolved {

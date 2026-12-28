@@ -1223,8 +1223,11 @@ verdict of a failed task carries that policy too. That is a body that passed
 the workflow task budget, a verdict that did not seal, and a decision whose
 targets did not resolve. A cut at the strike threshold, a pending cancel and
 a run whose local body ran can each close the run on such a verdict. A cut
-of a stalled claim has no verdict, so its close reads the registry of the
-driver. Each target also keeps the digest of the planned input. A
+of a stalled claim has no verdict. Its close reads the policy of each
+target type that the last verdict of the run froze. A run whose stalled
+claim is its first decision has no such verdict, so its close reads the
+registry of the driver. So does a run whose driver restarted after its last
+verdict. Each target also keeps the digest of the planned input. A
 trigger whose mapping changed before the settle plans another input. Its
 fire keeps the frozen owner, timeouts, retry policy, caps and limits. Only
 the keys depend on the input, so the fire resolves them with the key
@@ -1262,7 +1265,10 @@ its frozen keys never apply. The start resolves the keys with the key
 expressions of the driver, also for the input of a changed mapping. A cancel seal counts a
 task row with frozen defaults as a registered activity, so it records
 `CancelSealed`. A fork override of an activity reads the result cap from
-the registry of the process that serves the fork, as on Postgres. The
+the registry of the process that serves the fork, as on Postgres. A
+declared `max_result_bytes` of that registration raises the cap. An
+activity that only a process of another build registers gets the global
+cap. The
 first deadline of
 the run is frozen into each decision. That is the run deadline or the chain
 deadline. No remote local attempt starts past it, as no inline attempt
@@ -3950,6 +3956,14 @@ rt.run_until_blocked(exec).await?;
 The SQLite crate turns on `autumn-harvest/unified-dag-execution`, so a
 `#[dag]` in an app on this backend always lowers.
 
+A stored DAG (issue #3202) is a DAG in a JSON document. It runs on this
+backend with no new build. Register `autumn_harvest::stored_dag::workflow_info()`
+and the activities, and start `harvest_stored_dag` with a `StoredDagStart`.
+`SqliteDagStore` keeps the versions and the active pointer, as the Postgres
+store does. Its `open`, `open_in_memory` and `with_connector` work as those
+of `SqliteOverlayLog`. It needs the `stored-dags` feature of this crate. See
+[`docs/stored-dags.md`](stored-dags.md).
+
 The plugin serves a retry from a node,
 `POST /dags/{dag_name}/runs/{run_exec_id}/retry`. It forks the failed run
 through the reset above, with the Postgres plan and texts.
@@ -4606,10 +4620,12 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   id, or drains it at the cursor, so the batch matches as it did on the
   tail that the decision read. A tail with an event of another cycle is
   stale. So no foreign event runs a local body twice.
-- **Postgres differs here.** Postgres commits the schedule of a local
-  activity before its body runs. A foreign append that takes the event id
-  of a later attempt makes the task re-drive, and the re-drive runs the
-  body again. This is a Postgres gap. SQLite keeps the attempts.
+- **Postgres keeps the attempts too.** Postgres commits the schedule of
+  a local activity before its body runs. A foreign append can take the
+  event id of a later attempt. The worker then appends the attempt after
+  the foreign events, so no re-drive runs the body again. A Postgres timer
+  fires only in the ingest of a claim, so a timer fire never lands in a
+  local body.
 - **A verdict waits until its settle commits.** The driver keeps the
   decision of a verdict whose local body ran and whose settle fails, such
   as on a full disk. The drive then publishes no fresh decision, and the
@@ -4636,10 +4652,13 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   driver published, and the older rows go. A row of a closed run is not
   adopted and goes. A verdict that settles nothing, such as a stale one,
   loses its decision, and its row goes in the same sync.
-- **Postgres differs on a failed commit.** A Postgres worker runs a local
-  activity inline. A failed commit of its workflow task completion leaves
-  the task to its lease, and the next claim runs the body again. SQLite
-  keeps the verdict and runs the body once.
+- **Postgres keeps a result over a failed commit in one process.** A
+  Postgres worker runs a local activity inline. It retries a failed commit
+  of the result in place. A result that outlasts those retries stays in
+  the worker for 10 minutes, and its next claim of the task commits that
+  result with no body. A claim of another worker process, or a claim after
+  a restart, runs the body again. That is a Postgres gap. SQLite keeps the
+  verdict in the market row, so the body runs once.
 - **A decision of a dead claimant returns.** The sweep returns it as it
   returns an activity claim. At the poison-pill threshold the driver fails
   the run as a poison pill, with a dead letter, as the Postgres reclaimer

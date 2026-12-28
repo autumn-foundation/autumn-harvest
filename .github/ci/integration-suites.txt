@@ -191,6 +191,7 @@ linux        autumn-harvest         integration                      -          
 linux        autumn-harvest         integration                      -                          lineage_store_tests
 linux        autumn-harvest         integration                      -                          llm_budget_tests
 linux        autumn-harvest         integration                      -                          llm_spend_tenant_window_perf
+linux        autumn-harvest         integration                      -                          local_attempt_settle_tests
 linux        autumn-harvest         integration                      -                          lost_claim_attempt_metrics_tests
 linux        autumn-harvest         integration                      -                          mesh_spend_window_perf
 linux        autumn-harvest         integration                      -                          metrics_integration
@@ -281,6 +282,7 @@ linux        autumn-harvest         integration                      -          
 linux        autumn-harvest         integration                      -                          start_source_tests
 linux        autumn-harvest         integration                      -                          sticky_default_tests
 linux        autumn-harvest         integration                      -                          sticky_routing_tests
+linux        autumn-harvest         integration                      -                          stored_dag_store_db_tests
 linux        autumn-harvest         integration                      -                          stream_append_count_perf
 linux        autumn-harvest         integration                      -                          table_split_db_tests
 linux        autumn-harvest         integration                      -                          telemetry_span_tests

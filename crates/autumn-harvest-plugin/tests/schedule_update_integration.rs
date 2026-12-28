@@ -6,9 +6,13 @@
 //! immutability, DAG-row rejection, the #350 fire-claim 409, audit rows, and
 //! immediate list visibility.
 
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
+use diesel_async::SimpleAsyncConnection;
 use jiff_diesel::ToDiesel;
 use std::sync::Arc;
 use std::time::Duration;
+use test_postgres::TestPg;
 
 use autumn_harvest::builder::WorkerConfig;
 use autumn_harvest::info::WorkflowInfo;
@@ -33,10 +37,6 @@ use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use jiff::Timestamp;
 use serde_json::{Value, json};
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -58,16 +58,15 @@ type HarvestApiApp = axum::Router;
 
 // ── Harness ───────────────────────────────────────────────────────────────────
 
-async fn setup_test_database_url() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql().into_bytes())
-        .with_tag("16")
-        .start()
+async fn setup_test_database_url() -> (String, TestPg) {
+    let container = TestPg::empty("schedule_update").await;
+    container
+        .connect()
         .await
-        .expect("failed to start Postgres container");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+        .batch_execute(&init_sql())
+        .await
+        .expect("apply the schema without harvest_start_throttle");
+    let url = container.url().to_owned();
     // The `to_regclass` path is under test only while the table is absent.
     let mut conn = connect(&url).await;
     let present: bool = diesel::select(diesel::dsl::sql::<diesel::sql_types::Bool>(

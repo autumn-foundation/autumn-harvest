@@ -64,6 +64,13 @@ async fn tf_slow_source(_ctx: &WorkflowContext, input: Value) -> Result<Value, S
     Ok(input)
 }
 
+/// A source type that waits for `go`, so its second decision can stall.
+#[workflow]
+async fn tf_waiting_source(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(input)
+}
+
 /// A source type whose result does not encode.
 #[workflow]
 async fn tf_unsealable_source(_ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
@@ -228,6 +235,43 @@ async fn a_threshold_cut_starts_the_target_with_the_declared_values() {
     let id = failed_trigger(&mut rt, "tf_slow_source", TerminalState::Failed);
     let source = start_on_far(&mut rt, "tf_slow_source");
     drive_through_failures(&mut rt, &mut far, &path, source).await;
+
+    assert_eq!(run_state(&path, source), "FAILED");
+    assert_eq!(admitted(&path, id, source), Some(declared_facts()));
+}
+
+// A claim that stalls at the strike threshold fails the run. The stall cut
+// has no verdict. It reads the frozen policy of the last verdict of the run,
+// so the target of the failure keeps the declared values of the decider.
+#[tokio::test]
+async fn a_stall_cut_starts_the_target_with_the_policy_of_the_last_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stall.db");
+    let (mut rt, clock) = driver(&path);
+    rt.register_workflow(&tf_waiting_source_info());
+    rt.set_poison_pill_threshold(1);
+    let mut far = failed_decider(&tf_waiting_source_info());
+    let id = failed_trigger(&mut rt, "tf_waiting_source", TerminalState::Failed);
+    let source = start_on_far(&mut rt, "tf_waiting_source");
+
+    // The first verdict settles, and the run waits for `go`.
+    rt.poll_once().await.unwrap();
+    let decisions = rt.take_remote_decisions();
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    let verdict = far.decide_remote(&decisions[0]).await;
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    assert_eq!(run_state(&path, source), "RUNNING");
+
+    // The next decision goes to a claimant that stalls.
+    rt.send_signal(source, "go", json!(null)).unwrap();
+    rt.poll_once().await.unwrap();
+    let decisions = rt.take_remote_decisions();
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    let key = decisions[0].key();
+    assert!(!rt.remote_decision_stalled(&key, 1));
+    clock.advance(121_000);
+    assert!(rt.remote_decision_stalled(&key, 1));
+    assert!(rt.cut_stalled_remote_decision(&key).unwrap());
 
     assert_eq!(run_state(&path, source), "FAILED");
     assert_eq!(admitted(&path, id, source), Some(declared_facts()));

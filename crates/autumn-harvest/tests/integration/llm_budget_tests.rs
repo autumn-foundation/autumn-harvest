@@ -279,7 +279,7 @@ struct Harness {
     registry: Arc<HandlerRegistry>,
     worker: Arc<autumn_harvest::worker::Worker>,
     handle: Option<tokio::task::JoinHandle<()>>,
-    _container: Option<testcontainers::ContainerAsync<testcontainers_modules::postgres::Postgres>>,
+    _container: Option<crate::test_postgres::TestPg>,
 }
 
 impl Harness {

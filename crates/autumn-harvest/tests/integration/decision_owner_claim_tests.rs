@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::decision_owner::{
     self, Acquisition, DecisionPartition, EnableOwnerMode, OwnedPartitions, OwnerHolder, OwnerKey,
     OwnerLeaseConfig, OwnerLeaseTtl, OwnerLoop,
@@ -22,8 +23,6 @@ use autumn_harvest::worker::{DbPool, Worker, WorkerRuntimeConfig};
 use diesel::QueryableByName;
 use diesel::sql_types::{BigInt, Integer, Text};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
-use testcontainers::ContainerAsync;
-use testcontainers_modules::postgres::Postgres;
 
 use crate::integration_e2e::{
     build_test_pool, setup_test_database_url, spawn_test_worker,
@@ -37,7 +36,7 @@ const STEPS: [&str; 3] = ["owner_step_a", "owner_step_b", "owner_step_c"];
 /// A migrated database that one test owns, and how to drop it.
 pub struct OwnDb {
     pub url: String,
-    _container: Option<ContainerAsync<Postgres>>,
+    _container: Option<TestPg>,
     name: Option<String>,
 }
 
