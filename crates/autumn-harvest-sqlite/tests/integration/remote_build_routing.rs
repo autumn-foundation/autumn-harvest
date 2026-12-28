@@ -310,3 +310,42 @@ async fn a_verdict_of_a_build_that_a_revoked_pair_names_does_not_settle() {
     let history = rt.load_history(exec).unwrap();
     assert_replays("rb_waiter", rb_waiter_info().handler, history).await;
 }
+
+// A storage fault in the build read of a settle keeps the decision. The
+// caller gives the same verdict again, so a local body that ran never runs
+// a second time. Twin: Postgres settles a decision in the workflow task of
+// a compatible worker, which reads no compat pair at the settle.
+#[tokio::test]
+async fn a_storage_fault_in_the_build_read_keeps_the_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fault.db");
+    let mut rt = SqliteRuntime::open(&path).unwrap();
+    register(&mut rt);
+    rt.set_worker_build("v1");
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+    rt.set_decision_market(true);
+    rt.set_build_policy("default", "v2", None, uuid::Uuid::new_v4())
+        .unwrap();
+    let mut new = decider("v2");
+    let exec = start(&mut rt, "rb_waiter", json!(0));
+    drive(&mut rt, &mut new, exec, 4).await;
+    rt.send_signal(exec, "go", json!("done")).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let decision = rt.take_remote_decisions().remove(0);
+    let verdict = new.decide_remote(&decision).await;
+
+    let side = rusqlite::Connection::open(&path).unwrap();
+    side.execute_batch("ALTER TABLE harvest_build_compat RENAME TO compat_away")
+        .unwrap();
+    let fault = rt.apply_remote_decision(verdict.clone()).await;
+    assert!(fault.is_err(), "the build read fails: {fault:?}");
+    assert!(
+        rt.remote_decision_waits(&decision.decision_id),
+        "the decision still waits after a storage fault"
+    );
+
+    side.execute_batch("ALTER TABLE compat_away RENAME TO harvest_build_compat")
+        .unwrap();
+    assert!(rt.apply_remote_decision(verdict).await.unwrap());
+    assert_eq!(state_of(&rt, exec), "COMPLETED");
+}

@@ -1381,8 +1381,16 @@ impl SqliteRuntime {
         // driver reads from the verdict. A decider whose build a revoked
         // compat pair no longer lets run the run decided it with the wrong
         // code. Neither verdict settles unless its local body ran. The next
-        // drive publishes a fresh decision, with the builds of now.
-        let allowed = crate::build_routing::allowed_builds_of_run(&self.conn, exec)?;
+        // drive publishes a fresh decision, with the builds of now. A storage
+        // fault in this read keeps the decision, as a failed settle does. So
+        // a local body that ran never runs again.
+        let allowed = match crate::build_routing::allowed_builds_of_run(&self.conn, exec) {
+            Ok(allowed) => allowed,
+            Err(err) => {
+                self.remote_decisions.keep(outstanding);
+                return Err(err);
+            }
+        };
         if !verdict.settles_under(outstanding.decision.min_revision, allowed.as_deref()) {
             tracing::info!(
                 execution_id = %exec,
