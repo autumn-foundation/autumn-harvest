@@ -104,8 +104,8 @@ measured = "unmeasured"
 ["migrate"]
 driver = "setup"
 backend = ["sqlite"]
-kind = ["ddl", "write"]
-tables = ["harvest_executions", "harvest_row_marks", "harvest_schedules", "harvest_tasks"]
+kind = ["ddl"]
+tables = ["harvest_executions", "harvest_schedules", "harvest_tasks"]
 measured = "unmeasured"
 
 ["seed_calendars"]
@@ -135,4 +135,11 @@ driver = "setup"
 backend = ["sqlite"]
 kind = ["ddl", "read"]
 tables = ["harvest_inbox_applied"]
+measured = "unmeasured"
+
+["add_row_marks"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl", "write"]
+tables = ["harvest_executions", "harvest_row_marks"]
 measured = "unmeasured"

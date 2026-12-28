@@ -254,86 +254,12 @@ impl Forward for ReadFile {
             FileRead::List(filter) => values(vec![file.list(filter).await?]),
             FileRead::Stalled(query) => values(file.stalled(query).await?),
             FileRead::Bloat(query) => values(file.history_bloat(query).await?),
-            FileRead::Schedules { recent_decisions } => {
-                let (schedules, backfills, decisions) = file
-                    .read(move |reader| {
-                        let schedules = reader.list_schedules()?;
-                        let backfills = reader.last_backfills()?;
-                        let mut decisions = Vec::new();
-                        if recent_decisions > 0 {
-                            for row in &schedules {
-                                let filter = autumn_harvest_sqlite::DecisionFilter::new()
-                                    .schedule_name(row.workflow_name.clone())
-                                    .limit(recent_decisions);
-                                decisions.push(reader.list_schedule_decisions(&filter)?);
-                            }
-                        }
-                        Ok((schedules, backfills, decisions))
-                    })
-                    .await?;
-                let ids = schedules
-                    .iter()
-                    .map(|row| file.schedule_id(&row.workflow_name))
-                    .collect();
-                values(vec![ScheduleFile {
-                    schedules,
-                    ids,
-                    slot: file.schedule_slot(),
-                    backfills,
-                    decisions,
-                }])
-            }
             FileRead::Ping => Ok(Vec::new()),
-            FileRead::QueueCoverage { now, filter } => {
-                let key = super::market::claim_state::key_of(file);
-                let read = file
-                    .read(move |reader| {
-                        Ok(QueueCoverageRead {
-                            key,
-                            demand: reader.pending_queue_demand(filter.as_deref())?,
-                            remote: reader.remote_tasks(now)?,
-                            paused: reader
-                                .list_paused_queues()?
-                                .into_iter()
-                                .map(|row| row.queue_name)
-                                .collect(),
-                        })
-                    })
-                    .await?;
-                values(vec![read])
-            }
-            FileRead::ShardHealth { now } => {
-                let key = super::market::claim_state::key_of(file);
-                let text = |error: autumn_harvest_sqlite::SqliteError| error.to_string();
-                let read = file
-                    .read(move |reader| {
-                        Ok(ShardHealthRead {
-                            key,
-                            missing_tables: reader.missing_schema_tables().map_err(text),
-                            claimable: reader.claimable_pending_by_queue(now).map_err(text),
-                            schedules: reader.list_schedules().map_err(text),
-                            dead_letters: reader.dead_letter_count().map_err(text),
-                            remote: reader.remote_tasks(now).map_err(text),
-                        })
-                    })
-                    .await?;
-                values(vec![read])
-            }
+            FileRead::Schedules { recent_decisions } => schedules_of(file, recent_decisions).await,
+            FileRead::QueueCoverage { now, filter } => queue_coverage_of(file, now, filter).await,
+            FileRead::ShardHealth { now } => shard_health_of(file, now).await,
             FileRead::StatusCounts { now, stalled, cap } => {
-                let key = super::market::claim_state::key_of(file);
-                let counts = file
-                    .read(move |reader| {
-                        Ok(StatusCounts {
-                            key,
-                            dlq_total: reader.dead_letter_count()?,
-                            dlq_newest_age_secs: reader.dead_letter_newest_age_secs(now)?,
-                            stalled_count: reader.count_stalled(&stalled, cap)?,
-                            claimable: reader.claimable_pending_by_queue(now)?,
-                            remote: reader.remote_tasks(now)?,
-                        })
-                    })
-                    .await?;
-                values(vec![counts])
+                status_counts_of(file, now, stalled, cap).await
             }
             FileRead::ScheduleRuns {
                 name,
@@ -418,6 +344,109 @@ impl Forward for ReadFile {
             ),
         }
     }
+}
+
+/// The answer of [`FileRead::Schedules`].
+async fn schedules_of(
+    file: &HarvestSqlite,
+    recent_decisions: u32,
+) -> Result<Vec<Value>, HarvestSqliteError> {
+    let (schedules, backfills, decisions) = file
+        .read(move |reader| {
+            let schedules = reader.list_schedules()?;
+            let backfills = reader.last_backfills()?;
+            let mut decisions = Vec::new();
+            if recent_decisions > 0 {
+                for row in &schedules {
+                    let filter = autumn_harvest_sqlite::DecisionFilter::new()
+                        .schedule_name(row.workflow_name.clone())
+                        .limit(recent_decisions);
+                    decisions.push(reader.list_schedule_decisions(&filter)?);
+                }
+            }
+            Ok((schedules, backfills, decisions))
+        })
+        .await?;
+    let ids = schedules
+        .iter()
+        .map(|row| file.schedule_id(&row.workflow_name))
+        .collect();
+    values(vec![ScheduleFile {
+        schedules,
+        ids,
+        slot: file.schedule_slot(),
+        backfills,
+        decisions,
+    }])
+}
+
+/// The answer of [`FileRead::QueueCoverage`].
+async fn queue_coverage_of(
+    file: &HarvestSqlite,
+    now: jiff::Timestamp,
+    filter: Option<String>,
+) -> Result<Vec<Value>, HarvestSqliteError> {
+    let key = super::market::claim_state::key_of(file);
+    let read = file
+        .read(move |reader| {
+            Ok(QueueCoverageRead {
+                key,
+                demand: reader.pending_queue_demand(filter.as_deref())?,
+                remote: reader.remote_tasks(now)?,
+                paused: reader
+                    .list_paused_queues()?
+                    .into_iter()
+                    .map(|row| row.queue_name)
+                    .collect(),
+            })
+        })
+        .await?;
+    values(vec![read])
+}
+
+/// The answer of [`FileRead::ShardHealth`].
+async fn shard_health_of(
+    file: &HarvestSqlite,
+    now: jiff::Timestamp,
+) -> Result<Vec<Value>, HarvestSqliteError> {
+    let key = super::market::claim_state::key_of(file);
+    let text = |error: autumn_harvest_sqlite::SqliteError| error.to_string();
+    let read = file
+        .read(move |reader| {
+            Ok(ShardHealthRead {
+                key,
+                missing_tables: reader.missing_schema_tables().map_err(text),
+                claimable: reader.claimable_pending_by_queue(now).map_err(text),
+                schedules: reader.list_schedules().map_err(text),
+                dead_letters: reader.dead_letter_count().map_err(text),
+                remote: reader.remote_tasks(now).map_err(text),
+            })
+        })
+        .await?;
+    values(vec![read])
+}
+
+/// The answer of [`FileRead::StatusCounts`].
+async fn status_counts_of(
+    file: &HarvestSqlite,
+    now: jiff::Timestamp,
+    stalled: autumn_harvest_sqlite::StalledQuery,
+    cap: i64,
+) -> Result<Vec<Value>, HarvestSqliteError> {
+    let key = super::market::claim_state::key_of(file);
+    let counts = file
+        .read(move |reader| {
+            Ok(StatusCounts {
+                key,
+                dlq_total: reader.dead_letter_count()?,
+                dlq_newest_age_secs: reader.dead_letter_newest_age_secs(now)?,
+                stalled_count: reader.count_stalled(&stalled, cap)?,
+                claimable: reader.claimable_pending_by_queue(now)?,
+                remote: reader.remote_tasks(now)?,
+            })
+        })
+        .await?;
+    values(vec![counts])
 }
 
 /// The one answer of `read` on `file`, decoded into `T`.

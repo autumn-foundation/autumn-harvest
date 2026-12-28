@@ -2110,8 +2110,13 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_inbox_applied_target(conn)?;
     add_remote_tasks(conn)?;
     add_frozen_columns(conn)?;
+    widen_ledger_model_check(conn).and_then(|()| add_row_marks(conn))
+}
+
+/// Add the row change count and its triggers to a file. See [`ROW_MARKS`].
+fn add_row_marks(conn: &Connection) -> SqliteResult<()> {
     conn.execute_batch(ROW_MARKS)?;
-    widen_ledger_model_check(conn)
+    Ok(())
 }
 
 /// The count of the run row changes that append no event.
