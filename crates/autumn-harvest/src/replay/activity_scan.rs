@@ -389,6 +389,7 @@ impl HistoryMatcher {
                     activity_id: id,
                     error,
                     attempt: _,
+                    retry_delay_ms: _,
                 } if *id == activity_id => {
                     failed_attempts += 1;
                     last_error = Some(error.clone());

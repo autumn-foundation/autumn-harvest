@@ -419,11 +419,13 @@ async fn a_retry_after_hint_sets_the_backoff() {
         matches!(state, RunState::Completed(ref v) if v == 6),
         "got {state:?}"
     );
-    // The stored error is the typed message, as on Postgres.
+    // The stored error is the typed message, as on Postgres. The event keeps
+    // the resolved backoff, the hint, as Postgres does.
     let history = rt.load_history(exec).unwrap();
     assert!(history.iter().any(|e| matches!(
         e,
-        WorkflowEvent::LocalActivityFailed { error, .. } if error == "busy"
+        WorkflowEvent::LocalActivityFailed { error, retry_delay_ms: Some(30_000), .. }
+            if error == "busy"
     )));
 }
 

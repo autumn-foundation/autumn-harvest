@@ -1773,7 +1773,10 @@ each `TimerFired` of that run, and the replay of the grant holds.
 **Local activities.** Register a `#[activity(local = true)]` fn as usual.
 `ctx.execute_local_activity` then appends `LocalActivityScheduled` and runs
 the body inline, after the decision commits. Each failed attempt appends
-`LocalActivityFailed`. Success appends `LocalActivityCompleted`. A terminal
+`LocalActivityFailed`. A retried attempt keeps its resolved backoff, a
+`retry_after` hint or the policy delay, in `retry_delay_ms`, as on
+Postgres. A Postgres cycle that a pause or a crash ends in the backoff
+reads it, and waits only the rest. Success appends `LocalActivityCompleted`. A terminal
 failure also appends `LocalActivityExhausted`. A crash resumes at the next
 attempt. Some limits apply:
 
