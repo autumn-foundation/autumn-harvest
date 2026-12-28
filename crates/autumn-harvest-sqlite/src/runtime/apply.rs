@@ -289,15 +289,7 @@ impl SqliteRuntime {
                 | WorkflowCommand::AwaitExternalWorkflow { .. }) => {
                     let at = clock.decided_at;
                     let effects = super::completion::terminal_effects!(self);
-                    let registry = composition::Registry {
-                        workflows: &self.workflows,
-                        policies: &self.workflow_policies,
-                        ceilings: self.run_ceilings,
-                        fire: Fire::All(&effects),
-                        metrics: effects.metrics,
-                        delivery: super::delivery_of(self.shard_identity.as_ref(), self.fleet_occupancy.is_some()),
-                        frozen: self.remote_decisions.frozen.as_ref(),
-                    };
+                    let registry = effects.registry(&self.workflows);
                     let changed =
                         composition::apply_command(&tx, &registry, exec, &mut starts, cmd, at)?;
                     produced |= changed;
