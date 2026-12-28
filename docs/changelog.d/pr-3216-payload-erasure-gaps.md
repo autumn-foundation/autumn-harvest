@@ -1,4 +1,4 @@
-## Fix — payload codec and erasure gaps of the SQLite parity work (issue #3195)
+## Fix — payload codec and erasure gaps of the SQLite parity work (PR #3216, issue #3195)
 
 Four gaps of the "payload store, codec, and erasure" section of issue #3195.
 The PR covers part of the issue and does not close it.
