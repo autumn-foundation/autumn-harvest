@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
+use autumn_harvest::activity_progress::ActivityProgressSink;
 use autumn_harvest::event::ForkEffects;
 use autumn_harvest::executor::LentCycle;
 use autumn_harvest::frame::boxed;
@@ -326,6 +327,8 @@ struct DecidedRemote<'a> {
     headers: &'a HashMap<String, String>,
     /// The effects of the last fork marker of the history, if any.
     fork: Option<ForkEffects>,
+    /// Where the live chunks of the local activity of the cycle go.
+    progress: Option<&'a std::sync::Arc<dyn ActivityProgressSink>>,
 }
 
 /// One published decision that waits for its verdict.
@@ -820,7 +823,27 @@ impl SqliteRuntime {
     /// The codecs of the runtime open the payloads of the decision in
     /// memory, and they seal each command payload of the verdict. A payload
     /// that does not open gives a failed task too.
+    ///
+    /// A local activity of the cycle sends its live chunks to the progress
+    /// sink of this runtime. A serving process that relays them to the
+    /// driver of the file calls [`Self::decide_remote_relaying`].
     pub async fn decide_remote(&mut self, decision: &RemoteDecision) -> RemoteVerdict {
+        let progress = self.activity_progress_sink();
+        self.decide_remote_relaying(decision, progress).await
+    }
+
+    /// As [`Self::decide_remote`], with `progress` as the sink of the live
+    /// chunks of the local activity of the cycle.
+    ///
+    /// The stream hub of the run lives on the driver of its file. So a
+    /// serving process gives a relay here, and the task market carries each
+    /// chunk to the driver, as it carries the chunks of a remote activity.
+    /// `None` drops the chunks.
+    pub async fn decide_remote_relaying(
+        &mut self,
+        decision: &RemoteDecision,
+        progress: Option<std::sync::Arc<dyn ActivityProgressSink>>,
+    ) -> RemoteVerdict {
         let handler = self.workflows.get(&decision.workflow_name).copied();
         let opened = handler.map(|handler| {
             remote_wire::open_decision(&self.payload_codecs, decision)
@@ -887,6 +910,7 @@ impl SqliteRuntime {
                             input: &plain_input,
                             headers: &headers,
                             fork,
+                            progress: progress.as_ref(),
                         };
                         boxed(|| self.record_remote_steps(decided, cycle)).await
                     }
@@ -1293,7 +1317,10 @@ impl SqliteRuntime {
         run: worker::LocalRun,
     ) -> RecordedLocal {
         let DecidedRemote {
-            decision, headers, ..
+            decision,
+            headers,
+            progress,
+            ..
         } = decided;
         let Some(spec) = self.activities.get(&run.name) else {
             return RecordedLocal {
@@ -1330,10 +1357,9 @@ impl SqliteRuntime {
             served_queues: None,
             worker_build: &self.worker_build,
             shard_label: 0,
-            // A local activity gets no progress sink on either backend, so
-            // its live chunks drop. The inline drive passes none to a local
-            // body either.
-            progress: None,
+            // The local body sends its live chunks here, as an inline local
+            // body sends them to the sink of its runtime.
+            progress: progress.cloned(),
         };
         record_local_attempt(
             decision.exec_id,
