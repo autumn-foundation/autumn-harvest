@@ -367,35 +367,21 @@ fn counting_metrics_tracks_hit_miss_independently() {
 
 #[cfg(feature = "db")]
 mod db_tests {
+    use crate::test_postgres::TestPg;
     use autumn_harvest::models::NewWorkflowExecution;
     use autumn_harvest::queue::{self, EnqueueParams, StickyHint, TaskType};
     use autumn_harvest::schema::harvest_workflow_executions;
     use autumn_harvest::types::ExecutionId;
     use diesel::sql_types::{Nullable, Text, Timestamptz};
-    use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+    use diesel_async::{AsyncPgConnection, RunQueryDsl};
     use std::time::Duration;
-    use testcontainers::ContainerAsync;
-    use testcontainers::ImageExt;
-    use testcontainers_modules::postgres::Postgres;
-    use testcontainers_modules::testcontainers::runners::AsyncRunner;
+
     use uuid::Uuid;
 
-    fn init_sql() -> Vec<u8> {
-        autumn_harvest::test_init_sql().as_bytes().to_vec()
-    }
-
-    async fn setup() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
-        let container = Postgres::default()
-            .with_init_sql(init_sql())
-            .with_tag("16")
-            .start()
-            .await
-            .expect("failed to start Postgres container");
-        let host = container.get_host().await.expect("host");
-        let port = container.get_host_port_ipv4(5432).await.expect("port");
-        let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-        let conn = AsyncPgConnection::establish(&url).await.expect("connect");
-        (conn, container)
+    async fn setup() -> (AsyncPgConnection, TestPg) {
+        let db = TestPg::migrated("sticky_routing").await;
+        let conn = db.connect().await;
+        (conn, db)
     }
 
     async fn insert_execution(conn: &mut AsyncPgConnection) -> ExecutionId {

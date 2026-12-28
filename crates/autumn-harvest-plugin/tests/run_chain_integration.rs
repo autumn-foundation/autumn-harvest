@@ -19,10 +19,13 @@
 
 #![allow(clippy::too_many_lines, clippy::similar_names)]
 
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 use autumn_harvest::schema::harvest_workflow_executions_ext;
 use autumn_harvest::table_split::SetExt;
 use jiff_diesel::ToDiesel;
 use std::sync::Arc;
+use test_postgres::TestPg;
 
 use autumn_harvest::scheduler::{DagCatalog, SchedulerMonitor};
 use autumn_harvest::schema::{harvest_events, harvest_workflow_executions};
@@ -44,32 +47,17 @@ use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
 
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
-}
-
 type HarvestApiApp = axum::Router;
 
-async fn setup_database() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres container should start");
-    let host = container.get_host().await.unwrap();
-    let port = container.get_host_port_ipv4(5432).await.unwrap();
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+async fn setup_database() -> (String, TestPg) {
+    let db = TestPg::migrated("run_chain_integration").await;
+    let url = db.url().to_owned();
+    (url, db)
 }
 
 fn build_pool(url: &str) -> DbPool {

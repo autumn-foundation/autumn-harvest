@@ -12,6 +12,7 @@
 //! (`scheduled_for`) for scheduled / backfilled / caught-up runs, and `None`
 //! for direct/manual API starts. Also verifies replay-stability.
 
+use crate::test_postgres::TestPg;
 use jiff_diesel::ToDiesel;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,14 +32,9 @@ use diesel::prelude::*;
 use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
-use diesel_async::SimpleAsyncConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use jiff::Timestamp;
 use serde_json::json;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
 /// Records `ctx.scheduled_time()` as an RFC3339 string (or null) in its output.
@@ -54,21 +50,11 @@ fn scheduled_time_recorder<'a>(
     })
 }
 
-async fn setup_db() -> (AsyncPgConnection, String, ContainerAsync<Postgres>) {
-    // Pin Postgres 16 like every other suite. The image default is 11.
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migration");
-    (conn, url, container)
+async fn setup_db() -> (AsyncPgConnection, String, TestPg) {
+    let db = TestPg::migrated("scheduled_time").await;
+    let conn = db.connect().await;
+    let url = db.url().to_owned();
+    (conn, url, db)
 }
 
 async fn arm_slot(conn: &mut AsyncPgConnection, wf_name: &str, secs_ago: i64) {

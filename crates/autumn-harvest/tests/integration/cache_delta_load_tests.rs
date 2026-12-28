@@ -14,8 +14,9 @@
 //! 4. With sticky routing *off* (empty cache), every task incurs a full reload,
 //!    giving ≈ N full reloads for N tasks on the same execution.
 //!
-//! All tests run against a real Postgres container via `testcontainers`.
+//! All tests run against a real Postgres database (`TestPg`).
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::cache::{CachedWorkflowState, WorkflowCache};
 use autumn_harvest::event::WorkflowEvent;
 use autumn_harvest::models::NewWorkflowExecution;
@@ -23,38 +24,18 @@ use autumn_harvest::schema::harvest_workflow_executions;
 use autumn_harvest::store;
 use autumn_harvest::types::{ActivityExecId, ExecutionId, TimerId};
 
-use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use jiff::Timestamp;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
 // Schema setup
 // ---------------------------------------------------------------------------
 
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
-}
-
-async fn setup_test_db() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container.get_host().await.expect("get host");
-    let port = container.get_host_port_ipv4(5432).await.expect("get port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    let conn = <AsyncPgConnection as AsyncConnection>::establish(&url)
-        .await
-        .expect("connect");
-
-    (conn, container)
+async fn setup_test_db() -> (AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("cache_delta_load").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
 async fn insert_execution(conn: &mut AsyncPgConnection, name: &str) -> ExecutionId {

@@ -1,5 +1,6 @@
 #![cfg(feature = "db")]
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::models::NewWorkflowExecution;
 use autumn_harvest::schema::harvest_workflow_executions;
 use autumn_harvest::signal::{
@@ -7,42 +8,11 @@ use autumn_harvest::signal::{
 };
 use autumn_harvest::types::ExecutionId;
 use diesel_async::RunQueryDsl;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
-}
-
-async fn setup_test_db() -> (
-    diesel_async::AsyncPgConnection,
-    testcontainers::ContainerAsync<Postgres>,
-) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container
-        .get_host()
-        .await
-        .expect("failed to get container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get container port");
-    let database_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-
-    let conn = <diesel_async::AsyncPgConnection as diesel_async::AsyncConnection>::establish(
-        &database_url,
-    )
-    .await
-    .expect("failed to connect to Postgres container");
-
-    (conn, container)
+async fn setup_test_db() -> (diesel_async::AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("signal").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
 #[tokio::test]
