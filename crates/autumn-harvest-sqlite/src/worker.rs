@@ -611,34 +611,25 @@ pub async fn run_remote_task_held<'s>(
     // they record here, as the Postgres worker of the body records them.
     let attempt_overrun = run.silent || start_to_close_exceeded(elapsed, claimed.start_to_close_ms);
     let past_publish_close = !attempt_overrun && timed_out == Some(TimeoutType::ScheduleToClose);
-    let attempt = if run.silent {
-        Some((
-            elapsed,
-            Some(timeout_failure(&claimed, TimeoutType::Heartbeat)),
-        ))
-    } else if past_publish_close {
-        None
-    } else {
-        match timed_out {
-            Some(timeout) => Some((elapsed, Some(timeout_failure(&claimed, timeout)))),
-            None => Some((elapsed, attempt_failure(&claimed, &outcome, false))),
-        }
-    };
-    let breaker = if past_publish_close {
-        None
-    } else if attempt_overrun {
-        Some(AttemptOutcome::RetryableFailure)
-    } else {
-        Some(breaker_outcome(&claimed, &outcome))
-    };
     let records = RemoteRecords {
         metrics: recorder.metrics,
         build: recorder.build,
         name: task.name.clone(),
         queue: task.queue.clone(),
-        attempt,
+        attempt: held_attempt(
+            &claimed,
+            elapsed,
+            (run.silent, past_publish_close, timed_out),
+            &outcome,
+        ),
         ticket,
-        breaker,
+        breaker: if past_publish_close {
+            None
+        } else if attempt_overrun {
+            Some(AttemptOutcome::RetryableFailure)
+        } else {
+            Some(breaker_outcome(&claimed, &outcome))
+        },
     };
     let llm_calls = crate::llm_ledger::fill_unset_latency(run.llm_calls, elapsed);
     // Only a completion stores its entries, as inline.
@@ -663,6 +654,27 @@ pub async fn run_remote_task_held<'s>(
         ..RemoteResult::without_body(task, serve.worker_id, outcome)
     };
     (result, Some(records))
+}
+
+/// The attempt metric that a remote body of `task` holds: its runtime and
+/// its failure. A silent body failed on its heartbeat timeout. A body past
+/// the total deadline of its publish holds none, because the driver
+/// records it by the deadline in force.
+fn held_attempt(
+    task: &ClaimedTask,
+    elapsed: std::time::Duration,
+    (silent, past_publish_close, timed_out): (bool, bool, Option<TimeoutType>),
+    outcome: &Result<Value, String>,
+) -> Option<(std::time::Duration, Option<(String, bool)>)> {
+    if past_publish_close && !silent {
+        return None;
+    }
+    let failure = match (silent, timed_out) {
+        (true, _) => Some(timeout_failure(task, TimeoutType::Heartbeat)),
+        (false, Some(timeout)) => Some(timeout_failure(task, timeout)),
+        (false, None) => attempt_failure(task, outcome, false),
+    };
+    Some((elapsed, failure))
 }
 
 /// The deadline that the remote task `task` passed at `now`, if any.

@@ -1289,7 +1289,7 @@ async fn the_held_records_of_a_body_record_only_at_a_commit() {
     assert_eq!(driver_breaker(&rt, &task.name).rolling_failure_count, 0);
 
     served_held(&copy, &info, &shared, &metrics, |records, _| {
-        records.commit()
+        records.commit();
     })
     .await;
     assert_eq!(spy.of("attempt"), [served_attempt(ActivityStatus::Failed)]);
