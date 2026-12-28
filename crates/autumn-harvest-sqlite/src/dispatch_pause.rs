@@ -162,7 +162,7 @@ const fn delete_sql(hold: Hold) -> &'static str {
 ///   commands after the results that it reads.
 ///
 /// A run that only waits for a timer, an activity or a child counts no
-/// task, as a Postgres run with no workflow task counts none. One known
+/// task. A Postgres run with no workflow task counts none too. One known
 /// difference stays: a drive that reads a result and adds no command leaves
 /// the result as the newest event. That run counts until its next result or
 /// command, while Postgres counts it no more.

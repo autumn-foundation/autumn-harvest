@@ -277,8 +277,8 @@ async fn the_circuit_list_and_get_show_each_declared_breaker() {
     );
 }
 
-/// Twin of the SQLite test of the same name: the create, list and lift path
-/// of the gate routes, with the refusals and the audit rows.
+/// Twin of the SQLite test of the same name. It covers the create, list and
+/// lift path of the gate routes, with the refusals and the audit rows.
 #[tokio::test]
 async fn a_gate_round_trips_through_the_admin_routes() {
     let (url, _container) = setup_database().await;
