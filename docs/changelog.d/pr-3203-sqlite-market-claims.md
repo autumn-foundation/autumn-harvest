@@ -37,7 +37,9 @@ and fixes one flaky test.
   holds the attempt metric and the breaker outcome of its body
   (`run_remote_task_held`, `RemoteRecords`) until its post answers. A post
   that finds the reason `expired` discards them, so the driver alone
-  records the timed-out attempt and counts the breaker. A give back at a
+  records the timed-out attempt and counts the breaker. A post whose claim
+  a sweep returned discards them too when the reclaim recorded the
+  attempt (`reclaim_records_attempt`). A give back at a
   stop writes `stopped`, and the driver returns it with the new
   `SqliteRuntime::return_stopped_remote_task`, which records no attempt.
 - **Flaky test.** `a_drain_deadline_releases_a_market_claim_without_a_strike`

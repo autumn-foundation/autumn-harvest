@@ -846,14 +846,15 @@ async fn a_new_publish_clears_the_return_reason() {
 /// `take` runs while the body waits. The gate then opens, and the serving
 /// loop posts and settles its records. Returns the attempt metrics of the
 /// serving process and the return reason of the row.
-async fn race_gated(take: bool) -> (usize, Option<String>) {
+async fn race_gated(lose: Lose, gated_task: RemoteTask) -> (usize, Option<String>) {
+    let take = lose != Lose::Nothing;
     let _one = GATED_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let mut bare = bare_market(dir.path());
     bare.flush = Duration::from_secs(600);
     let market = Arc::new(bare);
     market.ready().await.unwrap();
-    market.publish("slot-0", &task("gated")).await.unwrap();
+    market.publish("slot-0", &gated_task).await.unwrap();
     let admit = admit_claims(&market);
     let attempts = Arc::new(Attempts::default());
     let mut serving = serving(&market, dir.path()).await;
@@ -867,10 +868,14 @@ async fn race_gated(take: bool) -> (usize, Option<String>) {
     })
     .await;
 
-    if take {
-        let row = market.rows_of("slot-0").await.unwrap().remove(0);
-        assert!(market.take_for_expiry(&row).await.unwrap());
-        assert!(!market.take_for_expiry(&row).await.unwrap(), "fenced");
+    let row = market.rows_of("slot-0").await.unwrap().remove(0);
+    match lose {
+        Lose::Nothing => {}
+        Lose::Expiry => {
+            assert!(market.take_for_expiry(&row).await.unwrap());
+            assert!(!market.take_for_expiry(&row).await.unwrap(), "fenced");
+        }
+        Lose::Sweep => assert!(market.strike(&row, "RETURNED", None).await.unwrap()),
     }
     GATE.add_permits(1);
     wait_until(Duration::from_secs(10), || {
@@ -895,6 +900,14 @@ async fn race_gated(take: bool) -> (usize, Option<String>) {
     )
 }
 
+/// What takes the claim of a [`gated`] body while it waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lose {
+    Nothing,
+    Expiry,
+    Sweep,
+}
+
 /// The market expiry takes a claim while its body runs, and the body then
 /// ends. The post finds the claim gone and the reason `expired`. So the
 /// serving process records no attempt: the driver of the expiry records it.
@@ -902,7 +915,7 @@ async fn race_gated(take: bool) -> (usize, Option<String>) {
 /// `activity_timeout_retry_tests::a_failed_write_on_a_held_claim_leaves_the_count_to_the_enforcer`.
 #[tokio::test]
 async fn an_expiry_that_takes_the_claim_leaves_the_attempt_to_the_driver() {
-    let (attempts, reason) = race_gated(true).await;
+    let (attempts, reason) = race_gated(Lose::Expiry, task("gated")).await;
     assert_eq!(reason.as_deref(), Some("expired"));
     assert_eq!(attempts, 0, "the serving process records nothing");
 }
@@ -911,7 +924,7 @@ async fn an_expiry_that_takes_the_claim_leaves_the_attempt_to_the_driver() {
 /// once.
 #[tokio::test]
 async fn a_post_that_wins_the_race_records_the_attempt_once() {
-    let (attempts, reason) = race_gated(false).await;
+    let (attempts, reason) = race_gated(Lose::Nothing, task("gated")).await;
     assert_eq!(reason, None);
     assert_eq!(attempts, 1);
 }
@@ -937,4 +950,28 @@ async fn a_give_back_at_a_stop_writes_the_reason_stopped() {
     stop.cancel();
     loops.await.unwrap();
     admit.abort();
+}
+
+/// A sweep returns the claim of a live but silent claimant, and its body
+/// then ends. The task has a heartbeat timeout, so the reclaim on the
+/// driver records the attempt. The serving process records nothing. Twin
+/// of `poison_pill_tests::orphan_at_threshold_is_quarantined`, whose
+/// enforcer counts the timeout of a dead worker.
+#[tokio::test]
+async fn a_sweep_that_takes_a_timed_claim_leaves_the_attempt_to_the_driver() {
+    let timed = RemoteTask {
+        heartbeat_timeout_ms: Some(1_000),
+        ..task("gated")
+    };
+    let (attempts, reason) = race_gated(Lose::Sweep, timed).await;
+    assert_eq!(reason, None);
+    assert_eq!(attempts, 0, "the reclaim on the driver records it");
+}
+
+/// A sweep returns the claim of a task with no attempt timeout. No reclaim
+/// records such an attempt, so the serving process records its body once.
+#[tokio::test]
+async fn a_sweep_that_takes_an_untimed_claim_leaves_the_attempt_to_the_body() {
+    let (attempts, _) = race_gated(Lose::Sweep, task("gated")).await;
+    assert_eq!(attempts, 1);
 }

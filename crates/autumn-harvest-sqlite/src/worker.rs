@@ -1039,6 +1039,14 @@ pub fn record_reclaimed_attempt(
     true
 }
 
+/// Whether a reclaim of a started claim of the remote task `task` records
+/// its attempt on the driver, see [`reclaimed_timeout`]. A serving process
+/// whose claim a sweep returned then records nothing for its body.
+#[must_use]
+pub fn reclaim_records_attempt(task: &crate::remote_task::RemoteTask) -> bool {
+    reclaimed_timeout(&task.to_claimed()).is_some()
+}
+
 /// The timeout that the Postgres enforcer fires on a started `task` whose
 /// worker died, see [`record_reclaimed_attempt`].
 #[must_use]

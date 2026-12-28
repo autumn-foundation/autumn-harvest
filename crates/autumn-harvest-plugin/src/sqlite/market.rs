@@ -272,10 +272,9 @@ const DECISION_ADMITTED: &str = "true";
 const FENCE: &str = "target_key = ? AND task_id = ? AND attempt = ? AND reclaims = ? \
      AND claimant = ? AND state = 'RUNNING'";
 
-/// The claim of [`FENCE`] after the market expiry took it. It binds the same
-/// values.
-const EXPIRED_FENCE: &str = "target_key = ? AND task_id = ? AND attempt = ? AND reclaims = ? \
-     AND claimant = ? AND state = 'RETURNED' AND return_reason = 'expired'";
+/// The claim fields of the row of one task: `target_key`, then `task_id`.
+const CLAIM_OF_SQL: &str = "SELECT attempt, reclaims, claimant, state, return_reason \
+     FROM harvest_fleet_tasks WHERE target_key = ? AND task_id = ?";
 
 /// The most tasks that one pass of a driver publishes.
 const PUBLISH_BATCH: usize = 64;
@@ -441,6 +440,21 @@ struct Candidate {
     /// The publish time of the row, the first key of the claim order.
     #[diesel(sql_type = BigInt)]
     posted_at: i64,
+}
+
+/// The claim fields of a row, as [`CLAIM_OF_SQL`] reads them.
+#[derive(diesel::QueryableByName)]
+struct ClaimOfRow {
+    #[diesel(sql_type = BigInt)]
+    attempt: i64,
+    #[diesel(sql_type = BigInt)]
+    reclaims: i64,
+    #[diesel(sql_type = Nullable<Text>)]
+    claimant: Option<String>,
+    #[diesel(sql_type = Text)]
+    state: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    return_reason: Option<String>,
 }
 
 /// The admission column of a claim.
@@ -2103,18 +2117,48 @@ impl Market {
         Ok(changed > 0)
     }
 
-    /// Whether the market expiry took the claim `fence`. A returned row
-    /// keeps its reason for [`RETURNED_KEEP`], so a claimant reads it after
-    /// a failed post.
-    async fn expired(&self, fence: &ClaimFence<'_>) -> Result<bool, String> {
-        let sql = format!("SELECT admission FROM harvest_fleet_tasks WHERE {EXPIRED_FENCE}");
-        let query = diesel::sql_query(sql).into_boxed::<autumn_web::db::RuntimeBackend>();
+    /// Whether a driver records the attempt of the lost claim `claim`, read
+    /// after a failed post.
+    ///
+    /// - The market expiry took the claim: the row holds the claim,
+    ///   `RETURNED` with the reason `expired`. The expiry recorded the
+    ///   attempt.
+    /// - A sweep returned the claim: the row holds the claim, `RETURNED`
+    ///   with no reason, or the row holds the same attempt with more
+    ///   reclaims. The reclaim records the attempt when the task has a
+    ///   heartbeat or a start-to-close timeout, as the Postgres timeout
+    ///   enforcer does.
+    ///
+    /// Any other loss leaves the attempt to the claimant. A returned row
+    /// keeps its reason for [`RETURNED_KEEP`], or until a new publish.
+    async fn driver_counts(&self, claim: &Claim) -> Result<bool, String> {
+        let fence = claim.fence();
         let mut conn = self.conn().await?;
-        let rows: Vec<AdmissionRow> = fenced(query, fence)
+        let rows: Vec<ClaimOfRow> = diesel::sql_query(CLAIM_OF_SQL)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(fence.target_key.to_owned())
+            .bind::<Text, _>(fence.key.task_id.clone())
             .load(&mut conn)
             .await
             .map_err(|error| format!("task market read: {error}"))?;
-        Ok(!rows.is_empty())
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(false);
+        };
+        let reclaim_counts = autumn_harvest_sqlite::reclaim_records_attempt(&claim.task);
+        if row.attempt != i64::from(fence.key.attempt) {
+            return Ok(false);
+        }
+        if row.reclaims > i64::from(fence.key.reclaims) {
+            return Ok(reclaim_counts);
+        }
+        let same = row.reclaims == i64::from(fence.key.reclaims)
+            && row.claimant.as_deref() == Some(fence.claimant)
+            && row.state == "RETURNED";
+        Ok(match (same, row.return_reason.as_deref()) {
+            (true, Some(reason)) => reason == ReturnReason::Expired.as_str(),
+            (true, None) => reclaim_counts,
+            (false, _) => false,
+        })
     }
 
     /// Give back the claim `fence`, under which no body ran, with no crash
@@ -3128,16 +3172,16 @@ impl Serving {
         posted: bool,
         records: autumn_harvest_sqlite::RemoteRecords<'_>,
     ) {
-        let expired = !posted
+        let driver_counts = !posted
             && self
                 .market
-                .expired(&claim.fence())
+                .driver_counts(claim)
                 .await
                 .unwrap_or_else(|error| {
-                    tracing::warn!(%error, "harvest-sqlite cannot read a task market expiry");
+                    tracing::warn!(%error, "harvest-sqlite cannot read a lost task market claim");
                     false
                 });
-        if expired {
+        if driver_counts {
             records.discard();
         } else {
             records.commit();

@@ -4454,8 +4454,10 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   post answers. A post that took the result records them. A post that
   finds the reason `expired` records nothing: the driver recorded the
   timed-out attempt and counted its breaker, as the Postgres timeout
-  enforcer does. A post that lost its claim to another path still
-  records, as before. The returned row keeps its reason for ten minutes,
+  enforcer does. A post whose claim a sweep returned records nothing when
+  the task has a heartbeat or a start-to-close timeout, because the
+  reclaim recorded the attempt. A post that lost its claim to another
+  path still records, as before. The returned row keeps its reason for ten minutes,
   so a slow claimant still reads it.
 - **A body whose claim is gone stops.** Each heartbeat flush checks the
   fence of the claim, also with no new details. When a sweep, a close or
