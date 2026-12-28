@@ -720,6 +720,47 @@ fn control_objects(dir: &Path) -> Vec<String> {
     objects
 }
 
+/// With a shared control file, the tokens live on the shared control
+/// database. A token that one host mints works on the host that takes the
+/// control slot over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_follows_the_shared_control_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot_with(
+        dir.path(),
+        &Options::replicated("host-a").sharing_control(),
+        HarvestPlugin::enable_api_tokens,
+    );
+    drop(a.control().await);
+    let minted = a
+        .client
+        .post("/harvest/admin/tokens")
+        .json(&json!({ "name": "reader", "scope": "read" }))
+        .send()
+        .await;
+    minted.assert_status(201);
+    let bearer = format!(
+        "Bearer {}",
+        minted.json::<Value>()["secret"].as_str().unwrap()
+    );
+    a.ship().await;
+
+    let b = boot_with(
+        dir.path(),
+        &Options::replicated("host-b")
+            .after_the_lease()
+            .sharing_control(),
+        HarvestPlugin::enable_api_tokens,
+    );
+    drop(b.control().await);
+    b.client
+        .get("/harvest/workflows")
+        .header("authorization", &bearer)
+        .send()
+        .await
+        .assert_ok();
+}
+
 /// With `ship_before_ack`, a write to the shared control file answers only
 /// after the replica holds it. A write that does not reach the replica
 /// gets the durability refusal.

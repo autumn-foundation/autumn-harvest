@@ -1214,6 +1214,38 @@ pub(crate) fn resolve_path(
     Ok(sibling_harvest_file(&target))
 }
 
+/// The file of the token, audit and sampling stores.
+///
+/// A shared control file moves between hosts, and a takeover replaces it
+/// with its replica. So with `shared_control` the stores live on the shared
+/// control database, which every host opens and no restore replaces.
+/// Without it, they live in the control Harvest file at `path`.
+///
+/// # Errors
+///
+/// Returns a refusal when `shared_control` is on and the control database
+/// is not a SQLite file.
+fn control_store_path(
+    state: &AppState,
+    path: &Path,
+    shared: bool,
+) -> autumn_web::AutumnResult<PathBuf> {
+    if !shared {
+        return Ok(path.to_path_buf());
+    }
+    state
+        .config()
+        .database
+        .url
+        .as_deref()
+        .and_then(sqlite_file_of)
+        .ok_or_else(|| {
+            AutumnError::service_unavailable_msg(
+                "harvest.sqlite.shared_control needs a file-backed SQLite database.url",
+            )
+        })
+}
+
 /// The file a SQLite URL names, or `None` for an in-memory database.
 ///
 /// It accepts the spellings autumn-web accepts: `sqlite:///path`,
@@ -1683,7 +1715,13 @@ async fn start(
     } else {
         Some(open_control(path.clone(), Arc::clone(&registry), spread.clone()).await?)
     };
-    let auth_store = install_control_stores(path.clone(), audit, slot, api_state).await?;
+    let auth_store = install_control_stores(
+        control_store_path(state, &path, shared)?,
+        audit,
+        slot,
+        api_state,
+    )
+    .await?;
     let boot = ControlBoot {
         state: state.clone(),
         slot: Arc::clone(slot),

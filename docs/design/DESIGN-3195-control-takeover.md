@@ -113,3 +113,9 @@ shutdown can stay local until the next owner.
 - Done: a write forwarded through the inbox that fails its replica ship
   keeps `NotDurable` on the wire (`Refusal::NotDurable`), so the `503` keeps
   `Retry-After`.
+
+## Stage 5 status
+
+- Done in PR 3237: with `shared_control`, the token, audit and sampling
+  stores open on the shared control database (`control_store_path`). Rows
+  in an older control file do not move.

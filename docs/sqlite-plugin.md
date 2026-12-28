@@ -1105,6 +1105,10 @@ and names the missing part.
   replica root of the slot fleet, under the epoch of the control slot.
   With `ship_before_ack`, a control file write answers only after the
   replica holds it, as a slot file write does.
+- The API tokens, the write audit and the sampling policies live on the
+  shared control database, not in the control file. So a token works on
+  every host and after a takeover. Tokens and audit rows in the control
+  file of an older boot do not move: mint the tokens again.
 - A host that takes the control slot restores the control file before it
   drives it. It restores when its own copy is missing, or when its copy
   is from an older epoch than the replica holds. Then the runs of the
