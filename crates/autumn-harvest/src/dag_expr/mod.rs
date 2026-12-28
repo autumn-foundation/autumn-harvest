@@ -98,6 +98,7 @@ pub const RESERVED: &[&str] = &[
     "if",
     "import",
     "in",
+    "is",
     "is_def_fn",
     "is_def_var",
     "is_shared",
