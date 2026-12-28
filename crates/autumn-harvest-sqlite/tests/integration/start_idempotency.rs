@@ -524,7 +524,7 @@ async fn a_fairness_key_on_a_deferred_start_is_refused() {
         ),
         other => panic!("a keyed deferral is refused: {other:?}"),
     }
-    assert!(f.rt.pending_starts().unwrap().is_empty());
+    assert_eq!(f.rt.pending_starts().unwrap().len(), 0);
 }
 
 /// A committed key replays its run after the type tightens. A lower input

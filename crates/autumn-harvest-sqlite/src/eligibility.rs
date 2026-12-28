@@ -21,7 +21,7 @@ use crate::remote_task::RemoteKey;
 pub const ELIGIBILITY_TASK_LIMIT: i64 = 1000;
 
 /// One task, as the eligibility rule reads it.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EligibilityTaskRow {
     /// The fence of the task. A remote task names its market row with it.
     pub key: RemoteKey,
@@ -58,7 +58,7 @@ impl EligibilityTaskRow {
 }
 
 /// The facts of one file for one queue or one task.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EligibilityFacts {
     /// The pending tasks, highest priority first, then the oldest first.
     /// A task read gives the one task in any state.

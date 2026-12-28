@@ -2,8 +2,8 @@
 //!
 //! A start stores both. Each activity task copies the priority, as a
 //! Postgres activity task copies the priority of its workflow task. A
-//! published task carries its priority, the fairness key of its run and the
-//! weight of that key in its file, so the market can claim by them. A child
+//! published task carries its priority, the key of its run and the weight
+//! of that key. The market claims by them. A child
 //! and a successor keep the key and start at the default priority.
 //! `set_task_priority` is the store side of `PATCH /tasks/{id}`.
 //!

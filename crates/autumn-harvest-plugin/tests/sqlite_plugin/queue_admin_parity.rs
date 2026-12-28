@@ -572,7 +572,7 @@ async fn a_terminal_task_answers_not_updated_without_audit() {
     assert_eq!(body["updated"], false);
     assert_eq!(body["priority"], "critical");
     assert_eq!(stored_priority(dir.path(), &task_id), 0);
-    assert!(audit_rows(&client, "task.reprioritize").await.is_empty());
+    assert_eq!(audit_rows(&client, "task.reprioritize").await.len(), 0);
 }
 
 /// Twin of `task_priority_integration::an_unknown_task_is_404_and_a_bad_request_is_400`.

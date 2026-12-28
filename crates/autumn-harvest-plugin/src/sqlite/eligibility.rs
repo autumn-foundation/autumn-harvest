@@ -4,9 +4,9 @@
 //! - `GET /admin/tasks/{id}/eligibility`
 //!
 //! Both need harvest admin, as on Postgres. Each Harvest file is one shard,
-//! as [`super::fanout`] names it. For each file, the route reads the facts
-//! of the file, the worker registry on the control database and the
-//! breakers of the driver of the file. Then it calls the rule of the
+//! as [`super::fanout`] names it. The route reads the facts of each file,
+//! the worker registry on the control database and the breakers of the
+//! driver. Then it calls the rule of the
 //! Postgres route, so both backends give one reason code for one fact.
 //!
 //! - A registry row is online when its heartbeat is fresh. It covers a
@@ -126,6 +126,7 @@ fn eligibility_task(task: &EligibilityTaskRow) -> EligibilityTask {
 
 /// The facts of one file, with each remote task that waits moved into the
 /// pending tasks.
+#[derive(Default)]
 struct FileFacts {
     facts: EligibilityFacts,
     breakers: (Vec<String>, HashMap<String, &'static str>),
@@ -280,15 +281,6 @@ async fn queue_eligibility(
         }
     }
     merge_shards(queue_name, shards, shard_errors).map(Json)
-}
-
-impl Default for FileFacts {
-    fn default() -> Self {
-        Self {
-            facts: EligibilityFacts::default(),
-            breakers: (Vec::new(), HashMap::new()),
-        }
-    }
 }
 
 /// `GET /admin/tasks/{id}/eligibility`. A bad id is a `400`. No file with

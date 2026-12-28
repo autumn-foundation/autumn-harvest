@@ -157,8 +157,8 @@ pub fn list(conn: &Connection, queue_name: &str) -> SqliteResult<Vec<FairnessWei
     rows.map(|row| into_weight(row?)).collect()
 }
 
-/// The claim order of a task in the task market: its priority, its
-/// fairness key and the weight of that key in the file of the task.
+/// The claim order of a task in the task market. It holds the priority,
+/// the fairness key and the weight of that key in the file of the task.
 ///
 /// The market lives on the control database, and each Harvest file keeps
 /// its own weights, as each Postgres shard does. So the file resolves the

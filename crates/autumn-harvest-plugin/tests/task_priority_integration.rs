@@ -300,7 +300,7 @@ async fn a_terminal_task_answers_not_updated_without_audit() {
     assert_eq!(body["updated"], false);
     assert_eq!(body["priority"], "critical");
     assert_eq!(stored_priority(&pool, task_id).await, 0);
-    assert!(audit_rows(&pool).await.is_empty());
+    assert_eq!(audit_rows(&pool).await.len(), 0);
 }
 
 // ── (c) ───────────────────────────────────────────────────────────────────────

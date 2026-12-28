@@ -263,7 +263,7 @@ pub fn task_intrinsic_impediment_reasons(
 /// Each backend loads its own rows into this shape. Then [`assess_shard`]
 /// gives the same answer for the same facts on both backends.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct EligibilityTask {
+pub struct EligibilityTask {
     /// `activity` or `workflow`.
     pub task_type: String,
     /// The activity type, or the workflow sentinel of a workflow task.
@@ -284,7 +284,7 @@ pub(crate) struct EligibilityTask {
 
 /// One online worker, as the eligibility rule reads it.
 #[derive(Debug, Clone)]
-pub(crate) struct EligibilityWorker<'a> {
+pub struct EligibilityWorker<'a> {
     /// The registry row of the worker. Its health is `Healthy`.
     pub row: &'a autumn_harvest::workers::WorkerRow,
     /// Whether the worker covers the shard of the facts.
@@ -293,7 +293,7 @@ pub(crate) struct EligibilityWorker<'a> {
 
 /// The facts of one shard that [`assess_shard`] reads.
 #[derive(Debug)]
-pub(crate) struct ShardFacts<'a> {
+pub struct ShardFacts<'a> {
     /// The queue of the report.
     pub queue_name: &'a str,
     /// The time of the read.
@@ -446,7 +446,7 @@ fn diagnosis_of(eligible: &[EligibleWorkerInfo], ineligible: &[IneligibleWorkerI
 
 /// The eligibility answer of one shard. Both backends call it, so they
 /// cannot drift on a reason code or a diagnosis.
-pub(crate) fn assess_shard(facts: ShardFacts<'_>) -> ShardEligibilityResponse {
+pub fn assess_shard(facts: ShardFacts<'_>) -> ShardEligibilityResponse {
     let queue_is_paused = facts.paused_queues.contains(facts.queue_name);
     // The worker short circuit has no task context. Its form of "this task
     // is held" is "the backlog holds a held task".
@@ -554,7 +554,7 @@ fn diagnosis_rank(diagnosis: &str) -> u8 {
 /// # Errors
 ///
 /// Returns a `503` when no shard answered.
-pub(crate) fn merge_shards(
+pub fn merge_shards(
     queue_name: String,
     shards: std::collections::BTreeMap<String, ShardEligibilityResponse>,
     mut shard_errors: Vec<EligibilityShardError>,
@@ -696,7 +696,7 @@ fn eligibility_task(
 /// `list()` prunes the failure window of each breaker and reads its phase.
 /// It never moves a phase, because only a dispatch does that. So this read
 /// is safe for a diagnostic route.
-pub(crate) fn breaker_facts(
+fn breaker_facts(
     registry: Option<&HandlerRegistry>,
 ) -> (Vec<String>, HashMap<String, &'static str>) {
     registry.map_or_else(Default::default, |registry| {

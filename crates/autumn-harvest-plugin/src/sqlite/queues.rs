@@ -518,7 +518,9 @@ async fn queue_fairness(
         .into_iter()
         .filter_map(|row| {
             let mut value = serde_json::to_value(row).ok()?;
-            value.as_object_mut()?.insert("shard_id".to_owned(), json!(control));
+            value
+                .as_object_mut()?
+                .insert("shard_id".to_owned(), json!(control));
             Some(value)
         })
         .collect();

@@ -530,7 +530,10 @@ pub(in crate::sqlite) async fn fairness_state(
         Err(error) if error.to_string().contains("no such table") => return Ok(Vec::new()),
         Err(error) => return Err(format!("task market read: {error}")),
     };
-    let clock = rows.iter().map(|row| row.last_start).fold(0.0_f64, f64::max);
+    let clock = rows
+        .iter()
+        .map(|row| row.last_start)
+        .fold(0.0_f64, f64::max);
     let mut state: Vec<_> = rows
         .into_iter()
         .map(|row| autumn_harvest::queue_fairness::FairnessKeyState {

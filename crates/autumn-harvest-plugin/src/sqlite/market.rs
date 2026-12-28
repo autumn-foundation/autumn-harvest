@@ -133,9 +133,9 @@ use super::workers::{Sighting, Workers};
 /// of an older build has priority 0, no key and the default weight.
 ///
 /// `harvest_fleet_fairness` holds the fair claim state of each key of a
-/// queue, as the Postgres `harvest_fairness_state` does: the virtual time
-/// `pass` at which the key may start next, and the start tag `last_start`
-/// of its last claim.
+/// queue, as the Postgres `harvest_fairness_state` does. `pass` is the
+/// virtual time at which the key may start next. `last_start` is the start
+/// tag of its last claim.
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     target_key    TEXT    NOT NULL,
@@ -323,8 +323,8 @@ const FAIR_IDLE_SQL: &str = "DELETE FROM harvest_fleet_fairness \
      WHERE NOT EXISTS (SELECT 1 FROM harvest_fleet_tasks t \
                        WHERE t.state = 'PENDING' AND t.queue = harvest_fleet_fairness.queue)";
 
-/// The weight that a row stores: the weight that the file resolved, or the
-/// default weight when it is out of the range of an override.
+/// The weight that a row stores. It is the weight that the file resolved.
+/// A weight out of the range of an override gives the default weight.
 fn claim_weight(weight: f64) -> f64 {
     use autumn_harvest::queue_fairness::{
         DEFAULT_FAIRNESS_WEIGHT, MAX_FAIRNESS_WEIGHT, MIN_FAIRNESS_WEIGHT,
