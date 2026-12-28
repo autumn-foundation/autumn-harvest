@@ -69,6 +69,8 @@ impl From<StartOptions> for StoredOptions {
             queue: options.queue,
             start_source: options.start_source,
             start_source_ref: options.start_source_ref,
+            priority: options.priority,
+            fairness_key: options.fairness_key,
         }
     }
 }
@@ -121,7 +123,10 @@ fn start_held(
         queue: options.queue.as_deref(),
         start_source: options.start_source.as_ref().map(StartSource::as_str),
         start_source_ref: options.start_source_ref.as_deref(),
+        priority: options.priority.unwrap_or_default().as_i32(),
+        fairness_key: options.fairness_key.as_deref(),
     };
+    config = config.with_claim_order(fields.priority, fields.fairness_key);
     let outcome = start_in_tx(
         tx,
         workflow_name,
@@ -302,6 +307,15 @@ impl SqliteRuntime {
                 "idempotency_key cannot be combined with throttle/debounce/batch start".to_string(),
             ));
         }
+        // A held start fires later with the quota key of the run, so an
+        // explicit fairness key is refused, as the Postgres start route does.
+        if options.fairness_key.is_some()
+            && (debounce_key.is_some() || batch_key.is_some() || throttle_key.is_some())
+        {
+            return Err(SqliteError::InvalidAdmission(
+                "fairness_key cannot be combined with throttle/debounce/batch start".to_string(),
+            ));
+        }
         let now = (self.now_fn)().as_millisecond();
         // A debounce and a batch fire later with no gate, so the gate binds
         // here, as at the Postgres start route. The run takes the queue of
@@ -382,8 +396,12 @@ impl SqliteRuntime {
             start_source,
             start_source_ref,
             idempotency_key,
+            priority,
+            fairness_key,
         } = options;
         let fields = RunFields {
+            priority: priority.unwrap_or_default().as_i32(),
+            fairness_key: fairness_key.as_deref(),
             memo: memo.as_ref(),
             search_attrs: (!search_attributes.is_empty()).then_some(&search_attributes),
             tenant: tenant.as_deref(),

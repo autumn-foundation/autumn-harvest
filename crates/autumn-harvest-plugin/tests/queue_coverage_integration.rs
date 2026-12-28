@@ -48,6 +48,9 @@ use testcontainers::ImageExt;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
+
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
 use uuid::Uuid;
 
 type HarvestApiApp = axum::Router;
@@ -441,6 +444,7 @@ async fn fully_covered_queue_reports_no_uncovered_items() {
     );
 
     let (status, report) = get_json(&app, "/admin/queue-coverage").await;
+    wire_contract::queue_coverage_shape(&report);
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         report.get("status").and_then(Value::as_str),

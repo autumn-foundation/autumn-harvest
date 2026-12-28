@@ -196,6 +196,14 @@ pub struct StartOptions {
     /// start, whatever its workflow id and reuse policy. `None` gives the
     /// start no key.
     pub idempotency_key: Option<String>,
+    /// The claim priority of the new run, as on Postgres. Each activity
+    /// task of the run copies it, and the task market claims a higher
+    /// priority first. `None` is [`Priority::Normal`](autumn_harvest::types::Priority::Normal).
+    pub priority: Option<autumn_harvest::types::Priority>,
+    /// The fairness key of the new run, as on Postgres. A fair claim of the
+    /// task market turns between the keys of a queue. `None` uses the quota
+    /// key of the run, when it is a valid key.
+    pub fairness_key: Option<String>,
 }
 
 impl StartOptions {
@@ -210,6 +218,20 @@ impl StartOptions {
     #[must_use]
     pub fn workflow_id(mut self, id: impl Into<String>) -> Self {
         self.workflow_id = Some(id.into());
+        self
+    }
+
+    /// Set the claim priority of the new run.
+    #[must_use]
+    pub const fn priority(mut self, priority: autumn_harvest::types::Priority) -> Self {
+        self.priority = Some(priority);
+        self
+    }
+
+    /// Set the fairness key of the new run.
+    #[must_use]
+    pub fn fairness_key(mut self, key: impl Into<String>) -> Self {
+        self.fairness_key = Some(key.into());
         self
     }
 

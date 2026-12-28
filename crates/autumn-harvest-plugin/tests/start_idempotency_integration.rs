@@ -578,6 +578,70 @@ async fn multi_shard_same_key_converges_on_one_execution() {
     assert_eq!(total, 1, "exactly one execution across both shards");
 }
 
+/// In a multi-shard deployment a keyed retry with an empty `workflow_id`
+/// replays the claim of a first delivery that omitted the id. That claim
+/// lives on the shard of the key. An empty id is no business identity, so the
+/// retry probes the shard of its key first. Before, it probed the shard of the
+/// empty id only, missed the claim and got `400`. A fresh key with an empty id
+/// still gets `400`. Twin of the SQLite
+/// `a_keyed_retry_with_an_empty_workflow_id_replays_its_slot_claim`.
+#[tokio::test]
+async fn a_keyed_retry_with_an_empty_workflow_id_replays_the_claim_of_its_key() {
+    let (url0, _c0) = setup_database().await;
+    let (url1, _c1) = setup_database().await;
+    let mut map = std::collections::BTreeMap::new();
+    map.insert(ShardId::new(0), build_pool(&url0));
+    map.insert(ShardId::new(1), build_pool(&url1));
+    let sharded = ShardedDbPool::from_map(map, ShardId::new(0));
+    let router = ShardRouter::new(
+        vec![ShardId::new(0), ShardId::new(1)],
+        vec![ShardId::new(0), ShardId::new(1)],
+        ShardId::new(0),
+    );
+    // Choose a key whose shard is not the shard of the empty id, so the retry
+    // misses its claim under the old probe.
+    let wf = "order_flow";
+    let empty_shard = router.pick_for_new_workflow(wf, "");
+    let key = (0..10_000)
+        .map(|i| format!("empty-id-{i}"))
+        .find(|key| router.pick_for_idempotency_key(wf, key) != empty_shard)
+        .expect("a key on the other shard");
+
+    let api_state = HarvestApiState::new();
+    api_state.set_admin_auth_boundary(true);
+    api_state.install_storage_pool(HarvestDbPool::sharded(sharded));
+    let registry = HandlerRegistry::new(vec![plain_info(wf)], vec![]);
+    api_state.install(HarvestApiRuntime::new(
+        Arc::new(registry),
+        Arc::new(DagCatalog::default()),
+        Arc::new(Vec::new()),
+        Some("idem-empty-wid".to_string()),
+        vec!["default".to_string()],
+        SchedulerMonitor::offline(),
+        HarvestRetentionRuntime::disabled(autumn_harvest::RetentionConfig::default()),
+        router,
+    ));
+    let app = harvest_api_router(api_state);
+
+    let (s1, b1) = post_start(&app, wf, json!({"input": {"n": 1}}), Some(&key)).await;
+    assert_eq!(s1, StatusCode::CREATED, "first: {b1}");
+    let exec1 = b1["execution_id"].as_str().unwrap().to_string();
+
+    let empty = json!({"input": {"n": 1}, "workflow_id": ""});
+    let (s2, b2) = post_start(&app, wf, empty.clone(), Some(&key)).await;
+    assert_eq!(s2, StatusCode::OK, "the retry replays: {b2}");
+    assert_eq!(b2["deduplicated"], json!(true));
+    assert_eq!(b2["execution_id"].as_str().unwrap(), exec1);
+
+    let (s3, b3) = post_start(&app, wf, empty, Some("empty-id-fresh")).await;
+    assert_eq!(s3, StatusCode::BAD_REQUEST, "a fresh empty id: {b3}");
+
+    let mut c0 = raw_connect(&url0).await;
+    let mut c1 = raw_connect(&url1).await;
+    let total = execution_count(&mut c0, wf).await + execution_count(&mut c1, wf).await;
+    assert_eq!(total, 1, "exactly one execution across both shards");
+}
+
 /// Issue #808: a keyed start with an EXPLICIT `workflow_id` routes by
 /// `workflow_id`, not by the key.
 ///

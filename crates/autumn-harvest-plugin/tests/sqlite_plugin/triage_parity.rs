@@ -132,6 +132,7 @@ async fn patch_round_trip_sets_fields_and_reflects_on_describe() {
     let first = patch(&client, &path, &fields).await;
 
     assert_eq!(first.status, 200, "{first:?}");
+    super::wire_contract::triage_shape(&first.body);
     assert_eq!(first.body["execution_id"], json!(exec));
     assert_eq!(first.body["owner"], "alice");
     assert_eq!(first.body["severity"], "sev1");

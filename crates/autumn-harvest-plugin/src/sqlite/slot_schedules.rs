@@ -15,10 +15,11 @@
 //! doubling of the slot set moves a DAG only onto a new slot. So the stale
 //! row is on the old home, and its next open deletes it before any fire.
 //!
-//! The probes of the synthetic canary stay on the control file, because
-//! `GET /admin/canary` reads that file. The control file holds no other code
-//! schedule in slot mode. The first boot in slot mode moves each one off
-//! it, as the runtime module `schedule_handoff` describes:
+//! The probes of the synthetic canary go to every slot, as a Postgres probe
+//! fires on each writable shard. `GET /admin/canary` reads each slot file.
+//! The control file holds no code schedule in slot mode. The first boot in
+//! slot mode moves each one off it, as the runtime module
+//! `schedule_handoff` describes:
 //!
 //! ```text
 //! control file, one transaction ── keep the pause and the override in a
@@ -104,7 +105,7 @@ impl CarriedSchedules {
         self.slots
             .iter()
             .copied()
-            .filter(|slot| schedule_targets_shard(schedule, &self.router, *slot))
+            .filter(|slot| targets_slot(schedule, &self.router, *slot))
             .collect()
     }
 
@@ -146,10 +147,12 @@ impl CarriedSchedules {
     }
 }
 
-/// Whether the code schedule `schedule` runs on the slot files in slot
-/// mode. A canary probe runs on the control file.
-pub fn on_slots(schedule: &WorkflowSchedule) -> bool {
-    !is_canary_workflow(&schedule.workflow_name)
+/// Whether the code schedule `schedule` runs on the slot file of `slot`.
+///
+/// A canary probe runs on every slot, as a Postgres probe fires on each
+/// writable shard. Any other schedule follows the shard rule of Postgres.
+pub fn targets_slot(schedule: &WorkflowSchedule, router: &ShardRouter, slot: ShardId) -> bool {
+    is_canary_workflow(&schedule.workflow_name) || schedule_targets_shard(schedule, router, slot)
 }
 
 /// The code schedule `name` of the slot files, if `registry` registers one.
@@ -157,7 +160,7 @@ fn slot_code<'a>(registry: &'a Registry, name: &str) -> Option<&'a WorkflowSched
     registry
         .schedules
         .iter()
-        .find(|schedule| schedule.workflow_name == name && on_slots(schedule))
+        .find(|schedule| schedule.workflow_name == name)
 }
 
 /// Register the code schedules of the control file in slot mode, and move
@@ -177,13 +180,6 @@ pub fn sync_control_schedules(
     registry: &Registry,
     carried: &CarriedSchedules,
 ) -> Result<(), String> {
-    let control = registry.schedules.iter().filter(|s| !on_slots(s));
-    for schedule in control.filter(|_| registry.scheduler_enabled) {
-        runtime.upsert_schedule(schedule).map_err(|error| {
-            let name = &schedule.workflow_name;
-            format!("cannot register the schedule of {name} on SQLite: {error}")
-        })?;
-    }
     let cannot = |name: &str, error: SqliteError| {
         format!("cannot move the schedule of {name} off the control file: {error}")
     };
@@ -272,9 +268,9 @@ pub fn sync_slot_schedules(
     if !registry.scheduler_enabled {
         return Ok(());
     }
-    for schedule in registry.schedules.iter().filter(|s| on_slots(s)) {
+    for schedule in &registry.schedules {
         let name = &schedule.workflow_name;
-        if schedule_targets_shard(schedule, router, slot) {
+        if targets_slot(schedule, router, slot) {
             runtime.upsert_schedule(schedule).map_err(|error| {
                 format!("cannot register the schedule of {name} on SQLite: {error}")
             })?;
@@ -345,7 +341,7 @@ mod tests {
     use autumn_harvest::types::ShardId;
     use autumn_harvest_sqlite::SqliteRuntime;
 
-    use super::{CarriedSchedules, load_when_complete, on_slots, sync_control_schedules};
+    use super::{CarriedSchedules, load_when_complete, sync_control_schedules, targets_slot};
     use crate::sqlite::driver::Registry;
 
     fn every_minute(name: &str) -> WorkflowSchedule {
@@ -508,9 +504,23 @@ mod tests {
     }
 
     #[test]
-    fn a_canary_probe_stays_on_the_control_file() {
+    fn a_canary_probe_runs_on_every_slot() {
+        let slots = [ShardId::new(0), ShardId::new(8192)];
+        let router = ShardRouter::new(slots.to_vec(), slots.to_vec(), slots[0]);
         let probe = format!("{CANARY_WORKFLOW_NAME_PREFIX}__default");
-        assert!(!on_slots(&every_minute(&probe)));
-        assert!(on_slots(&every_minute("nightly_report")));
+        for slot in slots {
+            assert!(targets_slot(&every_minute(&probe), &router, slot));
+        }
+        // A plain workflow schedule runs on the default slot only.
+        assert!(targets_slot(
+            &every_minute("nightly_report"),
+            &router,
+            slots[0]
+        ));
+        assert!(!targets_slot(
+            &every_minute("nightly_report"),
+            &router,
+            slots[1]
+        ));
     }
 }

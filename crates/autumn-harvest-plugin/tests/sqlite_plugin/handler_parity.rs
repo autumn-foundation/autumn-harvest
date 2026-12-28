@@ -295,6 +295,8 @@ async fn cancel_by_id_rejects_empty_workflow_id() {
 
 // ── Handler lists (contract_regression.rs) ───────────────────────────────────
 
+/// The Postgres twin of the same name is in
+/// `admin_route_twins_integration.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_queries_and_handlers_routes_list_the_declared_handlers() {
     let dir = tempfile::tempdir().unwrap();
@@ -306,6 +308,7 @@ async fn the_queries_and_handlers_routes_list_the_declared_handlers() {
     // sorted, as on Postgres.
     let queries = get(&client, &format!("/workflows/{exec}/queries")).await;
     assert_eq!(queries.status, 200, "{queries:?}");
+    contract::queries_shape(&queries.body);
     assert_eq!(queries.body, json!(["stage", "total"]));
     let unknown = get(
         &client,
@@ -316,6 +319,7 @@ async fn the_queries_and_handlers_routes_list_the_declared_handlers() {
 
     let handlers = get(&client, "/workflows/types/shop/handlers").await;
     assert_eq!(handlers.status, 200, "{handlers:?}");
+    contract::handlers_shape(&handlers.body);
     assert_eq!(handlers.body["workflow"], "shop");
     let queries = handlers.body["queries"].as_array().expect("queries");
     assert_eq!(queries.len(), 1, "{handlers:?}");
@@ -339,6 +343,8 @@ async fn the_queries_and_handlers_routes_list_the_declared_handlers() {
 
 // ── The update result (retry_chain_routing_integration.rs) ───────────────────
 
+/// Mirrors `retry_chain_routing_integration::update_result_route_reads_the_live_retry_attempt`
+/// and the `test_get_update_result_*` tests of `workflow_result_integration.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn update_result_route_answers_each_stored_outcome() {
     let dir = tempfile::tempdir().unwrap();
@@ -433,6 +439,7 @@ async fn update_with_start(client: &TestClient, body: &Value) -> Reply {
     post(client, "/workflows/shop/update-with-start", body).await
 }
 
+/// Mirrors `interface_schema_integration::update_with_start_accepts_valid_payload`.
 #[tokio::test(flavor = "multi_thread")]
 async fn update_with_start_starts_then_attaches_and_answers_the_result() {
     let dir = tempfile::tempdir().unwrap();
@@ -446,6 +453,7 @@ async fn update_with_start_starts_then_attaches_and_answers_the_result() {
 
     let fresh = update_with_start(&client, &body).await;
     assert_eq!(fresh.status, 201, "{fresh:?}");
+    contract::update_with_start_shape(&fresh.body);
     let exec = fresh.body["execution_id"].as_str().unwrap().to_owned();
     assert_eq!(fresh.body["workflow_name"], "shop");
     assert_eq!(fresh.body["workflow_id"], "cart-1");
@@ -496,6 +504,7 @@ async fn update_with_start_starts_then_attaches_and_answers_the_result() {
     assert_replays(&client, &exec, shop_info()).await;
 }
 
+/// Mirrors `interface_schema_integration::uws_committed_keyed_replay_after_running_short_circuits_before_validation`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_keyed_update_with_start_retry_answers_the_first_admission() {
     let dir = tempfile::tempdir().unwrap();
@@ -564,6 +573,8 @@ async fn an_empty_key_update_with_start_retry_answers_the_first_admission() {
     assert_eq!(admitted, 1, "{history:?}");
 }
 
+/// The Postgres twin of the same name is in
+/// `admin_route_twins_integration.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn update_with_start_answers_the_postgres_refusals() {
     let dir = tempfile::tempdir().unwrap();

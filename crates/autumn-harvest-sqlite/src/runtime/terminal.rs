@@ -146,6 +146,7 @@ pub(super) fn persist_terminal_pending_commands<'c>(
         .into_iter()
         .filter(|cmd| !session::is_drop_release_command(cmd))
         .collect();
+    let mut starts = composition::RecordedStarts::new(drain.history);
     for cmd in pending.iter().copied() {
         match cmd {
             // A detached spawn in the terminal cycle starts its child before the
@@ -161,7 +162,7 @@ pub(super) fn persist_terminal_pending_commands<'c>(
                     conn,
                     &drain.registry,
                     exec,
-                    drain.history,
+                    &mut starts,
                     *child_id,
                     workflow_name,
                     input,
@@ -173,7 +174,7 @@ pub(super) fn persist_terminal_pending_commands<'c>(
             // abandoned (issue #952). A completing cycle, or a re-park of a
             // started child, records nothing.
             cmd @ WorkflowCommand::StartChildWorkflow { .. } => {
-                record_abandoned_child(conn, drain, exec, cmd)?;
+                record_abandoned_child(conn, drain, exec, &mut starts, cmd)?;
             }
             WorkflowCommand::RecordMarker { name, details } => {
                 store::append_event(
@@ -289,6 +290,7 @@ fn record_abandoned_child(
     conn: &Connection,
     drain: &TerminalDrain<'_>,
     exec: ExecutionId,
+    starts: &mut composition::RecordedStarts<'_>,
     cmd: &WorkflowCommand,
 ) -> SqliteResult<()> {
     let WorkflowCommand::StartChildWorkflow {
@@ -303,7 +305,7 @@ fn record_abandoned_child(
     if drain.cycle != TerminalCycle::Failing {
         return Ok(());
     }
-    composition::record_abandoned_child(conn, exec, drain.history, *child_id, workflow_name, input)
+    composition::record_abandoned_child(conn, exec, starts, *child_id, workflow_name, input)
 }
 
 /// Record an activity dispatch that a failing cycle dropped.

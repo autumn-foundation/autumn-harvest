@@ -98,11 +98,26 @@ struct StateRow {
     /// The publish time in epoch milliseconds.
     #[diesel(sql_type = BigInt)]
     posted_at: i64,
+    /// The worker builds that may claim the row, as a JSON array. `None`
+    /// lets each build claim it.
+    #[diesel(sql_type = Nullable<Text>)]
+    builds: Option<String>,
+}
+
+impl StateRow {
+    /// The builds that may claim the row. `None` lets each build claim it.
+    /// The first build is the build that the run requires. A value that
+    /// does not parse lets no build claim the row, as the claim reads it.
+    fn builds(&self) -> Option<Vec<String>> {
+        self.builds
+            .as_deref()
+            .map(|raw| serde_json::from_str(raw).unwrap_or_default())
+    }
 }
 
 /// The columns of a [`StateRow`].
 const STATE_COLUMNS: &str = "target_key, task_id, attempt, reclaims, kind, state, claimant, \
-     CASE WHEN admission IS NULL THEN 0 ELSE 1 END AS admitted, queue, posted_at";
+     CASE WHEN admission IS NULL THEN 0 ELSE 1 END AS admitted, queue, posted_at, builds";
 
 /// The decision that the market holds for one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +128,9 @@ pub(in crate::sqlite) struct MarketDecision {
     pub(in crate::sqlite) posted_at: jiff::Timestamp,
     /// Who holds the decision now.
     pub(in crate::sqlite) state: ClaimState,
+    /// The builds that may claim the decision. `None` lets each build
+    /// claim it.
+    pub(in crate::sqlite) builds: Option<Vec<String>>,
 }
 
 /// The market rows of a read, with the liveness of each claimant.
@@ -205,6 +223,24 @@ impl ClaimStates {
 
     /// Who holds the remote task `task` of the file `key` now.
     pub(in crate::sqlite) fn of_task(&self, key: &str, task: &RemoteKey) -> ClaimState {
+        self.task_row(key, task)
+            .map_or(ClaimState::Waiting, |row| self.state_of(row))
+    }
+
+    /// The builds that may claim the remote task `task` of the file `key`.
+    /// `None` lets each build claim it. A task with no row yet has none:
+    /// the publish of its row gives the builds.
+    pub(in crate::sqlite) fn builds_of_task(
+        &self,
+        key: &str,
+        task: &RemoteKey,
+    ) -> Option<Vec<String>> {
+        self.task_row(key, task).and_then(StateRow::builds)
+    }
+
+    /// The market row of the remote task `task` of the file `key`, if it
+    /// holds the same attempt.
+    fn task_row(&self, key: &str, task: &RemoteKey) -> Option<&StateRow> {
         self.rows
             .get(&(key.to_owned(), task.task_id.clone()))
             .filter(|row| {
@@ -212,7 +248,27 @@ impl ClaimStates {
                     && row.attempt == i64::from(task.attempt)
                     && row.reclaims == i64::from(task.reclaims)
             })
-            .map_or(ClaimState::Waiting, |row| self.state_of(row))
+    }
+
+    /// The builds that may claim each row of the read, by the build that
+    /// the row requires. A row that each build may claim is not in the map.
+    ///
+    /// The publisher keeps the list of each `PENDING` row current with the
+    /// compat pairs, and leaves a held row with the list of its claim. So a
+    /// `PENDING` row gives the list of its key. A held row gives it only
+    /// when no `PENDING` row requires the same build.
+    pub(in crate::sqlite) fn allowed_builds(&self) -> HashMap<String, Vec<String>> {
+        let mut allowed = HashMap::new();
+        let (pending, held): (Vec<&StateRow>, Vec<&StateRow>) =
+            self.rows.values().partition(|row| row.state == "PENDING");
+        for row in held.into_iter().chain(pending) {
+            if let Some(builds) = row.builds()
+                && let Some(required) = builds.first().cloned()
+            {
+                allowed.insert(required, builds);
+            }
+        }
+        allowed
     }
 
     /// The newest decision that the market holds for the run of this read.
@@ -226,6 +282,7 @@ impl ClaimStates {
                 posted_at: jiff::Timestamp::from_millisecond(row.posted_at)
                     .unwrap_or(jiff::Timestamp::UNIX_EPOCH),
                 state: self.state_of(row),
+                builds: row.builds(),
             })
     }
 
@@ -251,6 +308,50 @@ impl ClaimStates {
         }
     }
 }
+
+/// The task ids of the market rows that the process `worker_id` holds, in
+/// id order, at most `limit`.
+///
+/// A held row is `RUNNING` with `worker_id` as its claimant: an activity or
+/// a decision, admitted or not. The worker detail names each one, as a
+/// Postgres worker names each `RUNNING` row that it claimed. A control
+/// database with no market table holds no claim.
+///
+/// # Errors
+///
+/// A message when the market read fails.
+pub(in crate::sqlite) async fn held_by(
+    workers: &Workers,
+    worker_id: &str,
+    limit: u32,
+) -> Result<Vec<String>, String> {
+    #[derive(diesel::QueryableByName)]
+    struct Held {
+        #[diesel(sql_type = Text)]
+        task_id: String,
+    }
+    let mut conn = workers
+        .registry()
+        .pool()
+        .get()
+        .await
+        .map_err(|error| format!("task market: no connection: {error}"))?;
+    let rows: Vec<Held> = match diesel::sql_query(HELD_BY_SQL)
+        .bind::<Text, _>(worker_id)
+        .bind::<BigInt, _>(i64::from(limit))
+        .load(&mut conn)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) if error.to_string().contains("no such table") => Vec::new(),
+        Err(error) => return Err(format!("task market read: {error}")),
+    };
+    Ok(rows.into_iter().map(|row| row.task_id).collect())
+}
+
+/// The statement of [`held_by`].
+const HELD_BY_SQL: &str = "SELECT task_id FROM harvest_fleet_tasks \
+     WHERE claimant = ? AND state = 'RUNNING' ORDER BY task_id LIMIT ?";
 
 /// The activity task counts of one file, with its remote tasks. The owner
 /// of a slot of another host sends it through the inbox.
@@ -386,6 +487,18 @@ struct Poller {
     labels: HashMap<String, String>,
     /// `None` counts for each type.
     handlers: Option<Handlers>,
+    /// The build of the process. A claim takes a row with builds only when
+    /// this build is among them.
+    build: String,
+}
+
+impl Poller {
+    /// Whether the process may claim a row that `builds` may claim, as
+    /// the build rule of the claim decides it. `None` lets each build
+    /// claim the row.
+    fn eligible(&self, builds: Option<&[String]>) -> bool {
+        builds.is_none_or(|builds| builds.contains(&self.build))
+    }
 }
 
 /// The live rows of the worker registry, as pollers of the task market.
@@ -416,14 +529,22 @@ impl Pollers {
                         &owned.row.worker.labels,
                     ),
                     handlers: owned.handlers.clone(),
+                    build: owned.row.worker.build_id.clone(),
                 })
                 .collect(),
         }
     }
 
     /// Whether a live row can run the activity `name` of `queue` with the
-    /// `requires` expression `requires`.
-    pub(in crate::sqlite) fn run(&self, queue: &str, name: &str, requires: Option<&str>) -> bool {
+    /// `requires` expression `requires`, for a row that `builds` may claim.
+    /// One row must meet each rule, as one claim checks them all.
+    pub(in crate::sqlite) fn run(
+        &self,
+        queue: &str,
+        name: &str,
+        requires: Option<&str>,
+        builds: Option<&[String]>,
+    ) -> bool {
         self.rows.iter().any(|row| {
             row.queues.iter().any(|listed| listed == queue)
                 && row
@@ -431,17 +552,25 @@ impl Pollers {
                     .as_ref()
                     .is_none_or(|handlers| handlers.activities.contains(name))
                 && autumn_harvest_sqlite::labels_meet(requires, &row.labels)
+                && row.eligible(builds)
         })
     }
 
-    /// Whether a live row can decide the workflow type `name` of `queue`.
-    pub(in crate::sqlite) fn decide(&self, queue: &str, name: &str) -> bool {
+    /// Whether a live row can decide the workflow type `name` of `queue`,
+    /// for a decision that `builds` may claim.
+    pub(in crate::sqlite) fn decide(
+        &self,
+        queue: &str,
+        name: &str,
+        builds: Option<&[String]>,
+    ) -> bool {
         self.rows.iter().any(|row| {
             row.queues.iter().any(|listed| listed == queue)
                 && row
                     .handlers
                     .as_ref()
                     .is_none_or(|handlers| handlers.workflows.contains(name))
+                && row.eligible(builds)
         })
     }
 }
@@ -455,3 +584,100 @@ pub(in crate::sqlite) fn polled(rows: &[OwnedRow], queue: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// Set the priority of the waiting market row of the task `task_id`, so a
+/// `PATCH /tasks/{id}` reaches a task that the market holds. A claimed row
+/// keeps its claim, as a running Postgres task does. Returns whether a row
+/// changed. A control database with no market table holds no row.
+///
+/// # Errors
+///
+/// Returns the text of a failed write.
+pub(in crate::sqlite) async fn set_waiting_priority(
+    workers: &Workers,
+    task_id: &str,
+    priority: i32,
+) -> Result<bool, String> {
+    let mut conn = workers
+        .registry()
+        .pool()
+        .get()
+        .await
+        .map_err(|error| format!("task market: no connection: {error}"))?;
+    let changed = diesel::sql_query(
+        "UPDATE harvest_fleet_tasks SET priority = ? \
+         WHERE task_id = ? AND kind = 'activity' AND state = 'PENDING'",
+    )
+    .bind::<BigInt, _>(i64::from(priority))
+    .bind::<Text, _>(task_id.to_owned())
+    .execute(&mut conn)
+    .await;
+    match changed {
+        Ok(changed) => Ok(changed > 0),
+        Err(error) if error.to_string().contains("no such table") => Ok(false),
+        Err(error) => Err(format!("task market write: {error}")),
+    }
+}
+
+/// The fair claim state of each key of `queue` in the task market, smallest
+/// lag first, as the Postgres `list_fairness_state` gives it. A control
+/// database with no market table holds no state.
+///
+/// # Errors
+///
+/// Returns the text of a failed read.
+pub(in crate::sqlite) async fn fairness_state(
+    workers: &Workers,
+    queue: &str,
+) -> Result<Vec<autumn_harvest::queue_fairness::FairnessKeyState>, String> {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        fairness_key: String,
+        #[diesel(sql_type = diesel::sql_types::Double)]
+        pass: f64,
+        #[diesel(sql_type = diesel::sql_types::Double)]
+        last_start: f64,
+        #[diesel(sql_type = BigInt)]
+        updated_at: i64,
+    }
+    let mut conn = workers
+        .registry()
+        .pool()
+        .get()
+        .await
+        .map_err(|error| format!("task market: no connection: {error}"))?;
+    let rows: Result<Vec<Row>, _> = diesel::sql_query(
+        "SELECT fairness_key, pass, last_start, updated_at FROM harvest_fleet_fairness \
+         WHERE queue = ?",
+    )
+    .bind::<Text, _>(queue.to_owned())
+    .load(&mut conn)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) if error.to_string().contains("no such table") => return Ok(Vec::new()),
+        Err(error) => return Err(format!("task market read: {error}")),
+    };
+    let clock = rows
+        .iter()
+        .map(|row| row.last_start)
+        .fold(0.0_f64, f64::max);
+    let mut state: Vec<_> = rows
+        .into_iter()
+        .map(|row| autumn_harvest::queue_fairness::FairnessKeyState {
+            queue_name: queue.to_owned(),
+            lag: (row.pass - clock).max(0.0),
+            fairness_key: row.fairness_key,
+            pass: row.pass,
+            last_start: row.last_start,
+            updated_at: jiff::Timestamp::from_millisecond(row.updated_at).unwrap_or_default(),
+        })
+        .collect();
+    state.sort_by(|a, b| {
+        a.lag
+            .total_cmp(&b.lag)
+            .then_with(|| a.fairness_key.cmp(&b.fairness_key))
+    });
+    Ok(state)
+}

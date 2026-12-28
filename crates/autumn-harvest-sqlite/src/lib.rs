@@ -1093,6 +1093,7 @@ mod dead_letter;
 mod diagnose;
 mod dispatch;
 mod dispatch_pause;
+mod eligibility;
 mod entity_state;
 mod erase;
 mod error;
@@ -1179,12 +1180,14 @@ pub use crate::calendar::{CalendarDetail, CalendarRow};
 pub use crate::dead_letter::{DeadLetter, DeadLetterSelection};
 pub use crate::diagnose::{DiagnoseFacts, DiagnoseRunRow, DiagnoseTaskRow};
 pub use crate::dispatch::{cost_holds, labels_meet};
+pub use crate::eligibility::{ELIGIBILITY_TASK_LIMIT, EligibilityFacts, EligibilityTaskRow};
 pub use crate::entity_state::EntityStateRow;
 pub use crate::error::{SqliteError, SqliteResult};
 pub use crate::external_task::{
     DEFAULT_HANDOFF_LIMIT, ExternalHandoff, ExternalHandoffFilter, ExternalTaskState,
     MAX_HANDOFF_LIMIT,
 };
+pub use crate::fairness::{ClaimOrder, TaskPriorityWrite};
 pub use crate::filter_expr::{FilterCmp, FilterColumn, FilterExpr, FilterValue};
 pub use crate::fleet_occupancy::{
     FleetOccupancy, ProbeScope, RemoteScheduleQueue, SlotFileOccupancy,
@@ -1208,9 +1211,10 @@ pub use crate::operator::{
     QueueDemand, QueueTaskCounts, RemoteTaskRow, TimedEvent,
 };
 pub use crate::outbox::{
-    AwaitAnswer, CancelAnswer, ChildAnswer, ExternalRequest, ExternalRequestKind, InboxOp,
-    InboxOutcome, SignalAnswer, grace_expired, tombstone_fields, tombstone_listed,
-    tombstone_pointer,
+    AwaitAnswer, CancelAnswer, ChildAnswer, ExternalRequest, ExternalRequestKind, FieldVisit,
+    InboxField, InboxOp, InboxOutcome, SignalAnswer, erase_field, grace_expired, open_field,
+    seal_field, tombstone_fields, tombstone_listed, tombstone_pointer, visit_event, visit_fields,
+    visit_listed, visit_pointer,
 };
 pub use crate::overlay_log::SqliteConnector;
 #[doc(hidden)]
@@ -1220,7 +1224,8 @@ pub use crate::payload_scope::{PayloadRefScope, PayloadScopeError, PayloadScopeF
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::rate_limit_admin::{RateLimitBucketRow, RatePacing};
 pub use crate::remote_decision::{
-    AdmittedLocal, DECISION_BEAT_INTERVAL, DecisionAdmit, RemoteDecision, RemoteVerdict,
+    AdmittedLocal, DECIDER_REVISION, DECISION_BEAT_INTERVAL, DecisionAdmit, RemoteDecision,
+    RemoteVerdict,
 };
 pub use crate::remote_task::{
     REMOTE_PUBLISH_HOLD_MS, RemoteAdmission, RemoteAdmit, RemoteKey, RemoteLlmBudget,

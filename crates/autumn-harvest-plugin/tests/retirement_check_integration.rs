@@ -27,6 +27,9 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 type HarvestApiApp = axum::Router;
 
 fn build_test_pool(database_url: &str) -> DbPool {
@@ -371,6 +374,7 @@ async fn retirement_check_blocked_while_v1_running_safe_after_terminal() {
         "/admin/version-gates/retirement-check?change_id=billing_v2_tax&min_safe_version=2",
     )
     .await;
+    wire_contract::retirement_check_shape(&body);
 
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(

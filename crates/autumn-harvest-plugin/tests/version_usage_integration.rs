@@ -27,6 +27,9 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 type HarvestApiApp = axum::Router;
 
 fn build_test_pool(database_url: &str) -> DbPool {
@@ -270,6 +273,7 @@ async fn version_usage_report_groups_active_and_terminal_version_markers() {
         ShardRouter::single(),
     );
     let (status, body) = get_json(&app, "/admin/version-gates/usage").await;
+    wire_contract::version_usage_shape(&body);
 
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["status"], "complete");

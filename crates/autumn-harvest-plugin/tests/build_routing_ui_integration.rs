@@ -31,6 +31,9 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 async fn setup_test_database_url() -> (String, TestPg) {
     let db = TestPg::migrated("build_routing_ui_integration").await;
     let url = db.url().to_owned();
@@ -342,6 +345,7 @@ async fn api_get_build_routing_returns_json() {
     let app = autumn_harvest_plugin::harvest_api_router(api_state);
 
     let (status, json) = get_json(&app, "/admin/build-routing").await;
+    wire_contract::build_routing_shape(&json);
     assert_eq!(
         status,
         StatusCode::OK,
@@ -423,6 +427,7 @@ async fn api_list_compat_works() {
     declare_compat(&mut conn, "sha-v2", "sha-v1").await.unwrap();
 
     let (status, json) = get_json(&app, "/admin/build-routing/compat").await;
+    wire_contract::build_compat_shape(&json);
     assert_eq!(status, StatusCode::OK, "list compat must return 200");
     let entries = json["entries"]
         .as_array()

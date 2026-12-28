@@ -129,3 +129,80 @@ async fn a_lineage_read_over_a_down_host_waits_one_deadline() {
     }
     a.close_all().await;
 }
+
+/// Hosts `b` and `c` are both down. Each owns half of the slots of the
+/// upper range. A lineage read forwards to the slots of both hosts at the
+/// same time. So a level waits one deadline, not one for each down host.
+/// Before the fix a level forwarded to one file after another, and the
+/// read waited two deadlines.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lineage_read_over_two_down_hosts_waits_one_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot_with(
+        dir.path(),
+        &Options::replicated("host-a").owning("0-8191"),
+        |plugin| {
+            plugin
+                .sqlite_slots(MANY)
+                .workflows(workflows![down_root, down_middle, down_leaf])
+        },
+    );
+    let far = far_slots();
+    let lease = jiff::Timestamp::now().as_millisecond() + 600_000;
+    let control =
+        rusqlite::Connection::open(dir.path().join("control.db")).expect("the control database");
+    for (start, end, owner, epoch) in [
+        (8192, 12287, "host-b", 1000),
+        (12288, 16383, "host-c", 1001),
+    ] {
+        control
+            .execute(
+                "INSERT INTO _autumn_fleet_slot_owners \
+                 (range_start, range_end, owner_id, epoch, lease_expires_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![start, end, owner, epoch, lease],
+            )
+            .expect("the lease row of a down host");
+    }
+
+    let home = fleet_slot_shards(MANY).expect("a slot count")[0];
+    let response = a
+        .client
+        .post("/harvest/workflows/down_root/start")
+        .json(&json!({
+            "workflow_id": id_on_many("down_root", home, "two_down"),
+            "input": null,
+        }))
+        .send()
+        .await;
+    response.assert_status(201);
+    let body: Value = response.json();
+    let root = body["execution_id"].as_str().expect("an id").to_owned();
+    completed(&a.client, &root).await;
+
+    for path in ["tree", "children?depth=2"] {
+        let began = Instant::now();
+        let response = a
+            .client
+            .get(&format!("/harvest/workflows/{root}/{path}"))
+            .send()
+            .await;
+        let took = began.elapsed();
+        response.assert_ok();
+        let body: Value = response.json();
+        assert_eq!(body["status"], "partial", "{path}: {body}");
+        let unavailable: Vec<i64> = body["unavailable_shards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|shard| shard["shard_id"].as_i64())
+            .collect();
+        let expected: Vec<i64> = far.iter().map(|slot| i64::from(*slot)).collect();
+        assert_eq!(unavailable, expected, "{path}: {body}");
+        assert!(
+            took < DEADLINE * 2,
+            "the {path} read took {took:?}, more than one deadline for two down hosts"
+        );
+    }
+    a.close_all().await;
+}

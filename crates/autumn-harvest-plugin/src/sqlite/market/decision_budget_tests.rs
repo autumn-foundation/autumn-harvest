@@ -151,6 +151,7 @@ async fn serving(market: &Arc<Market>, dir: &std::path::Path, decider: SqliteRun
         breakers: Arc::new(autumn_harvest::circuit_breaker::CircuitBreakerRegistry::empty()),
         metrics: Arc::new(autumn_harvest::telemetry::NoOpMetrics),
         worker_build: String::new(),
+        task_outcomes: Arc::default(),
         write_ledger: None,
         result_caps: HashMap::new(),
     }
@@ -312,6 +313,8 @@ async fn a_sync_cuts_a_stalled_decision_claim() {
         tail_seq: decision.tail_seq,
         worker_id: "w-1".to_owned(),
         cycle: autumn_harvest_sqlite::remote_decision::WireCycle::task_failed("late".to_owned()),
+        revision: autumn_harvest_sqlite::DECIDER_REVISION,
+        build: String::new(),
     };
     assert!(!market.post_verdict(&claim, &verdict).await.unwrap());
     let (state, waiting, fresh) = on_driver(&sender, move |rt| {

@@ -39,6 +39,9 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 type HarvestApiApp = axum::Router;
 
 fn init_sql() -> Vec<u8> {
@@ -319,6 +322,7 @@ async fn patch_round_trip_sets_fields_and_reflects_on_describe() {
     assert_eq!(body["owner"], json!("alice"));
     assert_eq!(body["severity"], json!("sev1"));
     assert_eq!(body["note"], json!("claimed for triage"));
+    wire_contract::triage_shape(&body);
     let changed: Vec<&str> = body["changed_fields"]
         .as_array()
         .unwrap()

@@ -26,6 +26,9 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 type HarvestApiApp = axum::Router;
 
 fn build_test_pool(database_url: &str) -> DbPool {
@@ -222,6 +225,7 @@ async fn pending_handoff_can_be_listed_completed_and_retried_idempotently() {
 
     let (status, list) = get_json(&app, "/admin/external-handoffs?state=PENDING").await;
     assert_eq!(status, StatusCode::OK, "{list}");
+    wire_contract::external_handoff_list_shape(&list);
     assert_eq!(list["status"], "ok");
     assert_eq!(list["items"].as_array().expect("items array").len(), 1);
     let item = &list["items"][0];
@@ -246,6 +250,11 @@ async fn pending_handoff_can_be_listed_completed_and_retried_idempotently() {
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["external_handoffs"][0]["token"], token.to_string());
 
+    let (status, handoff) = get_json(&app, format!("/admin/external-handoffs/{token}")).await;
+    assert_eq!(status, StatusCode::OK, "{handoff}");
+    wire_contract::external_handoff_detail_shape(&handoff);
+    assert_eq!(handoff["item"]["token"], token.to_string());
+
     let (status, ack) = post_json(
         &app,
         format!("/activities/external/{token}/complete"),
@@ -253,6 +262,7 @@ async fn pending_handoff_can_be_listed_completed_and_retried_idempotently() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{ack}");
+    wire_contract::external_ack_shape(&ack);
     assert_eq!(ack["newly_resolved"], true);
     assert_eq!(ack["status"], "completed");
 
@@ -274,6 +284,7 @@ async fn pending_handoff_can_be_listed_completed_and_retried_idempotently() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{retry_ack}");
+    wire_contract::external_ack_shape(&retry_ack);
     assert_eq!(retry_ack["newly_resolved"], false);
     assert_eq!(retry_ack["status"], "already_terminal");
     assert_eq!(retry_ack["current_state"], "COMPLETED");
@@ -312,4 +323,54 @@ async fn failing_handoff_returns_terminal_state_for_retries() {
     assert_eq!(retry_ack["newly_resolved"], false);
     assert_eq!(retry_ack["status"], "already_terminal");
     assert_eq!(retry_ack["current_state"], "FAILED");
+}
+
+/// The audit rows of `operation` on `target`, oldest first.
+async fn audit_rows(app: &HarvestApiApp, operation: &str, target: &str) -> Vec<Value> {
+    let (status, rows) = get_json(app, format!("/admin/audit?operation={operation}")).await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    let mut rows: Vec<Value> = rows
+        .as_array()
+        .cloned()
+        .expect("audit rows")
+        .into_iter()
+        .filter(|row| row["target_id"] == target)
+        .collect();
+    rows.reverse();
+    rows
+}
+
+/// The token routes refuse a malformed token with `400` and a failed audit
+/// row, and an unknown token with `404`. The handoff reads refuse an
+/// unknown token and a bad state. A shard that the deployment lacks reads
+/// as unavailable. The SQLite twin has the same name.
+#[tokio::test]
+async fn the_token_routes_refuse_a_bad_or_unknown_token() {
+    let (database_url, _container) = setup_database_url_with_migrations().await;
+    let app = build_api_app(HarvestDbPool::from(build_test_pool(&database_url)));
+
+    let (status, bad) =
+        post_json(&app, "/activities/external/not-a-token/complete", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    let rows = audit_rows(&app, "external_activity.complete", "not-a-token").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["error_summary"], "malformed external token");
+
+    let unknown = ExternalActivityToken::new();
+    for route in ["complete", "fail", "heartbeat"] {
+        let (status, missing) = post_json(
+            &app,
+            format!("/activities/external/{unknown}/{route}"),
+            json!({ "error": "x" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{route}: {missing}");
+    }
+    let (status, detail) = get_json(&app, format!("/admin/external-handoffs/{unknown}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{detail}");
+    let (status, bad_state) = get_json(&app, "/admin/external-handoffs?state=lost").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_state}");
+    let (status, other_shard) = get_json(&app, "/admin/external-handoffs?shard_id=3").await;
+    assert_eq!(status, StatusCode::OK, "{other_shard}");
+    assert_eq!(other_shard["status"], "unavailable");
 }

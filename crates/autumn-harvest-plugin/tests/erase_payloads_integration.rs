@@ -50,6 +50,9 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 type HarvestApiApp = axum::Router;
 
 async fn setup_database() -> (String, TestPg) {
@@ -442,6 +445,7 @@ async fn erase_tombstones_pii_in_events_row_and_signals() {
         json!({ "reason": "GDPR Art. 17 DSR-001" }),
     )
     .await;
+    wire_contract::erase_shape(&body);
 
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert!(

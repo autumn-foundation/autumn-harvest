@@ -127,6 +127,11 @@ pub struct RemoteTask {
     /// of the inline claim. A publish from an older process has none.
     #[serde(default)]
     pub required_capabilities: Option<String>,
+    /// The priority, the fairness key and its weight, from the file of the
+    /// task. The market claims by them. A publish from an older process has
+    /// the default order.
+    #[serde(default)]
+    pub claim_order: crate::fairness::ClaimOrder,
 }
 
 impl RemoteTask {
@@ -431,6 +436,10 @@ pub struct RemoteRunning {
     /// A remote task reads `false`. A hold puts each unadmitted task back
     /// to `PENDING` in its file at once.
     pub held: bool,
+    /// The priority of the task row now. The market sync writes it over a
+    /// waiting row. Then a priority update that races the publish still
+    /// applies. A remote decision reads `None`.
+    pub priority: Option<i32>,
 }
 
 impl RemoteRunning {
@@ -791,7 +800,7 @@ pub(crate) fn build_eligible(
 pub(crate) fn running(conn: &Connection) -> SqliteResult<Vec<RemoteRunning>> {
     let mut stmt = conn.prepare_cached(
         "SELECT task_id, attempt, reclaims, remote_at, schedule_to_start_at, \
-         schedule_to_close_at, exec_id, remote_started_at IS NOT NULL FROM harvest_tasks \
+         schedule_to_close_at, exec_id, remote_started_at IS NOT NULL, priority FROM harvest_tasks \
          WHERE state = 'RUNNING' AND remote_at IS NOT NULL \
          AND EXISTS (SELECT 1 FROM harvest_executions e \
                      WHERE e.exec_id = harvest_tasks.exec_id \
@@ -808,13 +817,24 @@ pub(crate) fn running(conn: &Connection) -> SqliteResult<Vec<RemoteRunning>> {
             row.get::<_, Option<i64>>(5)?,
             row.get::<_, String>(6)?,
             row.get::<_, bool>(7)?,
+            row.get::<_, i32>(8)?,
         ))
     })?;
     let mut running = Vec::new();
     // Many tasks of one run share its builds.
     let mut builds_of: HashMap<String, Option<Vec<String>>> = HashMap::new();
     for row in rows {
-        let (task_id, attempt, reclaims, published_at, start_at, close_at, exec, admitted) = row?;
+        let (
+            task_id,
+            attempt,
+            reclaims,
+            published_at,
+            start_at,
+            close_at,
+            exec,
+            admitted,
+            priority,
+        ) = row?;
         let builds = if let Some(builds) = builds_of.get(&exec) {
             builds.clone()
         } else {
@@ -837,6 +857,7 @@ pub(crate) fn running(conn: &Connection) -> SqliteResult<Vec<RemoteRunning>> {
             builds,
             admitted,
             held: false,
+            priority: Some(priority),
         });
     }
     Ok(running)

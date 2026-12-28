@@ -28,6 +28,9 @@ use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
+
 async fn setup_database() -> (String, TestPg) {
     let db = TestPg::migrated("rate_limit_key_admin_integrati").await;
     let url = db.url().to_owned();
@@ -116,6 +119,7 @@ async fn dynamic_composite_key_is_listed_by_admin_rate_limits() {
     seed_bucket(&url, "send_email").await;
 
     let (status, body) = admin_get(&app, "/admin/rate-limits").await;
+    wire_contract::rate_limit_list_shape(&body);
     assert_eq!(status, StatusCode::OK, "body: {body}");
     let arr = body.as_array().expect("array of buckets");
     let keys: Vec<&str> = arr

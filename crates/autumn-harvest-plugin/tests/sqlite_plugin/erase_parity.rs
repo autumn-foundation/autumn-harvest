@@ -128,6 +128,7 @@ async fn erase_tombstones_pii_in_events_and_row() {
     let erased = erase(&client, &exec, &json!({ "reason": "GDPR Art. 17 DSR-001" })).await;
 
     assert_eq!(erased.status, 200, "{erased:?}");
+    super::wire_contract::erase_shape(&erased.body);
     assert!(erased.body["fields_tombstoned"].as_u64().unwrap_or(0) > 0);
     assert_eq!(erased.body["execution_row_scrubbed"], json!(true));
     assert_eq!(erased.body["execution_id"], json!(exec));
@@ -220,6 +221,7 @@ async fn erase_while_held_is_409_then_ok_after_release() {
     )
     .await;
     assert_eq!(held.status, 200, "{held:?}");
+    super::wire_contract::legal_hold_shape(&held.body);
 
     let refused = erase(&client, &exec, &json!({ "reason": "gdpr" })).await;
     assert_eq!(refused.status, 409, "{refused:?}");
