@@ -946,6 +946,14 @@ jobs:
       # and Windows (ENOSPC, PR #2582). Backtraces keep file and line.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      # On Windows, the bundled SQLite skips its disk syncs. The SQLite tests
+      # commit thousands of times to real files, and the sync of the Windows
+      # runner owned almost all of their time: 202 tests took 186 to 233
+      # seconds with syncs and 8 seconds without, on one runner. A sync matters
+      # only after a power loss, and no test cuts the power. A killed process
+      # loses no commit. Ubuntu and macOS keep their syncs. No release build
+      # sets this flag.
+      LIBSQLITE3_FLAGS: ${{ matrix.os == 'windows-latest' && '-DSQLITE_NO_SYNC' || '' }}
     strategy:
       fail-fast: false
       matrix:

@@ -45,10 +45,10 @@ pub(super) async fn lift_gate_ui(
     Path(id): Path<uuid::Uuid>,
 ) -> axum::response::Response {
     let Ok(pool) = api_state.storage_pool() else {
-        return axum::response::Redirect::to("../../admin/gates").into_response();
+        return axum::response::Redirect::to(GATE_LIST_FROM_LIFT).into_response();
     };
     let Ok(mut conn) = acquire_conn(pool.default_pool()).await else {
-        return axum::response::Redirect::to("../../admin/gates").into_response();
+        return axum::response::Redirect::to(GATE_LIST_FROM_LIFT).into_response();
     };
 
     let id_str = id.to_string();

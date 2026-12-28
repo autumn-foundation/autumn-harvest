@@ -572,14 +572,14 @@ struct Publisher<'a> {
 }
 
 impl Publisher<'_> {
-    /// The size past which the driver takes a result of `task` out of line.
-    /// A writer task that the driver stores goes out of line at any size.
+    /// The size past which the driver takes a result out of line. The result
+    /// of a writer task that the driver stores goes out of line at any size.
     fn offload_of(
         &self,
         tx: &rusqlite::Transaction<'_>,
-        task: &queue::ClaimedTask,
+        result_writer: bool,
     ) -> SqliteResult<Option<u64>> {
-        if task.result_writer && self.stores_results {
+        if result_writer && self.stores_results {
             Ok(Some(0))
         } else {
             crate::codec::offload_threshold(tx)
@@ -664,21 +664,19 @@ impl Publisher<'_> {
         // this task, as the Postgres worker fails a claimed task. The
         // other tasks of the pass still go. The task carries the stored
         // cell, so the market never holds the decoded headers.
-        match self.codecs.decode_headers_opt(stored_headers.as_ref()) {
-            Ok(_) => {}
-            Err(error) => {
-                let failed = worker::UndecodableTask {
-                    exec_id: exec,
-                    task: &task,
-                    max_attempts,
-                    worker_id: self.worker_id,
-                };
-                failed.fail_within_tx(tx, &error, now)?;
-                return Ok(None);
-            }
+        if let Err(error) = self.codecs.decode_headers_opt(stored_headers.as_ref()) {
+            let failed = worker::UndecodableTask {
+                exec_id: exec,
+                task: &task,
+                max_attempts,
+                worker_id: self.worker_id,
+            };
+            failed.fail_within_tx(tx, &error, now)?;
+            return Ok(None);
         }
         remote_task::mark_remote(tx, &task.task_id, now)?;
-        let result_offload_bytes = self.offload_of(tx, &task)?;
+        let claim_order =
+            crate::fairness::task_claim_order(tx, &exec.to_string(), &task.task_id, &task.queue)?;
         Ok(Some(RemoteTask {
             task_id: task.task_id,
             exec_id: exec,
@@ -702,8 +700,9 @@ impl Publisher<'_> {
             context_headers: stored_headers,
             published_at: now,
             builds: crate::build_routing::allowed_builds_of_run(tx, exec)?,
-            result_offload_bytes,
+            result_offload_bytes: self.offload_of(tx, task.result_writer)?,
             required_capabilities: task.dispatch.required_capabilities,
+            claim_order,
         }))
     }
 }

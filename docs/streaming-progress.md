@@ -234,10 +234,12 @@ posture. The shared producer loops are in `stream_core` of the plugin.
   the driver only. A run that another process drives sends no live chunk
   there. Its durable stream still reads the stored chunks at each keepalive
   tick. See [`sqlite-plugin.md`](sqlite-plugin.md#progress-streams).
-- **A remote SQLite attempt sends no live chunk.** A serving process of
-  the task market runs the body away from the driver. No relay carries a
-  live chunk back to the hub of the driver. A Postgres worker sends each
-  live chunk on the progress channel from any process.
+- **A remote SQLite attempt sends its live chunks through the driver.** A
+  serving process of the task market runs the body away from the driver. It
+  writes the waiting chunks to the market row at each heartbeat flush, and
+  the driver hands them to its hub. So a chunk arrives up to one flush
+  interval late, and only a reader on the driver gets it. A Postgres worker
+  sends each live chunk on the progress channel from any process.
 
 ## Durable mode (issue #1974)
 

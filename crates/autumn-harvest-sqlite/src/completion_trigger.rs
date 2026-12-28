@@ -828,6 +828,79 @@ pub(crate) fn stamp_outbox_backoff(conn: &Connection, id: &str, at_ms: i64) -> S
     Ok(())
 }
 
+/// The table of route triggers on the shared control database.
+///
+/// Each host keeps its own control file. A create writes its row here
+/// too, and each host copies the new rows into its control file. A row
+/// holds the JSON of a [`CompletionTriggerView`]. `seq` grows at each
+/// write, so a host reads only the rows after its last read.
+pub const FLEET_TRIGGERS_DDL: &str =
+    "CREATE TABLE IF NOT EXISTS harvest_fleet_completion_triggers (
+    id   TEXT PRIMARY KEY NOT NULL,
+    view TEXT NOT NULL,
+    seq  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS harvest_fleet_completion_triggers_seq
+    ON harvest_fleet_completion_triggers (seq);";
+
+/// Open the shared control database at `path` for the fleet triggers.
+fn open_fleet_triggers(path: &std::path::Path) -> SqliteResult<Connection> {
+    let conn = Connection::open(path)?;
+    // A write waits for the other writers of the shared database.
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch(FLEET_TRIGGERS_DDL)?;
+    Ok(conn)
+}
+
+/// Store `view` in the fleet trigger table of the shared control database
+/// at `path`, with the next `seq`.
+///
+/// # Errors
+///
+/// [`SqliteError`] when the database does not open or the write fails.
+pub fn put_fleet_trigger(path: &std::path::Path, view: &CompletionTriggerView) -> SqliteResult<()> {
+    let json = serde_json::to_string(view)?;
+    let mut conn = open_fleet_triggers(path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO harvest_fleet_completion_triggers (id, view, seq) \
+         VALUES (?1, ?2, (SELECT COALESCE(MAX(seq), 0) + 1 FROM harvest_fleet_completion_triggers)) \
+         ON CONFLICT (id) DO UPDATE SET view = excluded.view, seq = excluded.seq",
+        params![view.id.to_string(), json],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Read the fleet triggers after `seq` from the shared control database at
+/// `path`. Returns the rows and the highest `seq` that the read saw.
+///
+/// # Errors
+///
+/// [`SqliteError`] when the database does not open, the read fails or a
+/// row does not decode.
+pub fn fleet_triggers_since(
+    path: &std::path::Path,
+    seq: i64,
+) -> SqliteResult<(Vec<CompletionTriggerView>, i64)> {
+    let conn = open_fleet_triggers(path)?;
+    let mut statement = conn.prepare(
+        "SELECT view, seq FROM harvest_fleet_completion_triggers WHERE seq > ?1 ORDER BY seq",
+    )?;
+    let rows = statement
+        .query_map([seq], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut last = seq;
+    let mut views = Vec::with_capacity(rows.len());
+    for (json, row_seq) in rows {
+        views.push(serde_json::from_str(&json)?);
+        last = last.max(row_seq);
+    }
+    Ok((views, last))
+}
+
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
@@ -835,8 +908,8 @@ mod tests {
     use autumn_harvest::completion_trigger::CompletionTrigger;
 
     use super::{
-        DELETE_FIRE, EXPIRED_FIRES, list, load, purge_expired_fires, replace, restore, seed,
-        sync_static, upsert,
+        DELETE_FIRE, EXPIRED_FIRES, fleet_triggers_since, list, load, purge_expired_fires,
+        put_fleet_trigger, replace, restore, seed, sync_static, upsert,
     };
     use crate::schema;
 
@@ -1025,5 +1098,33 @@ mod tests {
                 .unwrap()
                 .is_some_and(|row| row.is_static)
         );
+    }
+
+    // Each host reads only the rows after its last read. A new write of a
+    // known id moves that id after the last read.
+    #[test]
+    fn the_fleet_triggers_list_each_write_after_a_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.db");
+        let mut conn = open();
+        let first = CompletionTrigger::new("src", "first");
+        let second = CompletionTrigger::new("src", "second");
+        let (first_view, _) = replace(&mut conn, &first, 10).unwrap();
+        let (second_view, _) = replace(&mut conn, &second, 20).unwrap();
+
+        assert_eq!(fleet_triggers_since(&path, 0).unwrap(), (Vec::new(), 0));
+        put_fleet_trigger(&path, &first_view).unwrap();
+        put_fleet_trigger(&path, &second_view).unwrap();
+        let (rows, seq) = fleet_triggers_since(&path, 0).unwrap();
+        assert_eq!(rows, vec![first_view, second_view]);
+        assert_eq!(fleet_triggers_since(&path, seq).unwrap(), (Vec::new(), seq));
+
+        let mut changed = first.clone();
+        changed.target_workflow_name = "changed".to_owned();
+        let (changed_view, _) = replace(&mut conn, &changed, 30).unwrap();
+        put_fleet_trigger(&path, &changed_view).unwrap();
+        let (rows, later) = fleet_triggers_since(&path, seq).unwrap();
+        assert_eq!(rows, vec![changed_view]);
+        assert!(later > seq);
     }
 }

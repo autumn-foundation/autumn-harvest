@@ -210,18 +210,28 @@ fn act_info(name: &'static str) -> ActivityInfo {
 
 /// A worker on `queue` whose registry holds [`HELD`] while `high` is set.
 fn build_worker(queue: &str, high: Arc<AtomicBool>, gauge: Arc<HoldGauge>) -> Arc<Worker> {
+    let hold = CostHold::new(move || AtomicBool::load(&high, Ordering::SeqCst), [HELD]);
+    worker_with(queue, &[HELD, FREE], gauge, |registry| {
+        registry.with_cost_hold(Some(hold))
+    })
+}
+
+/// A worker on `queue` that runs `activities`. `hold` sets the cost hold of
+/// its registry.
+fn worker_with(
+    queue: &str,
+    activities: &[&'static str],
+    gauge: Arc<HoldGauge>,
+    hold: impl FnOnce(HandlerRegistry) -> HandlerRegistry,
+) -> Arc<Worker> {
     let telemetry = Arc::new(TelemetryConfig::builder().metrics(gauge).build());
     let registry = HandlerRegistry::with_state_and_telemetry(
         vec![wf_info()],
-        vec![act_info(HELD), act_info(FREE)],
+        activities.iter().map(|name| act_info(name)).collect(),
         autumn_harvest::context::empty_shared_state(),
         telemetry,
-    )
-    .with_cost_hold(Some(CostHold::new(
-        move || AtomicBool::load(&high, Ordering::SeqCst),
-        [HELD],
-    )));
-    let registry = Arc::new(registry);
+    );
+    let registry = Arc::new(hold(registry));
     let worker_id = format!("{queue}-worker");
     let queue = queue.to_owned();
     Arc::new(
@@ -431,6 +441,40 @@ async fn a_high_signal_holds_a_deferrable_activity_until_it_falls() {
     assert_eq!(runs(HELD), (1, 1), "the hold must not use an attempt");
     assert_eq!(runs(FREE).0, 1);
     assert_eq!(gauge.changes(), [true, false]);
+
+    worker.shutdown();
+    handle.await.expect("worker joins");
+}
+
+/// A worker whose hold was set and then removed runs every type, and the
+/// gauge stays unset. Twin: `cost_hold::no_hold_runs_every_type` on SQLite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_hold_runs_every_type() {
+    const NAMED: &str = "ch_no_hold_named";
+    const OTHER: &str = "ch_no_hold_other";
+    let (url, _container) = setup_db().await;
+    let queue = format!("cost-no-hold-{}", Uuid::new_v4().simple());
+    let gauge = Arc::new(HoldGauge::default());
+    let worker = worker_with(&queue, &[NAMED, OTHER], Arc::clone(&gauge), |registry| {
+        let hold = CostHold::new(|| true, [NAMED]);
+        let registry = registry.with_cost_hold(Some(hold)).with_cost_hold(None);
+        assert!(registry.cost_hold().is_none());
+        registry
+    });
+    let pool = build_pool(&url);
+    let mut conn = connect(&url).await;
+    let named = seed_workflow(&mut conn, &queue, NAMED).await;
+    let other = seed_workflow(&mut conn, &queue, OTHER).await;
+
+    let runner = Arc::clone(&worker);
+    let handle = tokio::spawn(async move { runner.run(&pool).await });
+
+    let mut probe = connect(&url).await;
+    wait_for_run_state(&mut probe, named, "COMPLETED").await;
+    wait_for_run_state(&mut probe, other, "COMPLETED").await;
+    assert_eq!(runs(NAMED), (1, 1));
+    assert_eq!(runs(OTHER), (1, 1));
+    assert_eq!(gauge.changes(), Vec::<bool>::new());
 
     worker.shutdown();
     handle.await.expect("worker joins");

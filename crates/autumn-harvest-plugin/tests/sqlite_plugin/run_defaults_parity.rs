@@ -1051,10 +1051,16 @@ async fn clearing_a_lower_limit_admits_waiting_starts() {
 
 /// Mirrors `the_settle_passes_raise_a_late_start`. No run is live at the
 /// change, so the first pass raises none. A late start reads the new limit.
+/// A run that a stale process stored with the old limit is raised by a
+/// settle pass, and again by a later one.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_settle_passes_raise_a_late_start() {
     let dir = tempfile::tempdir().unwrap();
-    let client = admin_app(dir.path());
+    let client = TestApp::new()
+        .config(super::config(dir.path()))
+        .profile("dev")
+        .plugin(plugin().concurrency_raise_settle_delay(Duration::from_millis(500)))
+        .build();
     let (status, body) = patch(&client, DEFER_WF, json!({ "concurrency_limit": 5 })).await;
     assert_eq!(status, 200, "{body}");
     wire_contract::run_defaults_patch_shape(&body, DEFER_WF);
@@ -1067,6 +1073,38 @@ async fn the_settle_passes_raise_a_late_start() {
     wait_state(&client, &late, |state| state == "RUNNING").await;
     let entry = concurrency_entry(&client, "acme", DEFER_WF).await;
     assert_eq!(entry["effective_limit"], json!(5), "{entry}");
+
+    // A start from a process with a stale cache stores the code limit.
+    store_limit(dir.path(), &late, 2);
+    wait_for_limit(dir.path(), &late, 5, "the first settle pass").await;
+
+    // A row that the earlier passes missed is raised by a later one.
+    store_limit(dir.path(), &late, 2);
+    wait_for_limit(dir.path(), &late, 5, "a later settle pass").await;
+}
+
+/// Store `limit` as the concurrency limit of `exec_id`, as a stale process
+/// does.
+fn store_limit(dir: &Path, exec_id: &str, limit: i64) {
+    raw(dir)
+        .execute(
+            "UPDATE harvest_executions SET concurrency_limit = ?2 WHERE exec_id = ?1",
+            rusqlite::params![exec_id, limit],
+        )
+        .expect("store the old limit");
+}
+
+/// Wait until `exec_id` stores `limit`.
+async fn wait_for_limit(dir: &Path, exec_id: &str, limit: i64, pass: &str) {
+    // The passes run at 0.5, 3 and 15 seconds after the change.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while stored_limit(dir, exec_id) != Some(limit) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{pass} did not raise the run to {limit}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 // ── quota_override_integration.rs ────────────────────────────────────────────

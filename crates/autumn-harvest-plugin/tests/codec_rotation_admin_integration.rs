@@ -36,6 +36,9 @@ use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
+
+#[path = "support/wire_contract.rs"]
+mod wire_contract;
 use uuid::Uuid;
 
 type HarvestApiApp = axum::Router;
@@ -265,6 +268,7 @@ async fn an_unrotated_deployment_reports_a_clean_zero_state() {
     let app = build_app_inner(&pool, PayloadCodecs::default(), true);
 
     let (status, body) = get_json(&app, "/admin/codec/rotation").await;
+    wire_contract::codec_rotation_shape(&body);
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["active_key_id"], "legacy");

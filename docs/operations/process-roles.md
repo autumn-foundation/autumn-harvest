@@ -275,11 +275,14 @@ Each queue needs a tier that polls it. Otherwise a run on it waits.
 With the `webhooks` feature, the built-in `webhooks` queue is a declared
 queue too. Narrow it out only when another tier polls it.
 
-The SQLite backend refuses a list. Its one driver runs each queue. With a
-SQLite profile in development and a Postgres profile in production, put
-the list in the Postgres profile file or in the variable. Do not put it in
-an `autumn.toml` that the SQLite profile also reads. On SQLite, a role pin
-narrows nothing, and Harvest logs one `info!`.
+The SQLite backend resolves the list and the role pin by the same rules. An
+undeclared queue stops the boot there too. A run of a queue that no process
+polls waits. So with a SQLite profile in development and a Postgres profile
+in production, a list that both profiles read narrows the one development
+process too. Put such a list in the Postgres profile file or in the
+variable. See
+[`[harvest.worker] queues`](../sqlite-backend.md#harvestworker-queues-issue-2479)
+in the SQLite guide.
 
 A standalone `HarvestEmbedding` reads `[harvest.worker]` and the variable.
 A plain `HarvestRunner::start` reads the `HarvestRuntimeConfig` that its

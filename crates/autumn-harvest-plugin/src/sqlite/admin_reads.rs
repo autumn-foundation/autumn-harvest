@@ -328,47 +328,294 @@ fn usage_shard_row(row: UsageRow) -> UsageShardRow {
 
 /// `GET /admin/preflight`, as on Postgres.
 ///
-/// The checks that read the file run under the Postgres budget. A check
-/// past it fails the report. The dead-letter check is one of them, as on
-/// Postgres. The auth and scanner checks always run, so a
+/// The report has each check of the Postgres report, in the same order, and
+/// the `writer_lock` check of the file. The checks that read the file run
+/// under the Postgres budget. A check past it fails the report. The checks
+/// that read only the registrations and the auth posture always run, so a
 /// wedged file cannot hide them.
+///
+/// The checks read the file of the request. In a fleet or slot mode, each
+/// other file is not read here.
 async fn preflight(State(state): State<ApiState>) -> Result<Json<PreflightReport>, AutumnError> {
     let handle = state.handle()?;
     // The checks read the file of the request, as the shard of that file.
     let shard = super::fanout::shard_of(&state, &handle);
     let api_reachability = api_reachability(&handle);
+    let catalog_consistency = catalog_consistency(&handle);
+    let retention_visibility =
+        crate::preflight::retention_visibility_of(Some(&handle.retention().status().config));
     let admin_auth_boundary = crate::preflight::check_admin_auth_boundary(&state.flags);
     let file_checks = tokio::time::timeout(crate::preflight::DB_CHECK_BUDGET, async {
+        let driver = driver_facts(&handle).await;
         (
             migrations(&handle, shard).await,
-            driver_checks(&state, &handle, shard).await,
+            driver_checks(&state, &handle, shard, &driver).await,
+            schedule_resolvability(&handle, shard, &driver).await,
             dlq_read_access(&handle, shard).await,
+            driver,
         )
     })
     .await;
     let mut checks = vec![api_reachability];
-    let mut dlq = None;
-    match file_checks {
-        Ok((migrations, (shards, writer_lock), dead_letters)) => {
-            checks.push(migrations);
-            checks.push(shards);
-            checks.push(writer_lock);
-            dlq = Some(dead_letters);
-        }
-        Err(_) => checks.push(check(
-            "file_checks",
-            PreflightStatus::Fail,
-            "the checks that read the Harvest file did not finish in the budget",
-            Some("Check the disk of the Harvest file and the driver task of the plugin."),
-            Vec::new(),
-            json!({ "budget_secs": crate::preflight::DB_CHECK_BUDGET.as_secs() }),
-        )),
-    }
+    let (dlq, history_policy) =
+        if let Ok((migrations, (shards, writer_lock), schedules, dead_letters, driver)) =
+            file_checks
+        {
+            checks.extend([
+                migrations,
+                shards,
+                writer_lock,
+                catalog_consistency,
+                schedules,
+            ]);
+            (
+                Some(dead_letters),
+                driver.ok().flatten().map(|facts| facts.history_policy),
+            )
+        } else {
+            checks.push(check(
+                "file_checks",
+                PreflightStatus::Fail,
+                "the checks that read the Harvest file did not finish in the budget",
+                Some("Check the disk of the Harvest file and the driver task of the plugin."),
+                Vec::new(),
+                json!({ "budget_secs": crate::preflight::DB_CHECK_BUDGET.as_secs() }),
+            ));
+            checks.push(catalog_consistency);
+            (None, None)
+        };
     checks.push(worker_coverage(&state, &handle, shard).await);
     checks.extend(dlq);
+    checks.push(retention_visibility);
     checks.push(admin_auth_boundary);
+    checks.push(history_ceiling(&state, &handle, history_policy));
     checks.push(crate::preflight::check_scanner_liveness());
     Ok(Json(crate::preflight::report_of(checks)))
+}
+
+/// What the driver of the file reports to the preflight.
+struct DriverFacts {
+    /// The write probe of the file. `Err` holds the refusal.
+    write: Result<(), String>,
+    /// Whether the driver fires due schedules.
+    schedules_enabled: bool,
+    /// The history policy of each drive.
+    history_policy: autumn_harvest::WorkflowHistoryPolicy,
+}
+
+/// The facts of the local driver. `Ok(None)` for a front handle, which has
+/// no driver here. `Err` holds the error of a driver that does not answer.
+async fn driver_facts(handle: &HarvestSqlite) -> Result<Option<DriverFacts>, String> {
+    if handle.is_front() {
+        return Ok(None);
+    }
+    handle
+        .run(|runtime| DriverFacts {
+            write: runtime.probe_write().map_err(|error| error.to_string()),
+            schedules_enabled: runtime.schedules_enabled(),
+            history_policy: runtime.history_policy(),
+        })
+        .await
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+/// The registrations are consistent, by the Postgres rule.
+///
+/// A DAG that does not build cannot register, so each listed DAG builds.
+fn catalog_consistency(handle: &HarvestSqlite) -> PreflightCheckResult {
+    let catalog = handle.catalog();
+    let definitions: Vec<(&str, autumn_harvest::DagDefinition)> = catalog
+        .dags
+        .iter()
+        .filter_map(|dag| {
+            dag.build_definition()
+                .ok()
+                .map(|definition| (dag.name, definition))
+        })
+        .collect();
+    crate::preflight::catalog_consistency_of(&crate::preflight::CatalogFacts {
+        workflows: catalog.workflows.iter().collect(),
+        dags: definitions
+            .iter()
+            .map(|(name, definition)| (*name, definition.tasks()))
+            .collect(),
+        activities: catalog
+            .activities
+            .iter()
+            .map(|(name, entry)| (name.as_str(), Some(entry.queue_name)))
+            .collect(),
+    })
+}
+
+/// One stored schedule, as the schedule check reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StoredSchedule {
+    /// The workflow that the schedule starts.
+    pub(super) workflow_name: String,
+    /// The DAG that the schedule starts, if it starts one.
+    pub(super) dag_name: Option<String>,
+}
+
+/// The inputs of the schedule check.
+pub(super) struct ScheduleFacts<'a> {
+    /// The workflow name of each code schedule.
+    pub(super) code_schedules: Vec<&'a str>,
+    /// Each schedule row of the file. A row of a code schedule is checked
+    /// once, as a code schedule.
+    pub(super) stored: Vec<StoredSchedule>,
+    /// Whether the name is a registered workflow.
+    pub(super) is_workflow: &'a dyn Fn(&str) -> bool,
+    /// Whether the name is a registered DAG.
+    pub(super) is_dag: &'a dyn Fn(&str) -> bool,
+    /// Whether a driver fires the schedules of the file. `None` when this
+    /// process cannot tell, as for a front, whose sibling drives the file.
+    pub(super) scheduler_running: Option<bool>,
+    /// The error of a schedule read that failed.
+    pub(super) read_error: Option<&'static str>,
+    /// The shard of the file.
+    pub(super) shard: i32,
+}
+
+/// The `schedule_resolvability` check, by the Postgres rule: each schedule
+/// names a registered workflow or DAG, and a driver fires them.
+pub(super) fn schedule_resolvability_of(facts: &ScheduleFacts<'_>) -> PreflightCheckResult {
+    let mut failures = Vec::new();
+    let mut affected = Vec::new();
+    for name in &facts.code_schedules {
+        if !(facts.is_workflow)(name) {
+            failures.push(json!({ "kind": "workflow", "name": name, "source": "runtime" }));
+        }
+    }
+    let stored: Vec<&StoredSchedule> = facts
+        .stored
+        .iter()
+        .filter(|row| !facts.code_schedules.contains(&row.workflow_name.as_str()))
+        .collect();
+    for row in &stored {
+        let failure = row.dag_name.as_ref().map_or_else(
+            || {
+                (!(facts.is_workflow)(&row.workflow_name))
+                    .then_some(("workflow", row.workflow_name.as_str()))
+            },
+            |dag| (!(facts.is_dag)(dag)).then_some(("dag", dag.as_str())),
+        );
+        if let Some((kind, name)) = failure {
+            affected.push(facts.shard);
+            failures.push(json!({
+                "kind": kind,
+                "name": name,
+                "source": "database",
+                "shard_id": facts.shard,
+            }));
+        }
+    }
+    let schedule_count = facts.code_schedules.len() + stored.len();
+    if schedule_count > 0 && facts.scheduler_running == Some(false) {
+        failures.push(json!({
+            "kind": "scheduler",
+            "name": "scheduler_path",
+            "source": "runtime",
+        }));
+    }
+    let read_failures: Vec<Value> = facts
+        .read_error
+        .map(|error| json!({ "shard_id": facts.shard, "error": error }))
+        .into_iter()
+        .collect();
+    if !read_failures.is_empty() {
+        affected.push(facts.shard);
+    }
+    let status = if failures.is_empty() && read_failures.is_empty() {
+        PreflightStatus::Pass
+    } else {
+        PreflightStatus::Fail
+    };
+    check(
+        "schedule_resolvability",
+        status,
+        if status == PreflightStatus::Pass {
+            if schedule_count == 0 {
+                "no registered schedules require scheduler coverage"
+            } else {
+                "registered schedules resolve to runtime registrations and scheduler coverage is available"
+            }
+        } else {
+            "one or more registered schedules cannot be resolved or evaluated"
+        },
+        (status == PreflightStatus::Fail).then_some(
+            "Register the missing workflow or DAG, or enable the scheduler path before deployment.",
+        ),
+        affected,
+        json!({
+            "runtime_schedule_count": facts.code_schedules.len(),
+            "database_schedule_count": stored.len(),
+            "scheduler": { "running": facts.scheduler_running },
+            "failures": failures,
+            "read_failures": read_failures,
+        }),
+    )
+}
+
+/// The schedules of the file resolve, and a driver fires them.
+async fn schedule_resolvability(
+    handle: &HarvestSqlite,
+    shard: i32,
+    driver: &Result<Option<DriverFacts>, String>,
+) -> PreflightCheckResult {
+    let rows = handle
+        .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
+        .await;
+    let read_error = rows.is_err().then_some("schedule table is not readable");
+    let stored = rows
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| StoredSchedule {
+            workflow_name: row.workflow_name,
+            dag_name: row.dag_name,
+        })
+        .collect();
+    let catalog = handle.catalog();
+    let is_workflow = |name: &str| catalog.workflows.iter().any(|info| info.name == name);
+    let is_dag = |name: &str| catalog.dags.iter().any(|dag| dag.name == name);
+    schedule_resolvability_of(&ScheduleFacts {
+        code_schedules: catalog.code_schedules.iter().map(String::as_str).collect(),
+        stored,
+        is_workflow: &is_workflow,
+        is_dag: &is_dag,
+        scheduler_running: match driver {
+            Ok(Some(facts)) => Some(facts.schedules_enabled),
+            Ok(None) => None,
+            Err(_) => Some(false),
+        },
+        read_error,
+        shard,
+    })
+}
+
+/// The hard history ceiling of the drives, by the Postgres rule.
+///
+/// A ceiling set on the API state wins, as on Postgres. Else the hard event
+/// cap of the history policy of the driver is the ceiling. A front has no
+/// driver here, so it reads the policy that each runtime opens with.
+fn history_ceiling(
+    state: &ApiState,
+    handle: &HarvestSqlite,
+    policy: Option<autumn_harvest::WorkflowHistoryPolicy>,
+) -> PreflightCheckResult {
+    let policy = policy.or_else(|| {
+        handle
+            .is_front()
+            .then(autumn_harvest::WorkflowHistoryPolicy::default)
+    });
+    let ceiling = state
+        .flags
+        .max_workflow_history_events()
+        .or_else(|| policy.and_then(autumn_harvest::WorkflowHistoryPolicy::event_hard_cap));
+    crate::preflight::history_ceiling_of(
+        ceiling,
+        policy.map(autumn_harvest::WorkflowHistoryPolicy::continue_as_new_threshold),
+    )
 }
 
 /// The API is up, and a driver serves the file.
@@ -464,17 +711,31 @@ async fn writer_of(state: &ApiState, handle: &HarvestSqlite) -> Result<Writer, S
 }
 
 /// The file reads, and its driver writes and holds the writer lock.
+///
+/// A local driver proves the write with a probe that rolls back, as the
+/// Postgres check probes the write privileges of the role. A front writes
+/// through the driver of its sibling, so the sibling proves it.
 async fn driver_checks(
     state: &ApiState,
     handle: &HarvestSqlite,
     shard: i32,
+    driver: &Result<Option<DriverFacts>, String>,
 ) -> (PreflightCheckResult, PreflightCheckResult) {
     let readable = handle
         .read(|reader| reader.missing_schema_tables().map(drop))
         .await;
     let writer = writer_of(state, handle).await;
     let read_error = readable.as_ref().err().map(ToString::to_string);
-    let write_error = writer.as_ref().err().cloned();
+    let write_error = match (&writer, driver) {
+        (Err(error), _) | (Ok(_), Err(error)) => Some(error.clone()),
+        (
+            Ok(_),
+            Ok(Some(DriverFacts {
+                write: Err(error), ..
+            })),
+        ) => Some(format!("the write probe failed: {error}")),
+        (Ok(_), Ok(_)) => None,
+    };
     let passed = read_error.is_none() && write_error.is_none();
     let status = if passed {
         PreflightStatus::Pass
@@ -489,7 +750,9 @@ async fn driver_checks(
         } else {
             "one or more configured shards are not readable and writable by the Harvest role"
         },
-        (!passed).then_some("Check the path, the disk and the permissions of the Harvest file."),
+        (!passed).then_some(
+            "Check the path, the disk, the mount and the permissions of the Harvest file.",
+        ),
         if passed { Vec::new() } else { vec![shard] },
         json!({ "shards": [{
             "shard_id": shard,
@@ -638,3 +901,6 @@ async fn worker_coverage(
         json!({ "queues": declared, "uncovered": uncovered }),
     )
 }
+
+#[cfg(test)]
+mod tests;

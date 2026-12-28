@@ -3862,6 +3862,15 @@
   }
  },
  "docs/ledger/autumn-harvest-sqlite/completion_trigger.toml": {
+  "delete_fire": {
+   "DELETE FROM harvest_completion_trigger_fires WHERE source_exec_id = ?1 AND trigger_id = ?2": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  },
   "delete_outbox": {
    "DELETE FROM harvest_completion_trigger_outbox WHERE id = ?1": {
     "backend": "sqlite",

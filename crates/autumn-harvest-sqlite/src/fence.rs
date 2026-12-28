@@ -168,6 +168,18 @@ mod tests {
                 Writer::Allowed("the swarm board opens a file of the app"),
             ),
             (
+                "completion_trigger.rs",
+                Writer::Allowed(
+                    "the fleet trigger table opens the control database, never a shard file",
+                ),
+            ),
+            (
+                "run_defaults.rs",
+                Writer::Allowed(
+                    "the fleet override store opens the control database, never a shard file",
+                ),
+            ),
+            (
                 "runtime/admission/fleet_gates.rs",
                 Writer::Allowed(
                     "the fleet gate store opens the control database, never a shard file",

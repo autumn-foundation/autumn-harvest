@@ -23,6 +23,9 @@
 //! comes and gives it back when its queue is empty. When it cannot get a
 //! connection, the chunks that wait drop. The next chunk tries again.
 //!
+//! A local activity sends its chunks the same way. The workflow task gives
+//! each local body a `LazyNotifyProgressSink` on the pool of its claim.
+//!
 //! A workflow chunk has its own sink, [`WorkflowProgressSink`], for a backend
 //! with no `NOTIFY`.
 
@@ -205,6 +208,45 @@ impl ActivityProgressSink for NotifyProgressSink {
     fn publish(&self, progress: ActivityProgress) {
         // A full queue drops the chunk. Live chunks are best-effort.
         let _ = self.tx.try_send(progress);
+    }
+}
+
+/// A [`NotifyProgressSink`] that starts its background sender at the first
+/// chunk.
+///
+/// A local activity runs inline in the workflow task, and most local
+/// activities send no chunk. So the worker gives each local body this sink,
+/// and a body that sends no chunk costs no task. With no Tokio runtime at the
+/// first chunk, the sink drops each chunk.
+#[cfg(feature = "db")]
+pub struct LazyNotifyProgressSink {
+    pool: crate::worker::DbPool,
+    sender: std::sync::OnceLock<Option<NotifyProgressSink>>,
+}
+
+#[cfg(feature = "db")]
+impl LazyNotifyProgressSink {
+    /// A sink that sends on `pool` when its first chunk comes.
+    #[must_use]
+    pub const fn new(pool: crate::worker::DbPool) -> Self {
+        Self {
+            pool,
+            sender: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+#[cfg(feature = "db")]
+impl ActivityProgressSink for LazyNotifyProgressSink {
+    fn publish(&self, progress: ActivityProgress) {
+        let sender = self.sender.get_or_init(|| {
+            tokio::runtime::Handle::try_current()
+                .ok()
+                .map(|_| NotifyProgressSink::spawn(self.pool.clone()))
+        });
+        if let Some(sender) = sender {
+            sender.publish(progress);
+        }
     }
 }
 

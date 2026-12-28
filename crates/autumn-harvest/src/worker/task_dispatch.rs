@@ -391,6 +391,7 @@ pub(super) async fn process_task(
                         &frontier_reset_committed,
                         &cycle_failure,
                         owner_shard,
+                        Some(pool),
                     ),
                 ))
                 .await;
