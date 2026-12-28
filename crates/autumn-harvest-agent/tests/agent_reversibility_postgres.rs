@@ -1421,6 +1421,17 @@ fn copier_harness(model: Arc<ScriptedModel>, tool: &Arc<common::Copier>) -> Agen
         .expect("an Enforce ceiling")
 }
 
+/// An `ActivityScheduled` event of the effect activity on the activity queue.
+fn effect_scheduled(activity_id: autumn_harvest::ActivityExecId, input: Value) -> WorkflowEvent {
+    WorkflowEvent::ActivityScheduled {
+        activity_id,
+        name: EFFECT.to_owned(),
+        input,
+        queue: ACTIVITY_QUEUE.to_owned(),
+        result_cap: None,
+    }
+}
+
 /// The acceptance row of issue #3047. A Postgres erasure discards the
 /// `Remote` image of the run before it tombstones the history. The hook
 /// deletes the copy once, though the capture and the token both name it.
@@ -1484,13 +1495,7 @@ async fn a_postgres_erasure_discards_the_remote_image() {
     // so the copy of the run is still deleted.
     let broken = autumn_harvest::ActivityExecId::new();
     let unreadable = [
-        WorkflowEvent::ActivityScheduled {
-            activity_id: broken,
-            name: EFFECT.to_owned(),
-            input: json!({"x": 1}),
-            queue: ACTIVITY_QUEUE.to_owned(),
-            result_cap: None,
-        },
+        effect_scheduled(broken, json!({"x": 1})),
         WorkflowEvent::ActivityCompleted {
             activity_id: broken,
             output: json!({}),
