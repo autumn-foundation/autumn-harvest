@@ -55,8 +55,7 @@ async fn fresh_database() -> Database {
             .execute(&mut admin)
             .await
             .expect("create the test database");
-        let (base, _) = server.rsplit_once('/').expect("a database URL");
-        let url = format!("{base}/{name}");
+        let url = sibling_url(&server, &name);
         migrate(&url).await;
         return Database {
             url,
@@ -564,4 +563,17 @@ async fn the_calendar_routes_round_trip() {
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
     let gone = delete(&app, "/calendars/ops-freeze").await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND, "{gone:?}");
+}
+
+/// The URL of the database `name` on the server of `server`. The query of
+/// `server` stays, so a socket host or other options still apply.
+fn sibling_url(server: &str, name: &str) -> String {
+    let (base, query) = server
+        .split_once('?')
+        .map_or((server, None), |(base, query)| (base, Some(query)));
+    let (prefix, _) = base.rsplit_once('/').expect("a database URL has a path");
+    query.map_or_else(
+        || format!("{prefix}/{name}"),
+        |query| format!("{prefix}/{name}?{query}"),
+    )
 }

@@ -1357,8 +1357,7 @@ async fn sibling_database(server_url: &str) -> String {
         .execute(&mut admin)
         .await
         .expect("failed to create the shard database");
-    let (base, _) = server_url.rsplit_once('/').expect("a database URL");
-    let url = format!("{base}/{name}");
+    let url = sibling_url(server_url, &name);
     autumn_web::migrate::run_pending(&url, autumn_harvest::MIGRATIONS)
         .expect("failed to run Harvest migrations");
     url
@@ -1443,4 +1442,17 @@ async fn a_queue_served_by_another_worker_is_covered_on_every_shard() {
         json!([exec.as_uuid().to_string()]),
         "{uncovered}"
     );
+}
+
+/// The URL of the database `name` on the server of `server`. The query of
+/// `server` stays, so a socket host or other options still apply.
+fn sibling_url(server: &str, name: &str) -> String {
+    let (base, query) = server
+        .split_once('?')
+        .map_or((server, None), |(base, query)| (base, Some(query)));
+    let (prefix, _) = base.rsplit_once('/').expect("a database URL has a path");
+    query.map_or_else(
+        || format!("{prefix}/{name}"),
+        |query| format!("{prefix}/{name}?{query}"),
+    )
 }

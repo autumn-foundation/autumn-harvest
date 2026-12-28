@@ -588,7 +588,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         #[cfg(feature = "metrics")]
         metrics_scrape,
         cost_deferral,
-        concurrency_raise_settle_delay,
+        concurrency_raise_settle_delay: settle_delay,
         agent_overlay_store,
         canary,
         status_thresholds,
@@ -613,11 +613,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     #[cfg(not(feature = "oidc"))]
     let boundary = api_middleware.is_some();
     let api_state = sqlite_api_state(allow_unauthenticated_mutations, boundary);
-    apply_tuning(
-        &api_state,
-        status_thresholds,
-        concurrency_raise_settle_delay,
-    );
+    apply_tuning(&api_state, status_thresholds, settle_delay);
     api_settings(
         &api_state,
         &builder,
