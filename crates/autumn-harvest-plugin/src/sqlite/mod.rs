@@ -53,6 +53,7 @@ mod dead_letters;
 mod decode;
 mod diagnose;
 mod driver;
+mod eligibility;
 mod erase_fleet;
 mod fanout;
 mod fence;
@@ -98,6 +99,7 @@ mod slots;
 mod status;
 mod stream_hub;
 mod streams;
+mod task_priority;
 mod tls_policy;
 mod triage;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]

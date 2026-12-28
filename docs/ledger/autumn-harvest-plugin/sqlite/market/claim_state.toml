@@ -9,6 +9,20 @@ kind = ["read"]
 tables = ["harvest_fleet_tasks"]
 measured = "unmeasured"
 
+["fairness_state"]
+driver = "per_request"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_fairness"]
+measured = "unmeasured"
+
+["set_waiting_priority"]
+driver = "per_request"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
 ["held_by"]
 driver = "per_request"
 backend = ["postgres", "sqlite"]

@@ -150,6 +150,14 @@ pub struct WireStartOptions {
     /// the keyless start that the older build ran.
     #[serde(default)]
     idempotency_key: Option<String>,
+    /// A row of an older build has no priority. It reads as `None`, the
+    /// default priority that the older build ran.
+    #[serde(default)]
+    priority: Option<autumn_harvest::types::Priority>,
+    /// A row of an older build has no key. It reads as `None`, so the run
+    /// reads its quota key, as the older build did.
+    #[serde(default)]
+    fairness_key: Option<String>,
 }
 
 impl From<StartOptions> for WireStartOptions {
@@ -166,6 +174,8 @@ impl From<StartOptions> for WireStartOptions {
             start_source,
             start_source_ref,
             idempotency_key,
+            priority,
+            fairness_key,
         } = options;
         Self {
             workflow_id,
@@ -179,6 +189,8 @@ impl From<StartOptions> for WireStartOptions {
             start_source,
             start_source_ref,
             idempotency_key,
+            priority,
+            fairness_key,
         }
     }
 }
@@ -197,6 +209,8 @@ impl From<WireStartOptions> for StartOptions {
             start_source,
             start_source_ref,
             idempotency_key,
+            priority,
+            fairness_key,
         } = wire;
         Self {
             workflow_id,
@@ -210,6 +224,8 @@ impl From<WireStartOptions> for StartOptions {
             start_source,
             start_source_ref,
             idempotency_key,
+            priority,
+            fairness_key,
         }
     }
 }
@@ -533,6 +549,8 @@ front_writes! {
     SetFairnessWeight(forwarded::SetFairnessWeight),
     /// `DELETE /admin/queues/{queue_name}/fairness/{fairness_key}`.
     ClearFairnessWeight(forwarded::ClearFairnessWeight),
+    /// `PATCH /tasks/{id}`, for each file.
+    SetTaskPriority(forwarded::SetTaskPriority),
     /// `POST /admin/build-routing/policies`, for each file.
     SetBuildPolicy(forwarded::SetBuildPolicy),
     /// `POST /admin/build-routing/ramp`, for each file.
@@ -2761,7 +2779,9 @@ mod tests {
             .queue("bulk")
             .start_source(autumn_harvest::StartSource::Api)
             .start_source_ref("ref-1")
-            .idempotency_key("key-1");
+            .idempotency_key("key-1")
+            .priority(autumn_harvest::types::Priority::High)
+            .fairness_key("acme");
         let op = FrontOp::Start {
             workflow_name: "flow".to_owned(),
             input: Value::Null,
@@ -2784,6 +2804,8 @@ mod tests {
             start_source,
             start_source_ref,
             idempotency_key,
+            priority,
+            fairness_key,
         } = options.into();
         assert_eq!(workflow_id, sent.workflow_id);
         assert_eq!(reuse_policy, sent.reuse_policy);
@@ -2796,6 +2818,8 @@ mod tests {
         assert_eq!(start_source, sent.start_source);
         assert_eq!(start_source_ref, sent.start_source_ref);
         assert_eq!(idempotency_key, sent.idempotency_key);
+        assert_eq!(priority, sent.priority);
+        assert_eq!(fairness_key, sent.fairness_key);
     }
 
     /// Stands in for the durable agent: it takes one entity op and ends.

@@ -624,11 +624,19 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
                                            -- start takes it from the build policy
                                            -- of its queue. A successor, a retry, a
                                            -- reset and a child copy it.
-    frozen_quota_json TEXT                 -- the quota of the type of the run, as
+    frozen_quota_json TEXT,                -- the quota of the type of the run, as
                                            -- the decider of its last remote batch
                                            -- registers it. A remote start reads its
                                            -- LLM caps here first. NULL = no remote
                                            -- batch froze one.
+    priority INTEGER NOT NULL DEFAULT 0,   -- the start priority of the run, as the
+                                           -- Postgres `Priority::as_i32` stores it.
+                                           -- Each activity task copies it. A
+                                           -- successor and a child start at 0.
+    fairness_key TEXT                      -- the fairness key of the run. NULL = the
+                                           -- quota key, when it is a valid key. A
+                                           -- successor and a child copy the key that
+                                           -- their source resolves.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -800,10 +808,13 @@ CREATE TABLE IF NOT EXISTS harvest_tasks (
                                            -- metrics of the admitted remote claim. Each
                                            -- admission sets it to 0. A later settle of the
                                            -- same claim then records nothing.
-    max_result_bytes INTEGER               -- The frozen result cap. A registered activity
+    max_result_bytes INTEGER,              -- The frozen result cap. A registered activity
                                            -- gives its own cap. A driver that does not
                                            -- register the activity reads this one. NULL =
                                            -- the default cap.
+    priority INTEGER NOT NULL DEFAULT 0    -- The claim priority. The insert copies the
+                                           -- priority of the run. `PATCH /tasks/{id}`
+                                           -- changes it while the task waits.
 );
 
 -- Non-unique index on `harvest_tasks(seq)` so `MAX(seq)` (the next-`seq` allocation
@@ -2137,6 +2148,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
 /// Add each column of a frozen remote value to an older file.
 fn add_frozen_columns(conn: &Connection) -> SqliteResult<()> {
     add_frozen_quota(conn)?;
+    add_claim_order_columns(conn)?;
     add_frozen_target(conn)
 }
 
@@ -2172,6 +2184,31 @@ fn add_frozen_quota(conn: &Connection) -> SqliteResult<()> {
         "harvest_executions",
         "frozen_quota_json",
         "ALTER TABLE harvest_executions ADD COLUMN frozen_quota_json TEXT",
+    )?;
+    Ok(())
+}
+
+/// Add the priority and the fairness key of a run, and the priority of a
+/// task, to an older file. An old row has priority 0 and no key, as a
+/// Postgres row from before the columns has.
+fn add_claim_order_columns(conn: &Connection) -> SqliteResult<()> {
+    add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "priority",
+        "ALTER TABLE harvest_executions ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column_if_absent(
+        conn,
+        "harvest_executions",
+        "fairness_key",
+        "ALTER TABLE harvest_executions ADD COLUMN fairness_key TEXT",
+    )?;
+    add_column_if_absent(
+        conn,
+        "harvest_tasks",
+        "priority",
+        "ALTER TABLE harvest_tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
     )?;
     Ok(())
 }
@@ -3835,6 +3872,56 @@ mod tests {
             assert!(
                 column_exists(&fresh, "harvest_tasks", column).unwrap(),
                 "{column}"
+            );
+        }
+    }
+
+    // An old file gains the priority and the fairness key of a run, and the
+    // priority of a task. An old row reads priority 0 and no key. A fresh
+    // schema has the columns.
+    #[test]
+    fn migrate_adds_the_claim_order_columns() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_tasks \
+             (task_id, exec_id, activity_id, name, input_json, queue, state, attempt, \
+              run_at, seq, max_attempts, retry_policy_json, start_to_close_ms, scheduled_at) \
+             VALUES ('t1', 'e1', 'a1', 'act', '{}', 'default', 'PENDING', 0, 0, 0, NULL, NULL, NULL, 0)",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let priority: i64 = conn
+            .query_row(
+                "SELECT priority FROM harvest_tasks WHERE task_id = 't1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(priority, 0);
+        for (table, column) in [
+            ("harvest_executions", "priority"),
+            ("harvest_executions", "fairness_key"),
+            ("harvest_tasks", "priority"),
+        ] {
+            assert!(
+                column_exists(&conn, table, column).unwrap(),
+                "{table}.{column}"
+            );
+        }
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for (table, column) in [
+            ("harvest_executions", "priority"),
+            ("harvest_executions", "fairness_key"),
+            ("harvest_tasks", "priority"),
+        ] {
+            assert!(
+                column_exists(&fresh, table, column).unwrap(),
+                "{table}.{column}"
             );
         }
     }

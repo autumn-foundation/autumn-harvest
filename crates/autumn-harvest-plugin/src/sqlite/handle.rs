@@ -1151,6 +1151,24 @@ impl HarvestSqlite {
         .await
     }
 
+    /// Set the priority of the task `task_id`, as
+    /// `SqliteRuntime::set_task_priority` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's refusal or [`HarvestSqliteError::Stopped`].
+    pub async fn set_task_priority(
+        &self,
+        task_id: &str,
+        priority: autumn_harvest::types::Priority,
+    ) -> Result<autumn_harvest_sqlite::TaskPriorityWrite, HarvestSqliteError> {
+        self.forward(super::forwarded::SetTaskPriority {
+            task_id: task_id.to_owned(),
+            priority,
+        })
+        .await
+    }
+
     /// Remove the weight override of `fairness_key` in `queue_name`, as
     /// `SqliteRuntime::clear_fairness_weight` does. Returns `true` when an
     /// override went.
