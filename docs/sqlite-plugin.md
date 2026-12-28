@@ -962,9 +962,11 @@ Each file is one shard, and each row names the shard of its file:
   the same submission sends it again. A retry with another submission
   names the stored job and changes no file, as on Postgres. A status
   filter of the job list applies to the merged status of each job.
-- **Some routes stay on one file.** The canary probes and the preflight
-  checks read and write the file of the request. Each names the shard of
-  that file. Issue #2949 tracks the rest of the fan-out.
+- **The preflight reads each slot file.** `GET {api}/admin/preflight`
+  runs its file checks on the control file and on each slot file of this
+  host. A check names each slot file that fails it. A slot of another host
+  is a `warn` in `shard_availability`, because the preflight of its owner
+  checks it. A slot with no file holds no row, so it has no check.
 - **One process keeps one set of circuit breakers.** A Postgres worker
   process keeps one breaker registry for all of its shards. In slot mode
   the control file and each slot file of one process share one registry.
@@ -1922,6 +1924,9 @@ steps. Each body names the shard of each file that it reads.
   mount. A front runs no probe, because it writes through the driver of
   its sibling. A front does not know the scheduler state of that driver,
   so the schedule check fails only on a local driver with no scheduler.
+  In slot mode the file checks run on each slot file of the host too, as
+  a Postgres preflight runs them on each shard. Each merged check takes
+  the worst status and names each failed shard.
 
 ### Synthetic liveness canary
 
