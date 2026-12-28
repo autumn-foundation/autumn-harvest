@@ -362,6 +362,13 @@ pub(super) fn update_with_start_row(
             "workflow is paused",
             ON_SHARD,
         ),
+        HarvestSqliteError::Sqlite(SqliteError::UpdateBuildIncompatible {
+            execution_id, ..
+        }) => Row::failed(
+            Some(execution_id.to_string()),
+            "worker build may not run the workflow",
+            ON_SHARD,
+        ),
         other => shared_failure(workflow_name, other),
     }
 }

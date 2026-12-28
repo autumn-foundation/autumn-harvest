@@ -241,7 +241,10 @@ async fn a_build_compat_change_runs_no_cycle_beside_the_decision() {
     rt.set_worker_build("v1");
     rt.set_build_policy("default", "v2", None, uuid::Uuid::new_v4())
         .unwrap();
+    // The settle checks the build of each verdict, so the decider runs the
+    // build of the run.
     let mut far = decider();
+    far.set_worker_build("v2");
     let exec = start(&mut rt, "default", key);
     let decision = admitted_decision(&mut rt, &mut far, exec).await;
     assert_eq!(decision.builds.as_deref(), Some(&["v2".to_owned()][..]));
