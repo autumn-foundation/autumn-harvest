@@ -976,3 +976,21 @@ async fn a_sweep_that_takes_an_untimed_claim_leaves_the_attempt_to_the_body() {
     let (attempts, _) = race_gated(Lose::Sweep, task("gated")).await;
     assert_eq!(attempts, 1);
 }
+
+/// A give back at a stop that the row took owns the attempt of the body.
+/// The driver returns a `stopped` row with no record, and can publish the
+/// task again with more reclaims before the body settles. A read of the
+/// row then looks like a sweep. So the body commits with no read.
+#[test]
+fn a_taken_give_back_at_a_stop_leaves_the_attempt_to_the_body() {
+    assert!(super::body_owns(Some(true), false), "a taken post");
+    assert!(super::body_owns(None, true), "a taken give back");
+    assert!(
+        !super::body_owns(None, false),
+        "a lost give back reads the row"
+    );
+    assert!(
+        !super::body_owns(Some(false), false),
+        "a lost post reads the row"
+    );
+}

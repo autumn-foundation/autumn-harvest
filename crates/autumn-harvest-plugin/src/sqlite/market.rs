@@ -309,6 +309,20 @@ const RETURNED_KEEP: Duration = Duration::from_secs(600);
 /// The shortest grace before a remote task with no row returns.
 const MIN_GRACE: Duration = Duration::from_secs(10);
 
+/// Whether the body of a remote claim owns its attempt metric and its
+/// breaker outcome, after the post answered `posted`.
+///
+/// - A post that took the result owns the attempt.
+/// - A give back at a stop that the row took owns it too. The driver
+///   returns a `stopped` row and records nothing. It can publish the task
+///   again before the body settles, with more reclaims. A read of the row
+///   then looks like a sweep, so the body must not read it.
+///
+/// Any other loss reads the row, see [`Market::driver_counts`].
+const fn body_owns(posted: Option<bool>, given_back: bool) -> bool {
+    matches!(posted, Some(true)) || given_back
+}
+
 /// One row of the market.
 #[derive(Debug, Clone, diesel::QueryableByName)]
 struct Row {
@@ -2744,7 +2758,9 @@ impl Serving {
                             decision = %claim.decision.decision_id,
                             "a remote verdict lost its claim and changes nothing"
                         ),
-                        None => self.give_back(&claim.fence(), None, stop).await,
+                        None => {
+                            self.give_back(&claim.fence(), None, stop).await;
+                        }
                     }
                     continue;
                 }
@@ -3177,35 +3193,38 @@ impl Serving {
         let posted = self
             .post_until_settled(stop, || self.market.post(claim, &result, &self.codecs))
             .await;
-        match posted {
-            Some(true) => {}
-            Some(false) => tracing::debug!(
-                task_id = %claim.task.task_id,
-                "a remote result lost its claim and changes nothing"
-            ),
+        let given_back = match posted {
+            Some(true) => false,
+            Some(false) => {
+                tracing::debug!(
+                    task_id = %claim.task.task_id,
+                    "a remote result lost its claim and changes nothing"
+                );
+                false
+            }
             None => self.give_back(&claim.fence(), None, stop).await,
-        }
+        };
         if let Some(records) = records {
-            self.settle_records(claim, posted == Some(true), records)
+            self.settle_records(claim, body_owns(posted, given_back), records)
                 .await;
         }
     }
 
-    /// Commit the `records` of the body of `claim`, unless the market expiry
-    /// took the claim. The driver then recorded the timed-out attempt and
-    /// counted its breaker, as the Postgres timeout enforcer does.
+    /// Commit the `records` of the body of `claim`, unless a driver records
+    /// the attempt, see [`Market::driver_counts`]. The driver then recorded
+    /// the timed-out attempt and counted its breaker, as the Postgres
+    /// timeout enforcer does.
     ///
-    /// A post that took the result owns the attempt. A claim that another
-    /// path took, or a give back at a stop, leaves the attempt to the body,
-    /// as before. A failed read counts as no expiry, as the Postgres worker
-    /// counts a failed read of its timeout record.
+    /// When the body `owns` the attempt, it commits with no read, see
+    /// [`body_owns`]. A failed read counts as no driver record, as the
+    /// Postgres worker counts a failed read of its timeout record.
     async fn settle_records(
         &self,
         claim: &Claim,
-        posted: bool,
+        owns: bool,
         records: autumn_harvest_sqlite::RemoteRecords<'_>,
     ) {
-        let driver_counts = !posted
+        let driver_counts = !owns
             && self
                 .market
                 .driver_counts(claim)
@@ -3257,19 +3276,21 @@ impl Serving {
     /// Give back the claim `fence` with no crash strike, with the sealed
     /// `heartbeat`. A failed write runs again, as a failed post does. At a
     /// stop or a drain deadline, a failed write leaves the claim to the
-    /// sweep, which returns it once this worker stops.
+    /// sweep, which returns it once this worker stops. Returns `true` when
+    /// the row took the give back.
     async fn give_back(
         &self,
         fence: &ClaimFence<'_>,
         heartbeat: Option<String>,
         stop: &CancellationToken,
-    ) {
+    ) -> bool {
         let given = self
             .post_until_settled(stop, || self.market.give_back(fence, heartbeat.clone()))
             .await;
         if given.is_none() {
             tracing::warn!("harvest-sqlite cannot give back a task market claim");
         }
+        given == Some(true)
     }
 
     /// Give back the claim `fence`, under which no body ran, with no crash
@@ -3464,6 +3485,31 @@ mod tests {
         let admission = r#"{"started_at":0,"llm_budget":null}"#.to_owned();
         assert!(market.record_admission(&row, admission).await.unwrap());
         claim
+    }
+
+    /// The driver publishes a `stopped` row again, with more reclaims. A
+    /// read of the old claim then looks like a sweep of a timed task. So
+    /// the body of a taken give back must not read the row, see
+    /// [`body_owns`].
+    #[tokio::test]
+    async fn a_republished_stopped_claim_reads_like_a_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let timed = RemoteTask {
+            heartbeat_timeout_ms: Some(1_000),
+            ..task()
+        };
+        market.publish("slot-0", &timed).await.unwrap();
+        let claim = claim_admitted(&market, "live").await;
+        assert!(market.give_back(&claim.fence(), None).await.unwrap());
+        let again = RemoteTask {
+            reclaims: timed.reclaims + 1,
+            ..timed
+        };
+        market.publish("slot-0", &again).await.unwrap();
+        assert!(market.driver_counts(&claim).await.unwrap());
+        assert!(body_owns(None, true));
     }
 
     /// A dead claim that waits for its admission ran no body. The sweep
