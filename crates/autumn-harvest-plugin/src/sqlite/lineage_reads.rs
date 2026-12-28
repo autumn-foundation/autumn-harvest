@@ -53,8 +53,8 @@ pub struct ReadLineageLevel {
     #[serde(default)]
     pub pending: PendingRead,
     /// Whether the level reads the child runs. A level reads its relay rows
-    /// in one op and its child runs in a second op, so that the relay rows
-    /// of every file come first. See [`crate::lineage::relay_rows_first`].
+    /// in one op and its child runs in a second op. So the relay rows of
+    /// every file come first. See [`crate::lineage::relay_rows_first`].
     /// An op of an older host has no such field, and reads both.
     #[serde(default = "reads_children")]
     pub children: bool,

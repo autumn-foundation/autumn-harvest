@@ -441,7 +441,7 @@ async fn load_workflow_children_page_from_shards(
 /// Mark the shard `shard_id` of a children page unavailable with `error`.
 ///
 /// A target shard of a relay row can be outside the expected shards of the
-/// page, for example a shard that this node has no pool for. Its error
+/// page. An example is a shard that this node has no pool for. Its error
 /// still makes the page partial, so it gets an observation of its own.
 fn fail_children_shard(
     observations: &mut Vec<ShardObservation<store::WorkflowChildRow>>,

@@ -1426,8 +1426,8 @@ fn held_backlog(home_file: &Path, away_file: &Path, parent: &str, away: i32, cou
 
 /// A children page reads at most `MAX_PENDING_WINDOWS` windows of relay
 /// rows from one file. Each relay row here belongs to a child that the
-/// away file holds, and `?status=PendingStart` leaves each such run out, so
-/// no row fills the window. A page of one child reads two rows a window. A
+/// away file holds. `?status=PendingStart` leaves each such run out, so no
+/// row fills the window. A page of one child reads two rows a window. A
 /// backlog of more than eight windows makes the page stop at the cap, and
 /// the page is partial with the reason of the cap. A smaller backlog stays
 /// complete. Twin of the Postgres

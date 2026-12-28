@@ -1049,9 +1049,9 @@ pub fn cut_by_window(unlisted: &[PendingStart], full: &BTreeSet<i32>) -> Vec<Pen
 /// rows first, then the child runs. Returns both results.
 ///
 /// The relay creates a child, then marks its relay row done in another
-/// transaction. A level that read the child runs first could miss the
-/// child, and then miss its relay row too, when the relay did both steps
-/// between the two reads. In this order, a relay row that the read missed
+/// transaction. Suppose that the relay does both steps between the two
+/// reads. Then a level that read the child runs first misses the child and
+/// its relay row. In this order, a relay row that the read missed
 /// was done before the relay read began. Its child existed then, so the
 /// child read finds it, unless a filter, the cursor or a full window
 /// leaves it out. A relay row that the read got either names a child that
@@ -1087,10 +1087,9 @@ pub struct HeldSplit {
 /// slot file.
 ///
 /// A run that the cursor or a status filter leaves out is not a row of the
-/// page, so it does not count toward the window. A waiting row past such a
-/// run can still be a row of the page. So without a cap, a page with a
-/// cursor, or with `?status=PendingStart`, can read each window of a
-/// backlog of relay rows whose runs exist already. Each window costs one
+/// page. It does not count toward the window. A waiting row past such a
+/// run can still be a row of the page. Without a cap, a page with a cursor
+/// or with `?status=PendingStart` can read each window of a backlog of relay rows whose runs exist already. Each window costs one
 /// relay query and one target query. The cap bounds that cost. A page that
 /// reaches it marks its shard unavailable, with [`capped_reason`], so the
 /// page is `partial`. The cap is a constant here, so a later change of it,
@@ -1113,9 +1112,9 @@ pub fn capped_reason() -> String {
 /// A run that shows in place of a relay row is a row of the page, as a
 /// waiting row is. So it counts toward the window when it sorts at or
 /// before the last row read. Each relay row of a later window sorts after
-/// that row. The run of such a row can sort earlier only when a filter or
-/// the cursor leaves the run out, or when a full child window puts it past
-/// the page.
+/// that row. The run of such a row can sort earlier in two cases only. A
+/// filter or the cursor leaves the run out, or a full child window puts it
+/// past the page.
 ///
 /// Without that count, a backlog of relay rows whose runs exist already
 /// makes a page of one child read each window of the backlog.

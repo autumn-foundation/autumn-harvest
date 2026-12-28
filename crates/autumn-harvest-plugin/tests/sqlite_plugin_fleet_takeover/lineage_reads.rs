@@ -132,7 +132,7 @@ async fn a_lineage_read_over_a_down_host_waits_one_deadline() {
 
 /// Hosts `b` and `c` are both down. Each owns half of the slots of the
 /// upper range. A lineage read forwards to the slots of both hosts at the
-/// same time, so a level waits one deadline, not one for each down host.
+/// same time. So a level waits one deadline, not one for each down host.
 /// Before the fix a level forwarded to one file after another, and the
 /// read waited two deadlines.
 #[tokio::test(flavor = "multi_thread")]
