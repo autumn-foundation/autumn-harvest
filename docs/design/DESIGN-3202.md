@@ -36,14 +36,14 @@ The user guide is [`docs/stored-dags.md`](../stored-dags.md).
 | How a run finds its definition | The start input carries the document and its SHA-256 hash. | The history pins the definition. Replay needs no lookup and no cache. An activation changes only new starts. |
 | One workflow type or one per DAG | One static workflow, `harvest_stored_dag`. | A worker registers it once. No dynamic registration. |
 | Node ids | The node name is the activity name, or the signal name. Names are unique in a document. | The engine already keys on it. A separate id would need an engine change. |
-| Condition language | A CEL-compatible subset with a Harvest-owned evaluator (`dag_expr`). Rhai and the full CEL crate were the other options. | Each valid expression is valid CEL with the same meaning. A dependency upgrade cannot change a recorded decision. The language has no loops, no I/O and fixed limits. |
+| Condition language | Rhai, pinned with `=` to one release (`dag_expr::ENGINE_VERSION`), in a locked engine. A CEL subset was the other option. The maintainer picked Rhai. | Rhai is native Rust and fits later transforms. The lock keeps replay safe: expressions only, strict names, no clock, no math library, no `eval`, no I/O, no float `**`, an operation cap and size caps. A change of the pin needs a new schema version, and a test checks the pin. |
 | Document format | JSON, with a canonical form (sorted keys, defaults left out, durations in their largest exact unit). | The hash must be stable. A YAML front end can convert to JSON in a client. |
 | Store shape | Immutable versions keyed by `(name, hash)`, one head row, and an activation log. | It is the overlay log shape, which already has a proof and a parity suite. |
 | Activation lock | Postgres: `pg_advisory_xact_lock` on the name. `SQLite`: an `IMMEDIATE` transaction. | The first activation of a name has no head row to lock. |
 
 ## 2. Parts
 
-- `crates/autumn-harvest/src/dag_expr.rs`: the parser and evaluator.
+- `crates/autumn-harvest/src/dag_expr/`: the locked Rhai engine and `Condition`.
 - `crates/autumn-harvest/src/dag.rs`: `DagCondition` holds an optional
   expression. `DagTaskRef::when(text)` adds one on the builder. `build`
   compiles each `when` against the upstream names, and refuses a bad one
@@ -74,8 +74,9 @@ The user guide is [`docs/stored-dags.md`](../stored-dags.md).
    activations that expect the same pointer, one moves it. Each move is
    logged. Tests: `stored_dag_store_db_tests` (Postgres) and `stored_dags`
    (`SQLite`). Proof: `formal/verus/src/stored_dag.rs`.
-8. Every valid condition is valid CEL with the same result, and evaluation
-   never panics. Tests: `dag_expr::tests`, with proptests.
+8. A condition evaluates the same way each time, never panics, and the
+   engine refuses statements, unknown names and locked symbols. The pin
+   matches `ENGINE_VERSION`. Tests: `dag_expr::tests`, with proptests.
 
 ## 4. Follow-ups
 

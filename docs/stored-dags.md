@@ -19,7 +19,7 @@ Design record: [`docs/design/DESIGN-3202.md`](design/DESIGN-3202.md).
   "default_queue": "etl",
   "tasks": [
     {"activity": "fetch_orders", "retry": {"max_attempts": 5, "initial_interval": "2s"}, "timeout": "30s"},
-    {"activity": "big_batch_alert", "upstream": ["fetch_orders"], "when": "size(fetch_orders.items) > 1000"},
+    {"activity": "big_batch_alert", "upstream": ["fetch_orders"], "when": "fetch_orders.items.len() > 1000"},
     {"activity": "order_ids", "input_from": "fetch_orders"},
     {"activity": "enrich_order", "map_over": "order_ids", "map_failure": "collect_all"},
     {"activity": "load_orders", "input_from": "enrich_order", "compensate": "unload_orders"},
@@ -66,22 +66,31 @@ A gate takes only `upstream`, `trigger_rule` and `when`.
 
 ## Conditions
 
-`when` takes a small expression language. Each valid expression is valid
-[CEL](https://cel.dev) with the same meaning. Harvest has its own
-evaluator, so a dependency upgrade cannot change a decision that a history
-recorded.
+`when` takes one [Rhai](https://rhai.rs) expression. Harvest pins Rhai to
+one exact release (`dag_expr::ENGINE_VERSION`) and locks the engine, so a
+recorded decision replays the same way.
 
 - A name is the output of an upstream node. `fetch_orders.items[0].id`
-  reads into it. A name that is not an upstream refuses the document.
-- Literals: `null`, `true`, `false`, integers, doubles, strings, lists.
-- Operators: `!`, `-`, `*`, `/`, `%`, `+`, `-`, `<`, `<=`, `>`, `>=`, `==`,
-  `!=`, `in`, `&&`, `||` and `? :`.
-- Functions: `size(x)`, `has(x.field)`, `int(x)`, `double(x)`,
-  `string(x)`, and the methods `.size()`, `.contains(s)`,
-  `.startsWith(s)` and `.endsWith(s)`.
-- An error, such as a missing field, makes the condition false. As in CEL,
-  `true || error` is true and `false && error` is false.
-- Limits: 4096 bytes, a depth of 32, and 512 syntax nodes.
+  reads into it. A name that is not an upstream refuses the document. The
+  map `upstream` holds every upstream output by name, also for a name that
+  is not a Rhai identifier: `upstream["fetch-orders"]`.
+- JSON maps to Rhai values: an object is a map, an array is an array,
+  `null` is `()`, an integer is an `i64` and a decimal is an `f64`.
+- Only an expression compiles. `if a { b } else { c }` is an expression and
+  works. A `let`, a loop, a function definition or an `import` refuses the
+  document.
+- The engine has the core, string, array and map functions, such as
+  `x.len()`, `s.contains(t)`, `s.starts_with(t)` and `"key" in map`. It has
+  no clock, no math library, no `eval`, no `print` output, no I/O and no
+  float `**`.
+- An error, a passed cap or a result that is not a bool makes the condition
+  false. A missing map field reads as `()`, so test it first with
+  `"field" in fetch_orders`.
+- Limits: 4096 bytes of text, a depth of 32, and 100,000 operations for each
+  evaluation. A new string has at most 64 KiB, and a new array or map has at
+  most 10,000 items.
+- A new Rhai release that changes a meaning needs a new `harvest_dag`
+  schema version. A test checks the pin.
 
 ## The upload check
 

@@ -586,15 +586,15 @@ impl DagTaskRef {
     /// Set a condition as text (issue #3202). It replaces a
     /// [`condition`](Self::condition) closure.
     ///
-    /// The text is in the condition language of [`crate::dag_expr`]. Each
-    /// name in it is the name of an upstream node: an activity name, or the
-    /// signal name of a gate. Its value is the output of that node. A node
-    /// that failed or was skipped gives `null`.
+    /// The text is one Rhai expression, in the locked engine of
+    /// [`crate::dag_expr`]. Each name in it is the name of an upstream node:
+    /// an activity name, or the signal name of a gate. Its value is the
+    /// output of that node. A node that failed or was skipped gives `()`.
     ///
-    /// [`DagBuilder::build`] parses the text and returns
-    /// [`DagBuildError::InvalidCondition`] when it does not parse or names a
-    /// node that is not an upstream. An evaluation error, such as a missing
-    /// field, makes the condition false. Test a field with `has(a.b)`.
+    /// [`DagBuilder::build`] compiles the text and returns
+    /// [`DagBuildError::InvalidCondition`] when it does not compile or names
+    /// a node that is not an upstream. An evaluation error makes the
+    /// condition false. Test a field with `"b" in a`.
     ///
     /// A condition from text can go into a stored DAG. A closure cannot.
     ///

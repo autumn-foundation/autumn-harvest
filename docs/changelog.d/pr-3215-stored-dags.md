@@ -7,8 +7,8 @@ stored DAG has every `#[dag]` feature. The start input carries the whole
 document and its SHA-256 hash, so `WorkflowStarted` pins the definition. A
 run keeps its version after a new activation, and replay reads no store.
 
-- `dag_expr`: the condition language of `when`. It is a CEL-compatible
-  subset with a Harvest-owned evaluator. `DagTaskRef::when(text)` adds a
+- `dag_expr`: the condition language of `when`. It is one Rhai expression
+  in a locked engine, with Rhai pinned to one release. `DagTaskRef::when(text)` adds a
   condition on the builder too, and `build` refuses a bad one with
   `DagBuildError::InvalidCondition`.
 - `stored_dag`: `StoredDagDocument` (format, canonical JSON, hash, compile,

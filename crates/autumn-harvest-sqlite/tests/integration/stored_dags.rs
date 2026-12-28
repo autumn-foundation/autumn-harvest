@@ -114,7 +114,7 @@ fn sd_compiled_etl(dag: &mut DagBuilder) {
     let _sum = dag
         .activity(sd_sum)
         .input_from(&extract)
-        .when("size(sd_extract) == 3");
+        .when("sd_extract.len() == 3");
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
@@ -226,8 +226,8 @@ async fn a_stored_dag_branches_maps_and_waits_for_a_signal() {
         "name": "pipeline",
         "tasks": [
             {"activity": "sd_fetch"},
-            {"activity": "sd_big", "upstream": ["sd_fetch"], "when": "size(sd_fetch.items) > 2"},
-            {"activity": "sd_small", "upstream": ["sd_fetch"], "when": "size(sd_fetch.items) <= 2"},
+            {"activity": "sd_big", "upstream": ["sd_fetch"], "when": "sd_fetch.items.len() > 2"},
+            {"activity": "sd_small", "upstream": ["sd_fetch"], "when": "sd_fetch.items.len() <= 2"},
             {"activity": "sd_items", "input_from": "sd_fetch"},
             {"activity": "sd_double", "map_over": "sd_items", "map_failure": "collect_all"},
             {"activity": "sd_collect", "input_from": "sd_double"},

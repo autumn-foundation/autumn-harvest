@@ -32,7 +32,7 @@ fn full_document() -> Value {
             {"activity": "fetch", "timeout": "30s",
              "retry": {"max_attempts": 5, "initial_interval": "2s", "backoff_coefficient": 1.5,
                        "max_interval": "1m", "non_retryable_errors": ["Auth"], "jitter": "none"}},
-            {"activity": "split", "input_from": "fetch", "when": "size(fetch.items) > 1"},
+            {"activity": "split", "input_from": "fetch", "when": "fetch.items.len() > 1"},
             {"activity": "post", "map_over": "split", "map_failure": "collect_all",
              "queue": "jira", "compensate": "unpost"},
             {"signal_gate": {"signal": "approved", "timeout": "4h", "on_timeout": "continue"},
@@ -70,7 +70,7 @@ fn a_full_document_compiles_to_the_expected_definition() {
     assert_eq!(split.upstreams, [0]);
     assert_eq!(split.input_from, Some(DagInputBinding::Single(0)));
     let condition = split.condition.as_ref().unwrap();
-    assert_eq!(condition.source(), Some("size(fetch.items) > 1"));
+    assert_eq!(condition.source(), Some("fetch.items.len() > 1"));
     assert!(condition.evaluate(&[json!({"items": [1, 2]})]));
     assert!(!condition.evaluate(&[json!({"items": [1]})]));
 
@@ -189,7 +189,7 @@ fn a_compiled_dag_exports_and_compiles_back_to_the_same_definition() {
         .activity_named("merge")
         .input_from_aliased(&[("x", &mapped), ("y", &gate)])
         .trigger_rule(TriggerRule::OneSuccess)
-        .when("has(each.ok) || ok == null");
+        .when("\"ok\" in each || ok == ()");
     let _all = dag.activity_named("all").input_from_all(&[&fetch, &mapped]);
     let _plain_gate = dag.signal_gate("wait").upstream(&fetch);
     let def = dag.build().unwrap();
@@ -246,7 +246,10 @@ fn when_on_the_builder_checks_names_at_build() {
         matches!(&err, DagBuildError::InvalidCondition { task, .. } if task == "b"),
         "{err}"
     );
-    assert!(err.to_string().contains("not an upstream"), "{err}");
+    assert!(
+        err.to_string().contains("Undefined variable: missing"),
+        "{err}"
+    );
 
     // A later closure replaces the text, and a later text replaces the closure.
     let mut dag = DagBuilder::new();
@@ -603,7 +606,7 @@ prop_compose! {
             let upstream = if i == 0 { vec![] } else { vec![names[usize::from(pick) % i].clone()] };
             StoredTask {
                 activity: Some(name.clone()),
-                when: (flag && i > 0).then(|| format!("{} != null", upstream[0])),
+                when: (flag && i > 0).then(|| format!("{} != ()", upstream[0])),
                 timeout: (millis > 0).then(|| DocDuration(Duration::from_millis(millis))),
                 upstream,
                 ..StoredTask::default()

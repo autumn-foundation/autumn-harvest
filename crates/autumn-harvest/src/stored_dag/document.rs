@@ -41,7 +41,7 @@ pub const MAX_NAME_BYTES: usize = 200;
 ///   "tasks": [
 ///     {"activity": "fetch_invoices", "timeout": "30s"},
 ///     {"activity": "split_batches", "input_from": "fetch_invoices",
-///      "when": "size(fetch_invoices.items) > 100"},
+///      "when": "fetch_invoices.items.len() > 100"},
 ///     {"activity": "post_invoice", "map_over": "split_batches"}
 ///   ]
 /// }
