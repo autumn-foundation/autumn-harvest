@@ -794,14 +794,32 @@ async fn submit_every_file(
     control: &HarvestSqlite,
     submission: BatchSubmission,
 ) -> Result<uuid::Uuid, HarvestSqliteError> {
+    let fresh = uuid::Uuid::new_v4();
     let id = control
         .forward(SubmitBatchJob {
             submission: submission.clone(),
-            id: None,
+            id: Some(fresh),
         })
         .await?;
+    // A retry of the key names the stored job. It repairs a file that missed
+    // the job with the stored submission only. Another submission changes no
+    // file, as a Postgres retry of the key returns the stored job.
+    if id != fresh {
+        let stored = control
+            .forward(BatchJobMatches {
+                id,
+                submission: submission.clone(),
+            })
+            .await?;
+        if !stored {
+            return Ok(id);
+        }
+    }
+    // A new job enrolls each slot, also a slot with no file yet. So a later
+    // retry repairs this set only, and a run that comes later never joins
+    // the job.
     let control_shard = super::fanout::shard_of(state, control);
-    let applied = super::fanout::write_every_file(state, false, |shard, file| {
+    let applied = super::fanout::write_every_file(state, true, |shard, file| {
         let submission = submission.clone();
         async move {
             if shard == control_shard {
@@ -884,11 +902,31 @@ async fn list_every_file(
     state: &ApiState,
     filters: &ListFilters,
 ) -> Result<Vec<BatchJobView>, AutumnError> {
-    let views = super::fanout::gather_owned(state, |_| ListBatchJobs {
-        action: filters.action,
-        limit: LIST_SCAN,
-    })
-    .await?;
+    let limit = usize::try_from(filters.limit.clamp(1, LIST_SCAN)).unwrap_or(1);
+    let mut scan = LIST_SCAN;
+    loop {
+        let views = super::fanout::gather_owned(state, |_| ListBatchJobs {
+            action: filters.action,
+            limit: scan,
+        })
+        .await?;
+        // Each file gave fewer rows than the scan, so no file has more.
+        let exhausted = i64::try_from(views.len()).is_ok_and(|read| read < scan);
+        let mut merged = merge_job_list(views, filters);
+        // A status filter applies to the merged status. So the scan grows
+        // until it finds enough jobs, or no file has more, as the Postgres
+        // list filters the status before its limit.
+        if merged.len() >= limit || exhausted || filters.status.is_none() {
+            merged.truncate(limit);
+            return Ok(merged);
+        }
+        scan = scan.saturating_mul(4);
+    }
+}
+
+/// One view of each job of `views`, newest first, that the status filter of
+/// `filters` keeps.
+fn merge_job_list(views: Vec<BatchJobView>, filters: &ListFilters) -> Vec<BatchJobView> {
     let mut by_id: std::collections::BTreeMap<String, Vec<BatchJobView>> =
         std::collections::BTreeMap::new();
     for view in views {
@@ -904,12 +942,11 @@ async fn list_every_file(
         })
         .collect();
     merged.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
-    merged.truncate(usize::try_from(filters.limit.clamp(1, LIST_SCAN)).unwrap_or(1));
-    Ok(merged)
+    merged
 }
 
-/// The most jobs that a slot-mode list reads from each file. It is the
-/// list cap of one file.
+/// The first scan of a slot-mode list in each file, and the list cap. A
+/// status filter can grow the scan.
 const LIST_SCAN: i64 = 200;
 
 #[derive(Deserialize)]
@@ -1102,6 +1139,32 @@ impl Forward for SubmitBatchJob {
     }
 }
 
+/// Whether the job `id` of the control file stores `submission`, as a
+/// read-only front op.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchJobMatches {
+    pub id: uuid::Uuid,
+    pub submission: BatchSubmission,
+}
+
+impl Forward for BatchJobMatches {
+    type Output = bool;
+
+    const READ: bool = true;
+    const PAYLOAD: &'static [&'static str] = &["/write/submission/signal_payload"];
+
+    /// A missing file holds no job.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(false)
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { id, submission } = self;
+        file.read(move |reader| reader.batch_job_matches(id, &submission))
+            .await
+    }
+}
+
 /// The job `id` in one file, as a read-only front op. The owner of a slot
 /// of another host answers it through the inbox.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1146,12 +1209,8 @@ impl Forward for ListBatchJobs {
     }
 
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
-        let filters = ListFilters {
-            status: None,
-            action: self.action,
-            limit: self.limit,
-        };
-        file.read(move |reader| reader.list_batch_jobs(&filters))
+        let (action, limit) = (self.action, self.limit);
+        file.read(move |reader| reader.newest_batch_jobs(action, limit))
             .await
     }
 }

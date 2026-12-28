@@ -944,9 +944,13 @@ Each file is one shard, and each row names the shard of its file:
 - **Batch operations reach every file.** A batch reset, a batch job and
   a dry run go to the control file and to each slot file, through the
   owner of each slot. A batch job has one id in every file, and its view
-  sums the rows of each file. A file that fails makes the reset
-  `partial`, with `unavailable_shards`. A job that misses a file answers
-  `503`, and a retry with the same `idempotency_key` sends it again.
+  sums the rows of each file. A new job enrolls each slot, also a slot
+  with no file yet, so a run that comes later never joins it. A file that
+  fails makes the reset `partial`, with `unavailable_shards`. A job that
+  misses a file answers `503`. A retry with the same `idempotency_key` and
+  the same submission sends it again. A retry with another submission
+  names the stored job and changes no file, as on Postgres. A status
+  filter of the job list applies to the merged status of each job.
 - **Some routes stay on one file.** The canary probes and the preflight
   checks read and write the file of the request. Each names the shard of
   that file. Issue #2949 tracks the rest of the fan-out.

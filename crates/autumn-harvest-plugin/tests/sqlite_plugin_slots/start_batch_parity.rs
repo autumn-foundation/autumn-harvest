@@ -311,3 +311,157 @@ async fn a_batch_job_terminates_the_runs_of_every_slot_file() {
     assert_eq!(running, json!([]), "the merged job is done");
     host.close_all().await;
 }
+
+/// The submission of a batch job, with the key `key`.
+fn job_submission(key: &str, workflow_name: &str) -> Value {
+    json!({
+        "action": "Terminate",
+        "filter": { "workflow_name": workflow_name },
+        "idempotency_key": key,
+    })
+}
+
+/// The batch job rows of the Harvest file at `path`, read only.
+fn job_rows(path: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(path).expect("the Harvest file");
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    let mut stmt = conn.prepare("SELECT id FROM harvest_batch_jobs").unwrap();
+    stmt.query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// A new job enrolls each slot, also a slot with no file yet. So a retry of
+/// the key repairs that set only. A slot that gets a run after the job does
+/// not join it, and the job does not act on that run. A Postgres job acts
+/// on each shard once, at its submission.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_retry_does_not_enroll_a_run_that_came_later() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", N, None);
+    let slots = fleet_slot_shards(N).unwrap();
+    let early = id_on(N, "slot_flow", slots[0], "enroll-a");
+    let early = start(&host.client, "slot_flow", &early, json!(true)).await;
+    let empty = *slots
+        .iter()
+        .find(|slot| !host.slot_file(**slot).exists())
+        .expect("a slot with no file");
+
+    let submit = job_submission("enroll", "slot_flow");
+    let (status, submitted) = post_json(&host, "/harvest/batch-operations", &submit).await;
+    assert_eq!(status, 202, "{submitted}");
+    let id = submitted["batch_job_id"].as_str().unwrap().to_owned();
+    wait_for(
+        &host.client,
+        &format!("/harvest/batch-operations/{id}"),
+        |body| body["status"] == "Completed",
+    )
+    .await;
+    wait_for(
+        &host.client,
+        &format!("/harvest/workflows/{early}"),
+        |body| body["execution"]["state"] == "TERMINATED",
+    )
+    .await;
+
+    let late = id_on(N, "slot_flow", empty, "enroll-b");
+    let late = start(&host.client, "slot_flow", &late, json!(true)).await;
+    let (status, again) = post_json(&host, "/harvest/batch-operations", &submit).await;
+    assert_eq!(status, 202, "{again}");
+    assert_eq!(again["batch_job_id"], id.as_str(), "a retry names the job");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(state_of(&host.client, &late).await, "RUNNING");
+    host.close_all().await;
+}
+
+/// A retry repairs a slot that missed the job with the stored submission
+/// only. A retry with another submission names the job and changes no file,
+/// as a Postgres retry of the key returns the stored job.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_retry_repairs_a_missed_slot_only_with_the_same_submission() {
+    const N: u32 = 2;
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", N, None);
+    let submit = job_submission("repair", "nobody");
+    let (status, submitted) = post_json(&host, "/harvest/batch-operations", &submit).await;
+    assert_eq!(status, 202, "{submitted}");
+    let id = submitted["batch_job_id"].as_str().unwrap().to_owned();
+    wait_for(
+        &host.client,
+        &format!("/harvest/batch-operations/{id}"),
+        |body| body["status"] == "Completed",
+    )
+    .await;
+    let missed = host.slot_file(fleet_slot_shards(N).unwrap()[1]);
+    assert_eq!(
+        job_rows(&missed),
+        vec![id.clone()],
+        "each slot holds the job"
+    );
+    let conn = rusqlite::Connection::open(&missed).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    conn.execute("DELETE FROM harvest_batch_jobs", []).unwrap();
+    drop(conn);
+
+    let other = job_submission("repair", "slot_flow");
+    let (status, again) = post_json(&host, "/harvest/batch-operations", &other).await;
+    assert_eq!(status, 202, "{again}");
+    assert_eq!(again["batch_job_id"], id.as_str(), "a retry names the job");
+    assert!(
+        job_rows(&missed).is_empty(),
+        "another submission repairs no slot"
+    );
+
+    let (status, same) = post_json(&host, "/harvest/batch-operations", &submit).await;
+    assert_eq!(status, 202, "{same}");
+    assert_eq!(same["batch_job_id"], id.as_str());
+    assert_eq!(
+        job_rows(&missed),
+        vec![id],
+        "the same submission repairs the slot"
+    );
+    host.close_all().await;
+}
+
+/// A status filter of the job list reads past the newest jobs of a file, as
+/// the Postgres list filters the status before its limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_job_list_finds_an_old_job_of_a_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", 2, None);
+    let conn = rusqlite::Connection::open(&host.control).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    let insert = |id: &str, status: &str, at: i64| {
+        conn.execute(
+            "INSERT INTO harvest_batch_jobs (id, action, filter_json, status, created_at, \
+             updated_at) VALUES (?1, 'Terminate', '{\"workflow_name\":\"nobody\"}', ?2, ?3, ?3)",
+            rusqlite::params![id, status, at],
+        )
+        .unwrap();
+    };
+    let failed = uuid::Uuid::new_v4().to_string();
+    insert(&failed, "Failed", 1);
+    for n in 0..250 {
+        insert(&uuid::Uuid::new_v4().to_string(), "Completed", 2 + n);
+    }
+    drop(conn);
+
+    let response = host
+        .client
+        .get("/harvest/batch-operations?status=Failed&limit=1")
+        .send()
+        .await;
+    assert_eq!(response.status.as_u16(), 200);
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    let ids: Vec<&str> = body
+        .as_array()
+        .or_else(|| body["jobs"].as_array())
+        .expect("a job list")
+        .iter()
+        .filter_map(|job| job["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec![failed.as_str()], "{body}");
+    host.close_all().await;
+}

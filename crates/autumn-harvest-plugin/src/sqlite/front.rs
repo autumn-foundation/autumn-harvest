@@ -600,6 +600,8 @@ front_writes! {
     BatchStartRejections(super::batch::BatchStartRejections),
     /// `POST /batch-operations`, or its copy for one slot file.
     SubmitBatchJob(super::batch::SubmitBatchJob),
+    /// The check of a retry of a slot-mode batch job on the control file.
+    BatchJobMatches(super::batch::BatchJobMatches),
     /// `GET /batch-operations/{id}`, for each file of the fleet.
     ReadBatchJob(super::batch::ReadBatchJob),
     /// `GET /batch-operations`, for each file of the fleet.

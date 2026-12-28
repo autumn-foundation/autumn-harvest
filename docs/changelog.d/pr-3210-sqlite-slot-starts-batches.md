@@ -19,6 +19,9 @@ close issue #3195.
   run, a job read and the job list go to the control file and each slot
   file. A batch job keeps one id in every file. Its view merges the counts
   of each file. The reset cohort cap applies to the sum of every file.
+  A new job enrolls each slot, so a retry of the key repairs that set
+  only, with the stored submission. A status filter of the job list
+  reads past the newest jobs of a file.
 - **Standby admin writes.** A write to every file from a standby process
   reaches the control file through the relay, so it no longer fails with
   `Stopped`.
