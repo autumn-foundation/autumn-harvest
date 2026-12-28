@@ -1005,6 +1005,18 @@ jobs:
             Get-Item $link.Key | Format-List FullName, LinkType, Target
           }
           Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
+      # The runner image keeps the temporary directory on C:, the slow system
+      # drive. Each SQLite test opens its database files there and syncs each
+      # commit. From 2026-12-21 to 2026-12-28 the SQLite and agent suites of
+      # shard 3 then took 45 minutes at the median here, and 8 to 9 minutes on
+      # the other OSes. `runner.temp` is on the workspace drive. The tests keep
+      # real files and real syncs.
+      - name: Keep temporary files on the workspace drive (Windows)
+        if: runner.os == 'Windows' && needs.changes.outputs.code == 'true'
+        shell: bash
+        run: |
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
       # kache executable caching broke uplifted binaries on macOS:
       # `target/debug/harvest` and a build-script copy failed with "cannot
       # execute binary file". Test binaries in `deps/` ran. The CLI caches
