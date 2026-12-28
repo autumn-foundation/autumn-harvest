@@ -12,3 +12,9 @@
   A host that loses the slot stops the driver of the file and its loops,
   and drives it again when it gets the slot back. Control routes on the
   other hosts answer `503`.
+
+### Fixed
+
+- **A forwarded write keeps its `Retry-After`.** A write that a front
+  forwards through the inbox, and that does not reach the replica of its
+  owner, now answers `503` with `Retry-After`, as on the owner.

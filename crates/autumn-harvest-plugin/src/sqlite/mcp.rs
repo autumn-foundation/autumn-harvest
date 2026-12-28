@@ -40,8 +40,8 @@ const WATCH_POLL: Duration = Duration::from_millis(100);
 
 /// The state of the SQLite management handlers, on the control Harvest.
 pub(super) fn api_state(handle: HarvestSqlite, flags: &HarvestApiState) -> ApiState {
-    let slot = OnceLock::new();
-    let _ = slot.set(handle);
+    let slot = super::ControlCell::default();
+    slot.set(handle);
     ApiState {
         handle: Arc::new(slot),
         fleet: Arc::new(OnceLock::new()),

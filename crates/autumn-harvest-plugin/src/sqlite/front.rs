@@ -1468,6 +1468,12 @@ impl WireViolation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Refusal {
+    /// A write that committed on the owner but did not reach its replica.
+    /// The front keeps the `Retry-After` of the owner.
+    NotDurable {
+        key: String,
+        reason: String,
+    },
     InvalidInput {
         violations: Vec<WireViolation>,
     },
@@ -1585,6 +1591,12 @@ impl Refusal {
                     violations: WireViolation::all_of(violations),
                 });
             }
+            HarvestSqliteError::NotDurable { key, reason } => {
+                return Some(Self::NotDurable {
+                    key: key.clone(),
+                    reason: reason.clone(),
+                });
+            }
             HarvestSqliteError::Sqlite(error) => error,
             _ => return None,
         };
@@ -1683,6 +1695,9 @@ impl Refusal {
     /// that this build does not know.
     fn into_error(self) -> Option<HarvestSqliteError> {
         let error = match self {
+            Self::NotDurable { key, reason } => {
+                return Some(HarvestSqliteError::NotDurable { key, reason });
+            }
             Self::InvalidInput { violations } => {
                 return Some(HarvestSqliteError::InvalidInput(WireViolation::into_all(
                     violations,
@@ -2578,6 +2593,10 @@ mod tests {
         let mut errors = vec![
             HarvestSqliteError::InvalidInput(violations()),
             HarvestSqliteError::InvalidSignal(violations()),
+            HarvestSqliteError::NotDurable {
+                key: "tenant-a".to_owned(),
+                reason: "the replica is down".to_owned(),
+            },
             sqlite(SqliteError::UpdateInputInvalid {
                 execution_id: exec,
                 name: "rename".to_owned(),
