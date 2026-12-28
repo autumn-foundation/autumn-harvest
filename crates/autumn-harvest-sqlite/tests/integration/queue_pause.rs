@@ -28,9 +28,10 @@ use super::dispatch_support::{
 
 // ── Fixtures ─────────────────────────────────────────────────────────────────
 
-/// Runs `charge` on the `payments` queue.
+/// Registers the `ping` update, then runs `charge` on the `payments` queue.
 #[workflow]
 async fn pays(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    ctx.register_update_handler_no_validator("ping", |input: Value| async move { Ok(input) });
     ctx.execute_activity_raw("charge", json!(n), "payments")
         .await
         .map_err(|e| e.to_string())
@@ -431,6 +432,10 @@ async fn a_queue_pause_counts_each_drive_that_has_work() {
     assert_eq!(f.charges.load(Ordering::SeqCst), 1);
     let held = |f: &Fixture| f.rt.list_paused_queues().unwrap()[0].held_task_count;
     assert_eq!(held(&f), 1, "the activity result is held");
+    // An update appends its result after the activity result. The drive
+    // that reads both is still held.
+    f.rt.update(paying, "ping", json!(1)).await.unwrap();
+    assert_eq!(held(&f), 1, "an update does not hide the held result");
 
     f.clock.advance(999);
     assert_eq!(held(&f), 1, "a timer that is not due is no work");

@@ -159,7 +159,8 @@ const fn delete_sql(hold: Hold) -> &'static str {
 ///   so an event after it shows that a drive saw it.
 /// - A result that a foreign append left as the newest event, such as an
 ///   activity, child, external or update result. A drive appends its
-///   commands after the results that it reads.
+///   commands after the results that it reads. An update appends its
+///   result at once and does not drive the run, so the drive is still due.
 ///
 /// A run that only waits for a timer, an activity or a child counts no
 /// task. A Postgres run with no workflow task counts none too. One known
@@ -186,7 +187,8 @@ macro_rules! held_runs_sql {
             "'ActivityCompletedExternally', 'ActivityFailedExternally', 'TimerFired', ",
             "'ChildWorkflowCompleted', 'ChildWorkflowFailed', 'ExternalSignalDelivered', ",
             "'ExternalSignalFailed', 'ExternalCancelDelivered', 'ExternalCancelFailed', ",
-            "'ExternalAwaitResolved', 'ExternalAwaitFailed', 'UpdateAdmitted')))"
+            "'ExternalAwaitResolved', 'ExternalAwaitFailed', 'UpdateAdmitted', ",
+            "'UpdateCompleted', 'UpdateFailed')))"
         )
     };
 }

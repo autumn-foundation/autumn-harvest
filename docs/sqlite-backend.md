@@ -1073,8 +1073,9 @@ has work, at the events that make a Postgres workflow task:
 - a staged signal;
 - a timer that is due;
 - a cancel request that no drive has read yet;
-- an activity, child or external result, a fired timer or an admitted
-  update, as the newest event of the history.
+- an activity, child, external or update result, or a fired timer, as the
+  newest event of the history. An update here appends its result at once
+  and does not drive the run, so the drive that reads it is still held.
 
 The diagnosis reports the same drive as a `PENDING` workflow task. A run
 that only waits for a timer that is not due or an open activity counts no
