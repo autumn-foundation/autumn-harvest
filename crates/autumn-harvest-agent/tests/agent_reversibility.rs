@@ -4694,8 +4694,8 @@ mod op_units {
     }
 
     /// Drive the agent with its clock fixed at `secs` from now. With `secs`
-    /// at 0, it is the first drive of a test: the jittered backoff can be a
-    /// few milliseconds, and a fixed clock keeps the run in it.
+    /// at 0, it is the first drive of a test. The jittered backoff can be a
+    /// few milliseconds. A fixed clock keeps the run in it.
     async fn drive_later(rt: &mut SqliteRuntime, agent: &AgentId, secs: i64) {
         let at = Timestamp::now() + SignedDuration::from_secs(secs);
         drive_at(rt, agent, at).await;
