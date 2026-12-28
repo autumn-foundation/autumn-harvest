@@ -262,6 +262,32 @@ async fn a_republish_carries_a_new_priority() {
 }
 
 #[tokio::test]
+async fn rows_that_do_not_fit_never_hide_a_later_fit() {
+    // More rows than one page outrank the fit, and none fit this process.
+    for fair in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), fair);
+        market.ready().await.unwrap();
+        let blocked = usize::try_from(CLAIM_PAGE).unwrap() * 2 + 3;
+        for n in 0..blocked {
+            let key = format!("k{}", n % 3);
+            let row = RemoteTask {
+                required_capabilities: Some("gpu = true".to_owned()),
+                ..task(order(2, Some(&key), 1.0))
+            };
+            market.publish("slot-0", &row).await.unwrap();
+        }
+        let fit = task(order(-1, Some("k0"), 1.0));
+        publish(&market, &fit).await;
+        assert_eq!(
+            claim_next(&market).await.map(|task| task.task_id),
+            Some(fit.task_id),
+            "fair = {fair}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_failed_fair_charge_keeps_the_claimed_row() {
     let dir = tempfile::tempdir().unwrap();
     let market = market(dir.path(), true);

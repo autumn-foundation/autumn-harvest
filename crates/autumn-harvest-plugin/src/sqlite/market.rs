@@ -235,7 +235,9 @@ const ADDED_COLUMNS: [(&str, &str); 10] = [
 /// The index of the erasure delete. It names `exec_id`, so it follows the
 /// adds of an older table.
 const EXEC_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks_exec \
-     ON harvest_fleet_tasks (exec_id)";
+     ON harvest_fleet_tasks (exec_id); \
+     CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks_claim \
+     ON harvest_fleet_tasks (state, kind, queue, priority DESC, posted_at, target_key, task_id)";
 
 /// Upsert a published task as `PENDING`. A row of the same attempt keeps
 /// its crash strikes. A new attempt starts at none.
@@ -487,6 +489,24 @@ struct Candidate {
     /// The weight of the key, from the file of the row.
     #[diesel(sql_type = Double)]
     weight: f64,
+    /// The claim priority of the row.
+    #[diesel(sql_type = BigInt)]
+    priority: i64,
+    /// The fair lag of the key at the read. An unfair claim reads 0.
+    #[diesel(sql_type = Double)]
+    lag: f64,
+    #[diesel(sql_type = BigInt)]
+    posted_at: i64,
+}
+
+/// The claim order of the last candidate of a page. The next page starts
+/// after it, so a claim never sorts the rows of an earlier page again.
+struct ClaimCursor {
+    priority: i64,
+    lag: f64,
+    posted_at: i64,
+    target_key: String,
+    task_id: String,
 }
 
 /// The admission column of a claim.
@@ -1815,8 +1835,9 @@ impl Market {
     ///
     /// The claim reads pages of candidates in claim order, and takes the
     /// first fit by a compare-and-swap on its state. A lost swap tries the
-    /// next fit. A page with no fit moves to the next page. So rows that
-    /// this process cannot take never hide a later row that it can take.
+    /// next fit. A page with no fit moves the cursor past its last row. So
+    /// rows that this process cannot take never hide a later row that it
+    /// can take.
     /// The inline claim gets the same result from its query. The claim
     /// records the build of this process, so the admission of the file
     /// checks it against the compat pairs of now.
@@ -1832,9 +1853,11 @@ impl Market {
         }
         self.ready().await?;
         let mut conn = self.conn().await?;
-        let mut offset = 0_i64;
+        let mut after: Option<ClaimCursor> = None;
         loop {
-            let candidates = self.claim_page(&mut conn, kind, names, offset).await?;
+            let mut candidates = self
+                .claim_page(&mut conn, kind, names, after.as_ref())
+                .await?;
             for candidate in candidates.iter().filter(|candidate| fits(candidate)) {
                 if let Some(row) = self.take_candidate(&mut conn, candidate, claimant).await? {
                     // The claim is committed. A failed charge only skews
@@ -1847,31 +1870,52 @@ impl Market {
                     return Ok(Some(row));
                 }
             }
-            let len = i64::try_from(candidates.len()).unwrap_or(i64::MAX);
-            if len < CLAIM_PAGE {
-                return Ok(None);
+            let full = i64::try_from(candidates.len()).is_ok_and(|len| len >= CLAIM_PAGE);
+            match candidates.pop() {
+                Some(last) if full => {
+                    after = Some(ClaimCursor {
+                        priority: last.priority,
+                        lag: last.lag,
+                        posted_at: last.posted_at,
+                        target_key: last.target_key,
+                        task_id: last.task_id,
+                    });
+                }
+                _ => return Ok(None),
             }
-            offset = offset.saturating_add(len);
         }
     }
 
     /// One page of `PENDING` rows of `kind` that a claim may take, in
-    /// claim order, from the row `offset`.
+    /// claim order, after the cursor `after`.
+    ///
+    /// The fair state changes only at a charge, and a charge ends the
+    /// claim. So the lag of each row stays the same over the pages of one
+    /// claim, and the cursor can hold it.
     async fn claim_page(
         &self,
         conn: &mut RuntimeConnection,
         kind: &str,
         names: &[String],
-        offset: i64,
+        after: Option<&ClaimCursor>,
     ) -> Result<Vec<Candidate>, String> {
         let lag = if self.fair { FAIR_LAG_SQL } else { "0.0" };
+        let cursor = if after.is_some() {
+            format!(
+                "AND (priority < ? OR (priority = ? AND ({lag} > ? OR ({lag} = ? \
+                 AND (posted_at, target_key, task_id) > (?, ?, ?))))) "
+            )
+        } else {
+            String::new()
+        };
         let sql = format!(
             "SELECT target_key, task_id, name, requires, queue, \
-             COALESCE(fairness_key, '') AS fairness_key, COALESCE(weight, 1.0) AS weight \
+             COALESCE(fairness_key, '') AS fairness_key, COALESCE(weight, 1.0) AS weight, \
+             priority, posted_at, {lag} AS lag \
              FROM harvest_fleet_tasks \
              WHERE state = 'PENDING' AND kind = ? AND queue IN ({}) AND name IN ({}) \
-             AND {ELIGIBLE} \
-             ORDER BY priority DESC, {lag} ASC, posted_at, target_key, task_id LIMIT ? OFFSET ?",
+             AND {ELIGIBLE} {cursor}\
+             ORDER BY priority DESC, lag ASC, posted_at, target_key, task_id LIMIT ?",
             placeholders(self.served.len()),
             placeholders(names.len()),
         );
@@ -1887,9 +1931,18 @@ impl Market {
         query = query
             .bind::<Text, _>(self.build.clone())
             .bind::<BigInt, _>(i64::from(DECIDER_REVISION));
+        if let Some(cursor) = after {
+            query = query
+                .bind::<BigInt, _>(cursor.priority)
+                .bind::<BigInt, _>(cursor.priority)
+                .bind::<Double, _>(cursor.lag)
+                .bind::<Double, _>(cursor.lag)
+                .bind::<BigInt, _>(cursor.posted_at)
+                .bind::<Text, _>(cursor.target_key.clone())
+                .bind::<Text, _>(cursor.task_id.clone());
+        }
         query
             .bind::<BigInt, _>(CLAIM_PAGE)
-            .bind::<BigInt, _>(offset)
             .load(conn)
             .await
             .map_err(|error| format!("task market claim: {error}"))
