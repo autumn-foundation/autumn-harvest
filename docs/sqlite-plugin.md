@@ -1539,7 +1539,7 @@ stores, so it can be a subset of the Postgres body.
 | `POST /workflows/{id}/signal/{signal_name}` | `Idempotency-Key` header or `idempotency_key` query. Each call adds one audit row on the run that took the signal. A malformed id or an unknown run adds one failed row |
 | `POST /workflows/{id}/cancel`, `/terminate` | optional `reason`. Each call adds one audit row on the run that it stopped. A malformed id or an unknown run adds one failed row |
 | `GET`/`POST /workflows/{id}/query/{query_name}` | |
-| `POST /workflows/{id}/update/{update_name}` | runs in the request and answers `200` with `update_id` and `output` |
+| `POST /workflows/{id}/update/{update_name}` | runs in the request and answers `200` with `update_id` and `output`. An unknown update name answers the Postgres `409` with `update_id` and `error`, but writes no event. Postgres admits the update first, then its replay fails it, so its history keeps both events. The UI update form refuses an unknown name here, and Postgres shows it as admitted |
 | `GET /workflows/{id}/update/{update_id}/result` | searches the retry chain, deepest first. `200`, `409`, `202` or `404`, as on Postgres |
 | `POST /workflows/{workflow_name}/update-with-start` | starts or attaches, and runs the update in the request. Each call adds the Postgres audit row. See [Update-with-start](#update-with-start) |
 | `GET /workflows/{id}/queries` | the sorted names of the query handlers of the run |
