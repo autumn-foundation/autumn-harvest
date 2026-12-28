@@ -72,17 +72,30 @@ const RESET_POOL_RETRY_BACKOFF_MS: &[u64] =
 /// leaves no running row, so the reset reports a lost claim. That failure is
 /// this claim's own, so it settles as applied and the window counts it. Both
 /// dispatch arms, with and without a task timeout, release through here.
+///
+/// The released row waits a bounded, jittered backoff before its next
+/// claim, so a repeated error does not retry at poll cadence. A timeout
+/// reset ([`reset_timed_out_workflow_task`]) does not wait.
 #[cfg(feature = "db")]
-pub(super) async fn reset_failed_workflow_task(
+pub async fn reset_failed_workflow_task(
     pool: &DbPool,
     task_id: uuid::Uuid,
     worker_id: &str,
     claim_crash_strikes: i32,
     claim_attempt: i32,
 ) -> ClaimRecovery {
-    let reset =
-        reset_timed_out_workflow_task(pool, task_id, worker_id, claim_crash_strikes, claim_attempt)
-            .await;
+    let fence = ClaimFence {
+        task_id,
+        worker_id,
+        crash_strikes: claim_crash_strikes,
+        attempt: claim_attempt,
+    };
+    let reset = reset_claim(
+        pool,
+        fence,
+        workflow_task_error_backoff(task_id, claim_attempt),
+    )
+    .await;
     if reset == ClaimRecovery::ClaimLost
         && claim_failed_its_task(pool, task_id, worker_id, claim_crash_strikes, claim_attempt).await
     {
@@ -90,6 +103,44 @@ pub(super) async fn reset_failed_workflow_task(
     } else {
         reset
     }
+}
+
+/// The first wait of a workflow task error reset. Each later error of the
+/// same row doubles it, up to [`WORKFLOW_TASK_ERROR_BACKOFF_CAP`].
+pub(super) const WORKFLOW_TASK_ERROR_BACKOFF_BASE: Duration = Duration::from_millis(100);
+
+/// The longest wait of a workflow task error reset.
+pub(super) const WORKFLOW_TASK_ERROR_BACKOFF_CAP: Duration = Duration::from_secs(5);
+
+/// The wait before a workflow task whose dispatch returned an error can run
+/// again.
+///
+/// Without a wait, a repeated error retries at poll cadence. The wait
+/// doubles from [`WORKFLOW_TASK_ERROR_BACKOFF_BASE`] with each claim of the
+/// row, up to [`WORKFLOW_TASK_ERROR_BACKOFF_CAP`]. Equal jitter keeps it in
+/// `[base/2, base]`, so it is never zero and many rows do not retry at one
+/// time. The seed is the task id, so one row gets the same wait on each
+/// worker. `claim_attempt` counts every claim of the row.
+pub(super) fn workflow_task_error_backoff(task_id: uuid::Uuid, claim_attempt: i32) -> Duration {
+    let doublings = u32::try_from(claim_attempt.saturating_sub(1).clamp(0, 16)).unwrap_or(0);
+    let base = WORKFLOW_TASK_ERROR_BACKOFF_BASE
+        .saturating_mul(1_u32 << doublings)
+        .min(WORKFLOW_TASK_ERROR_BACKOFF_CAP);
+    let seed = crate::policy::retry_stream_seed_from_ids(Some(task_id), None);
+    crate::policy::equal_jitter(base, seed, u32::try_from(claim_attempt).unwrap_or(0))
+}
+
+/// The claim that a reset gives back: the row and the fence of the claim.
+#[derive(Clone, Copy)]
+pub(super) struct ClaimFence<'a> {
+    /// The task row.
+    pub(super) task_id: uuid::Uuid,
+    /// The worker that holds the claim.
+    pub(super) worker_id: &'a str,
+    /// The `crash_strikes` of the claim.
+    pub(super) crash_strikes: i32,
+    /// The `attempt` of the claim.
+    pub(super) attempt: i32,
 }
 
 /// Whether this claim's own write failed its workflow task (issue #1815).
@@ -153,8 +204,37 @@ pub async fn reset_timed_out_workflow_task(
     claim_crash_strikes: i32,
     claim_attempt: i32,
 ) -> ClaimRecovery {
+    let fence = ClaimFence {
+        task_id,
+        worker_id,
+        crash_strikes: claim_crash_strikes,
+        attempt: claim_attempt,
+    };
+    reset_claim(pool, fence, Duration::ZERO).await
+}
+
+/// Put the claimed `RUNNING` row of `fence` back to `PENDING`.
+///
+/// A positive `wait` moves `scheduled_at` to `wait` after the write, so no
+/// claim takes the row before then. A zero `wait` keeps `scheduled_at`. See
+/// [`reset_timed_out_workflow_task`] for the fence and the retries.
+pub(super) async fn reset_claim(
+    pool: &DbPool,
+    fence: ClaimFence<'_>,
+    wait: Duration,
+) -> ClaimRecovery {
     use crate::schema::harvest_task_queue::dsl;
     use diesel::BoolExpressionMethods as _;
+    use diesel::dsl::sql;
+    use diesel::sql_types::{Double, Timestamptz};
+
+    let ClaimFence {
+        task_id,
+        worker_id,
+        crash_strikes: claim_crash_strikes,
+        attempt: claim_attempt,
+    } = fence;
+    let wait_secs = wait.as_secs_f64();
 
     // Retry both the pool acquire and the release write. Without the retry, a
     // short pool saturation leaves the task stuck in RUNNING on a live worker.
@@ -215,6 +295,13 @@ pub async fn reset_timed_out_workflow_task(
             // rather than waiting for the expired lease of the hung worker.
             dsl::sticky_worker_id.eq(None::<String>),
             dsl::sticky_until.eq(None::<crate::time::sql::SqlTimestamp>),
+            // An error reset waits before the next claim. A timeout reset
+            // keeps `scheduled_at`, so the row keeps its place in the queue.
+            dsl::scheduled_at.eq(sql::<Timestamptz>("CASE WHEN ")
+                .bind::<Double, _>(wait_secs)
+                .sql(" > 0 THEN clock_timestamp() + make_interval(secs => ")
+                .bind::<Double, _>(wait_secs)
+                .sql(") ELSE scheduled_at END")),
             // `capability_misses` is deliberately NOT reset here (issue #804).
             //
             // It is tempting to: a workflow-task timeout usually means the handler
@@ -274,7 +361,7 @@ pub async fn reset_timed_out_workflow_task(
     ClaimRecovery::Failed
 }
 
-/// Log the result of the claim reset in [`reset_timed_out_workflow_task`].
+/// Log the result of the claim reset in [`reset_claim`].
 async fn log_claim_reset_outcome(
     conn: &mut AsyncPgConnection,
     task_id: uuid::Uuid,

@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use autumn_harvest::HarvestError;
-use autumn_harvest::policy::RetryPolicy;
+use autumn_harvest::policy::{JitterPolicy, RetryPolicy};
 use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{ActivitySpec, RunState, SqliteError, SqliteRuntime};
 use jiff::Timestamp;
@@ -219,7 +219,8 @@ async fn stc_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
 fn stc_info_with_deadline(deadline: Duration) -> ActivityInfo {
     let mut info = stc_act_info();
     info.default_schedule_to_close = Some(deadline);
-    info.default_retry_policy = Some(RetryPolicy::fixed(10, Duration::from_secs(240)));
+    info.default_retry_policy =
+        Some(RetryPolicy::fixed(10, Duration::from_secs(240)).with_jitter(JitterPolicy::None));
     info
 }
 
@@ -305,7 +306,8 @@ fn stc2_info(start_to_close: Duration) -> ActivityInfo {
     info.default_start_to_close = Some(start_to_close);
     // A generous 60s retry policy (2 attempts) so attempt 1 backs off and attempt 2
     // runs after the re-registration.
-    info.default_retry_policy = Some(RetryPolicy::fixed(2, Duration::from_secs(60)));
+    info.default_retry_policy =
+        Some(RetryPolicy::fixed(2, Duration::from_secs(60)).with_jitter(JitterPolicy::None));
     info
 }
 

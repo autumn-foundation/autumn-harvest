@@ -74,8 +74,8 @@
 //!   honors all of it (issue #1069). It prefers `max_attempts` to the registered
 //!   [`ActivitySpec`] cap.
 //!   For **backoff timing**, a retryable failure is requeued at
-//!   `failure_now + compute_retry_delay(initial_interval, backoff_coefficient,
-//!   max_interval, attempt)`, the shared core helper. So the workflow BLOCKS on
+//!   `failure_now + compute_retry_delay_with_seed(policy, attempt, seed)`, the
+//!   shared core helper. So the workflow BLOCKS on
 //!   the backing-off activity until the driver advances the clock past the
 //!   deadline. It does not busy-retry.
 //!   For **non-retryable classification**, a typed `non_retryable` failure fails
@@ -94,23 +94,22 @@
 //!   no policy non-retryable list). It also covers a zero-interval policy like
 //!   `RetryPolicy::fixed(n, 0ms)`. Only a POSITIVE backoff anchors to
 //!   `failure_now`.
-//!   **Retry jitter of a dispatched activity is a gap.** A `RetryPolicy` with
-//!   `JitterPolicy::Full`/`Equal`/`Decorrelated` retries such an activity at
-//!   the deterministic base delay (`compute_retry_delay`). Postgres applies
-//!   the seeded jitter, so many failed tasks do not all retry at one time.
-//!   Several plugin processes can share the work of this backend, so it
-//!   needs the jitter too. A local activity and a workflow retry already take the seeded
-//!   jitter of Postgres. Retry timing (`run_at`) is not recorded in
-//!   `harvest_events`, so the gap has no replay or byte-identity impact
-//!   (issue #1069). Issue #3195 ports the jitter.
+//!   **A dispatched retry takes the seeded jitter of Postgres.** A
+//!   `RetryPolicy` with `JitterPolicy::Full`/`Equal`/`Decorrelated` jitters
+//!   the base delay with the seed of the run and activity ids
+//!   (`retry_stream_seed_from_ids`). So both backends pick the same delay,
+//!   and many failed tasks do not all retry at one time. Retry timing
+//!   (`run_at`) is not recorded in `harvest_events`, so the jitter has no
+//!   replay or byte-identity impact (issue #1069).
 //! - **Activity `start_to_close` timeouts are honored.** The declared or per-call
 //!   `start_to_close` comes from `#[activity(start_to_close = "…")]` or
 //!   `execute_activity_with_opts`. It flows through the scheduling command's
 //!   `start_to_close_override`. The backend persists it in milliseconds on the task
 //!   row. The worker enforces it as a **post-execution outcome** (issue #1069).
 //!   The drive does not cancel a body mid-flight in a single-writer runtime. So a
-//!   body that runs past its budget records a **terminal**
-//!   `ActivityTimedOut { StartToClose }` instead of `ActivityCompleted`. The
+//!   body that runs past its budget fails its attempt, in place of its result.
+//!   The attempt retries per the retry policy, as on Postgres (ADR 0005). The
+//!   last attempt records `ActivityTimedOut { StartToClose }`. The
 //!   workflow observes [`HarvestError::Timeout`](autumn_harvest::HarvestError::Timeout)
 //!   and drives its own timeout branch. The event is byte-equivalent to the one the
 //!   Postgres timeout scanner records. The wall-clock behavior differs: the body
@@ -739,9 +738,8 @@
 //!     command's `retry_policy_override` (backoff timing + non-retryable
 //!     classification).
 //!   - `default_start_to_close` — honored via the command's `start_to_close_override`
-//!     (a per-attempt post-execution `ActivityTimedOut { StartToClose }`). The
-//!     timeout is terminal here. Postgres retries it per the retry policy (issue
-//!     #1809, ADR 0005).
+//!     (a per-attempt post-execution timeout). The timeout retries per the
+//!     retry policy, as on Postgres (issue #1809, ADR 0005).
 //!   - `default_queue` — the queue of a call with an empty queue, as on
 //!     Postgres.
 //!   - `is_local` — the body runs inline as a local activity (issue #2029).

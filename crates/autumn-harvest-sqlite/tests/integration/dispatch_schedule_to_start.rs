@@ -112,7 +112,7 @@ async fn a_task_started_in_its_budget_completes() {
 
 #[activity(
     schedule_to_start = "1s",
-    retry = RetryPolicy::fixed(2, Duration::from_secs(5))
+    retry = RetryPolicy::fixed(2, Duration::from_secs(5)).with_jitter(autumn_harvest::policy::JitterPolicy::None)
 )]
 async fn flaky(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)

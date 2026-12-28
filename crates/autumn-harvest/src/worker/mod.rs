@@ -107,11 +107,11 @@ pub use child_completion::{
     wake_parent_for_child_completion, wake_parent_for_child_completion_with_codecs,
     wake_parent_for_child_failure,
 };
-pub use claim_reset::reset_timed_out_workflow_task;
 #[cfg(feature = "chaos")]
 pub use claim_reset::{
     chaos_drive_one_workflow_task, chaos_drive_one_workflow_task_cancel_at_hold,
 };
+pub use claim_reset::{reset_failed_workflow_task, reset_timed_out_workflow_task};
 pub use commands::WorkflowTaskPersistence;
 pub use config::{
     DEFAULT_WORKER_POLL_INTERVAL, DbPool, MAX_CANCELLATION_GRACE_PERIOD,
@@ -141,8 +141,8 @@ pub(crate) use retry_timing::{signed_duration_from_secs, task_attempt, timeout_r
 pub use runtime::Worker;
 pub use samplers::spawn_dispatch_metrics_sampler;
 pub use sessions::{
-    AttemptedSessionRow, handle_session_acquire_for_test, handle_session_release_for_test,
-    settle_session_slot_after_transient_error,
+    AttemptedSessionRow, handle_session_acquire_for_test, handle_session_acquire_recorded_for_test,
+    handle_session_release_for_test, settle_session_slot_after_transient_error,
 };
 pub(crate) use shard_metrics::{
     MIN_SHARD_ACQUIRE_BOUND, shard_metric_label, single_pool_shard_labels,
