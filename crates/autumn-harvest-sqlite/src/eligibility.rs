@@ -217,7 +217,7 @@ fn add_shared(conn: &Connection, facts: &mut EligibilityFacts, now: i64) -> Sqli
         }
     }
     let held = |hold| -> SqliteResult<Vec<String>> {
-        Ok(crate::dispatch_pause::list(conn, hold)?
+        Ok(crate::dispatch_pause::list(conn, hold, now)?
             .into_iter()
             .map(|(row, _)| row.name)
             .collect())
