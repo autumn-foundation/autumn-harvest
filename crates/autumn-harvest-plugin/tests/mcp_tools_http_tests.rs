@@ -597,7 +597,7 @@ fn concrete(path: &str) -> String {
 /// The full descriptor set exercised: a plain mcp workflow with an mcp update,
 /// plus (under `unified-dag-execution`) an mcp DAG.
 fn all_descriptors() -> Vec<autumn_harvest_plugin::mcp_tools::McpWorkflowDescriptor> {
-    let workflows =
+    let mut workflows =
         vec![__autumn_workflow_info_order_flow().with_input_schema_fn(order_input_schema)];
     let updates = vec![__autumn_update_handler_info_approve()];
     #[cfg(feature = "unified-dag-execution")]
