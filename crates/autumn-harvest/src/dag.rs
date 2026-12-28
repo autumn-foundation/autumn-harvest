@@ -508,9 +508,9 @@ pub enum DagBuildError {
         /// What is wrong, with the byte offset in the text.
         message: String,
     },
-    /// An input template from [`DagTaskRef::with_input`] does not parse,
-    /// names a node that is not an upstream, or sits on a node with another
-    /// input source (issue #3235).
+    /// An input template from [`DagTaskRef::with_input`] is bad (issue
+    /// #3235). It does not parse, or it names a node that is not an
+    /// upstream, or its node has another input source.
     InvalidInputTemplate {
         /// The activity name of the offending node.
         task: String,

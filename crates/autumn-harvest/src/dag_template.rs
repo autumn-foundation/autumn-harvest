@@ -7,8 +7,8 @@
 //!
 //! A string that is one reference and nothing else takes the referenced
 //! value with its JSON type. A string with other text takes the text form of
-//! each value: a string stays as it is, `null` and a missing value give an
-//! empty text, and any other value gives its JSON text.
+//! each value. A string stays as it is. `null` and a missing value give an
+//! empty text. Any other value gives its JSON text.
 //!
 //! A template has no functions, filters or loops. It cannot run code, so a
 //! render is pure and gives the same value on each replay.
