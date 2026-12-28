@@ -4,6 +4,8 @@
 
 #![cfg(feature = "webhooks")]
 
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 use autumn_harvest::prelude::WorkerConfig;
 use autumn_harvest_plugin::HarvestPlugin;
 use autumn_web::test::TestApp;
@@ -16,9 +18,6 @@ use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::deadpool::Pool;
 use std::sync::Arc;
 use std::time::Duration;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 // Multi-thread runtime: `TestApp::plugin` blocks on plugin startup, and that
 // deadlocks a current-thread runtime.
@@ -30,18 +29,8 @@ async fn test_durable_signed_webhook_via_harvest_workflow() {
     // There, the worker claim query fails on `MATERIALIZED`, so no task runs.
     // `test_init_sql()` loads the Harvest schema. A second `run_pending` call
     // skips six Harvest migrations that share a framework migration version.
-    let container = Postgres::default()
-        .with_init_sql(autumn_harvest::test_init_sql().into_bytes())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container.get_host().await.expect("container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("container port");
-    let db_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+    let container = test_postgres::TestPg::migrated("webhook_durable").await;
+    let db_url = container.url().to_owned();
     autumn_web::migrate::run_pending(&db_url, autumn_web::migrate::FRAMEWORK_MIGRATIONS)
         .expect("failed to run framework migrations");
     let pool = Pool::builder(AsyncDieselConnectionManager::<AsyncPgConnection>::new(

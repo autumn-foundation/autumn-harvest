@@ -15,7 +15,7 @@
 )]
 //! Workflow-start throttle integration tests — issue #607.
 //!
-//! These tests check the core throttle ACs against a real Postgres container.
+//! These tests check the core throttle ACs against a real Postgres database.
 //!
 //! - **Success metric** — a burst of K distinct starts against rate N + burst B.
 //!   The admitted-start rate stays ≤ N+B. None is dropped or rejected, and all
@@ -27,6 +27,7 @@
 //! - **Independent keys** — distinct keys throttle independently.
 //! - **Operator visibility** — the per-key backlog read returns the counts.
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::schema::harvest_schedules_ext;
 use autumn_harvest::table_split::Ext;
 use autumn_harvest::time::sql::SqlTimestamp;
@@ -53,11 +54,6 @@ use autumn_harvest::{
 };
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::AsyncPgConnection;
-use diesel_async::SimpleAsyncConnection;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
 // ── Metrics recorder ─────────────────────────────────────────────────────────
@@ -92,21 +88,11 @@ async fn connect(url: &str) -> AsyncPgConnection {
         .expect("connect")
 }
 
-async fn setup_db() -> (AsyncPgConnection, String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-
-    let mut conn = connect(&url).await;
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migrations");
-    (conn, url, container)
+async fn setup_db() -> (AsyncPgConnection, String, TestPg) {
+    let db = TestPg::migrated("throttle").await;
+    let conn = db.connect().await;
+    let url = db.url().to_owned();
+    (conn, url, db)
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────

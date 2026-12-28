@@ -23,8 +23,6 @@ use autumn_harvest::{HarvestError, WorkflowContext, cancel_workflow_execution};
 use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use serde_json::{Value, json};
-use testcontainers::ContainerAsync;
-use testcontainers_modules::postgres::Postgres;
 
 use crate::integration_e2e::{
     build_runtime_worker, build_test_pool, enqueue_started_workflow_task,
@@ -555,7 +553,7 @@ async fn cancel_inside_block_then_release(
     handler: WfHandler,
     expected_state: &str,
 ) -> (
-    Option<ContainerAsync<Postgres>>,
+    Option<crate::test_postgres::TestPg>,
     String,
     ExecutionId,
     autumn_harvest::models::WorkflowExecution,

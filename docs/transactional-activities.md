@@ -138,7 +138,7 @@ async fn run_transactional_on_test_ctx_returns_error() {
 }
 ```
 
-For integration tests use `testcontainers` (or set `TEST_DATABASE_URL` to point
-at a local Postgres) and verify that after a successful transactional activity
+For integration tests use `testcontainers` (or set `HARVEST_TEST_DATABASE_URL`
+to point at a local Postgres) and verify that after a successful transactional activity
 the user table row and `ActivityCompleted` event are both present, and that after
 a failing activity zero user rows were committed.

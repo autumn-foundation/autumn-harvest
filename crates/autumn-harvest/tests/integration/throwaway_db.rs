@@ -140,6 +140,24 @@ impl ThrowawayDb {
     /// Panics when the server is unreachable or the migration fails.
     pub async fn create_on(admin_url: &str, prefix: &str) -> Self {
         use diesel_async::{AsyncConnection, AsyncPgConnection, SimpleAsyncConnection};
+        let db = Self::create_empty_on(admin_url, prefix).await;
+        let mut conn = AsyncPgConnection::establish(&db.url())
+            .await
+            .expect("connect to the throwaway database");
+        conn.batch_execute(&autumn_harvest::test_init_sql())
+            .await
+            .expect("migrate the throwaway database");
+        db
+    }
+
+    /// Create an empty database named `prefix` plus a unique suffix on the
+    /// server of `admin_url`. No migration runs. A suite that applies its
+    /// own schema uses this form.
+    ///
+    /// # Panics
+    /// Panics when the server is unreachable or the create fails.
+    pub async fn create_empty_on(admin_url: &str, prefix: &str) -> Self {
+        use diesel_async::{AsyncConnection, AsyncPgConnection, SimpleAsyncConnection};
         // The name goes into SQL text, and Postgres cuts a name at 63 bytes.
         // A short `[a-z0-9_]` prefix keeps it safe and whole.
         assert!(
@@ -158,14 +176,7 @@ impl ThrowawayDb {
             .batch_execute(&format!("CREATE DATABASE \"{name}\""))
             .await
             .expect("create a throwaway database");
-        let db = Self { admin_url, name };
-        let mut conn = AsyncPgConnection::establish(&db.url())
-            .await
-            .expect("connect to the throwaway database");
-        conn.batch_execute(&autumn_harvest::test_init_sql())
-            .await
-            .expect("migrate the throwaway database");
-        db
+        Self { admin_url, name }
     }
 
     /// Create a database named `prefix` plus a unique suffix, as a copy of

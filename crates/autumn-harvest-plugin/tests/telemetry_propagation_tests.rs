@@ -6,9 +6,12 @@
 //! `harvest_task_queue.trace_context`. The worker restores it before it invokes
 //! the workflow executor.
 
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
+use test_postgres::TestPg;
 
 use autumn_harvest::TelemetryConfig;
 use autumn_harvest::schema::harvest_task_queue;
@@ -25,19 +28,11 @@ use diesel::QueryDsl;
 use diesel::SelectableHelper;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
 // -------------------------------------------------------------------------
 // Schema migrations (same set as ui_integration.rs)
 // -------------------------------------------------------------------------
-
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
-}
 
 // -------------------------------------------------------------------------
 // Mock trace-context propagator
@@ -65,17 +60,10 @@ impl TraceContextPropagator for FixedCarrierPropagator {
 // Test helpers
 // -------------------------------------------------------------------------
 
-async fn setup_test_database_url() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+async fn setup_test_database_url() -> (String, TestPg) {
+    let db = TestPg::migrated("telemetry_propagation").await;
+    let url = db.url().to_owned();
+    (url, db)
 }
 
 fn build_test_pool(database_url: &str) -> DbPool {
