@@ -637,7 +637,7 @@ pub async fn build_diagnosis_report(
             })
             .collect();
     // The fan-out takes a connection of each shard. It runs before this
-    // handler takes its own, so the handler never holds one slot while it
+    // handler takes its own. So the handler never holds one slot while it
     // waits for a second slot of the same pool.
     let mut conn = db_conn_for_execution(api_state, exec_id).await?;
     let execution = match load_execution(&mut conn, exec_id).await {
