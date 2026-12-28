@@ -346,6 +346,9 @@ struct SqliteSlotStartProbe {
     workflow_id: Option<String>,
     idempotency_key: Option<String>,
     input: Option<Value>,
+    /// Whether the start handler can parse the body.
+    #[serde(skip)]
+    parsed: bool,
 }
 
 impl SqliteSlotStartProbe {
@@ -365,8 +368,16 @@ impl SqliteSlotStartProbe {
                 workflow_id: body.workflow_id,
                 idempotency_key: body.idempotency_key,
                 input: body.input,
+                parsed: true,
             },
         )
+    }
+
+    /// Whether only a replay of a claim can serve the start. The handler
+    /// answers `400` to a body that does not parse and to an empty
+    /// workflow id, unless the key replays a committed start.
+    fn replay_only(&self) -> bool {
+        !self.parsed || self.workflow_id.as_deref() == Some("")
     }
 
     /// The probe of a with-start body. A body that does not parse goes to
@@ -414,6 +425,28 @@ async fn probe_start(
     ))
 }
 
+/// Serves a start that can only replay a claim.
+///
+/// Only the file of a claim can serve the start, so the read creates no
+/// slot file. A start with no key, or a key with no slot file, gets its
+/// `400` from the control file.
+async fn replay_start(
+    fleet: &HarvestFleet,
+    workflow_name: &str,
+    key: Option<String>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let Some(key) = key else {
+        return next.run(request).await;
+    };
+    match super::slots::claim_file(fleet, workflow_name, &key).await {
+        Ok(Some(handle)) => TENANT.scope(handle, next.run(request)).await,
+        Ok(None) => next.run(request).await,
+        Err(error) => map_error(error).into_response(),
+    }
+}
+
 /// Serve one request of slot mode on the file that holds its run. See
 /// [`super::slots`].
 ///
@@ -455,6 +488,9 @@ async fn slot_scope(
                 Err(response) => return *response,
             };
             let key = probe.idempotency_key(request.headers());
+            if probe.replay_only() {
+                return replay_start(fleet, &workflow_name, key, request, next).await;
+            }
             let input = probe.input.unwrap_or(Value::Null);
             let route = super::slots::StartRoute {
                 workflow_id: probe.workflow_id.as_deref(),

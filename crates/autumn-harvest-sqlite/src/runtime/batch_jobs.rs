@@ -94,6 +94,24 @@ impl SqliteRuntime {
     ///   nested past the depth cap. This check comes first.
     /// - A persistence error.
     pub fn submit_batch_job(&mut self, submission: &BatchSubmission) -> SqliteResult<Uuid> {
+        self.submit_batch_job_as(submission, Uuid::new_v4())
+    }
+
+    /// Submit a batch job under the id `id`, and return the id of the job.
+    ///
+    /// Slot mode submits one job to each file under one id. So each file
+    /// runs the job on its own runs, as each Postgres shard does, and a
+    /// read merges the rows of one id. A file that holds `id` already, or
+    /// a job of the key, returns that id and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`submit_batch_job`](Self::submit_batch_job).
+    pub fn submit_batch_job_as(
+        &mut self,
+        submission: &BatchSubmission,
+        id: Uuid,
+    ) -> SqliteResult<Uuid> {
         // The filter is stored as JSON, and the serializer recurses.
         for pattern in &submission.filter.search_attrs {
             check_depth("search_attribute", pattern)?;
@@ -115,6 +133,9 @@ impl SqliteRuntime {
                 .parse()
                 .map_err(|_| SqliteError::corrupt("harvest_batch_jobs.id"));
         }
+        if batch::job(&self.conn, &id.to_string())?.is_some() {
+            return Ok(id);
+        }
         // Only a signal job reads the payload, as on Postgres.
         let payload = match (&submission.action, &submission.signal_payload) {
             (BatchAction::Signal, Some(payload)) => {
@@ -123,7 +144,6 @@ impl SqliteRuntime {
             }
             _ => None,
         };
-        let id = Uuid::new_v4();
         batch::insert_job(
             &self.conn,
             &NewJob {

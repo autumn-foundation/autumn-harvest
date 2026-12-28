@@ -468,6 +468,10 @@ pub(super) fn lineage_files(state: &ApiState, owners: OwnerWatch) -> FanOut<'_> 
 /// The files of an admin write: the file of `scope`, or every file. A
 /// scope that no file serves is the Postgres `400`.
 ///
+/// The write reaches the owner of each file. A slot of another host takes
+/// it through the inbox. On a standby process a sibling drives the control
+/// file, so the control file takes it through the relay of this process.
+///
 /// # Errors
 ///
 /// Returns the `400` of an unknown shard.
@@ -476,6 +480,7 @@ pub(super) fn write_targets(
     scope: Option<i32>,
 ) -> Result<FanOut<'_>, AutumnError> {
     let mut targets = files(state, true);
+    targets.reach_owners = true;
     if let Some(shard) = scope {
         if !expected(state).contains(&shard) {
             return Err(AutumnError::bad_request_msg(format!(

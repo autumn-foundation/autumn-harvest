@@ -940,10 +940,15 @@ Each file is one shard, and each row names the shard of its file:
   those gates in its start transaction. A slot file matches a `shard_id`
   gate with its slot. A control database that does not answer fails
   closed, as on Postgres. See [Admission gates](#admission-gates).
-- **Some routes stay on one file.** The batch operations, the canary
-  probes and the preflight checks read and write the file of the request.
-  Each names the shard of that file. Issue #2949 tracks the rest of the
-  fan-out.
+- **Batch operations reach every file.** A batch reset, a batch job and
+  a dry run go to the control file and to each slot file, through the
+  owner of each slot. A batch job has one id in every file, and its view
+  sums the rows of each file. A file that fails makes the reset
+  `partial`, with `unavailable_shards`. A job that misses a file answers
+  `503`, and a retry with the same `idempotency_key` sends it again.
+- **Some routes stay on one file.** The canary probes and the preflight
+  checks read and write the file of the request. Each names the shard of
+  that file. Issue #2949 tracks the rest of the fan-out.
 - **One process keeps one set of circuit breakers.** A Postgres worker
   process keeps one breaker registry for all of its shards. In slot mode
   the control file and each slot file of one process share one registry.
@@ -2645,11 +2650,17 @@ misses it in the same way.
 
 In slot mode a keyed start goes to the file of its key or its id, never
 to the file of a debounce or a batch key. So a retry reaches the file of
-its claim after a deferral option is added. An empty `workflow_id` does
-not route by the key in slot mode. It goes to the control file, so a
-retry with an empty id misses a claim on a slot file and gets `400`. A
-Postgres deployment with more than one shard routes that retry by its
-empty id, so it can miss its claim in the same way.
+its claim after a deferral option is added. An empty `workflow_id` is no
+business id, so a keyed start with one reads the claim on the file of its
+key. A retry with an empty id then finds the claim of a first start that
+sent no id, as on a Postgres deployment with more than one shard. A
+fresh start with an empty id still gets `400`.
+
+In slot mode only a replay can serve a start whose body does not parse,
+or whose `workflow_id` is empty. So that start reads the slot file of its
+key only when the file exists, and it never creates a slot file. A start
+with no key, or a key with no slot file, gets its `400` from the control
+file.
 
 ### Activity routes
 
