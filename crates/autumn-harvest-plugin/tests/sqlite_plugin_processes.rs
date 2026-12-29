@@ -3554,8 +3554,8 @@ async fn a_single_file_with_no_control_database_serves_a_front_and_a_market() {
 
 /// A single file with no control database shares one worker registry
 /// between its processes. So the market sweep of the driver sees the
-/// heartbeat of the standby, and a claim that outlasts the stale window
-/// stays with the standby: its body runs once.
+/// heartbeat of the standby. A claim that outlasts the stale window stays
+/// with the standby, and its body runs once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_claim_of_a_single_file_with_no_control_database_runs_once() {
     let dir = tempfile::tempdir().unwrap();
