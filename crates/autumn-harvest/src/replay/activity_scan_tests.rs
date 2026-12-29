@@ -1641,6 +1641,7 @@ impl Pools {
                 activity_id: a(*i),
                 error: format!("e{at}"),
                 attempt: 1,
+                retry_delay_ms: None,
             },
             Ev::SignalRequested(i) => WorkflowEvent::ExternalSignalRequested {
                 signal_id: self.signals[*i],

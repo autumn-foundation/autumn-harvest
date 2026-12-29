@@ -1292,6 +1292,7 @@ mod tests {
                     activity_id: a1,
                     error: "boom".into(),
                     attempt: 1,
+                    retry_delay_ms: None,
                 },
             ),
             row(
@@ -1300,6 +1301,7 @@ mod tests {
                     activity_id: a1,
                     error: "boom".into(),
                     attempt: 2,
+                    retry_delay_ms: None,
                 },
             ),
             row(
@@ -1566,6 +1568,7 @@ mod tests {
                     activity_id: a1,
                     error: "boom".into(),
                     attempt: 1,
+                    retry_delay_ms: None,
                 },
             ),
         ];
@@ -1601,6 +1604,7 @@ mod tests {
                     activity_id: a1,
                     error: "boom".into(),
                     attempt: 1,
+                    retry_delay_ms: None,
                 },
             ),
             row(

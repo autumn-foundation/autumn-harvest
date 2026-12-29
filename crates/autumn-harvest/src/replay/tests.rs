@@ -4859,11 +4859,13 @@ fn matcher_local_activity_with_recorded_failures_returns_in_progress() {
             activity_id: id,
             error: "transient".into(),
             attempt: 1,
+            retry_delay_ms: None,
         },
         WorkflowEvent::LocalActivityFailed {
             activity_id: id,
             error: "still failing".into(),
             attempt: 2,
+            retry_delay_ms: None,
         },
     ];
     let mut matcher = HistoryMatcher::new(events);
@@ -4899,6 +4901,7 @@ fn matcher_local_activity_exhausted_event_returns_failed() {
             activity_id: id,
             error: "transient".into(),
             attempt: 1,
+            retry_delay_ms: None,
         },
         WorkflowEvent::LocalActivityExhausted {
             activity_id: id,
@@ -4937,11 +4940,13 @@ fn matcher_local_activity_skips_intermediate_failures_and_returns_completion() {
             activity_id: id,
             error: "transient".into(),
             attempt: 1,
+            retry_delay_ms: None,
         },
         WorkflowEvent::LocalActivityFailed {
             activity_id: id,
             error: "still transient".into(),
             attempt: 2,
+            retry_delay_ms: None,
         },
         WorkflowEvent::LocalActivityCompleted {
             activity_id: id,
@@ -5020,6 +5025,7 @@ fn matcher_local_activity_stashes_signals_during_retry_scan() {
             activity_id: id,
             error: "transient".into(),
             attempt: 1,
+            retry_delay_ms: None,
         },
         WorkflowEvent::SignalReceived {
             signal_name: "abort".into(),

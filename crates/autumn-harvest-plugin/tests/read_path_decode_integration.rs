@@ -1171,6 +1171,7 @@ async fn stack_pending_local_activity_surfaces_last_failure() {
                 activity_id,
                 error: "checksum mismatch".to_string(),
                 attempt: 2,
+                retry_delay_ms: None,
             },
         ],
     )
@@ -1231,6 +1232,7 @@ async fn stack_exhausted_local_activity_is_not_pending() {
                 activity_id,
                 error: "checksum mismatch".to_string(),
                 attempt: 1,
+                retry_delay_ms: None,
             },
             WorkflowEvent::LocalActivityExhausted {
                 activity_id,
@@ -1289,6 +1291,7 @@ async fn stack_removed_local_activity_failure_is_not_decoded_or_audited() {
                 activity_id,
                 error: stringified_envelope(&json!({"secret": "pii-alpha"})),
                 attempt: 1,
+                retry_delay_ms: None,
             },
             WorkflowEvent::LocalActivityExhausted {
                 activity_id,

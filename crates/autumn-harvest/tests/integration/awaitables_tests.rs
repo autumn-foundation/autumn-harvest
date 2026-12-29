@@ -744,6 +744,7 @@ fn history_only_local_activity_mid_retry_reported() {
                 activity_id,
                 error: "transient".into(),
                 attempt: 1,
+                retry_delay_ms: None,
             },
         ),
     ];

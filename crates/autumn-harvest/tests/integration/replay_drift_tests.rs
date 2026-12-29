@@ -3406,6 +3406,7 @@ fn in_flight_local_activity_retry_snapshot_json(workflow_name: &str) -> String {
             activity_id,
             error: "transient".into(),
             attempt: 1,
+            retry_delay_ms: None,
         },
     ];
     snapshot_json(workflow_name, ExecutionId::new(), events)
