@@ -1687,7 +1687,7 @@ async fn start(
             tenant_replica.is_some(),
             state.config().replication.as_deref(),
         );
-        check_shared_control(state, &files, replicated)?;
+        check_shared_control(state, &files, replicated, front)?;
         // No local control file hands its schedules to the slots, so the
         // slots open with the code values.
         if let Some(carried) = files.carried() {
@@ -1815,7 +1815,8 @@ async fn start(
 }
 
 /// Refuse a shared control file without the parts that it needs: slot
-/// mode, `[database.fleet.ownership]` and a replica of the slot files.
+/// mode, `[database.fleet.ownership]`, a replica of the slot files and a
+/// worker process.
 ///
 /// # Errors
 ///
@@ -1824,13 +1825,14 @@ fn check_shared_control(
     state: &AppState,
     files: &Files,
     replicated: bool,
+    front: bool,
 ) -> autumn_web::AutumnResult<()> {
     let owned = state
         .config()
         .database
         .fleet
         .is_some_and(|fleet| fleet.ownership.is_some());
-    shared_control_gap(matches!(files, Files::Slots(..)), owned, replicated).map_or(
+    shared_control_gap(matches!(files, Files::Slots(..)), owned, replicated, front).map_or(
         Ok(()),
         |what| {
             Err(AutumnError::service_unavailable_msg(format!(
@@ -1850,13 +1852,27 @@ fn has_replica(
 }
 
 /// The first part that a shared control file needs and does not have.
-const fn shared_control_gap(slots: bool, owned: bool, replicated: bool) -> Option<&'static str> {
+///
+/// A front does not forward to the host of the control slot yet. It would
+/// serve its own stale copy, so the boot refuses it.
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "each flag is one boot fact, in the order of the checks"
+)]
+const fn shared_control_gap(
+    slots: bool,
+    owned: bool,
+    replicated: bool,
+    front: bool,
+) -> Option<&'static str> {
     if !slots {
         Some("slot mode: set harvest.sqlite.slots.shard_count")
     } else if !owned {
         Some("[database.fleet.ownership]")
     } else if !replicated {
         Some("a replica of the slot files: configure [replication]")
+    } else if front {
+        Some("a worker process: a front with harvest.worker_enabled = false cannot share it")
     } else {
         None
     }
@@ -3863,16 +3879,18 @@ const fn driver_check(explicit: Option<bool>, worker_default: bool) -> DriverChe
 mod tests {
     use super::*;
 
-    /// A shared control file needs slot mode, the fleet ownership and a
-    /// replica. The boot names the first part that is missing.
+    /// A shared control file needs slot mode, the fleet ownership, a
+    /// replica and a worker process. The boot names the first part that is missing.
     #[test]
     fn a_shared_control_file_names_the_part_that_it_lacks() {
-        assert_eq!(shared_control_gap(true, true, true), None);
-        let gap =
-            |slots, owned, replicated| shared_control_gap(slots, owned, replicated).expect("a gap");
-        assert!(gap(false, true, true).contains("slot mode"));
-        assert!(gap(true, false, true).contains("ownership"));
-        assert!(gap(true, true, false).contains("replica"));
+        assert_eq!(shared_control_gap(true, true, true, false), None);
+        let gap = |slots, owned, replicated, front| {
+            shared_control_gap(slots, owned, replicated, front).expect("a gap")
+        };
+        assert!(gap(false, true, true, false).contains("slot mode"));
+        assert!(gap(true, false, true, false).contains("ownership"));
+        assert!(gap(true, true, false, false).contains("replica"));
+        assert!(gap(true, true, true, true).contains("worker_enabled"));
     }
 
     /// A replica comes from the plugin builder or from `[replication]`. A

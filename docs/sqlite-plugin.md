@@ -1097,7 +1097,8 @@ control Harvest file. `TenantReplica::share_control(true)` turns it on in
 code. It is off by default. It needs slot mode, `[database.fleet.ownership]`
 and a replica of the slot files: an enabled `[replication]` section or
 `HarvestPlugin::sqlite_tenant_replica`. Without one of them, the boot stops
-and names the missing part.
+and names the missing part. A front (`harvest.worker_enabled = false`)
+cannot share the control file yet, so its boot stops too.
 
 - The host that holds the control slot drives the control file. The
   control slot is the default slot, the first slot of the set.

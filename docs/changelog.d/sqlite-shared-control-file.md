@@ -9,7 +9,7 @@
   ships to the replica under the epoch of that slot. A host that takes the
   slot restores the file and goes on with its runs. The setting needs slot
   mode, `[database.fleet.ownership]` and a replica (`[replication]` or the
-  builder), or the boot stops.
+  builder), or the boot stops. A front process cannot share the file yet.
   A host that loses the slot stops the driver of the file and its loops,
   and drives it again when it gets the slot back. The MCP and webhook
   surfaces and the `HarvestSqlite` extractor then read the handle of the new
