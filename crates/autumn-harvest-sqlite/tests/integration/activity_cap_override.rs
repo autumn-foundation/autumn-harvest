@@ -669,6 +669,25 @@ fn the_rewrite_changes_only_the_live_rows_of_its_activity() {
     );
 }
 
+/// Issue #3235: the pass also sets the live rows of each DAG node that runs
+/// the activity under the name `<activity>@<id>`. A name that only starts
+/// with the activity name is another activity.
+#[test]
+fn the_rewrite_covers_the_dag_node_names_of_its_activity() {
+    let f = Fixture::new();
+    let name = "aco_alias";
+    let node = raw_task(&f.path, "aco_alias@list", "PENDING", CODE_CAP);
+    let longer = raw_task(&f.path, "aco_alias_more", "PENDING", CODE_CAP);
+    let longer_node = raw_task(&f.path, "aco_alias_more@x", "PENDING", CODE_CAP);
+
+    change(&f.path, name, cap_patch(Some(1)), false).expect("lower");
+    assert_eq!(rewrite(&f.path, name, 1).rewritten, 1);
+    assert_eq!(
+        caps(&f.path, &[&node, &longer, &longer_node]),
+        vec![Some(1), Some(3), Some(3)]
+    );
+}
+
 // ── The acceptance criteria through the drive and its cache refresh ────────
 
 /// AC1, AC2 and AC3 through the drive. The cache loads each change from

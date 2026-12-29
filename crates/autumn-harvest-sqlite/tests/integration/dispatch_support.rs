@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Instant;
 
+use autumn_harvest::circuit_breaker::DispatchDecision;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::{ExecutionId, WorkflowEvent, WorkflowHandlerFn};
 use autumn_harvest_sqlite::SqliteRuntime;
@@ -37,6 +39,25 @@ impl TestClock {
     pub fn advance(&self, ms: i64) {
         self.0.fetch_add(ms, Ordering::SeqCst);
     }
+}
+
+/// End the cooldown of the open breaker of `activity`, with no wait.
+///
+/// The breaker reads the monotonic clock, not the clock of the runtime. A
+/// test that waits for a short cooldown races it: a slow disk can use up the
+/// cooldown before the test sees a deferral. So a test declares a long
+/// cooldown and ends it here. The next dispatch still makes the real check
+/// of the elapsed time, and it is still the probe.
+pub fn end_breaker_cooldown(rt: &SqliteRuntime, activity: &str) {
+    let breakers = rt.circuit_breakers();
+    let cooldown = breakers.policy(activity).expect("a breaker").cooldown;
+    let now = Instant::now();
+    let DispatchDecision::Allow { token } = breakers.on_dispatch(activity, now + cooldown) else {
+        panic!("the breaker admits a probe after its cooldown");
+    };
+    // The cancelled probe opens the breaker again, one cooldown ago.
+    let opened = now.checked_sub(cooldown).expect("the host is up longer");
+    breakers.on_cancelled(activity, token, opened);
 }
 
 /// The epoch millisecond that the tests start at.

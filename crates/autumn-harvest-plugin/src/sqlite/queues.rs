@@ -130,7 +130,7 @@ async fn coverage_report(state: &ApiState, query: QueueCoverageQuery) -> QueueCo
     let slot_fleet = super::fanout::slot_mode(state);
     let threshold = state.flags.worker_stale_threshold();
     let mut shards = Vec::new();
-    let mut files = super::fanout::files(state, false);
+    let mut files = super::fanout::owner_files(state);
     while let Some(ShardFile { shard_id, file }) = files.next().await {
         let checked = match &declared {
             Some(declared) if writable.contains(&shard_id) => declared.as_slice(),
@@ -265,22 +265,23 @@ impl CoverageRead<'_> {
         let read = match file {
             Err(error) => return ShardCoverage::failed(shard_id, error.to_string()),
             Ok(None) => Ok((String::new(), Vec::new(), Vec::new(), BTreeSet::new())),
+            // The owner of the slot reads it, so a slot of another host has
+            // a row too. A slot with no file there answers no row.
             Ok(Some(handle)) => {
-                let key = claim_state::key_of(&handle);
-                let now = Timestamp::now();
-                let filter = filter.clone();
-                handle
-                    .read(move |reader| {
-                        let demand = reader.pending_queue_demand(filter.as_deref())?;
-                        let remote = reader.remote_tasks(now)?;
-                        let paused = reader
-                            .list_paused_queues()?
-                            .into_iter()
-                            .map(|row| row.queue_name)
-                            .collect::<BTreeSet<_>>();
-                        Ok((key, demand, remote, paused))
-                    })
-                    .await
+                let read = super::owned_reads::FileRead::QueueCoverage {
+                    now: Timestamp::now(),
+                    filter: filter.clone(),
+                };
+                super::owned_reads::read_maybe::<super::owned_reads::QueueCoverageRead>(
+                    &handle, read,
+                )
+                .await
+                .map(|read| {
+                    read.map_or_else(
+                        || (String::new(), Vec::new(), Vec::new(), BTreeSet::new()),
+                        |read| (read.key, read.demand, read.remote, read.paused),
+                    )
+                })
             }
         };
         let (key, demand, remote, paused) = match read {
@@ -512,14 +513,16 @@ async fn queue_fairness(
     let queue = autumn_harvest::queue_pause::validate_queue_name(&queue_name)
         .map_err(crate::api::map_error)?;
     let read = queue.clone();
-    let observations = super::fanout::observe(&state, move |shard, handle| {
-        let queue = read.clone();
-        async move {
-            let weights = handle.list_fairness_weights(&queue).await?;
-            Ok::<_, HarvestSqliteError>(vec![(shard, weights)])
+    // A slot of another host answers through its owner.
+    let weights = super::fanout::observe_read(&state, move |_| {
+        super::owned_reads::FileRead::FairnessWeights {
+            queue_name: read.clone(),
         }
     })
     .await;
+    let observations = super::fanout::map_rows(weights, |shard, weights: Vec<FairnessWeight>| {
+        (shard, weights)
+    });
     let collected = crate::shard_fanout::collect_fanout_rows(observations);
     let mut weights: BTreeMap<String, FairnessWeight> = BTreeMap::new();
     let mut views: Vec<Vec<(String, u64)>> = Vec::new();

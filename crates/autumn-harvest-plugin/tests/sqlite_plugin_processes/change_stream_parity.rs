@@ -73,3 +73,28 @@ async fn a_standby_process_streams_the_changes_of_its_sibling() {
     reader.changed().await;
     fleet.database_fleet().close_all().await;
 }
+
+/// A triage change that the sibling makes appends no event. The stream
+/// still sends a `changed` frame for it, as a Postgres stream hears the
+/// wake that the triage sends.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_change_stream_hears_a_triage_change_of_a_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let theirs = fleet_slot_shards(N).unwrap()[2];
+    let mut sibling = Sibling::spawn(dir.path(), "drive", &[theirs]);
+    let fleet = fleet_of(&client);
+    let router = client.into_router();
+    let exec = start_on_sibling(&mut sibling, theirs, "triaged");
+
+    let mut reader = changes(&router).await;
+    reader.settle().await;
+    let (status, body) = sibling.call(
+        "PATCH",
+        &format!("/harvest/workflows/{exec}/triage"),
+        &json!({ "owner": "ops", "severity": "high" }),
+    );
+    assert_eq!(status, 200, "{body}");
+    reader.changed().await;
+    fleet.database_fleet().close_all().await;
+}

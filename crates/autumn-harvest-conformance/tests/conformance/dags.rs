@@ -55,6 +55,7 @@ dag_features! {
     Upstream,
     InputSingle,
     InputMerged,
+    InputTemplate,
     MapFailFast,
     MapCollectAll,
     TriggerAllSuccess,
@@ -141,6 +142,9 @@ pub fn features_of(dag: &DagInfo) -> BTreeSet<DagFeature> {
             }
             Some(DagInputBinding::Merged(_)) => {
                 out.insert(DagFeature::InputMerged);
+            }
+            Some(DagInputBinding::Template(_)) => {
+                out.insert(DagFeature::InputTemplate);
             }
             None => {}
         }
@@ -321,6 +325,27 @@ pub fn dag_merges_upstreams() -> Scenario {
         "dag_merges_upstreams",
         __autumn_dag_info_conf_bind_merged,
         || vec![shadow(&__autumn_dag_info_conf_bind_merged())],
+    )
+}
+
+/// `score → echo`, with an input template over the output of `score`
+/// (issue #3235).
+#[dag]
+fn conf_bind_template(dag: &mut DagBuilder) {
+    let score = dag.activity(dag_score);
+    let _echo = dag.activity(dag_echo).upstream(&score).with_input(json!({
+        "score": "{{ dag_score.fraud_score }}",
+        "text": "score={{ dag_score.fraud_score }}",
+        "input": "{{ input }}",
+        "fixed": [1, true]
+    }));
+}
+
+pub fn dag_templates_an_input() -> Scenario {
+    dag_scenario(
+        "dag_templates_an_input",
+        __autumn_dag_info_conf_bind_template,
+        || vec![shadow(&__autumn_dag_info_conf_bind_template())],
     )
 }
 

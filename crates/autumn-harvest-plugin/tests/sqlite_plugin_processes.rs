@@ -74,7 +74,8 @@ const BEAT_VAR: &str = "HARVEST_PROCESSES_CHILD_BEAT_MS";
 /// The queues that the child serves, comma separated, if set.
 const QUEUES_VAR: &str = "HARVEST_PROCESSES_CHILD_QUEUES";
 
-/// The layout of the child: `single` drives one file with no slots. The
+/// The layout of the child: `single` drives one file with no slots, and
+/// `bare` drives one file with no slots and no control database. The
 /// default is slot mode.
 const LAYOUT_VAR: &str = "HARVEST_PROCESSES_CHILD_LAYOUT";
 
@@ -1024,6 +1025,13 @@ fn boot_full(
     knobs: &Knobs,
     init: impl FnOnce(&AppState) + Send + 'static,
 ) -> TestClient {
+    if bare_layout() {
+        return TestApp::new()
+            .profile("dev")
+            .state_initializer(init)
+            .plugin(plugin(dir, scheduled, knobs))
+            .build();
+    }
     let control_db = dir.join("control.db");
     let mut config = AutumnConfig::default();
     config.database.url = Some(format!("sqlite://{}", control_db.display()));
@@ -1113,7 +1121,13 @@ async fn start_with(
 /// The names of the slot files that this process drives now.
 /// Whether this process is a child that drives one file with no slots.
 fn single_layout() -> bool {
-    in_child() && std::env::var(LAYOUT_VAR).is_ok_and(|layout| layout == "single")
+    in_child() && std::env::var(LAYOUT_VAR).is_ok_and(|layout| layout == "single") || bare_layout()
+}
+
+/// Whether this process is a child that drives one file with no slots and
+/// no control database.
+fn bare_layout() -> bool {
+    in_child() && std::env::var(LAYOUT_VAR).is_ok_and(|layout| layout == "bare")
 }
 
 fn driven(client: &TestClient) -> BTreeSet<String> {
@@ -3355,6 +3369,244 @@ async fn a_front_preflight_credits_each_queue_to_a_driver_that_serves_each_queue
         coverage_of(&from_driver),
         "the front answers as the driver: {from_front}"
     );
+}
+
+/// Two processes on a plain single-file deployment: one driver and one
+/// front. The front starts a run, signals it and reads it. Each write goes
+/// through the inbox to the driver, which runs the decisions and the
+/// activity of the `remote` queue. The driver has no queue list, so it
+/// serves each queue.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_runs_a_workflow_through_the_driver_of_a_single_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let single = (LAYOUT_VAR, "single");
+    let driver = Sibling::spawn_with(dir.path(), "drive", &[], &[single]);
+    let mut front = Sibling::spawn_with(dir.path(), "front", &[], &[single]);
+    let read = |front: &mut Sibling, exec: &str| {
+        front.call("GET", &format!("/harvest/workflows/{exec}"), &Value::Null)
+    };
+
+    let (status, body) = front.call(
+        "POST",
+        "/harvest/workflows/park_flow/start",
+        &json!({ "workflow_id": "single-park", "input": null }),
+    );
+    assert_eq!(status, 201, "{body}");
+    let parked = body["execution_id"].as_str().expect("an id").to_owned();
+    let (status, body) = front.call(
+        "POST",
+        &format!("/harvest/workflows/{parked}/signal/go"),
+        &Value::Null,
+    );
+    assert_eq!(status, 202, "{body}");
+
+    let (status, body) = front.call(
+        "POST",
+        "/harvest/workflows/remote_flow/start",
+        &json!({ "workflow_id": "single-remote", "input": null }),
+    );
+    assert_eq!(status, 201, "{body}");
+    let remote = body["execution_id"].as_str().expect("an id").to_owned();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_, parked_body) = read(&mut front, &parked);
+        let (_, remote_body) = read(&mut front, &remote);
+        let done = |body: &Value| body["execution"]["state"] == "COMPLETED";
+        if done(&parked_body) && done(&remote_body) {
+            assert_eq!(
+                remote_body["execution"]["output"],
+                json!(format!("pid-{}", driver.child.id())),
+                "the driver runs the activity: {remote_body}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both runs complete: {parked_body} {remote_body}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A plain single-file deployment has a task market. The config of the
+/// driver of the file names the `default` queue only. The config of a
+/// standby process names the `remote` queue. The standby claims the
+/// activity from the market and runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_of_a_single_file_runs_a_queue_that_the_driver_does_not_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let single = (LAYOUT_VAR, "single");
+    let mut driver = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &[
+            single,
+            (QUEUES_VAR, "default,remote"),
+            ("AUTUMN_HARVEST__WORKER__QUEUES", "default"),
+        ],
+    );
+    let standby = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &[
+            single,
+            (QUEUES_VAR, "default,remote"),
+            ("AUTUMN_HARVEST__WORKER__QUEUES", "remote"),
+        ],
+    );
+    let (status, body) = driver.call(
+        "POST",
+        "/harvest/workflows/remote_flow/start",
+        &json!({ "workflow_id": "single-market", "input": null }),
+    );
+    assert_eq!(status, 201, "{body}");
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let body = loop {
+        let (_, body) = driver.call("GET", &format!("/harvest/workflows/{exec}"), &Value::Null);
+        if body["execution"]["state"] == "COMPLETED" || Instant::now() >= deadline {
+            break body;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(body["execution"]["state"], "COMPLETED", "{body}");
+    assert_eq!(
+        body["execution"]["output"],
+        json!(format!("pid-{}", standby.child.id())),
+        "the standby runs the activity: {body}"
+    );
+}
+
+/// A single file with no control database serves a front and a task
+/// market, as Postgres serves them with no other database. The processes
+/// share a control file beside the Harvest file. The front sends each
+/// write there. The driver serves the `default` queue, and a standby
+/// claims the activity of the `remote` queue from the market.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_file_with_no_control_database_serves_a_front_and_a_market() {
+    let dir = tempfile::tempdir().unwrap();
+    let bare = (LAYOUT_VAR, "bare");
+    let both = (QUEUES_VAR, "default,remote");
+    let _driver = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &[bare, both, ("AUTUMN_HARVEST__WORKER__QUEUES", "default")],
+    );
+    let standby = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &[bare, both, ("AUTUMN_HARVEST__WORKER__QUEUES", "remote")],
+    );
+    let mut front = Sibling::spawn_with(dir.path(), "front", &[], &[bare, both]);
+    assert!(
+        !dir.path().join("control.db").exists(),
+        "no process opens a control database"
+    );
+
+    let (status, body) = front.call(
+        "POST",
+        "/harvest/workflows/park_flow/start",
+        &json!({ "workflow_id": "bare-park", "input": null }),
+    );
+    assert_eq!(status, 201, "{body}");
+    let parked = body["execution_id"].as_str().expect("an id").to_owned();
+    let (status, body) = front.call(
+        "POST",
+        &format!("/harvest/workflows/{parked}/signal/go"),
+        &Value::Null,
+    );
+    assert_eq!(status, 202, "{body}");
+    let (status, body) = front.call(
+        "POST",
+        "/harvest/workflows/remote_flow/start",
+        &json!({ "workflow_id": "bare-remote", "input": null }),
+    );
+    assert_eq!(status, 201, "{body}");
+    let remote = body["execution_id"].as_str().expect("an id").to_owned();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_, parked_body) =
+            front.call("GET", &format!("/harvest/workflows/{parked}"), &Value::Null);
+        let (_, remote_body) =
+            front.call("GET", &format!("/harvest/workflows/{remote}"), &Value::Null);
+        let done = |body: &Value| body["execution"]["state"] == "COMPLETED";
+        if done(&parked_body) && done(&remote_body) {
+            assert_eq!(
+                remote_body["execution"]["output"],
+                json!(format!("pid-{}", standby.child.id())),
+                "the standby runs the activity: {remote_body}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both runs complete: {parked_body} {remote_body}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A single file with no control database shares one worker registry
+/// between its processes. So the market sweep of the driver sees the
+/// heartbeat of the standby. A claim that outlasts the stale window stays
+/// with the standby, and its body runs once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_claim_of_a_single_file_with_no_control_database_runs_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let bare = (LAYOUT_VAR, "bare");
+    let both = (QUEUES_VAR, "default,remote");
+    let beat = (BEAT_VAR, "100");
+    let mut driver = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &[
+            bare,
+            both,
+            beat,
+            ("AUTUMN_HARVEST__WORKER__QUEUES", "default"),
+        ],
+    );
+    let standby = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &[
+            bare,
+            both,
+            beat,
+            (SLEEP_VAR, "1500"),
+            ("AUTUMN_HARVEST__WORKER__QUEUES", "remote"),
+        ],
+    );
+    let (status, body) = driver.call(
+        "POST",
+        "/harvest/workflows/remote_flow/start",
+        &json!({ "workflow_id": "bare-long", "input": null }),
+    );
+    assert_eq!(status, 201, "{body}");
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let body = loop {
+        let (_, body) = driver.call("GET", &format!("/harvest/workflows/{exec}"), &Value::Null);
+        if body["execution"]["state"] == "COMPLETED" || Instant::now() >= deadline {
+            break body;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(body["execution"]["state"], "COMPLETED", "{body}");
+    let bodies = standby
+        .lines
+        .try_iter()
+        .filter(|line| line == "PROBE:BODY")
+        .count();
+    assert_eq!(bodies, 1, "no sweep takes the live claim back: {body}");
 }
 
 /// A front lists the completion triggers that the driver process stores.
@@ -7426,6 +7678,34 @@ async fn a_remote_decided_run_with_no_decider_diagnoses_workflow_no_worker() {
     assert_eq!(body["blocked_on"]["type"], "workflow_no_worker", "{body}");
     assert_eq!(body["blocked_on"]["queue"], "slow", "{body}");
     assert_eq!(body["health"], "stalled", "{body}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
+/// The codec rotation report reads a slot file that a sibling process
+/// drives. This process holds a front handle for that file, so the read
+/// goes through the read-only connection, not through a driver.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_codec_rotation_report_reads_a_slot_file_that_a_sibling_drives() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let theirs = fleet_slot_shards(N).unwrap()[2];
+    let mut sibling = Sibling::spawn(dir.path(), "drive", &[theirs]);
+    let (status, body) = sibling.call(
+        "POST",
+        "/harvest/workflows/park_flow/start",
+        &json!({ "workflow_id": id_on("park_flow", theirs, "codec"), "input": null }),
+    );
+    assert_eq!(status, 201, "{body}");
+
+    let response = client.get("/harvest/admin/codec/rotation").send().await;
+    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    assert_eq!(response.status.as_u16(), 200, "{body}");
+    let unavailable = body["unavailable_shards"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(unavailable.is_empty(), "{body}");
+    assert_ne!(body["status"], "partial", "{body}");
     fleet_of(&client).database_fleet().close_all().await;
 }
 

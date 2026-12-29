@@ -849,7 +849,7 @@ impl TimeBucketGranularity {
 }
 
 /// Parsed, validated parameters for a DLQ aggregation query.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DlqAggregateParams {
     /// Ordered, de-duplicated grouping dimensions (hierarchical key).
     pub group_by: Vec<DlqGroupDimension>,
@@ -1031,7 +1031,7 @@ pub fn parse_instant(field: &str, value: &str, now: Timestamp) -> Result<Timesta
 /// A single grouped result with its raw (per-dimension) key, used internally
 /// before the key is rendered to JSON. Shared by the per-shard DB aggregator
 /// and the cross-shard merge.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DlqRawGroup {
     /// Per-dimension values aligned with [`DlqAggregateParams::group_by`].
     /// `None` represents a missing/null dimension value (e.g. no activity name).
@@ -1047,7 +1047,7 @@ pub struct DlqRawGroup {
 }
 
 /// Per-shard partial aggregate, merged across shards by [`merge_dlq_aggregates`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DlqAggregatePartial {
     /// Total DLQ rows on this shard, before filters.
     pub total: i64,

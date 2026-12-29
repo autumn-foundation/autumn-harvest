@@ -115,6 +115,7 @@ pub use pause::{
 pub use progress::ProgressSink;
 pub use rate_gauges::RateGaugeBoard;
 pub use rerun::SqliteRerunRequest;
+pub use spec::activity_spec;
 pub use spec::chain_deadline_at;
 pub use spec::child_run_config;
 pub use spec::{
@@ -383,15 +384,3 @@ enum Checkpointer {
 /// and usable across the async drivers. The closure runs synchronously and is
 /// never held across an `.await`.
 type NowFn = std::sync::Arc<dyn Fn() -> Timestamp + Send + Sync>;
-
-/// Where the external requests of a run of this file go. A file with a
-/// fleet occupancy probe sits in slot mode, beside other files.
-pub fn delivery_of(
-    identity: Option<&crate::shard_identity::ShardIdentity>,
-    multi_file: bool,
-) -> crate::composition::Delivery {
-    crate::composition::Delivery {
-        caller_slot: identity.map_or(autumn_harvest::types::ShardId::UNENCODED, |id| id.slot),
-        multi_file,
-    }
-}

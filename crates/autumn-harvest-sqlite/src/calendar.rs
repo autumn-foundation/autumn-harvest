@@ -37,7 +37,7 @@ pub struct CalendarRow {
 /// `GET /calendars/{name}` returns it.
 ///
 /// It is `non_exhaustive`, so a later field is not a breaking change.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct CalendarDetail {
     /// The calendar.

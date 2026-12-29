@@ -93,7 +93,7 @@ pub(super) fn fail_dropped_tasks(
         // A frozen row is known first, see `frozen_or`. A remote verdict
         // froze it from the registry of the deciding process.
         let known = defaults_frozen
-            || activities.contains_key(&name)
+            || super::activity_spec(activities, &name).is_some()
             || is_reserved_session_activity_name(&name);
         let (error, error_type) = if known {
             (

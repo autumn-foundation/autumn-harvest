@@ -684,3 +684,22 @@ pub(super) fn sla_budget_ms(
         .map(duration_to_millis_ceil)?;
     Some(timeout_ms.map_or(sla_ms, |hard| sla_ms.min(hard)))
 }
+
+/// The registered activity for a dispatched name.
+///
+/// A name of the form `<activity>@<node>` (issue #3235) resolves to
+/// `<activity>` when no activity has the whole name, as on Postgres. A stored
+/// DAG uses that form to run one activity in many nodes.
+pub fn activity_spec<'a>(
+    activities: &'a HashMap<String, ActivitySpec>,
+    name: &str,
+) -> Option<&'a ActivitySpec> {
+    activities.get(name).or_else(|| {
+        let base = autumn_harvest::dag::base_activity_name(name);
+        if base.len() == name.len() {
+            None
+        } else {
+            activities.get(base)
+        }
+    })
+}

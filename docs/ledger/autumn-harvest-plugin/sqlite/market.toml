@@ -177,6 +177,20 @@ kind = ["write"]
 tables = ["harvest_fleet_tasks"]
 measured = "unmeasured"
 
+["Market::take_for_expiry"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["write"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
+["Market::driver_counts"]
+driver = "per_task"
+backend = ["postgres", "sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_tasks"]
+measured = "unmeasured"
+
 ["Market::forget_idle_keys"]
 driver = "per_tick"
 backend = ["postgres", "sqlite"]

@@ -14523,3 +14523,14 @@ fn earlier_starts_never_reports_fewer_than_attempt_minus_one() {
         .with_earlier_starts(0);
     assert_eq!(first.earlier_starts(), 0);
 }
+
+/// Issue #3235: a DAG node name `<activity>@<id>` reads the input cap
+/// override of its activity. An unrelated name keeps the global cap.
+#[test]
+fn a_dag_node_name_reads_the_input_cap_override_of_its_activity() {
+    let ctx = WorkflowContext::new_test().with_activity_input_override("proxy", 4096);
+    assert_eq!(ctx.activity_input_override("proxy"), Some(4096));
+    assert_eq!(ctx.activity_input_override("proxy@list"), Some(4096));
+    assert_eq!(ctx.activity_input_override("proxy_more@list"), None);
+    assert_eq!(ctx.activity_input_override("other"), None);
+}

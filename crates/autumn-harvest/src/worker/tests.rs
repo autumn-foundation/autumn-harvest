@@ -3497,6 +3497,47 @@ fn activity_result_cap_resolves_per_activity_override() {
     assert_eq!(registry.activity_result_cap("nonexistent"), global);
 }
 
+/// Issue #3235: a DAG node with an id dispatches `<activity>@<id>`. The
+/// registry resolves it to the activity, so its handler and its caps apply.
+#[test]
+fn a_node_dispatch_name_resolves_to_its_activity() {
+    let global = crate::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES;
+    let big = ActivityInfo {
+        name: "big",
+        module: "test",
+        default_retry_policy: None,
+        default_start_to_close: None,
+        default_heartbeat_timeout: None,
+        default_schedule_to_start: None,
+        default_schedule_to_close: None,
+        default_queue: None,
+        max_concurrent: Some(2),
+        concurrency_key: None,
+        is_local: false,
+        max_input_bytes: None,
+        max_result_bytes: Some(global * 4),
+        rate_limit_rps: None,
+        rate_limit_burst: None,
+        rate_limit_key: None,
+        rate_limit_key_expr: None,
+        circuit_breaker: None,
+        requires: None,
+        handler: |_ctx, input| Box::pin(async move { Ok(input) }),
+        input_schema: None,
+        output_schema: None,
+    };
+    let registry = HandlerRegistry::new(vec![], vec![big]);
+    assert_eq!(registry.activity("big@first").map(|a| a.name), Some("big"));
+    assert_eq!(registry.activity_result_cap("big@first"), global * 4);
+    assert!(registry.activity("other@first").is_none());
+    assert!(registry.activity("@first").is_none());
+    // Every node shares the key and the cap of its activity.
+    assert_eq!(
+        registry.activity_concurrency("big@first"),
+        (Some("big".to_owned()), Some(2))
+    );
+}
+
 #[test]
 fn activity_input_cap_resolves_per_activity_override() {
     fn act(name: &'static str, max_input_bytes: Option<u64>) -> ActivityInfo {

@@ -274,14 +274,9 @@ async fn aggregate(
     let pairs = crate::strict_query::decode_or_autumn_error(raw.as_deref())?;
     let params = DlqAggregateParams::from_query_pairs(&pairs, jiff::Timestamp::now())
         .map_err(AutumnError::bad_request_msg)?;
-    let observations = super::fanout::observe(&state, |_, handle| {
-        let read = params.clone();
-        async move {
-            handle
-                .read(move |reader| reader.aggregate_dead_letters(&read))
-                .await
-                .map(|partial| vec![partial])
-        }
+    // A slot of another host answers through its owner.
+    let observations = super::fanout::observe_read(&state, |_| {
+        super::owned_reads::FileRead::DeadLetterAggregate(params.clone())
     })
     .await;
     let FanoutRows {

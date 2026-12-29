@@ -67,6 +67,12 @@ pub struct StoredDagDocument {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoredTask {
+    /// The node name of an activity node, when it is not the activity name
+    /// (issue #3235). Two nodes can then run one activity. The node
+    /// dispatches the name `<activity>@<id>`, and a worker that serves the
+    /// activity runs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// The registered activity name. Empty for a gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
@@ -91,6 +97,16 @@ pub struct StoredTask {
     /// the DAG input and its node name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_from: Option<StoredInput>,
+    /// A static input template (issue #3235). A string in it can hold
+    /// `{{ input.a }}` or `{{ <node>.a }}` references. Each named node is
+    /// also an upstream. See [`crate::dag_template`]. An explicit `null` is
+    /// a template too: the activity input is then `null`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value"
+    )]
+    pub with: Option<serde_json::Value>,
     /// How a failed activity retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<StoredRetry>,
@@ -110,14 +126,29 @@ pub struct StoredTask {
 }
 
 impl StoredTask {
-    /// The node name: the activity name, or the signal name of a gate.
+    /// The node name: the `id`, else the activity name, or the signal name
+    /// of a gate.
     #[must_use]
     pub fn node_name(&self) -> Option<&str> {
         match (&self.activity, &self.signal_gate) {
-            (Some(name), None) => Some(name),
+            (Some(name), None) => Some(self.id.as_deref().unwrap_or(name)),
             (None, Some(gate)) => Some(&gate.signal),
             _ => None,
         }
+    }
+
+    /// The name that an activity node dispatches: `<activity>@<id>` with an
+    /// `id`, else the activity name. `None` for a gate.
+    #[must_use]
+    pub fn dispatch_name(&self) -> Option<String> {
+        let activity = self.activity.as_deref()?;
+        if self.signal_gate.is_some() {
+            return None;
+        }
+        Some(self.id.as_deref().map_or_else(
+            || activity.to_string(),
+            |id| format!("{activity}{}{id}", crate::dag::NODE_ID_MARK),
+        ))
     }
 }
 
@@ -456,4 +487,13 @@ pub fn hash_text(text: &str) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Read a field that is present as `Some`, also when its value is `null`.
+/// `#[serde(default)]` gives `None` when the field is absent.
+fn present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <serde_json::Value as serde::Deserialize>::deserialize(deserializer).map(Some)
 }

@@ -9,7 +9,8 @@
 //! the control file, driven here ─► its hub ─────────────┐
 //! each fleet file, driven here ──► its hub ─────────────┼─► one signal ─► changed frames
 //! a file that opens later ───────► its hub, at the open ┤
-//! a file of a sibling process ───► a poll each 500 ms ──┘
+//! a file of a sibling process ───► a poll each 500 ms ──┤
+//! a slot of another host ────────► its change mark ─────┘
 //! ```
 //!
 //! - The end of the control hub ends the stream, as a closed `LISTEN` does.
@@ -23,10 +24,14 @@
 //!   reads the events table. The read counts the runs that gained an
 //!   event, as one drain of the hub counts the runs that it names.
 //! - A poll reads the files on this volume only. A slot of another host is
-//!   not on this volume, and a list reports it as an unavailable shard.
-//! - A triage change or a search attribute upsert of another process
-//!   appends no event. So no poll counts it. The list shows it at its next
-//!   safety fetch.
+//!   not on this volume. So each host with slot ownership counts the
+//!   changes of the files that it drives in its row of
+//!   `harvest_fleet_change_marks` on the control database. A poll reads
+//!   the rows of the other hosts, and counts the growth of each row. A
+//!   mark follows its change by at most one poll.
+//! - A triage change or a search attribute upsert appends no event. A
+//!   trigger of the file adds one to `harvest_row_marks` at each such
+//!   change. So a poll reads that count too, and counts its growth.
 //! - A file that moves between this process and a sibling can count one
 //!   change twice. A frame is a hint to fetch the list again, so a repeat
 //!   costs one fetch.
@@ -40,6 +45,7 @@ use std::time::{Duration, SystemTime};
 use autumn_harvest_sqlite::SqliteReader;
 use autumn_web::fleet_layout::FleetDbKey;
 
+use super::inbox::Inbox;
 use super::stream_hub::{ChangeEnd, ChangeSubscription};
 use super::{HarvestFleet, HarvestSqlite};
 use crate::stream_core::WorkflowChangeSignal;
@@ -51,6 +57,128 @@ pub const CHANGE_POLL: Duration = Duration::from_millis(500);
 /// How many polls pass between two reads of the tenant list. A tenant file
 /// that a sibling creates joins the poll within this many polls.
 const LIST_EVERY: u32 = 10;
+
+/// How long a host gathers changes before it writes its change mark. It
+/// bounds the writes on the control database to a few each second.
+const MARK_GAP: Duration = Duration::from_millis(200);
+
+/// The writer of the change mark of this host.
+///
+/// It follows the hub of each file that this process drives, as a change
+/// stream does. It adds the changes that it counts to the row of this host
+/// in `harvest_fleet_change_marks`. A change stream on another host reads
+/// that row. A fleet with no slot ownership writes no mark: each process
+/// then reaches each file on its own volume.
+pub struct ChangeMarks;
+
+impl ChangeMarks {
+    /// Start the writer of the fleet `fleet`. Returns `None` for a fleet
+    /// with no slot ownership. The writer runs until its task is aborted.
+    pub(crate) fn spawn(
+        fleet: &HarvestFleet,
+        inbox: &Arc<Inbox>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let owner = fleet
+            .database_fleet()
+            .ownership()?
+            .owner()
+            .as_str()
+            .to_owned();
+        let fleet = fleet.clone();
+        let inbox = Arc::clone(inbox);
+        Some(tokio::spawn(async move {
+            let signal = Arc::new(WorkflowChangeSignal::default());
+            let files = Arc::new(FeedFiles::new(Arc::clone(&signal)));
+            let joined = Joined {
+                id: fleet.join_changes(&files),
+                fleet: fleet.clone(),
+            };
+            let mut pending = 0u64;
+            loop {
+                tokio::select! {
+                    changes = signal.next_changes() => match changes {
+                        Some(changes) => pending = pending.saturating_add(changes),
+                        None => break,
+                    },
+                    () = tokio::time::sleep(CHANGE_POLL) => {}
+                }
+                files.reconcile(&fleet.running_files());
+                if pending == 0 {
+                    continue;
+                }
+                match inbox.mark_changes(&owner, pending).await {
+                    Ok(()) => pending = 0,
+                    Err(error) => tracing::debug!(%error, "cannot write the change mark"),
+                }
+                tokio::time::sleep(MARK_GAP).await;
+            }
+            drop(joined);
+        }))
+    }
+}
+
+/// A join of a fleet's streams. Its drop leaves them.
+struct Joined {
+    fleet: HarvestFleet,
+    id: u64,
+}
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        self.fleet.leave_changes(self.id);
+    }
+}
+
+/// What one stream knows of the change marks of the other hosts.
+struct Marks {
+    inbox: Arc<Inbox>,
+    /// The owner id of this host. Its own row is skipped: the hubs and the
+    /// poll count each change of this host.
+    owner: String,
+    /// The change count of each other host at the last read.
+    seen: HashMap<String, i64>,
+}
+
+impl Marks {
+    /// The marks of the fleet `fleet` at the start of a stream, or `None`
+    /// for a fleet with no slot ownership or no inbox.
+    async fn baseline(fleet: &HarvestFleet) -> Option<Self> {
+        let owner = fleet
+            .database_fleet()
+            .ownership()?
+            .owner()
+            .as_str()
+            .to_owned();
+        let inbox = Arc::clone(fleet.inbox()?);
+        let seen = inbox.change_marks().await.unwrap_or_default();
+        Some(Self { inbox, owner, seen })
+    }
+
+    /// The changes of the other hosts since the last read.
+    ///
+    /// A row that grew counts its growth. A new row, or a row that went
+    /// back, counts one change, so the client fetches the list again. A
+    /// failed read counts nothing, and the next read counts its changes.
+    async fn poll(&mut self) -> u64 {
+        let Ok(now) = self.inbox.change_marks().await else {
+            return 0;
+        };
+        let mut changes = 0u64;
+        for (owner, seq) in &now {
+            if *owner == self.owner {
+                continue;
+            }
+            let counted = match self.seen.get(owner) {
+                Some(before) if seq == before => 0,
+                Some(before) if seq > before => u64::try_from(seq - before).unwrap_or(1),
+                _ => 1,
+            };
+            changes = changes.saturating_add(counted);
+        }
+        self.seen = now;
+        changes
+    }
+}
 
 /// The change streams of one fleet, so a file that opens joins each one.
 #[derive(Default)]
@@ -179,27 +307,44 @@ fn stamp(path: &Path) -> Option<Stamp> {
     Some([Some(main), of(Path::new(&wal))])
 }
 
+/// The read position of a file: the highest event `rowid` that a read
+/// counted, and the count of its row changes with no event.
+type FileCursor = (i64, i64);
+
 /// The changes of a file after `since`, and its new cursor. With no
 /// `since`, it reads the cursor and counts no change. A rewound cursor
 /// counts one change, so a stream fetches the list again.
+///
+/// A row change count that grew counts its growth. A count that went back
+/// counts one change.
 fn count_since(
     reader: &SqliteReader,
-    since: Option<i64>,
-) -> autumn_harvest_sqlite::SqliteResult<(u64, i64)> {
-    let Some(cursor) = since else {
-        return reader.event_cursor().map(|cursor| (0, cursor));
+    since: Option<FileCursor>,
+) -> autumn_harvest_sqlite::SqliteResult<(u64, FileCursor)> {
+    let rows = reader.row_mark()?;
+    let Some((cursor, rows_before)) = since else {
+        return reader.event_cursor().map(|cursor| (0, (cursor, rows)));
     };
     let read = reader.runs_changed_after(cursor)?;
     let rewound = u64::from(read.rewound);
-    Ok((read.runs.saturating_add(rewound), read.cursor))
+    let row_changes = match rows.cmp(&rows_before) {
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => u64::try_from(rows - rows_before).unwrap_or(1),
+        std::cmp::Ordering::Less => 1,
+    };
+    let changes = read
+        .runs
+        .saturating_add(rewound)
+        .saturating_add(row_changes);
+    Ok((changes, (read.cursor, rows)))
 }
 
 /// What a poll knows of one file.
 struct Seen {
     stamp: Stamp,
-    /// The highest event `rowid` that a read counted. `None` when the
-    /// first read of the file failed: the next read only sets it.
-    cursor: Option<i64>,
+    /// The position of the last read. `None` when the first read of the
+    /// file failed: the next read only sets it.
+    cursor: Option<FileCursor>,
 }
 
 /// The cursors of the files that one stream polls.
@@ -218,7 +363,8 @@ impl Cursors {
                 continue;
             };
             let cursor = SqliteReader::open(path)
-                .and_then(|reader| reader.event_cursor())
+                .and_then(|reader| count_since(&reader, None))
+                .map(|(_, cursor)| cursor)
                 .ok();
             cursors.files.insert(path.clone(), Seen { stamp, cursor });
         }
@@ -246,7 +392,10 @@ impl Cursors {
             let Ok(reader) = SqliteReader::open(path) else {
                 continue;
             };
-            let entry = self.files.get(path).map_or(Some(0), |seen| seen.cursor);
+            let entry = self
+                .files
+                .get(path)
+                .map_or(Some((0, 0)), |seen| seen.cursor);
             let read = count_since(&reader, entry).map(|(counted, cursor)| {
                 changes = changes.saturating_add(counted);
                 cursor
@@ -263,12 +412,12 @@ impl Cursors {
     }
 
     /// The cursor of the last read of `path`, if a read set one.
-    fn cursor(&self, path: &Path) -> Option<i64> {
+    fn cursor(&self, path: &Path) -> Option<FileCursor> {
         self.files.get(path).and_then(|seen| seen.cursor)
     }
 
     /// Note the read of a file that this process drives at `cursor`.
-    fn advance(&mut self, path: &Path, stamp: Stamp, cursor: i64) {
+    fn advance(&mut self, path: &Path, stamp: Stamp, cursor: FileCursor) {
         let seen = Seen {
             stamp,
             cursor: Some(cursor),
@@ -327,6 +476,7 @@ impl ChangeFeed {
             files: Arc::downgrade(&files),
             fleet: fleet.clone(),
             watched: fleet.change_watch_files().await,
+            marks: Marks::baseline(&fleet).await,
         };
         let paths = watch.paths();
         let cursors = tokio::task::spawn_blocking(move || Cursors::baseline(&paths))
@@ -375,6 +525,8 @@ struct Watch {
     fleet: HarvestFleet,
     /// The Harvest file of each fleet database, by key.
     watched: Vec<(FleetDbKey, PathBuf)>,
+    /// The change marks of the other hosts, or `None` with no ownership.
+    marks: Option<Marks>,
 }
 
 impl Watch {
@@ -477,7 +629,12 @@ impl Watch {
             // The poll above read the control file of a sibling up to now,
             // so a takeover after it loses no change of that file.
             self.take_control_over();
-            self.signal.note_changes(changes.saturating_add(polled));
+            let marked = match self.marks.as_mut() {
+                Some(marks) => marks.poll().await,
+                None => 0,
+            };
+            self.signal
+                .note_changes(changes.saturating_add(polled).saturating_add(marked));
         }
     }
 }

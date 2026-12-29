@@ -59,6 +59,7 @@ use super::HarvestSqlite;
 use super::api::ApiState;
 use super::fanout::{CONTROL_SHARD, FILE_SHARD, ShardFile};
 use super::handle::Catalog;
+use super::owned_reads::ShardHealthRead;
 use super::workers::OwnedRow;
 use crate::api::HarvestApiState;
 use crate::shard_health::{
@@ -104,7 +105,7 @@ pub(super) async fn report(state: &ApiState, candidate_shard: Option<i32>) -> Sh
     let fallback = super::api::request_file().or_else(|| state.handle.get());
     let expected = super::fanout::expected(state);
     let mut rows = Vec::new();
-    let mut files = super::fanout::files(state, false);
+    let mut files = super::fanout::owner_files(state);
     while let Some(ShardFile { shard_id, file }) = files.next().await {
         let roles = fleet.roles(shard_id);
         let candidate = candidate_shard == Some(shard_id);
@@ -241,33 +242,32 @@ impl Read<'_> {
         let Some(handle) = handle else {
             return self.observed(FileRead::empty(), fallback.map(HarvestSqlite::catalog));
         };
-        let read = handle
-            .read(move |reader| {
-                let remote = reader.remote_tasks(now).map_err(text);
-                Ok((
-                    FileRead {
-                        missing_tables: reader.missing_schema_tables().map_err(text),
-                        claimable: reader.claimable_pending_by_queue(now).map_err(text),
-                        schedules: reader.list_schedules().map_err(text),
-                        dead_letters: reader.dead_letter_count().map_err(text),
-                    },
-                    remote,
-                ))
-            })
-            .await;
+        // The owner of the slot reads it, so a slot of another host has a
+        // row too. A slot with no file there answers no row.
+        let read = super::owned_reads::read_maybe::<ShardHealthRead>(
+            &handle,
+            super::owned_reads::FileRead::ShardHealth { now },
+        )
+        .await;
         match read {
-            Ok((mut read, remote)) => {
+            Ok(None) => self.observed(FileRead::empty(), Some(handle.catalog())),
+            Ok(Some(read)) => {
                 // A remote task that waits in the task market is queue
                 // depth, as its Postgres row is.
-                let key = super::market::claim_state::key_of(&handle);
-                read.claimable = match (read.claimable, remote) {
+                let claimable = match (read.claimable, read.remote) {
                     (Ok(claimable), Ok(remote)) => {
                         super::market::claim_state::claimable_with_remote(
-                            self.state, &key, claimable, remote,
+                            self.state, &read.key, claimable, remote,
                         )
                         .await
                     }
                     (Err(error), _) | (_, Err(error)) => Err(error),
+                };
+                let read = FileRead {
+                    missing_tables: read.missing_tables,
+                    claimable,
+                    schedules: read.schedules,
+                    dead_letters: read.dead_letters,
                 };
                 self.observed(read, Some(handle.catalog()))
             }
@@ -369,11 +369,6 @@ impl Read<'_> {
             last_tick_at: live.iter().map(|row| row.worker.last_heartbeat_at).max(),
         }
     }
-}
-
-/// The text of an error.
-fn text(error: impl std::fmt::Display) -> String {
-    error.to_string()
 }
 
 /// The coverage probe of each stored schedule. A DAG schedule names no

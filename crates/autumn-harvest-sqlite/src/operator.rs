@@ -58,7 +58,7 @@ pub struct QueueTaskCounts {
 
 /// The `PENDING` activity tasks of one queue, as the Postgres queue
 /// coverage read gives them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QueueDemand {
     /// The queue name.
     pub queue: String,

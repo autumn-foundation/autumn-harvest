@@ -1315,8 +1315,9 @@ publishes again. A mutex release wakes the first waiter of the free key
 only, so the FIFO order holds. The close of a run that an open await
 names wakes the waiter. A task that the driver can claim again wakes its
 run: a retry after its backoff, a rate limit token, or an operator resume.
-A task that a concurrency cap or a cost hold skips stays ready, so its run
-publishes on each pass, as an inline run replays on each pass. A settle
+A task that a concurrency cap or a cost hold skips does not end the wait.
+The run publishes again when the gate lets a task go, such as after the
+key frees. A settle
 that rolls back, such as a child over its quota, parks nothing. The run
 publishes again after its backoff. A child type still needs a
 registration on the driver. A session of a run that the driver may not run
@@ -3549,9 +3550,12 @@ a retry posts the same row.
   states. Its owner answers a missing file as a file with nothing to
   change. A front row that no driver claims in ten seconds marks its slot
   as silent. The same write then fails each later slot of that owner host
-  at once, with no post. So a host that is down costs one wait, not one
-  for each of its slots. The write reads the owner of each slot from the
-  lease rows of `[database.fleet.ownership]`.
+  at once, with no post. The first post of a write also pings each other
+  owner host of the write, all at once. A host that does not answer its
+  ping fails its slots at once. So any number of hosts that are down cost
+  one wait together, not one for each host or each slot. The write reads
+  the owner of each slot from the lease rows of
+  `[database.fleet.ownership]`.
 - DONE rows stay for `rpo_secs + lease_secs`, from `[replication]` and
   `[database.fleet.ownership]`. A takeover can restore a copy of a slot file
   that lacks the last applies. The first open of the file under a new epoch
@@ -3595,8 +3599,9 @@ own transaction. When an erasure tombstoned the input of the run, the
 record takes the tombstone in each payload field. The driver runs one
 command at a time, so in either order the applied set keeps no output.
 
-A single-file deployment has a control database and its inbox too. A front
-sends its ops of the control file through that inbox. The erase route
+A single-file deployment has a control database and its inbox too. With no
+`database.url`, its control database is a control file beside the Harvest
+file. A front sends its ops of the control file through that inbox. The erase route
 tombstones those rows in the same way, with or without a fleet of files.
 
 A row that an older build wrote names no run, and a start that a debounce,
@@ -4239,7 +4244,9 @@ real processes against one fleet root and proves each rule above.
 ### The task market (issue #2948)
 
 A Postgres worker polls only its own queues. Each driving process of a slot
-fleet serves the queues of its `WorkerConfig::queues` in the same way. The
+fleet serves the queues of its `WorkerConfig::queues` in the same way. A
+single file has a market too, with one queue rule of its own: see the end
+of this section. The
 driver of a file claims inline only the tasks of those queues, and each
 session task. It hands each other ready activity task to the task market,
 the table `harvest_fleet_tasks` on the control database. It decides only
@@ -4449,10 +4456,15 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   driver puts its task back to `PENDING`, with one more reclaim and the
   last heartbeat of the claim. At the threshold, the claim is quarantined
   only when two sweeps in a row saw it dead, as on Postgres.
-- **A quarantine fails the activity.** The driver writes an activity dead
-  letter and appends a non-retryable `ActivityFailed` with the error type
-  `PoisonPill`. Postgres fails the whole run at this point. On SQLite,
-  the workflow decides.
+- **A quarantine fails the run.** In one transaction, the driver writes
+  an activity dead letter, records the attempt, marks the task failed and
+  seals the run `FAILED`, as Postgres does. It then records the
+  quarantine metric. The workflow cannot catch it.
+- **A reclaimed attempt counts once.** A claim of a dead claimant whose
+  body started records one attempt that timed out, with the heartbeat
+  timeout, else the start-to-close timeout, as the Postgres timeout
+  enforcer does. A mark on the task stops a second count. A claim with no
+  started body, or a task with no attempt timeout, records none.
 - **A lost row returns.** A remote task with no market row after twice the
   stale window, ten seconds at least, returns to `PENDING`.
 - **A deadline holds while a task waits in the market.** Each sync times
@@ -4463,8 +4475,10 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   times out only at its total deadline. A remote task carries its start
   deadline, and a serving process reads both deadlines before the body. A
   late claim runs no body: it goes back, and the publish times it out
-  with `ScheduleToStart` or `ScheduleToClose`. The driver passes at least
-  once every five seconds, so a timeout can come that much late.
+  with `ScheduleToStart` or `ScheduleToClose`. The next wake of the file
+  includes the start deadline of a published task and the total deadline
+  of each remote task. So the driver passes at the deadline, and does not
+  wait for its five-second pass.
 - **The total deadline holds after the admission wait.** A poll or a slow
   read of the market can bring an admission to its claimant after the
   total deadline. The serving process reads that deadline again after the
@@ -4494,6 +4508,36 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   write could not give back waits for the sweep, as after a crash. A
   Postgres drain also stops its claims, and releases each claim that it
   joins at its deadline.
+- **An unrun claim keeps its start deadline when it goes back.** The
+  claimant writes the reason in the `return_reason` column of the market
+  row. A stop, a drain, a missing handler or a damaged admission writes
+  `released`, and the driver keeps the start deadline of the task, as the
+  Postgres `release_unstarted_claim` does. A claim past a deadline writes
+  `late`, and the driver drops the start deadline, so the publish times
+  the task out. A give back after the body started writes `stopped`. The
+  claimant records the metrics of a body that ended, so the driver
+  records no attempt for it. A new publish clears the column.
+- **A market expiry and a late post count the attempt once.** Before it
+  times out a claimed task, the expiry asks the driver whether a deadline
+  in force passed. It then takes the row from its claimant with a write
+  fenced as the post is, and the row goes `RETURNED` with the reason
+  `expired`. So the expiry or the post wins, never both. A serving process
+  holds the attempt metric and the breaker outcome of its body until its
+  post answers. A post that took the result records them. A post that
+  finds the reason `expired` records nothing: the driver recorded the
+  timed-out attempt and counted its breaker, as the Postgres timeout
+  enforcer does. A post whose claim a sweep returned records nothing when
+  the task has a heartbeat or a start-to-close timeout, because the
+  reclaim recorded the attempt. The reclaim reports nothing to a breaker,
+  so the serving process reports the timeout there. A give back at a stop that the row took
+  still records, with no read, because the driver records nothing for a
+  `stopped` row. A post that lost its claim to another path still
+  records, as before. The returned row keeps its reason for ten minutes,
+  so a slow claimant still reads it.
+- **A body whose claim is gone stops.** Each heartbeat flush checks the
+  fence of the claim, also with no new details. When a sweep, a close or
+  an expiry took the claim, the body stops, and the serving loop takes the
+  next claim. A Postgres worker cancels the body when its lease is lost.
 - **Each payload is sealed.** A market row holds the envelopes that the
   file holds. The driver seals the input, the history, the planned events
   and the context headers with the codecs of its file. The serving process
@@ -4679,12 +4723,22 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   See [Queue admin routes](sqlite-plugin.md#queue-admin-routes) and
   [Stall diagnosis](sqlite-plugin.md#stall-diagnosis).
 
-A process with no control database, a front, a single-file deployment and a
-per-tenant deployment have no market. With no `[harvest.worker] queues`
-and no role pin, their drivers claim and decide each queue. With either
-one, a driver claims and decides only the polled queues, as a Postgres
-worker does. A run of another queue then waits for a process that serves
-it.
+A single-file deployment has a market too. With no `database.url`, the
+market lives in a control file beside the Harvest file, which each process
+of the volume opens. The driver of the file keeps the queue rule of a
+driver with no market. With no `[harvest.worker] queues` and no role pin,
+it claims and decides each queue, as one driver of a file did before the
+market. With either one, it claims and decides only the polled queues, and
+it hands each other task and decision to the market. A standby process
+claims from the market the rows of its own polled queues. So a second
+process of the file can serve a queue that the driver does not serve.
+
+A front and a per-tenant deployment have no market. A front drives no
+file. The drivers of a per-tenant deployment claim and decide each queue
+with no list. With a list, they claim and decide only the polled queues,
+as a Postgres worker does. A run of another queue then waits for a
+process that serves it. Issue #3195 tracks the market of a per-tenant
+deployment.
 
 #### `[harvest.worker] queues` (issue #2479)
 
@@ -4716,10 +4770,13 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
 - **A front drives nothing.** It opens no runtime, runs no task, writes no
   worker row and joins no slot ownership. It keeps the token and audit
   store of the control file, as a standby does.
-- **It needs a control database.** The inbox lives there. With no control
-  database, the boot refuses `harvest.worker_enabled = false`, because the
-  process could not write at all. Postgres has no such refusal, so this is
-  a gap. Issue #3195 tracks it.
+- **It needs a control database.** The inbox lives there. A single file
+  with no `database.url` gets a control file beside the Harvest file:
+  `app.harvest.db` gives `app.harvest.control.db`. The worker registry
+  lives there too. Each process of the volume opens it, so a front of a single file boots with no app database,
+  as a Postgres API replica does. A per-tenant front with no control
+  database still fails the boot, because the process could not write at
+  all. Issue #3195 tracks it.
 - **The writes are start, signal, signal by workflow id, cancel, terminate
   and update.** Each one runs on the driver through the same call as a
   request there. A signal by workflow id resolves its key on the driver, in
@@ -4979,7 +5036,7 @@ implementation does not ship. The silent gaps follow the list.
   process that drives its file and the takeover of the control Harvest
   file across hosts: #2948.
   The activity tasks and the decisions of a queue go to the processes
-  that serve it, through the task market of slot mode. The worker registry records no
+  that serve it, through the task market of slot mode or of a single file. The worker registry records no
   task statistics, so the workers block of `GET /admin/status` lists no
   outliers. The driver claims its own
   tasks in FIFO order. Only the task market claims by priority and
@@ -5149,6 +5206,11 @@ notes with `take_change_notes`.
   `rowid` of `harvest_events`. A highest `rowid` below the cursor, after a
   `VACUUM` or a delete of the newest rows, sets `rewound`. A triage change
   or a search attribute upsert appends no event, so that read misses it.
+- So two persistent triggers of the file count those changes in the one
+  row of `harvest_row_marks`. They fire on the same changes as the `TEMP`
+  triggers, with the same conditions. `SqliteReader::row_mark` reads the
+  count, and a reader of another process compares two reads. A file that
+  the writer did not migrate yet reads 0.
 
 The plugin driver turns it on, and gives the notes to its stream hub after
 each command, each pass and each retention step. See

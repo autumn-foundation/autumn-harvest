@@ -675,6 +675,13 @@ pub struct ReadPausedQueues {
     shard: i32,
 }
 
+impl ReadPausedQueues {
+    /// The read of the file of `shard`.
+    pub(super) const fn of(shard: i32) -> Self {
+        Self { shard }
+    }
+}
+
 impl super::front::Forward for ReadPausedQueues {
     type Output = Vec<(i32, autumn_harvest::queue_pause::PausedQueue)>;
     const READ: bool = true;

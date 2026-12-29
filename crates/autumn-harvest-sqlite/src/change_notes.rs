@@ -8,7 +8,7 @@
 //! command and each drive pass, and gives the notes to its stream hub.
 
 use autumn_harvest::ExecutionId;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 
 use crate::error::{SqliteError, SqliteResult};
 
@@ -194,6 +194,34 @@ impl crate::SqliteReader {
     pub fn runs_changed_after(&self, cursor: i64) -> SqliteResult<EventCursorRead> {
         runs_changed_after(&self.conn, cursor)
     }
+
+    /// The count of the run row changes that appended no event: a triage
+    /// change or a search attribute upsert. A reader of another process
+    /// compares two reads. A file that the writer did not migrate yet
+    /// reads 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
+    /// read fails.
+    pub fn row_mark(&self) -> SqliteResult<i64> {
+        row_mark(&self.conn)
+    }
+}
+
+/// The count of the row changes, or 0 for a file with no count table.
+fn row_mark(conn: &Connection) -> SqliteResult<i64> {
+    let mut stmt = match conn.prepare_cached("SELECT seq FROM harvest_row_marks WHERE id = 1") {
+        Ok(stmt) => stmt,
+        Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+            if message.contains("no such table") =>
+        {
+            return Ok(0);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let seq = stmt.query_row([], |row| row.get::<_, i64>(0)).optional()?;
+    Ok(seq.unwrap_or(0))
 }
 
 /// The highest event `rowid`, or 0 for no event.
