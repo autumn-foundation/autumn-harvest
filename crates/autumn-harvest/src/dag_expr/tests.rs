@@ -145,6 +145,30 @@ fn identifiers() {
     assert!(!is_identifier("a-b"));
     assert!(!is_identifier("in"));
     assert!(!is_identifier("upstream"));
+    assert!(!is_identifier("is"));
+}
+
+/// Each name of up to two characters that passes [`is_identifier`] also
+/// compiles as a name in a condition. Rhai reserves short words such as
+/// `is`, so a gap in [`RESERVED`] makes a valid node id fail its condition.
+#[test]
+fn each_short_identifier_compiles_in_a_condition() {
+    let first = ('a'..='z').chain('A'..='Z');
+    let rest: Vec<char> = ('a'..='z')
+        .chain('A'..='Z')
+        .chain('0'..='9')
+        .chain(['_'])
+        .collect();
+    let names = first.flat_map(|a| {
+        std::iter::once(a.to_string()).chain(rest.iter().map(move |b| format!("{a}{b}")))
+    });
+    for name in names.filter(|name| is_identifier(name)) {
+        let source = format!("{name} != ()");
+        assert!(
+            Condition::compile(&source, &[name.as_str()]).is_ok(),
+            "{name} passes is_identifier but does not compile"
+        );
+    }
 }
 
 /// The `=` pin in `Cargo.toml` and the lock file name the release that
