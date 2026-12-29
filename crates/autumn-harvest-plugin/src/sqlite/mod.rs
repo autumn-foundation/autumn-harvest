@@ -1305,12 +1305,10 @@ fn check_start_config(
             runtime_config.mode
         )));
     }
-    let front = apply_driver_check(
+    Ok(apply_driver_check(
         runtime_config.worker_enabled,
         state.role(),
-        state.pool().is_some(),
-    )?;
-    Ok(front)
+    ))
 }
 
 /// Read the deployment settings into `api_state`, then load and check the
@@ -1556,7 +1554,8 @@ async fn start(
     api_state: &HarvestApiState,
 ) -> autumn_web::AutumnResult<()> {
     let (runtime_config, sqlite_config) = load_start_config(state, api_state)?;
-    // The check above refused a front with no control database.
+    // The boot refuses a front with no control database once it knows the
+    // layout. See `front_refusal`.
     let front = runtime_config.worker_enabled == Some(false);
     let (parts, code_path, per_tenant, tenant_replica, code_slots) = take_start_inputs(slot);
     let tenant_replica = tenant_replica.map(|replica| {
@@ -1581,8 +1580,12 @@ async fn start(
         gate_stores(state, &files, handles, (&path, Arc::clone(&parts.metrics))).await?;
     let audit = parts.audit_store();
     let load_shedder = load_shedder(api_state, &parts.load_shed);
+    let control = control_pool(state, &files, &path)?;
+    if let Some(refusal) = front_refusal(front, control.is_some()) {
+        return Err(refusal);
+    }
     // A front drives no file, so it gets no task market.
-    let market_pool = state.pool().filter(|_| !front);
+    let market_pool = control.as_ref().filter(|_| !front);
     let registry = Arc::new(Registry {
         workflows: parts.workflows,
         activities: parts.activities,
@@ -1621,7 +1624,7 @@ async fn start(
         codec_rotation_batch_size: parts.worker_config.codec_rotation_batch_size,
         completion_triggers: parts.completion_triggers,
         completion_callbacks: parts.completion_callbacks,
-        relay: relay::Relay::of_slots(&files, handles, &parts.worker_config, market_pool),
+        relay: relay::Relay::of_files(&files, handles, &parts.worker_config, market_pool),
         served_queues: served_without_market(&queues),
         worker_build: parts.worker_config.build_id.clone(),
         task_outcomes: Arc::new(
@@ -1632,8 +1635,13 @@ async fn start(
     });
     let spread = ControlSpread::of(&files);
     let workers = WorkersBoot::of(&parts.worker_config, &registry, &path, front, &queues);
-    let inbox = control_inbox(state, &path, &registry.codecs).await?;
+    let inbox = control_inbox(state, control.as_ref(), &path, &registry.codecs).await?;
     handles.keep_inbox(inbox.as_ref());
+    // Slot mode gives its relay the inbox when its fleet starts. The market
+    // of a single file wakes at each commit of the inbox from the boot.
+    if let (Files::Single, Some(relay), Some(inbox)) = (&files, &registry.relay, &inbox) {
+        relay.set_inbox(Arc::clone(inbox));
+    }
     // A front opens no control runtime: it drives no file.
     let runtime = if front {
         None
@@ -1916,16 +1924,7 @@ impl WorkersBoot {
         Ok(if self.front {
             registry
         } else {
-            let market = self
-                .registry
-                .relay
-                .as_ref()
-                .and_then(|relay| relay.market());
-            registry.with_own(
-                market
-                    .map(|market| market.served().to_vec())
-                    .or_else(|| self.registry.served_queues.clone()),
-            )
+            registry.with_own(self.registry.driver_queues())
         })
     }
 }
@@ -2403,10 +2402,11 @@ async fn slot_replicas(
 /// Returns the error of the inbox table DDL.
 async fn control_inbox(
     state: &AppState,
+    pool: Option<&ControlPool>,
     control_file: &std::path::Path,
     codecs: &autumn_harvest::payload_codec::PayloadCodecs,
 ) -> autumn_web::AutumnResult<Option<Arc<inbox::Inbox>>> {
-    let Some(pool) = state.pool() else {
+    let Some(pool) = pool else {
         return Ok(None);
     };
     let config = state.config();
@@ -3342,16 +3342,12 @@ enum DriverCheck {
     Front,
 }
 
-/// Warn or refuse the boot after [`driver_check`]. Returns whether the
-/// process boots as a front.
+/// Warn after [`driver_check`]. Returns whether the process boots as a
+/// front.
 ///
-/// A front writes through the inbox of the control database. With
-/// `control_db` false, it could not write at all, so the boot refuses it.
-fn apply_driver_check(
-    explicit: Option<bool>,
-    role: &autumn_web::config::Role,
-    control_db: bool,
-) -> autumn_web::AutumnResult<bool> {
+/// A front writes through the inbox of a control database. The boot checks
+/// that it has one when it knows the layout: see [`front_refusal`].
+fn apply_driver_check(explicit: Option<bool>, role: &autumn_web::config::Role) -> bool {
     let check = driver_check(
         explicit,
         role.runs_plugin(crate::process_role::HARVEST_WORKER),
@@ -3370,7 +3366,7 @@ fn apply_driver_check(
         );
     }
     match check {
-        DriverCheck::Run => Ok(false),
+        DriverCheck::Run => false,
         DriverCheck::RunAgainstRole => {
             tracing::warn!(
                 "the Autumn process role `{}` does not turn off the Harvest SQLite driver: \
@@ -3378,23 +3374,85 @@ fn apply_driver_check(
                  harvest.worker_enabled = true to remove this warning",
                 role.name()
             );
-            Ok(false)
+            false
         }
-        DriverCheck::Front if control_db => {
+        DriverCheck::Front => {
             tracing::info!(
                 role = %role.name(),
                 worker_enabled = false,
                 "harvest SQLite runs as a front: it drives no file, and its writes go to the \
                  driver process through the inbox of the control database"
             );
-            Ok(true)
+            true
         }
-        DriverCheck::Front => Err(AutumnError::service_unavailable_msg(
-            "harvest.worker_enabled = false on the SQLite backend needs a control database: \
-             a front process sends its writes through it. Configure database.url",
-        )),
     }
 }
+
+/// The refusal of a front with no control database, or `None`.
+///
+/// A front writes through the inbox of the control database. A single file
+/// with no `database.url` gets a control file beside it, so only a
+/// per-tenant front can have none. It could not write at all, so the boot
+/// refuses it. Slot mode refuses a missing control database for each
+/// process.
+fn front_refusal(front: bool, control: bool) -> Option<AutumnError> {
+    (front && !control).then(|| {
+        AutumnError::service_unavailable_msg(
+            "harvest.worker_enabled = false with harvest.sqlite per-tenant files needs a \
+             control database: a front process sends its writes through it. Configure \
+             database.url",
+        )
+    })
+}
+
+/// The control database of this process: the app database, or else a
+/// control file beside the single Harvest file `path`.
+///
+/// The inbox and the task market live there. Each process of a single file
+/// shares the volume of the file, so each one opens the same control file.
+/// A per-tenant layout with no app database gets none.
+///
+/// # Errors
+///
+/// Returns the error of the pool of the control file.
+fn control_pool(
+    state: &AppState,
+    files: &Files,
+    path: &Path,
+) -> autumn_web::AutumnResult<Option<ControlPool>> {
+    if let Some(pool) = state.pool() {
+        return Ok(Some(pool.clone()));
+    }
+    if !matches!(files, Files::Single) {
+        return Ok(None);
+    }
+    let file = beside_control_file(path);
+    tracing::info!(
+        path = %file.display(),
+        "the app has no control database: harvest keeps its inbox and task market in a \
+         control file beside the Harvest file"
+    );
+    autumn_web::db::create_pool(&autumn_web::config::DatabaseConfig {
+        url: Some(format!("sqlite://{}", file.display())),
+        ..autumn_web::config::DatabaseConfig::default()
+    })
+    .map_err(|error| {
+        AutumnError::service_unavailable_msg(format!(
+            "cannot open the control file {}: {error}",
+            file.display()
+        ))
+    })
+}
+
+/// The control file beside the Harvest file `path`: `app.harvest.db` gives
+/// `app.harvest.control.db`.
+fn beside_control_file(path: &Path) -> PathBuf {
+    path.with_extension("control.db")
+}
+
+/// A pool on a control database.
+type ControlPool =
+    diesel_async::pooled_connection::deadpool::Pool<autumn_web::db::RuntimeConnection>;
 
 /// Resolve the queues that the driver of this process decides and claims
 /// (issue #2479).
@@ -3713,11 +3771,27 @@ mod tests {
         assert_eq!(driver_check(None, false), DriverCheck::RunAgainstRole);
         assert_eq!(driver_check(None, true), DriverCheck::Run);
         let worker = Role::from(ProcessRole::Worker);
-        assert!(apply_driver_check(Some(false), &worker, true).is_ok());
-        let refused = apply_driver_check(Some(false), &worker, false).unwrap_err();
+        assert!(apply_driver_check(Some(false), &worker));
+        assert!(front_refusal(false, false).is_none(), "a driver needs none");
         assert!(
-            refused.to_string().contains("control database"),
-            "{refused}"
+            front_refusal(true, true).is_none(),
+            "a front with one boots"
+        );
+        let refused = front_refusal(true, false).expect("a refusal");
+        assert!(refused.to_string().contains("database.url"), "{refused}");
+    }
+
+    /// The control file of a single file sits beside it, with a name of
+    /// its own.
+    #[test]
+    fn the_control_file_sits_beside_the_harvest_file() {
+        assert_eq!(
+            beside_control_file(Path::new("/srv/app.harvest.db")),
+            Path::new("/srv/app.harvest.control.db")
+        );
+        assert_eq!(
+            beside_control_file(Path::new("/srv/harvest")),
+            Path::new("/srv/harvest.control.db")
         );
     }
 
@@ -3731,7 +3805,7 @@ mod tests {
              capabilities = { \"harvest.worker\" = false }\n",
         );
         let out = capture_logs(tracing::Level::WARN, || {
-            assert!(apply_driver_check(None, &cron, true).is_ok());
+            assert!(!apply_driver_check(None, &cron));
         });
         assert!(out.contains("role `cron`"), "{out}");
     }
@@ -3747,7 +3821,7 @@ mod tests {
         let run = |explicit, role: ProcessRole| {
             let role = autumn_web::config::Role::from(role);
             capture_logs(tracing::Level::INFO, || {
-                assert!(apply_driver_check(explicit, &role, true).is_ok());
+                apply_driver_check(explicit, &role);
             })
         };
         let out = run(None, ProcessRole::Web);

@@ -103,6 +103,10 @@ pub struct Relay {
     /// The task market of the control database. A process with no control
     /// database has none, and its drivers claim each queue.
     market: Option<Arc<Market>>,
+    /// `true` in slot mode: the relay delivers the outbox and the children
+    /// of each file to other files. A single file keeps its requests and
+    /// its children in the file, so its relay holds the market only.
+    routes: bool,
 }
 
 /// The state of one request in the relay.
@@ -217,7 +221,14 @@ impl Relay {
             inbox: OnceLock::new(),
             waiting: Mutex::new(HashSet::new()),
             market: None,
+            routes: true,
         }
+    }
+
+    /// `true` when the relay delivers the outbox and the children of each
+    /// file. The relay of a single file holds the task market only.
+    pub(crate) const fn routes(&self) -> bool {
+        self.routes
     }
 
     /// The task market of this process, if the fleet has one.
@@ -298,13 +309,16 @@ impl Relay {
         }
     }
 
-    /// The relay of slot mode, over the cells of `handles`. It waits the
-    /// grace window of `config`. Another layout gets no relay.
+    /// The relay of the files of this process, over the cells of
+    /// `handles`. It waits the grace window of `config`.
     ///
-    /// A driving process with the control database `pool` also gets the
-    /// task market, with the queues of `config`. A front drives no file, so
-    /// it gets none.
-    pub(super) fn of_slots(
+    /// Slot mode gets a relay that routes requests and children between
+    /// files. A driving process with the control database `pool` also gets
+    /// the task market, with the queues of `config`. A single file gets a
+    /// relay only for the market, so with no `pool` it gets none. A front
+    /// drives no file, so it gets no market. A per-tenant layout gets no
+    /// relay.
+    pub(super) fn of_files(
         files: &super::Files,
         handles: &super::Handles,
         config: &autumn_harvest::builder::WorkerConfig,
@@ -312,15 +326,19 @@ impl Relay {
             &diesel_async::pooled_connection::deadpool::Pool<autumn_web::db::RuntimeConnection>,
         >,
     ) -> Option<Arc<Self>> {
-        matches!(files, super::Files::Slots(..)).then(|| {
-            let mut relay = Self::new(
-                Arc::clone(&handles.fleet),
-                Arc::clone(&handles.control),
-                config.unknown_target_grace_window,
-            );
-            relay.market = pool.map(|pool| Arc::new(Market::new(pool.clone(), config)));
-            Arc::new(relay)
-        })
+        let routes = match files {
+            super::Files::Slots(..) => true,
+            super::Files::Single if pool.is_some() => false,
+            _ => return None,
+        };
+        let mut relay = Self::new(
+            Arc::clone(&handles.fleet),
+            Arc::clone(&handles.control),
+            config.unknown_target_grace_window,
+        );
+        relay.routes = routes;
+        relay.market = pool.map(|pool| Arc::new(Market::new(pool.clone(), config)));
+        Some(Arc::new(relay))
     }
 
     /// Hand the pending requests of the file of `runtime` to the relay.
