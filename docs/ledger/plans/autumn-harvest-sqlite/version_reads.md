@@ -18,7 +18,7 @@ A full scan of a partial index reads only the rows that match its predicate.
 
 The full statement text is in `docs/perf-artifacts/ledger-census/statements.json`.
 
-## `canary_sample`
+## `canary_candidates`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
 

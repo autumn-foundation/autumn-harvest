@@ -757,7 +757,7 @@ pub fn event_key_ids(event_value: &Value) -> std::collections::BTreeSet<String> 
 pub const CODEC_ROTATION_DEFAULT_BATCH: i64 = 200;
 
 /// The durable per-shard resume cursor for one rotation pass (issue #948).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CodecRotationCursor {
     /// The key id this pass is converting ONTO. When it differs from the
     /// process's current active key the pass is stale and the next sweep
@@ -791,7 +791,7 @@ pub struct CodecRotationCursor {
 }
 
 /// One shard's answer to "how far along is the rotation?" (issue #948, AC7).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ShardRotationProgress {
     /// The key id this process is currently encoding new writes under.
     pub active_key_id: String,

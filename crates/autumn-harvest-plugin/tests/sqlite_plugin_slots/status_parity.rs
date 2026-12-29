@@ -114,23 +114,51 @@ async fn the_status_sums_each_slot_file() {
     host.close_all().await;
 }
 
-/// A slot that another host owns cannot be read here. The report names it
-/// in `unavailable_shards` and degrades each subsystem of the file reads.
-/// Twin of `status_summary_integration::one_shard_down_degrades_and_names_the_shard`.
+/// The report reads a slot that another host owns through its owner. So
+/// the slot counts, and no subsystem degrades for it. Twin of the Postgres
+/// status read of every shard.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_partial_slot_degrades_the_status() {
+async fn a_slot_of_another_host_counts_in_the_status() {
     let dir = tempfile::tempdir().unwrap();
     let a = boot_status(dir.path(), "a", Some(("host-a", "0-8191")));
     let b = boot_status(dir.path(), "b", Some(("host-b", "8192-16383")));
     completed_on(&b, 8192, "far").await;
 
-    let body = status_until(&a, |body| {
-        body["unavailable_shards"]
-            .as_array()
-            .is_some_and(|shards| shards.iter().any(|shard| shard["shard_id"] == 8192))
-            && subsystem(body, "shards")["ready"] == 2
-    })
-    .await;
+    let body = status_until(&a, |body| subsystem(body, "shards")["ready"] == 3).await;
+    assert_eq!(body["unavailable_shards"], json!([]), "{body}");
+    for name in ["workers", "dead_letters", "queues", "stalled_workflows"] {
+        assert!(
+            !has_code(&body, name, "shard_unreachable"),
+            "{name}: {body}"
+        );
+    }
+    a.close_all().await;
+    b.close_all().await;
+}
+
+/// A slot whose owner host is down cannot be read. The report names it in
+/// `unavailable_shards` and degrades each subsystem of the file reads.
+/// Twin of `status_summary_integration::one_shard_down_degrades_and_names_the_shard`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slot_of_a_down_host_degrades_the_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot_status(dir.path(), "a", Some(("host-a", "0-8191")));
+    let lease = jiff::Timestamp::now().as_millisecond() + 600_000;
+    let conn = rusqlite::Connection::open(dir.path().join("control.db")).expect("control");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    conn.execute(
+        "INSERT INTO _autumn_fleet_slot_owners \
+         (range_start, range_end, owner_id, epoch, lease_expires_at) \
+         VALUES (8192, 16383, 'host-b', 1000, ?1)",
+        [lease],
+    )
+    .expect("the lease row of a down host");
+
+    let response = a.client.get("/harvest/admin/status").send().await;
+    response.assert_ok();
+    let body: Value = response.json();
+    super::wire_contract::admin_status_shape(&body);
     assert_ne!(body["status"], "healthy", "{body}");
     let far = body["unavailable_shards"]
         .as_array()
@@ -154,5 +182,4 @@ async fn a_partial_slot_degrades_the_status() {
     assert_eq!(shards["unavailable"], 1, "{shards}");
     assert_eq!(shards["status"], "critical", "{shards}");
     a.close_all().await;
-    b.close_all().await;
 }

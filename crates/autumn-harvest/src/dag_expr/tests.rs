@@ -147,6 +147,28 @@ fn identifiers() {
     assert!(!is_identifier("is"));
     assert!(!is_identifier("yield"));
     assert!(!is_identifier("upstream"));
+    assert!(!is_identifier("is"));
+}
+
+/// Each short name that [`is_identifier`] accepts compiles as a condition
+/// name. Rhai reserves some words that are not keywords, such as `is`.
+#[test]
+fn each_accepted_short_name_compiles() {
+    let tail: Vec<char> = ('a'..='z').chain('0'..='9').chain(['_']).collect();
+    let mut names = Vec::new();
+    for first in 'a'..='z' {
+        names.push(first.to_string());
+        for second in &tail {
+            names.push(format!("{first}{second}"));
+            for third in &tail {
+                names.push(format!("{first}{second}{third}"));
+            }
+        }
+    }
+    for name in names.iter().filter(|n| is_identifier(n)) {
+        let compiled = Condition::compile(&format!("{name} != ()"), &[name.as_str()]);
+        assert!(compiled.is_ok(), "{name}: {compiled:?}");
+    }
 }
 
 /// The engine takes each name that `is_identifier` accepts. The test tries

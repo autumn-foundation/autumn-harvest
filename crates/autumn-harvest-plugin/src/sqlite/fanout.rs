@@ -35,12 +35,20 @@
 //! silent. The fan-out then fails each later slot of the same owner host at
 //! once. So a host that is down costs one deadline, not one for each slot.
 //! A lineage read keeps one watch for all its levels, so a host that is
-//! down costs one deadline for the whole walk:
+//! down costs one deadline for the whole walk.
+//!
+//! The first forward of a fan-out also pings each other owner host of the
+//! later slots, all at once. A host that does not answer its ping in the
+//! deadline fails its slots at once. So `k` hosts that are down cost one
+//! deadline together, not one each. The writes still go one at a time, in
+//! shard order:
 //!
 //! ```text
-//! slot of host b ──► forward ──► no claim in 10 s ──► failed shard
+//! slot of host b ──► forward ──┬─► no claim in 10 s ──► failed shard
+//!                  ping c, d ──┘   (c and d ping at the same time)
 //! next slot of b ──► failed shard at once, with no forward
-//! slot of host c ──► forward as usual
+//! slot of host c ──► its ping timed out ──► failed shard at once
+//! slot of host d ──► its ping answered ──► forward as usual
 //! ```
 
 use std::collections::{BTreeMap, VecDeque};
@@ -319,7 +327,8 @@ impl FanOut<'_> {
                 Err(refusal @ HarvestSqliteError::Fleet(FleetError::NotOwner { slot, .. })),
                 Some(fleet),
             ) if self.create || self.reach_owners => {
-                if let Some(silent) = self.owners.silent(state, slot).await {
+                let rest = self.shards.as_slice();
+                if let Some(silent) = self.owners.silent(state, slot, rest).await {
                     return Err(silent);
                 }
                 fleet.forward_to_owner(refusal).map(Some)
@@ -370,6 +379,33 @@ pub(super) struct OwnerWatch {
     leases: Leases,
     /// Each routing slot that the fan-out sent an op to, with its owner.
     sent: Vec<(u16, OwnerHost)>,
+    /// The ping of each other owner host, sent at the first forward.
+    pings: Vec<(OwnerHost, Ping)>,
+    /// Whether the first forward sent the pings.
+    pinged: bool,
+}
+
+/// The liveness ping of one owner host.
+/// The longest wait for a ping that has not ended. See
+/// [`OwnerWatch::ping_silent`].
+const PING_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+enum Ping {
+    /// The ping waits for its answer. It gives `true` when the host
+    /// answered.
+    Pending(tokio::task::JoinHandle<bool>),
+    /// The ping ended: `true` when the host answered.
+    Done(bool),
+}
+
+/// Ping the owner of the routing slot `slot`. Returns `true` unless no
+/// driver claimed the ping before its deadline.
+async fn ping(file: HarvestSqlite) -> bool {
+    let read = super::owned_reads::ReadFile::from(super::owned_reads::FileRead::Ping);
+    !matches!(
+        file.forward(read).await,
+        Err(HarvestSqliteError::FrontTimeout { .. })
+    )
 }
 
 impl Default for OwnerWatch {
@@ -385,6 +421,8 @@ impl OwnerWatch {
             began: Instant::now(),
             leases: Leases::Unread,
             sent: Vec::new(),
+            pings: Vec::new(),
+            pinged: false,
         }
     }
 
@@ -407,11 +445,81 @@ impl OwnerWatch {
             })
     }
 
+    /// Ping each owner host of the shards `rest` other than `host`, once
+    /// for each host, all at once. A slot that this host holds, a slot with
+    /// no owner and a host with no known name get no ping.
+    async fn ping_others(&mut self, state: &ApiState, host: &OwnerHost, rest: &[i32]) {
+        self.pinged = true;
+        let Some(fleet) = slot_fleet(state) else {
+            return;
+        };
+        for shard in rest {
+            if *shard == CONTROL_SHARD {
+                continue;
+            }
+            let Some(slot) = slot_key(fleet, *shard).map(|key| key.routing_slot()) else {
+                continue;
+            };
+            if fleet.holds_slot(slot) {
+                continue;
+            }
+            let other = self.host_of(state, slot).await;
+            if !matches!(other, OwnerHost::Named(_))
+                || other == *host
+                || self.pings.iter().any(|(known, _)| *known == other)
+            {
+                continue;
+            }
+            if let Ok(file) = fleet.front_of_slot(slot) {
+                self.pings
+                    .push((other, Ping::Pending(tokio::spawn(ping(file)))));
+            }
+        }
+    }
+
+    /// Whether the ping of `host` found it silent. A host with no ping is
+    /// not known to be silent.
+    ///
+    /// It waits at most [`PING_GRACE`] for a ping that has not ended, and
+    /// lets the op go after that. A sequential fan-out reaches a later host
+    /// only after the deadline of an earlier one. The ping began before
+    /// that deadline, so it has ended. A walk that sends its ops at once
+    /// does not wait one deadline for the ping first.
+    async fn ping_silent(&mut self, host: &OwnerHost) -> bool {
+        let Some((_, ping)) = self.pings.iter_mut().find(|(known, _)| known == host) else {
+            return false;
+        };
+        let answered = match ping {
+            Ping::Done(answered) => *answered,
+            Ping::Pending(task) => match tokio::time::timeout(PING_GRACE, &mut *task).await {
+                // A ping task that panicked tells nothing, so the op goes.
+                Ok(result) => result.unwrap_or(true),
+                Err(_) => return false,
+            },
+        };
+        *ping = Ping::Done(answered);
+        !answered
+    }
+
     /// The refusal of an op to the routing slot `slot` whose owner host
     /// stayed silent in this fan-out. `None` lets the op go, and records
-    /// it.
-    async fn silent(&mut self, state: &ApiState, slot: u16) -> Option<HarvestSqliteError> {
+    /// it. `rest` holds the shards that the fan-out visits after this one.
+    /// The first call pings their owner hosts.
+    async fn silent(
+        &mut self,
+        state: &ApiState,
+        slot: u16,
+        rest: &[i32],
+    ) -> Option<HarvestSqliteError> {
         let host = self.host_of(state, slot).await;
+        if !self.pinged {
+            self.ping_others(state, &host, rest).await;
+        }
+        if self.ping_silent(&host).await {
+            let key =
+                FleetDbKey::slot(slot).map_or_else(|_| format!("slot {slot}"), |key| key.name());
+            return Some(HarvestSqliteError::FrontTimeout { key });
+        }
         let silent = state.inbox.get().is_some_and(|inbox| {
             self.sent.iter().any(|(sent, owner)| {
                 *owner == host && inbox.silent_since(i64::from(*sent), self.began)
@@ -628,7 +736,9 @@ struct Held {
 /// as a history export.
 ///
 /// It holds each file that it opened until its end. So a load reads the
-/// file that its candidate read opened, and never opens it again. Only an
+/// file that its candidate read opened, and never opens it again. A slot of
+/// another host gives a handle of its owner. A caller reads it through
+/// [`super::owned_reads::read_values`], never through `read`. Only an
 /// open that finds no room under `max_open` closes the oldest file that
 /// the reader opened. The files stay open after the reader, as for
 /// [`FanOut`].
@@ -683,6 +793,19 @@ async fn held_open(
                 return Ok(Some(handle));
             }
             Some(Open::File(Ok(None), _)) => return Ok(None),
+            Some(Open::File(
+                Err(refusal @ HarvestSqliteError::Fleet(FleetError::NotOwner { .. })),
+                _,
+            )) => {
+                // A slot of another host is read through its owner.
+                let handle = match slot_fleet(state) {
+                    Some(fleet) => fleet.forward_to_owner(refusal),
+                    None => Err(refusal),
+                }
+                .map_err(|error| error.to_string())?;
+                held.files.insert(shard, handle.clone());
+                return Ok(Some(handle));
+            }
             Some(Open::File(Err(error), _)) => return Err(error.to_string()),
             Some(Open::NoRoom(key)) => {
                 tries += 1;
@@ -788,6 +911,132 @@ where
         });
     }
     observations
+}
+
+/// Read each file into one observation of its shard, with the
+/// [`ReadFile`](super::owned_reads::ReadFile) op of the query that `read`
+/// gives for that shard.
+///
+/// A slot of another host answers through its owner, as Postgres reads
+/// each shard. A file that still fails, or an answer that does not decode
+/// into `R`, is an unavailable shard, as for [`observe`].
+pub(super) async fn observe_read<R>(
+    state: &ApiState,
+    mut read: impl FnMut(i32) -> super::owned_reads::FileRead,
+) -> Vec<ShardObservation<R>>
+where
+    R: serde::de::DeserializeOwned,
+{
+    observe_read_some(state, |shard| Some(read(shard))).await
+}
+
+/// [`observe_read`] over the shards whose query `read` gives. A shard with
+/// no query reads no row and sends no op.
+pub(super) async fn observe_read_some<R>(
+    state: &ApiState,
+    mut read: impl FnMut(i32) -> Option<super::owned_reads::FileRead>,
+) -> Vec<ShardObservation<R>>
+where
+    R: serde::de::DeserializeOwned,
+{
+    let mut observations = Vec::new();
+    let mut files = owner_files(state);
+    while let Some(ShardFile { shard_id, file }) = files.next().await {
+        let Some(query) = read(shard_id) else {
+            observations.push(ShardObservation {
+                shard_id,
+                rows: Vec::new(),
+                error: None,
+            });
+            continue;
+        };
+        let (rows, error) = match file {
+            Ok(Some(handle)) => match super::owned_reads::read_values(&handle, query).await {
+                Ok(rows) => (rows, None),
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            },
+            Ok(None) => (Vec::new(), None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        observations.push(ShardObservation {
+            shard_id,
+            rows,
+            error,
+        });
+    }
+    observations
+        .into_iter()
+        .map(|observation| {
+            let decoded: Result<Vec<R>, _> = observation
+                .rows
+                .into_iter()
+                .map(serde_json::from_value)
+                .collect();
+            match (decoded, observation.error) {
+                (_, Some(error)) => ShardObservation {
+                    shard_id: observation.shard_id,
+                    rows: Vec::new(),
+                    error: Some(error),
+                },
+                (Ok(rows), None) => ShardObservation {
+                    shard_id: observation.shard_id,
+                    rows,
+                    error: None,
+                },
+                (Err(error), None) => ShardObservation {
+                    shard_id: observation.shard_id,
+                    rows: Vec::new(),
+                    error: Some(format!("the answer of the owner does not decode: {error}")),
+                },
+            }
+        })
+        .collect()
+}
+
+/// The rows of each observation in `observations`, each mapped with its
+/// shard by `map`.
+pub(super) fn map_rows<R, T>(
+    observations: Vec<ShardObservation<R>>,
+    mut map: impl FnMut(i32, R) -> T,
+) -> Vec<ShardObservation<T>> {
+    observations
+        .into_iter()
+        .map(|observation| {
+            let shard_id = observation.shard_id;
+            ShardObservation {
+                shard_id,
+                rows: observation
+                    .rows
+                    .into_iter()
+                    .map(|row| map(shard_id, row))
+                    .collect(),
+                error: observation.error,
+            }
+        })
+        .collect()
+}
+
+/// The rows of each observation in `observations`, each row mapped with
+/// its shard by `map` into many rows.
+pub(super) fn flat_rows<R, T>(
+    observations: Vec<ShardObservation<R>>,
+    mut map: impl FnMut(i32, R) -> Vec<T>,
+) -> Vec<ShardObservation<T>> {
+    observations
+        .into_iter()
+        .map(|observation| {
+            let shard_id = observation.shard_id;
+            ShardObservation {
+                shard_id,
+                rows: observation
+                    .rows
+                    .into_iter()
+                    .flat_map(|row| map(shard_id, row))
+                    .collect(),
+                error: observation.error,
+            }
+        })
+        .collect()
 }
 
 /// The cursor of a fan-out list: `shard:position` for each file that a

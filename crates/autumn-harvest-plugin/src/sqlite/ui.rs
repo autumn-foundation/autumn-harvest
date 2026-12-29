@@ -333,12 +333,14 @@ async fn fanout_listing(state: &ApiState, params: &mut ListParams) -> Listing {
     let positions = params.file_positions();
     let base = params.filter();
     let order = base.order;
-    let observations = super::fanout::observe(state, |shard, handle| {
+    // A slot of another host answers through its owner.
+    let pages = super::fanout::observe_read(state, |shard| {
         let mut filter = base.clone();
         filter.before = positions.get(&shard).copied();
-        async move { handle.list(filter).await.map(|page| vec![(shard, page)]) }
+        super::owned_reads::FileRead::List(filter)
     })
     .await;
+    let observations = super::fanout::map_rows(pages, |shard, page| (shard, page));
     let collected = crate::shard_fanout::collect_fanout_rows(observations);
     let size = usize::try_from(LIST_PAGE).unwrap_or(usize::MAX);
     let (rows, next) = super::fanout::merge_pages(collected.rows, positions, size, order);

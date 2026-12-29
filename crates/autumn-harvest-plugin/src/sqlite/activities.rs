@@ -141,13 +141,11 @@ struct SqliteFailActivityNowRequest {
 async fn hold_rows(
     state: &ApiState,
 ) -> crate::shard_fanout::FanoutRows<(i32, autumn_harvest::activity_pause::PausedActivity)> {
-    let observations = super::fanout::observe(state, |shard, handle| async move {
-        let rows = handle
-            .read(autumn_harvest_sqlite::SqliteReader::list_paused_activities)
-            .await?;
-        Ok::<_, HarvestSqliteError>(rows.into_iter().map(|row| (shard, row)).collect())
-    })
-    .await;
+    // A slot of another host answers through its owner.
+    let rows =
+        super::fanout::observe_read(state, |_| super::owned_reads::FileRead::PausedActivities)
+            .await;
+    let observations = super::fanout::map_rows(rows, |shard, row| (shard, row));
     crate::shard_fanout::collect_fanout_rows(observations)
 }
 
@@ -563,20 +561,12 @@ async fn handoff_rows(
     state: &ApiState,
     filter: ExternalHandoffFilter,
 ) -> Vec<crate::shard_fanout::ShardObservation<ExternalHandoffRow>> {
-    super::fanout::observe(state, |shard, handle| {
-        let filter = filter.clone();
-        async move {
-            let rows = handle
-                .read(move |reader| reader.stored_external_handoffs(&filter))
-                .await?;
-            Ok::<_, HarvestSqliteError>(
-                rows.into_iter()
-                    .map(|row| operator_row(row, shard))
-                    .collect(),
-            )
-        }
+    // A slot of another host answers through its owner.
+    let rows = super::fanout::observe_read(state, |_| {
+        super::owned_reads::FileRead::ExternalHandoffs(filter.clone())
     })
-    .await
+    .await;
+    super::fanout::map_rows(rows, |shard, row| operator_row(row, shard))
 }
 
 /// `GET /admin/external-handoffs`.

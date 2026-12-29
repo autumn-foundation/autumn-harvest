@@ -7681,6 +7681,34 @@ async fn a_remote_decided_run_with_no_decider_diagnoses_workflow_no_worker() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+/// The codec rotation report reads a slot file that a sibling process
+/// drives. This process holds a front handle for that file, so the read
+/// goes through the read-only connection, not through a driver.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_codec_rotation_report_reads_a_slot_file_that_a_sibling_drives() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = boot(dir.path(), false);
+    let theirs = fleet_slot_shards(N).unwrap()[2];
+    let mut sibling = Sibling::spawn(dir.path(), "drive", &[theirs]);
+    let (status, body) = sibling.call(
+        "POST",
+        "/harvest/workflows/park_flow/start",
+        &json!({ "workflow_id": id_on("park_flow", theirs, "codec"), "input": null }),
+    );
+    assert_eq!(status, 201, "{body}");
+
+    let response = client.get("/harvest/admin/codec/rotation").send().await;
+    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    assert_eq!(response.status.as_u16(), 200, "{body}");
+    let unavailable = body["unavailable_shards"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(unavailable.is_empty(), "{body}");
+    assert_ne!(body["status"], "partial", "{body}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
 /// The diagnosis of `exec` until `done` holds, or the last one after 30 s.
 async fn diagnosis_until(client: &TestClient, exec: &str, done: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(30);

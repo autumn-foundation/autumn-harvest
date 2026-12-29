@@ -58,6 +58,22 @@ pub(super) fn ui_row(
 
 /// The schedules of the file of `handle` in the Postgres row shape, and the
 /// recent decisions of each. `shard` is the shard of the file.
+/// The rows and the recent decisions of one file, from the read of its
+/// owner.
+fn file_schedules_of(file: super::super::owned_reads::ScheduleFile, shard: i32) -> FileSchedules {
+    let mut decisions = HashMap::new();
+    let mut harvest_rows = Vec::with_capacity(file.schedules.len());
+    for ((row, id), recent) in file.schedules.iter().zip(file.ids).zip(file.decisions) {
+        let recent = recent
+            .into_iter()
+            .map(|decision| super::super::schedule_history::decision_of(decision, file.slot, shard))
+            .collect::<Vec<_>>();
+        decisions.insert(id, recent);
+        harvest_rows.push(ui_row(row, id));
+    }
+    (harvest_rows, decisions)
+}
+
 async fn file_schedules(handle: &HarvestSqlite, shard: i32) -> Result<FileSchedules, String> {
     let slot = handle.schedule_slot();
     let read = handle
@@ -94,10 +110,12 @@ pub(super) async fn list(
     State(state): State<ApiState>,
     Query(params): Query<ScheduleListParams>,
 ) -> Markup {
-    let observations = fanout::observe(&state, |shard, handle| async move {
-        file_schedules(&handle, shard).await.map(|rows| vec![rows])
+    // A slot of another host answers through its owner.
+    let files = fanout::observe_read(&state, |_| super::super::owned_reads::FileRead::Schedules {
+        recent_decisions: RECENT_DECISIONS,
     })
     .await;
+    let observations = fanout::map_rows(files, |shard, file| file_schedules_of(file, shard));
     let mut decisions = HashMap::new();
     let shard_results = observations
         .into_iter()
@@ -136,14 +154,11 @@ pub(super) async fn find(
         )));
     };
     let handle = state.handle()?;
-    let rows = handle
-        .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
+    // The owner of a slot of another host answers the read.
+    let file = super::super::owned_reads::schedule_file(&handle)
         .await
         .map_err(map_error)?;
-    Ok(rows
-        .into_iter()
-        .find(|row| handle.schedule_id(&row.workflow_name) == id)
-        .map(|row| (row, handle)))
+    Ok(file.find(id).cloned().map(|row| (row, handle)))
 }
 
 /// The first eight characters of the raw id, for a flash.

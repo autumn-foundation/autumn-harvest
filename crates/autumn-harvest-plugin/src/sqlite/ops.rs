@@ -437,8 +437,15 @@ fn optional_body<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> Result
         .map_err(|error| AutumnError::bad_request_msg(format!("invalid request body: {error}")))
 }
 
-/// Every schedule, read off the driver.
+/// Every schedule, read off the driver. The owner of a slot of another
+/// host answers the read.
 async fn load_all(handle: &HarvestSqlite) -> Result<Vec<ScheduleSummary>, AutumnError> {
+    if handle.is_of_another_host() {
+        return super::owned_reads::schedule_file(handle)
+            .await
+            .map(|file| file.schedules)
+            .map_err(map_error);
+    }
     handle
         .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
         .await
@@ -450,15 +457,24 @@ async fn load_one(handle: &HarvestSqlite, raw: &str) -> Result<ScheduleSummary, 
     let id = raw
         .parse::<uuid::Uuid>()
         .map_err(|_| AutumnError::bad_request_msg(format!("invalid schedule id '{raw}'")))?;
-    load_all(handle)
-        .await?
-        .into_iter()
-        .find(|row| handle.schedule_id(&row.workflow_name) == id)
+    // The owner of a slot of another host answers the read.
+    super::owned_reads::schedule_file(handle)
+        .await
+        .map_err(map_error)?
+        .find(id)
+        .cloned()
         .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {id}")))
 }
 
-/// The newest backfill of each schedule, read off the driver.
+/// The newest backfill of each schedule, read off the driver. The owner of
+/// a slot of another host answers the read.
 async fn load_backfills(handle: &HarvestSqlite) -> Result<Vec<BackfillLog>, AutumnError> {
+    if handle.is_of_another_host() {
+        return super::owned_reads::schedule_file(handle)
+            .await
+            .map(|file| file.backfills)
+            .map_err(map_error);
+    }
     handle
         .read(autumn_harvest_sqlite::SqliteReader::last_backfills)
         .await
@@ -663,20 +679,19 @@ pub(super) fn audit_failure(operation: &str, error: &str) -> AutumnError {
 /// shard, and sorts by name, then id. A complete list is a plain array. A
 /// file that cannot be read gives the `partial` envelope.
 async fn list(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError> {
-    let observations = super::fanout::observe(&state, |_, handle| async move {
-        let rows = handle
-            .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
-            .await?;
-        let logs = handle
-            .read(autumn_harvest_sqlite::SqliteReader::last_backfills)
-            .await?;
-        Ok::<_, HarvestSqliteError>(
-            rows.iter()
-                .map(|row| Entry::of(row, &logs, handle.schedule_id(&row.workflow_name)))
-                .collect::<Vec<_>>(),
-        )
+    // A slot of another host answers through its owner.
+    let files = super::fanout::observe_read(&state, |_| super::owned_reads::FileRead::Schedules {
+        recent_decisions: 0,
     })
     .await;
+    let observations =
+        super::fanout::flat_rows(files, |_, file: super::owned_reads::ScheduleFile| {
+            file.schedules
+                .iter()
+                .zip(&file.ids)
+                .map(|(row, id)| Entry::of(row, &file.backfills, *id))
+                .collect::<Vec<_>>()
+        });
     let mut collected = crate::shard_fanout::collect_fanout_rows(observations);
     collected
         .rows

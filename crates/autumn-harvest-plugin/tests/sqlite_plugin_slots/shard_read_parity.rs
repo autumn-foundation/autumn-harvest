@@ -112,12 +112,12 @@ async fn list_and_count_report_each_shard_id() {
     host.close_all().await;
 }
 
-/// A slot that another host owns makes a fan-out read `partial`. It names
-/// the slot, and the rows of the other files still show. The run count
-/// reads that slot through its owner, so it counts both runs. Twins of the
-/// Postgres fan-out degradation tests and `workflow_count_reads_each_shard`.
+/// A fan-out read reads a slot that another host owns through its owner.
+/// So the run list, the count, the schedule list and the DAG list each
+/// read every file, and none is `partial`. Twins of the Postgres fan-out
+/// reads and `workflow_count_reads_each_shard`.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slot_of_another_host_is_partial_not_empty() {
+async fn a_slot_of_another_host_is_read_through_its_owner() {
     let dir = tempfile::tempdir().unwrap();
     let a = boot(dir.path(), "a", 2, Some(("host-a", "0-8191")));
     let b = boot(dir.path(), "b", 2, Some(("host-b", "8192-16383")));
@@ -128,7 +128,7 @@ async fn a_slot_of_another_host_is_partial_not_empty() {
         json!(false),
     )
     .await;
-    start(
+    let far = start(
         &b.client,
         "slot_flow",
         &id_on(2, "slot_flow", slot(8192), "far"),
@@ -136,13 +136,14 @@ async fn a_slot_of_another_host_is_partial_not_empty() {
     )
     .await;
     completed(&a, &here).await;
+    completed(&b, &far).await;
 
     let response = a.client.get("/harvest/workflows").send().await;
     response.assert_ok();
     let body: Value = response.json();
-    assert_eq!(body["status"], "partial", "{body}");
-    assert_eq!(listed(&body), vec![here.clone()], "{body}");
-    assert_eq!(body["unavailable_shards"][0]["shard_id"], 8192, "{body}");
+    assert!(body.is_array(), "a complete list is a bare array: {body}");
+    let rows: BTreeSet<String> = listed(&body).into_iter().collect();
+    assert_eq!(rows, BTreeSet::from([here.clone(), far.clone()]), "{body}");
 
     let response = a.client.get("/harvest/workflows/count").send().await;
     response.assert_ok();
@@ -155,9 +156,11 @@ async fn a_slot_of_another_host_is_partial_not_empty() {
         let response = a.client.get(path).send().await;
         response.assert_ok();
         let body: Value = response.json();
-        assert_eq!(body["status"], "partial", "{path}: {body}");
-        assert_eq!(
-            body["unavailable_shards"][0]["shard_id"], 8192,
+        assert_ne!(body["status"], "partial", "{path}: {body}");
+        assert!(
+            body["unavailable_shards"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
             "{path}: {body}"
         );
     }
@@ -846,11 +849,11 @@ async fn an_undriven_slot_reports_stranded_pending() {
     host.close_all().await;
 }
 
-/// A slot that another host owns cannot be read here. It is an unavailable
-/// row, and the rows of this host still report. Twin of
-/// `shard_health_integration::unreachable_shard_returns_partial_health_for_reachable_shards`.
+/// A slot that another host owns reports through its owner, so its row is
+/// reachable, as each row of a Postgres report is. Twin of the Postgres
+/// report of every shard.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slot_of_another_host_is_unreachable_and_the_rest_report() {
+async fn a_slot_of_another_host_reports_through_its_owner() {
     let dir = tempfile::tempdir().unwrap();
     let a = boot_health(
         dir.path(),
@@ -873,20 +876,11 @@ async fn a_slot_of_another_host_is_unreachable_and_the_rest_report() {
     .await;
 
     let body = health_until(&a, |body| {
-        health_row(body, 0)["readiness"] == "ready"
-            && health_row(body, 8192)["readiness"] == "unavailable"
+        health_row(body, 0)["reachable"] == true && health_row(body, 8192)["reachable"] == true
     })
     .await;
-    assert_eq!(body["overall_readiness"], "unavailable", "{body}");
-    let near = health_row(&body, 0);
-    assert_eq!(near["reachable"], true, "{near}");
     let far = health_row(&body, 8192);
-    assert_eq!(far["reachable"], false, "{far}");
-    assert_eq!(
-        texts(far, "reason_codes"),
-        vec!["shard_unreachable"],
-        "{far}"
-    );
+    assert!(!has_reason(far, "shard_unreachable"), "{far}");
     a.close_all().await;
     b.close_all().await;
 }

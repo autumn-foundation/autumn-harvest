@@ -915,6 +915,22 @@ impl WorkflowChangeSignal {
         self.notify.notify_one();
     }
 
+    /// Wait for changes, and take their count. Returns `None` once a source
+    /// closed.
+    #[cfg(feature = "sqlite")]
+    pub(crate) async fn next_changes(&self) -> Option<u64> {
+        loop {
+            self.notify.notified().await;
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            let count = self.count.swap(0, Ordering::Relaxed);
+            if count > 0 {
+                return Some(count);
+            }
+        }
+    }
+
     /// Mark a source closed and wake the producer, which ends the stream.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);

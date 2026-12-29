@@ -34,3 +34,10 @@ backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_events"]
 measured = "unmeasured"
+
+["row_mark"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_row_marks"]
+measured = "unmeasured"
