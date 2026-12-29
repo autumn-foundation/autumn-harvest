@@ -152,18 +152,7 @@ impl SqliteRuntime {
         failure.ingest.apply(&tx, exec)?;
         let effects = super::completion::terminal_effects!(self);
         let drain = TerminalDrain {
-            registry: composition::Registry {
-                workflows: &self.workflows,
-                policies: &self.workflow_policies,
-                ceilings: self.run_ceilings,
-                fire: Fire::All(&effects),
-                metrics: effects.metrics,
-                delivery: super::delivery_of(
-                    self.shard_identity.as_ref(),
-                    self.fleet_occupancy.is_some(),
-                ),
-                frozen: self.remote_decisions.frozen.as_ref(),
-            },
+            registry: effects.registry(&self.workflows),
             history: failure.history,
             cycle: TerminalCycle::Failing,
             now: clock.decided_at,
@@ -719,18 +708,7 @@ impl SqliteRuntime {
         let history = store::load_history(&tx, exec)?;
         let effects = super::completion::terminal_effects!(self);
         let drain = TerminalDrain {
-            registry: composition::Registry {
-                workflows: &self.workflows,
-                policies: &self.workflow_policies,
-                ceilings: self.run_ceilings,
-                fire: Fire::All(&effects),
-                metrics: effects.metrics,
-                delivery: super::delivery_of(
-                    self.shard_identity.as_ref(),
-                    self.fleet_occupancy.is_some(),
-                ),
-                frozen: self.remote_decisions.frozen.as_ref(),
-            },
+            registry: effects.registry(&self.workflows),
             history: &history,
             cycle: TerminalCycle::Completing,
             now,
