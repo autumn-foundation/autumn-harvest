@@ -42,6 +42,15 @@ connections are warm. The reads before a decision transaction are not in the
 table. They go in one pipeline too: see
 [the reads of a decision](#the-reads-of-a-decision).
 
+Two cases cost more than the table shows:
+
+* **A cold connection prepares its statements.** Each first use of a statement
+  adds one round trip. In the budget test the first terminal decision of a
+  connection took 10 to 14. A pool pays this once for each connection.
+* **An activity can end after its sibling woke the run.** No parked task is
+  left to wake. The completion then marks the claimed task and reads the due
+  tasks, one statement after another. In the budget test it took 6.
+
 ## The three rules
 
 `tx_pipeline::TxStart` opens a transaction whose `BEGIN` shares a pipeline

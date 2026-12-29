@@ -715,7 +715,28 @@ impl autumn_harvest::telemetry::MetricsRecorder for TasksPhase {
     }
 }
 
+/// The connections of the worker pool in the budget test.
+const POOL: usize = 4;
+
+/// The most runs of the budget test.
+const MAX_RUNS: usize = 20;
+
+/// The transactions with a budget, by the event that each one appends. The
+/// text holds the event bytes, not a filter that names the event type.
+const BUDGETED: [&str; 4] = [
+    "\"type\":\"ActivityScheduled\"",
+    "\"type\":\"ActivityStarted\"",
+    "\"type\":\"ActivityCompleted\"",
+    "\"type\":\"WorkflowCompleted\"",
+];
+
 /// The budget of each transaction of a plain run, on a real worker.
+///
+/// A cold connection also pays a round trip for each statement that it
+/// prepares. The pool picks the connection of each transaction. So the test
+/// makes more runs than the pool has connections, and one of them must reach
+/// a warm connection. It stops when each transaction met its budget. A
+/// transaction that lost its pipeline never does, so [`MAX_RUNS`] ends it.
 #[tokio::test]
 async fn each_transaction_of_a_plain_run_takes_three_round_trips() {
     let db = database().await;
@@ -723,7 +744,7 @@ async fn each_transaction_of_a_plain_run_takes_three_round_trips() {
     let proxy = CountingProxy::before(&db.url).await;
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(&proxy.url);
     let pool: DbPool = deadpool::managed::Pool::builder(manager)
-        .max_size(8)
+        .max_size(POOL)
         .build()
         .expect("build the pool");
     let queue = format!("round-trip-{}", Uuid::new_v4().simple());
@@ -747,27 +768,26 @@ async fn each_transaction_of_a_plain_run_takes_three_round_trips() {
         tokio::spawn(async move { worker.run(&pool).await })
     };
 
-    // The later runs find warm connections.
-    for _ in 0..5 {
+    for run in 1..=MAX_RUNS {
         let exec_id = start_pair(&mut admin, &queue).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         while event_types(&mut admin, exec_id).await.last() != Some(&"WorkflowCompleted") {
             assert!(tokio::time::Instant::now() < deadline, "the run must end");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        if run > POOL
+            && BUDGETED
+                .iter()
+                .all(|event| proxy.fewest(&[event]) == Some(3))
+        {
+            break;
+        }
     }
     worker.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(30), running).await;
 
-    for event in [
-        "ActivityScheduled",
-        "ActivityStarted",
-        "ActivityCompleted",
-        "WorkflowCompleted",
-    ] {
-        // The event bytes, not a filter text that names the event type.
-        let event = format!("\"type\":\"{event}\"");
-        assert_eq!(proxy.fewest(&[&event]), Some(3), "{event}");
+    for event in BUDGETED {
+        assert_eq!(proxy.fewest(&[event]), Some(3), "{event}");
     }
     assert!(
         *phase.0.lock().expect("the sum") > 0.0,
