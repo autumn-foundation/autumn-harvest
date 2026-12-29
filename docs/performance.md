@@ -3197,6 +3197,10 @@ standalone note rather than part of the claim-path attribution table above:
   replayed node dropped the copy unread: 45.9% of the heap blocks of a cold
   24-layer graph. Only a dispatch builds the input now: -24.39% `Ir` and
   -42.42% heap blocks for that graph.
+* [`docs/performance-stored-dag-drive.md`](performance-stored-dag-drive.md)
+  — a stored DAG from its store row to its end, on `SqliteRuntime`. The
+  dispatch decision of a node is 32.17% of all `Ir` of a cold run with 80
+  list-then-act pairs.
 * [`docs/performance-race-settle.md`](performance-race-settle.md)
   — a run that waits for a signal or a child with a deadline, `N` times, on
   `SqliteRuntime`. Each settled race read the history to its end, so a
