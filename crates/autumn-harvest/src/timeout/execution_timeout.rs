@@ -141,7 +141,7 @@ async fn commit_workflow_execution_timeout(
 ) -> HarvestResult<(
     bool,
     Vec<crate::completion_trigger::DeferredTriggerStart>,
-    Vec<(ExecutionId, String)>,
+    Vec<crate::execution::DeferredCheck>,
     Vec<crate::execution::StartCancelledRun>,
 )> {
     // `wake_parent_for_child_timeout` below raises a dispatch hint. The scope
@@ -157,7 +157,7 @@ async fn commit_workflow_execution_timeout(
     crate::dispatch::buffered_settled_in_background(Box::pin(conn.transaction::<(
         bool,
         Vec<crate::completion_trigger::DeferredTriggerStart>,
-        Vec<(ExecutionId, String)>,
+        Vec<crate::execution::DeferredCheck>,
         Vec<crate::execution::StartCancelledRun>,
     ), HarvestError, _>(
         async |conn| {

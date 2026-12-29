@@ -61,7 +61,7 @@ pub async fn terminate_workflow_execution_collect(
 ) -> HarvestResult<(
     CancelledWorkflowExecution,
     Vec<DeferredTriggerStart>,
-    Vec<(ExecutionId, String)>,
+    Vec<crate::execution::DeferredCheck>,
     Option<(String, String)>,
 )> {
     let reason = reason.trim();
@@ -228,7 +228,10 @@ pub async fn terminate_workflow_execution_collect(
     let mut deferred_checks = Vec::new();
     let mut terminate_metrics = None;
     if cancel_result.newly_cancelled {
-        deferred_checks.push((exec_id, cancel_result.workflow_name.clone()));
+        deferred_checks.push(super::DeferredCheck::new(
+            exec_id,
+            cancel_result.workflow_name.clone(),
+        ));
         if matches!(
             cancel_result.prior_state.as_str(),
             "RUNNING" | "SUSPENDED" | "PAUSED"

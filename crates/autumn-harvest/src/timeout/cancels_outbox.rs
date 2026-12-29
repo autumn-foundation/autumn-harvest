@@ -17,7 +17,6 @@ use crate::execution::check_and_report_unfinished_handlers_batch;
 use crate::queue;
 use crate::store;
 use crate::telemetry::MetricsRecorder;
-use crate::types::ExecutionId;
 use crate::types::ExternalTarget;
 use diesel::OptionalExtension;
 use diesel_async::AsyncConnection;
@@ -31,7 +30,7 @@ use std::time::Duration;
 /// [`attempt_cancel_delivery`] under the clippy argument-count ceiling.
 struct CancelDeliveryAccumulators {
     deferred_starts: Vec<crate::completion_trigger::DeferredTriggerStart>,
-    deferred_checks: Vec<(ExecutionId, String)>,
+    deferred_checks: Vec<crate::execution::DeferredCheck>,
     cancel_metrics: Vec<(String, String)>,
     /// This delivery ended a run that was **live** when it read it, rather
     /// than finding the goal already met.
@@ -207,7 +206,7 @@ type CancelStepOutcome = (
     Option<i64>,
     Vec<crate::completion_trigger::DeferredTriggerStart>,
     Vec<(String, String)>,
-    Vec<(ExecutionId, String)>,
+    Vec<crate::execution::DeferredCheck>,
     crate::types::ShardId,
 );
 
@@ -702,7 +701,16 @@ pub async fn enforce_external_cancels_outbox(
                 // `else` branch below. Its pool acquisition then waits on the
                 // very pool whose only connection this sweep still holds. The
                 // resolution path has the same guard.
-                for (exec_id, workflow_name) in deferred_checks {
+                for check in deferred_checks {
+                    // The cancel already committed. Record the terminal
+                    // counter of a cascade-closed child before the handler
+                    // check, so a failed checkout does not drop it.
+                    check.emit_cascade_terminal(Some(metrics));
+                    let crate::execution::DeferredCheck {
+                        exec_id,
+                        workflow_name,
+                        ..
+                    } = check;
                     // Forwarding-aware. These ids come back from a
                     // cancel that already ran on the CURRENT residence of the
                     // target. But an id still encodes the shard it originated

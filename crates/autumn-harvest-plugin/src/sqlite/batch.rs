@@ -369,6 +369,20 @@ async fn batch_start(State(state): State<ApiState>, headers: HeaderMap, body: By
         }
         Err(error) => return map_error(error).into_response(),
     };
+    report_response(&state, &headers, count, report).await
+}
+
+/// The answer to a batch start, with its audit row.
+///
+/// An atomic batch that started nothing gets `409`. When only load shedding
+/// stopped it, it gets `429` with `Retry-After`, so the caller retries, as on
+/// Postgres.
+async fn report_response(
+    state: &ApiState,
+    headers: &HeaderMap,
+    count: usize,
+    report: BatchStartReport,
+) -> Response {
     let row = batch_row(OP_BATCH_START, BATCH_START_ROUTE);
     match report {
         BatchStartReport::Results(results) => {
@@ -386,18 +400,34 @@ async fn batch_start(State(state): State<ApiState>, headers: HeaderMap, body: By
                 summary: summary.as_deref(),
                 ..AuditOutcome::default()
             };
-            audit_outcome(&state, &headers, &row, &outcome).await;
+            audit_outcome(state, headers, &row, &outcome).await;
             (StatusCode::OK, Json(json!({ "results": results }))).into_response()
         }
-        BatchStartReport::Rejected { message, rejected } => {
+        BatchStartReport::Rejected {
+            message,
+            rejected,
+            retry_after_secs,
+        } => {
+            let summary = if retry_after_secs.is_some() {
+                "atomic batch rejected: one or more items shed"
+            } else {
+                rejected_summary(&message)
+            };
             let outcome = AuditOutcome {
                 status: STATUS_FAILED,
-                summary: Some(rejected_summary(&message)),
+                summary: Some(summary),
                 ..AuditOutcome::default()
             };
-            audit_outcome(&state, &headers, &row, &outcome).await;
+            audit_outcome(state, headers, &row, &outcome).await;
             let body = json!({ "message": message, "rejected": rejected });
-            (StatusCode::CONFLICT, Json(body)).into_response()
+            let Some(secs) = retry_after_secs else {
+                return (StatusCode::CONFLICT, Json(body)).into_response();
+            };
+            let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, secs.into());
+            response
         }
     }
 }
@@ -527,12 +557,17 @@ async fn start_on_slots(
         };
         match file.forward(write).await? {
             BatchStartReport::Results(started) => results.extend(started),
-            BatchStartReport::Rejected { message, rejected } => {
+            BatchStartReport::Rejected {
+                message,
+                rejected,
+                retry_after_secs,
+            } => {
                 results.extend(rejected);
                 results.sort_by_key(|result| result.index);
                 return Ok(Spread::Report(BatchStartReport::Rejected {
                     message,
                     rejected: results,
+                    retry_after_secs,
                 }));
             }
         }

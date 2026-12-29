@@ -258,7 +258,7 @@ pub async fn admit_batched_start_with_codecs(
         Box::pin(conn.transaction::<(
             BatchAdmitOutcome,
             Vec<crate::completion_trigger::DeferredTriggerStart>,
-            Vec<(ExecutionId, String)>,
+            Vec<crate::execution::DeferredCheck>,
             Vec<crate::execution::StartCancelledRun>,
         ), HarvestError, _>(async |conn| {
             let row: UpsertBatchRow = diesel::sql_query(sql)
@@ -462,10 +462,7 @@ pub async fn admit_batched_start_with_codecs(
         .await?;
 
     for check in &deferred_checks {
-        let _ = crate::execution::check_and_report_unfinished_handlers(
-            conn, check.0, &check.1, metrics,
-        )
-        .await;
+        let _ = check.report(conn, metrics).await;
     }
 
     if let Some(m) = metrics {
@@ -637,7 +634,7 @@ async fn fire_due_on_conn(
         let processed: Option<(
             String,
             Vec<crate::completion_trigger::DeferredTriggerStart>,
-            Vec<(ExecutionId, String)>,
+            Vec<crate::execution::DeferredCheck>,
             Vec<crate::execution::StartCancelledRun>,
         )> = Box::pin(conn.transaction(async |conn| {
             let due_rows: Vec<FireDueBatchRow> = if let Some(sid) = shard_id {
@@ -677,10 +674,7 @@ async fn fire_due_on_conn(
             fired_ids.push(exec_id);
             deferred_starts.extend(deferred);
             for check in checks {
-                let _ = crate::execution::check_and_report_unfinished_handlers(
-                    conn, check.0, &check.1, metrics,
-                )
-                .await;
+                let _ = check.report(conn, metrics).await;
             }
             if let Some(m) = metrics {
                 // Issue #618: the event-batch scanner relays a start already
@@ -711,7 +705,7 @@ async fn fire_claimed_batch_row(
     Option<(
         String,
         Vec<crate::completion_trigger::DeferredTriggerStart>,
-        Vec<(ExecutionId, String)>,
+        Vec<crate::execution::DeferredCheck>,
         Vec<crate::execution::StartCancelledRun>,
     )>,
 > {

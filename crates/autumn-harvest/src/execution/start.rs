@@ -140,7 +140,7 @@ pub async fn start_or_load_workflow_execution_collect(
 ) -> HarvestResult<(
     StartedWorkflowExecution,
     Vec<DeferredTriggerStart>,
-    Vec<(ExecutionId, String)>,
+    Vec<crate::execution::DeferredCheck>,
     Vec<StartCancelledRun>,
 )> {
     start_or_load_workflow_execution_collect_with_codecs(
@@ -173,7 +173,7 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs(
 ) -> HarvestResult<(
     StartedWorkflowExecution,
     Vec<DeferredTriggerStart>,
-    Vec<(ExecutionId, String)>,
+    Vec<crate::execution::DeferredCheck>,
     Vec<StartCancelledRun>,
 )> {
     start_or_load_workflow_execution_collect_with_codecs_and_quota_override(
@@ -223,7 +223,7 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
 ) -> HarvestResult<(
     StartedWorkflowExecution,
     Vec<DeferredTriggerStart>,
-    Vec<(ExecutionId, String)>,
+    Vec<crate::execution::DeferredCheck>,
     Vec<StartCancelledRun>,
 )> {
     let exec_id = request.exec_id;
@@ -415,7 +415,7 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
     // appended to the returned deferred list, so the caller spawns them only
     // after its outer commit.
     let mut pre_check_deferred: Vec<DeferredTriggerStart> = Vec::new();
-    let mut deferred_checks: Vec<(ExecutionId, String)> = Vec::new();
+    let mut deferred_checks: Vec<crate::execution::DeferredCheck> = Vec::new();
     let mut pre_check_cancel_metrics: Vec<StartCancelledRun> = Vec::new();
 
     // Effective active-prior behavior from the two orthogonal axes (issue #685).
@@ -680,7 +680,7 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
     let main_result = Box::pin(conn.transaction::<(
         StartedWorkflowExecution,
         Vec<DeferredTriggerStart>,
-        Vec<(ExecutionId, String)>,
+        Vec<crate::execution::DeferredCheck>,
         Vec<StartCancelledRun>,
     ), HarvestError, _>(async |conn| {
         let row = row;

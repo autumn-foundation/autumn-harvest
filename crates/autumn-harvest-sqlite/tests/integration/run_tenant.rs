@@ -397,6 +397,7 @@ async fn an_invalid_tenant_fails_the_start() {
             idempotency_key: None,
             tenant: Some(bad),
             queue: None,
+            load_shed: false,
         });
         assert!(
             matches!(signalled, Err(SqliteError::InvalidTenant(_))),
@@ -481,6 +482,7 @@ async fn a_signal_with_start_of_another_tenant_conflicts() {
             idempotency_key: None,
             tenant: Some("acme"),
             queue: None,
+            load_shed: false,
         });
         assert!(
             matches!(signalled, Err(SqliteError::TenantConflict { .. })),
@@ -498,6 +500,7 @@ async fn a_signal_with_start_of_another_tenant_conflicts() {
                 idempotency_key: None,
                 tenant: Some("acme"),
                 queue: None,
+                load_shed: false,
             })
             .await;
         assert!(
@@ -522,6 +525,7 @@ async fn a_signal_with_start_of_another_tenant_conflicts() {
                 idempotency_key: None,
                 tenant: Some("globex"),
                 queue: None,
+                load_shed: false,
             })
             .unwrap();
         assert_eq!(own.exec_id, prior);

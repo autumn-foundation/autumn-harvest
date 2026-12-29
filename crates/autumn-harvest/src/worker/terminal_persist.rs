@@ -585,7 +585,7 @@ pub(super) async fn check_and_report_unfinished_handlers_for_worker(
 /// does.
 pub(super) async fn check_and_report_unfinished_handlers_batch_for_worker(
     conn: &mut AsyncPgConnection,
-    checks: &[(ExecutionId, String)],
+    checks: &[crate::execution::DeferredCheck],
     metrics: Option<&(dyn crate::telemetry::MetricsRecorder + Send + Sync)>,
 ) {
     if let Err(e) =
@@ -782,7 +782,7 @@ pub async fn persist_workflow_failure(
         Box::pin(conn.transaction::<(
             Vec<crate::completion_trigger::DeferredTriggerStart>,
             bool,
-            Vec<(ExecutionId, String)>,
+            Vec<crate::execution::DeferredCheck>,
             Vec<crate::execution::StartCancelledRun>,
         ), HarvestError, _>(async |conn| {
             // Issue #2251: the owner fence comes first.
@@ -814,7 +814,7 @@ pub async fn persist_workflow_failure(
             .await?;
             queue::fail_task(conn, task_id, &decoded.message).await?;
             let mut deferred: Vec<crate::completion_trigger::DeferredTriggerStart> = Vec::new();
-            let mut deferred_checks: Vec<(ExecutionId, String)> = Vec::new();
+            let mut deferred_checks: Vec<crate::execution::DeferredCheck> = Vec::new();
 
             let mut retry_committed = false;
             if let (Some(exec_ref), Some((rid, policy, attempt, fire_at, start_delay))) =
@@ -997,10 +997,14 @@ pub async fn persist_workflow_failure(
     // #804). There, an aborted connection would silently downgrade its COMMIT
     // to a ROLLBACK and report a terminal write that never landed.
     for check in deferred_checks {
+        // The terminal counter is not a write, so it stays out of the fenced
+        // transaction.
+        check.emit_cascade_terminal(metrics);
         let _ = Box::pin(conn.transaction::<(), HarvestError, _>(async |conn| {
             // Issue #2251: the owner fence comes first.
             crate::replication::assert_decision_fence(conn).await?;
-            check_and_report_unfinished_handlers(conn, check.0, &check.1, metrics).await
+            check_and_report_unfinished_handlers(conn, check.exec_id, &check.workflow_name, metrics)
+                .await
         }))
         .await;
     }

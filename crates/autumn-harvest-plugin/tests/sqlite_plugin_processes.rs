@@ -348,7 +348,7 @@ async fn capped_step(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
 }
 
 /// Fails its first attempt, then backs off for a minute.
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn backoff_step(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     if ctx.attempt() == 1 {
         return Err("transient".to_owned());
@@ -647,7 +647,7 @@ async fn remote_breaker_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, Strin
 /// which then fails each call fast.
 #[activity(
     queue = "remote",
-    retry = RetryPolicy::fixed(10, Duration::from_millis(50)),
+    retry = RetryPolicy::fixed(10, Duration::from_millis(50)).with_jitter(autumn_harvest::policy::JitterPolicy::None),
     circuit_breaker = CircuitBreakerPolicy::new(
         2,
         Duration::from_secs(60),

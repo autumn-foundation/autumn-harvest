@@ -343,7 +343,7 @@ async fn quarantine_workflow_task_timeout_outcome(
     let result = Box::pin(conn.transaction::<Option<(
         Vec<crate::completion_trigger::DeferredTriggerStart>,
         Option<String>,
-        Vec<(ExecutionId, String)>,
+        Vec<crate::execution::DeferredCheck>,
         Vec<crate::execution::StartCancelledRun>,
     )>, HarvestError, _>(async |conn| {
         // Issue #2251: the owner fence comes first.

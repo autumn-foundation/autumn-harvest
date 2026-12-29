@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use autumn_harvest::policy::{RetryPolicy, Schedule, WorkflowSchedule};
+use autumn_harvest::policy::{JitterPolicy, RetryPolicy, Schedule, WorkflowSchedule};
 use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::SqliteRuntime;
 use jiff::Timestamp;
@@ -40,7 +40,7 @@ async fn waiter(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
 }
 
 /// Each attempt fails. A retry waits one minute.
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)).with_jitter(JitterPolicy::None))]
 async fn always_fails(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
     Err("transient".to_owned())
 }

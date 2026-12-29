@@ -295,6 +295,7 @@ async fn signal_with_start_refuses_a_fresh_debounced_run_but_attaches() {
             idempotency_key: None,
             tenant: None,
             queue: None,
+            load_shed: false,
         })
     };
     let err = sws(&mut rt, "fresh", json!({ "k": "a" })).unwrap_err();

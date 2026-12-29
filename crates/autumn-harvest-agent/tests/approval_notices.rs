@@ -113,6 +113,20 @@ fn script() -> Vec<common::Reply> {
     ]
 }
 
+/// Drive `agent` once with the clock fixed at now.
+///
+/// The retry backoff has jitter and can be a few milliseconds. A wall-clock
+/// drive reads the clock again for each cycle and can run that retry at once.
+/// A fixed clock keeps the run in its backoff.
+async fn drive_fixed(rt: &mut SqliteRuntime, agent: &AgentId) -> Option<RunState> {
+    let exec = sqlite::current_run(rt, agent).unwrap()?;
+    Some(
+        rt.run_until_blocked_as_of(exec, Timestamp::now())
+            .await
+            .unwrap(),
+    )
+}
+
 /// Drive `agent` until it blocks on no retry timer. A retry backs off on a
 /// durable timer, so each pass moves the clock a few seconds on. The clock
 /// moves at most 100 seconds. Use it only with an approval timeout above that,
@@ -346,7 +360,7 @@ async fn a_restart_before_the_notice_is_recorded_keeps_its_key() {
     let agent = id("acct-6");
     sqlite::send(&mut rt, &agent, &AgentOp::message("save it"), None).unwrap();
     // The first attempt fails. The process stops before a retry records it.
-    let waiting = sqlite::drive(&mut rt, &agent).await.unwrap();
+    let waiting = drive_fixed(&mut rt, &agent).await;
     assert!(
         matches!(waiting, Some(RunState::WaitingTimer)),
         "{waiting:?}"
@@ -576,7 +590,7 @@ async fn a_decision_during_the_notice_releases_an_agent_call() {
     );
     let agent = id("acct-9");
     sqlite::send(&mut rt, &agent, &AgentOp::message("save it"), None).unwrap();
-    let waiting = sqlite::drive(&mut rt, &agent).await.unwrap();
+    let waiting = drive_fixed(&mut rt, &agent).await;
     assert!(
         matches!(waiting, Some(RunState::WaitingTimer)),
         "{waiting:?}"
@@ -740,7 +754,7 @@ async fn an_interrupt_during_the_notice_ends_the_wait_as_a_rejection() {
     let agent = id("acct-5");
     sqlite::send(&mut rt, &agent, &AgentOp::message("save it"), None).unwrap();
     // The first notice fails, so the activity backs off on a timer.
-    let waiting = sqlite::drive(&mut rt, &agent).await.unwrap();
+    let waiting = drive_fixed(&mut rt, &agent).await;
     assert!(
         matches!(waiting, Some(RunState::WaitingTimer)),
         "{waiting:?}"

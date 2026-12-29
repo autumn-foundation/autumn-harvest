@@ -234,7 +234,7 @@ pub async fn start_or_load_workflow_execution_idempotent_with_codecs(
         Box::pin(conn.transaction::<(
             IdempotentStartOutcome,
             Vec<DeferredTriggerStart>,
-            Vec<(ExecutionId, String)>,
+            Vec<crate::execution::DeferredCheck>,
             Vec<StartCancelledRun>,
         ), HarvestError, _>(async |conn| {
             let request = request;

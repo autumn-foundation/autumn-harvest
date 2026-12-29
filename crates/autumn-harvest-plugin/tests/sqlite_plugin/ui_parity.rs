@@ -72,7 +72,7 @@ async fn bump(_ctx: &WorkflowContext, req: Value) -> Result<Value, String> {
 static CHARGE_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 
 /// Fails on its first two attempts, then completes.
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_millis(10)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_millis(10)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn charge_card(_ctx: &ActivityContext, _n: Value) -> Result<Value, String> {
     if CHARGE_ATTEMPTS.fetch_add(1, Ordering::SeqCst) < 2 {
         return Err("transient failure".to_owned());

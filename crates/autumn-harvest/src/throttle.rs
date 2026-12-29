@@ -1092,7 +1092,7 @@ type FiredThrottle = (
     String, // workflow_name
     String, // queue_name
     Vec<crate::completion_trigger::DeferredTriggerStart>,
-    Vec<(crate::types::ExecutionId, String)>,
+    Vec<crate::execution::DeferredCheck>,
     Vec<crate::execution::StartCancelledRun>,
     // Whether this fire counts toward `harvest.schedule.runs` (issue #607).
     // It is true only when the persisted `origin == "scheduled"` and the
@@ -1804,13 +1804,7 @@ pub(crate) async fn fire_due_throttled_starts_on_conn_shard(
                 start.spawn();
             }
             for check in deferred_checks {
-                let _ = crate::execution::check_and_report_unfinished_handlers(
-                    conn,
-                    check.0,
-                    &check.1,
-                    Some(metrics),
-                )
-                .await;
+                let _ = check.report(conn, Some(metrics)).await;
             }
             crate::execution::emit_start_cancel_metrics(metrics, &cancel_metrics);
             // Count a throttled scheduler-tick or buffered-backfill-fire

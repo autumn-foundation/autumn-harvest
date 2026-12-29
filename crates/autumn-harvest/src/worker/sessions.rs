@@ -19,6 +19,45 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+/// Fail `task` and its run with `error`, then record the end of the run.
+///
+/// The write commits first. Then the run records `harvest.workflow.terminal`
+/// with the `failed` outcome, and reports its unfinished handlers, as each
+/// other close of a run does. A row that is not `FAILED` after the write
+/// records nothing: the write did not end it.
+async fn fail_run_for_session(
+    conn: &mut AsyncPgConnection,
+    task: &TaskQueueItem,
+    (worker_id, exec_id): (&str, ExecutionId),
+    error: &str,
+    codecs: &crate::payload_codec::PayloadCodecs,
+    metrics: &(dyn crate::telemetry::MetricsRecorder + Send + Sync),
+) -> HarvestResult<()> {
+    fail_task_and_execution(conn, task, worker_id, error, codecs).await?;
+    match crate::execution::load_execution(conn, exec_id).await {
+        Ok(run) if run.state == "FAILED" => {
+            crate::telemetry::emit_workflow_terminal(
+                metrics,
+                &run.workflow_name,
+                &run.queue_name,
+                crate::telemetry::WorkflowStatus::Failed,
+            );
+            super::terminal_persist::check_and_report_unfinished_handlers_for_worker(
+                conn,
+                exec_id,
+                Some(&run.workflow_name),
+                Some(metrics),
+            )
+            .await;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(execution_id = %exec_id, err = %error, "could not read a run that a session task failed; terminal not recorded");
+        }
+    }
+    Ok(())
+}
+
 /// Append `ActivityTimedOut { ScheduleToStart }` and fail a session-acquire
 /// task whose `SessionOptions::acquisition_timeout` has elapsed (issue
 /// #606). Mirrors the shape of
@@ -130,7 +169,15 @@ pub(super) async fn handle_session_acquire(
 
     let Some(session_id) = session_id_of_input(&task.input, codecs) else {
         let error = crate::sessions::INVALID_ACQUIRE_INPUT.to_string();
-        fail_task_and_execution(&mut conn, task, worker_id, &error, codecs).await?;
+        fail_run_for_session(
+            &mut conn,
+            task,
+            (worker_id, exec_id),
+            &error,
+            codecs,
+            metrics,
+        )
+        .await?;
         return Err(HarvestError::Config(error));
     };
 
@@ -291,7 +338,8 @@ pub(super) async fn handle_session_acquire(
             }
             crate::sessions::release_session_slot(session_slots_in_use, session_id);
             let msg = error.to_string();
-            fail_task_and_execution(&mut conn, task, worker_id, &msg, codecs).await?;
+            fail_run_for_session(&mut conn, task, (worker_id, exec_id), &msg, codecs, metrics)
+                .await?;
             return Err(error);
         }
     };
@@ -362,6 +410,7 @@ pub(super) async fn handle_session_release(
     worker_id: &str,
     exec_id: ExecutionId,
     session_slots_in_use: &crate::sessions::SessionSlotRegistry,
+    metrics: &(dyn crate::telemetry::MetricsRecorder + Send + Sync),
     // Issue #1243: configured codecs, so this write encodes under the
     // same registry replay decodes with.
     codecs: &crate::payload_codec::PayloadCodecs,
@@ -391,7 +440,15 @@ pub(super) async fn handle_session_release(
                 .await
                 .map(|()| None);
         }
-        fail_task_and_execution(&mut conn, task, worker_id, &error, codecs).await?;
+        fail_run_for_session(
+            &mut conn,
+            task,
+            (worker_id, exec_id),
+            &error,
+            codecs,
+            metrics,
+        )
+        .await?;
         return Err(HarvestError::Config(error));
     };
 
@@ -440,7 +497,7 @@ pub(super) async fn handle_session_release(
                 .await
                 .map(|()| None);
         }
-        fail_task_and_execution(&mut conn, task, worker_id, &msg, codecs).await?;
+        fail_run_for_session(&mut conn, task, (worker_id, exec_id), &msg, codecs, metrics).await?;
         return Err(error);
     }
 
@@ -800,6 +857,7 @@ pub async fn handle_session_release_for_test(
         worker_id,
         exec_id,
         &crate::sessions::new_session_slot_registry(),
+        &crate::telemetry::NoOpMetrics,
         &crate::payload_codec::PayloadCodecs::default(),
     )
     .await
@@ -821,6 +879,31 @@ pub async fn handle_session_acquire_for_test(
     max_concurrent_sessions: i32,
     registry: &crate::sessions::SessionSlotRegistry,
 ) -> HarvestResult<()> {
+    handle_session_acquire_recorded_for_test(
+        pool,
+        task,
+        (worker_id, exec_id),
+        max_concurrent_sessions,
+        registry,
+        &crate::telemetry::NoOpMetrics,
+    )
+    .await
+}
+
+/// [`handle_session_acquire_for_test`] with the recorder `metrics`.
+///
+/// # Errors
+///
+/// See `handle_session_acquire`.
+#[doc(hidden)]
+pub async fn handle_session_acquire_recorded_for_test(
+    pool: &DbPool,
+    task: &TaskQueueItem,
+    (worker_id, exec_id): (&str, ExecutionId),
+    max_concurrent_sessions: i32,
+    registry: &crate::sessions::SessionSlotRegistry,
+    metrics: &(dyn crate::telemetry::MetricsRecorder + Send + Sync),
+) -> HarvestResult<()> {
     handle_session_acquire(
         pool,
         task,
@@ -829,7 +912,7 @@ pub async fn handle_session_acquire_for_test(
         max_concurrent_sessions,
         registry,
         &CancellationToken::new(),
-        &crate::telemetry::NoOpMetrics,
+        metrics,
         &crate::payload_codec::PayloadCodecs::default(),
     )
     .await

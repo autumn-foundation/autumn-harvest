@@ -230,6 +230,7 @@ async fn a_signal_with_start_records_its_source() {
         idempotency_key,
         tenant: None,
         queue: None,
+        load_shed: false,
     };
     let plain = f.rt.signal_with_start(request("sws-1", None)).unwrap();
     assert!(plain.started_fresh);
@@ -263,6 +264,7 @@ async fn an_update_with_start_records_its_source() {
             idempotency_key: None,
             tenant: None,
             queue: None,
+            load_shed: false,
         })
         .await
         .unwrap();
@@ -355,6 +357,7 @@ async fn a_retry_keeps_the_source_of_the_failed_run() {
             idempotency_key: None,
             tenant: None,
             queue: None,
+            load_shed: false,
         })
         .unwrap();
     let state =

@@ -4693,8 +4693,9 @@ mod op_units {
         profile
     }
 
-    /// Drive the agent with its clock `secs` ahead, so a retry backoff
-    /// ends.
+    /// Drive the agent with its clock fixed at `secs` from now. With `secs`
+    /// at 0, it is the first drive of a test. The jittered backoff can be a
+    /// few milliseconds. A fixed clock keeps the run in it.
     async fn drive_later(rt: &mut SqliteRuntime, agent: &AgentId, secs: i64) {
         let at = Timestamp::now() + SignedDuration::from_secs(secs);
         drive_at(rt, agent, at).await;
@@ -4723,7 +4724,7 @@ mod op_units {
         let mut rt = runtime(&dir.path().join("agent.db"), harness(replies, clerk()));
         let agent = AgentId::new("clerk", "c-1").unwrap();
         sqlite::send(&mut rt, &agent, &AgentOp::message("send it"), None).unwrap();
-        sqlite::drive(&mut rt, &agent).await.unwrap();
+        drive_later(&mut rt, &agent, 0).await;
 
         let stop = AgentOp::urgent("send another instead", "m-2", Urgency::Interrupt);
         sqlite::send(&mut rt, &agent, &stop, Some("m-2")).unwrap();
@@ -4756,7 +4757,7 @@ mod op_units {
         let mut rt = runtime(&dir.path().join("agent.db"), harness(replies, clerk()));
         let agent = AgentId::new("clerk", "c-2").unwrap();
         sqlite::send(&mut rt, &agent, &AgentOp::message("send it"), None).unwrap();
-        sqlite::drive(&mut rt, &agent).await.unwrap();
+        drive_later(&mut rt, &agent, 0).await;
 
         let steer = AgentOp::urgent("also send the invoice", "s-1", Urgency::Steer);
         sqlite::send(&mut rt, &agent, &steer, Some("s-1")).unwrap();

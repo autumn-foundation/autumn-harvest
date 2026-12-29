@@ -519,6 +519,7 @@ pub fn close_execution(
             let Some(child_terminal) = seal_by_parent(conn, child, policy)? else {
                 continue;
             };
+            crate::runtime::record_cascade_closed(conn, child, policy)?;
             store::append_event(
                 conn,
                 exec,
@@ -571,9 +572,11 @@ pub fn close_by_parent(
     now: i64,
     fire: Fire<'_>,
 ) -> SqliteResult<()> {
-    seal_by_parent(conn, child, policy)?.map_or(Ok(()), |terminal| {
-        close_execution(conn, child, &terminal, now, fire)
-    })
+    let Some(terminal) = seal_by_parent(conn, child, policy)? else {
+        return Ok(());
+    };
+    crate::runtime::record_cascade_closed(conn, child, policy)?;
+    close_execution(conn, child, &terminal, now, fire)
 }
 
 /// Fire each child-timeout deadline of `parent` that is due at `now`. A

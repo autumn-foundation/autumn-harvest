@@ -285,14 +285,14 @@ pub async fn drain_ready_tasks(
         // Enforce the start-to-close timeout (#1069) when the scheduling command
         // set one (`start_to_close_override`, stored on the task row). A
         // single-writer runtime cannot cancel a synchronous body mid-flight. So
-        // an overrun records a TERMINAL `ActivityTimedOut { StartToClose }`
-        // after the body, in place of its result. The Postgres timeout scanner
-        // (`enforce_activity_timeout`) records the same event and does not
-        // requeue. The workflow sees `HistoryMatch::TimedOut` and takes its own
-        // timeout branch. The check runs before the normal finalize, so the
-        // returned value does not matter. Replay never re-runs the body, so
-        // timing that varies across a crash rerun cannot change a committed
-        // history.
+        // an overrun fails the attempt after the body, in place of its result.
+        // It retries per the retry policy, as the Postgres timeout enforcer
+        // retries it (ADR 0005). The last attempt records
+        // `ActivityTimedOut { StartToClose }`. The workflow sees
+        // `HistoryMatch::TimedOut` and takes its own timeout branch. The check
+        // runs before the normal finalize, so the returned value does not
+        // matter. Replay never re-runs the body, so timing that varies across a
+        // crash rerun cannot change a committed history.
         //
         // Read the clock seam after the body returns (#1069). A policy retry's
         // backoff counts from this instant, not from the cycle-start `now`.
@@ -315,21 +315,32 @@ pub async fn drain_ready_tasks(
         //     which is the stale cycle `now`, against the deadline.
         // The post-body `finalize_now` catches both. The `finalize_within_tx`
         // check still covers a positive backoff whose `run_at` lands at or after
-        // a deadline that has not elapsed yet. The timeout is terminal and not
-        // retried. The body already ran, so this only selects the terminal
-        // event, as the Postgres scanner does when it wins the race. The
-        // `continue` skips `finalize_attempt`, so nothing records a
-        // second terminal event.
+        // a deadline that has not elapsed yet. A total deadline timeout is
+        // terminal and not retried. The body already ran, so this only selects
+        // the terminal event, as the Postgres scanner does when it wins the
+        // race. The `continue` skips `finalize_attempt`, so nothing records a
+        // second outcome.
         //
         // The start-to-close check comes first, so an overrun of both records
         // `StartToClose`, as before.
         if let Some(timeout) = post_body_timeout(elapsed, &task, finalize_now) {
             ticket.finish_and_record(AttemptOutcome::RetryableFailure, owner.metrics.as_ref());
             record_timed_out_attempt(owner.recorder(), &task, elapsed, timeout.clone());
-            finalize_activity_timeout(conn, exec_id, &task, timeout)?;
-            produced = true;
-            if settle_after_first_terminal {
-                break;
+            let settled = finalize_timed_out_attempt(
+                conn,
+                exec_id,
+                &task,
+                max_attempts,
+                (now, finalize_now),
+                timeout,
+                Opening::Inline,
+            )?;
+            record_retry(owner.metrics.as_ref(), &task, settled);
+            if settled.produced() {
+                produced = true;
+                if settle_after_first_terminal {
+                    break;
+                }
             }
             continue;
         }
@@ -759,7 +770,16 @@ pub async fn apply_remote(
     let serving_counted = !result.past_publish_close && body_failed;
     if let Some(timeout) = post_body_timeout(elapsed, &task, now) {
         let total = timeout == TimeoutType::ScheduleToClose;
-        finalize_timeout_opened(conn, exec_id, &task, timeout.clone(), opening)?;
+        let settled = finalize_timed_out_attempt(
+            conn,
+            exec_id,
+            &task,
+            max_attempts,
+            (now, now),
+            timeout.clone(),
+            opening,
+        )?;
+        record_retry(local.metrics, &task, settled);
         // The serving process counted a start-to-close overrun. A total
         // deadline timeout counts here once, as the Postgres timeout
         // enforcer counts a timeout of a started handler.
@@ -1961,7 +1981,8 @@ async fn run_handler(
     let silent =
         result.is_none() || gap || timeout.is_some_and(|timeout| last_beat.elapsed() > timeout);
     HandlerRun {
-        result: result.unwrap_or_else(|| Err(heartbeat_timeout_error(&task.name))),
+        result: result
+            .unwrap_or_else(|| Err(attempt_timeout_error(&TimeoutType::Heartbeat, &task.name))),
         llm_calls: ctx.llm_calls(),
         staged_writes: ctx.take_staged_writes(),
         silent,
@@ -2033,10 +2054,11 @@ fn schedule_checkpoint_retry(
     }
 }
 
-/// The stored error of a silent attempt. It matches the Postgres message, so
-/// `previous_failure` and a `non_retryable_errors` match agree.
-fn heartbeat_timeout_error(activity_name: &str) -> String {
-    format!("timeout: Heartbeat for {activity_name}")
+/// The stored error of a timed-out attempt. It matches the Postgres message
+/// (`HarvestError::Timeout`), so `previous_failure` and a
+/// `non_retryable_errors` match agree.
+fn attempt_timeout_error(timeout_type: &TimeoutType, activity_name: &str) -> String {
+    format!("timeout: {timeout_type} for {activity_name}")
 }
 
 /// What the breaker of an activity lets a claimed task do.
@@ -3145,8 +3167,15 @@ async fn finalize_body_result(
         finalize_now = failure_now();
         let attempt = elapsed.saturating_add(upload_started.elapsed());
         if let Some(timeout) = post_body_timeout(attempt, task, finalize_now) {
-            finalize_timeout_opened(conn, exec_id, task, timeout, opening)?;
-            return Ok(Finalized::Terminal);
+            return finalize_timed_out_attempt(
+                conn,
+                exec_id,
+                task,
+                max_attempts,
+                (now, finalize_now),
+                timeout,
+                opening,
+            );
         }
     }
     match stored {
@@ -3630,11 +3659,13 @@ fn requeue_for_retry(
     seal: TimeoutType,
 ) -> SqliteResult<Finalized> {
     // Retryable: bump the attempt counter and requeue with the
-    // backoff of the whole stored retry policy, through
-    // `policy::compute_retry_delay` (#1069). `attempt_num` is 1-based,
-    // as that helper expects, so the first retry waits
-    // `initial_interval`. The replayable log does not record the
-    // retry (see module docs).
+    // backoff of the whole stored retry policy (#1069). `attempt_num` is
+    // 1-based, as `compute_retry_delay_with_seed` expects, so the first
+    // retry waits `initial_interval` before jitter. The jitter seed comes
+    // from the run and the activity ids, as on the Postgres worker
+    // (`retry_stream_seed`). So both backends pick the same delay, and many
+    // failed tasks do not retry at one time. The replayable log does not
+    // record the retry (see module docs).
     //
     // The backoff counts from `failure_now`, when the body failed,
     // not from the cycle-start `now` (#1069). Postgres also computes
@@ -3654,13 +3685,12 @@ fn requeue_for_retry(
     // and `run_until_blocked` would return early. So `failure_now`
     // anchors only a positive backoff.
     let run_at = task.retry_policy.as_ref().map_or(now, |p| {
-        let delay = autumn_harvest::policy::compute_retry_delay(
-            p.initial_interval,
-            p.backoff_coefficient,
-            p.max_interval,
-            attempt_num,
+        let seed = autumn_harvest::policy::retry_stream_seed_from_ids(
+            Some(exec_id.as_uuid()),
+            Some(task.activity_id.as_uuid()),
         );
-        let delay_ms = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+        let delay = autumn_harvest::policy::compute_retry_delay_with_seed(p, attempt_num, seed);
+        let delay_ms = retry_backoff_millis(p, delay);
         if delay_ms == 0 {
             now
         } else {
@@ -3764,10 +3794,11 @@ pub const fn schedule_to_close_exceeded(at_ms: i64, deadline_ms: Option<i64>) ->
 /// It records the timed-out attempt in the audit log, appends the terminal
 /// `ActivityTimedOut` event and marks the task `DONE`, all or nothing.
 ///
-/// **Terminal — no requeue.** The Postgres `enforce_activity_timeout` also
-/// appends `ActivityTimedOut` and calls `fail_task` without a requeue. The
-/// timeout is workflow-visible (`HistoryMatch::TimedOut`), not an attempt-level
-/// retry. The workflow drives its own timeout branch.
+/// **Terminal — no requeue.** A schedule-to-start or a schedule-to-close
+/// timeout is terminal on Postgres too (ADR 0005). The timeout is
+/// workflow-visible (`HistoryMatch::TimedOut`). The workflow drives its own
+/// timeout branch. A start-to-close or heartbeat overrun of one attempt goes
+/// through [`finalize_timed_out_attempt`], which retries it.
 pub fn finalize_activity_timeout(
     conn: &mut Connection,
     exec_id: ExecutionId,
@@ -3825,11 +3856,52 @@ pub fn finalize_timeout_within_tx(
     Ok(())
 }
 
+/// The backoff of a retry in whole milliseconds.
+///
+/// Only a zero-delay policy gives 0, the immediate retry in the same drain
+/// pass. Full jitter can cut a positive policy delay below 1 ms. That retry
+/// waits 1 ms, so the run still blocks on its backoff.
+fn retry_backoff_millis(
+    policy: &autumn_harvest::policy::RetryPolicy,
+    delay: std::time::Duration,
+) -> i64 {
+    let millis = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+    if millis == 0 && !policy.initial_interval.is_zero() {
+        1
+    } else {
+        millis
+    }
+}
+
 /// Finalize a silent attempt in a **single transaction** (AC7).
 ///
 /// An attempt that sent no heartbeat within its heartbeat timeout is a failed
-/// attempt, as on Postgres. It is recorded with the error
-/// `timeout: Heartbeat for <name>`. Then it retries per the retry policy:
+/// attempt, as on Postgres. See [`finalize_timed_out_attempt`].
+fn finalize_silent_attempt(
+    conn: &mut Connection,
+    exec_id: ExecutionId,
+    task: &ClaimedTask,
+    max_attempts: u32,
+    clock: (i64, i64),
+    opening: Opening<'_>,
+) -> SqliteResult<Finalized> {
+    finalize_timed_out_attempt(
+        conn,
+        exec_id,
+        task,
+        max_attempts,
+        clock,
+        TimeoutType::Heartbeat,
+        opening,
+    )
+}
+
+/// Finalize an attempt that overran a timeout in a **single transaction**
+/// (AC7). ADR 0005 sets the rule of each timeout type.
+///
+/// A start-to-close or a heartbeat timeout fails one attempt, as on
+/// Postgres. The attempt is recorded with the Postgres error
+/// `timeout: <type> for <name>`. Then it retries per the retry policy:
 ///
 /// - It retries when an attempt remains, the policy does not list the error
 ///   as non-retryable, and the retry lands before the total deadline. The
@@ -3838,24 +3910,35 @@ pub fn finalize_timeout_within_tx(
 ///   `previous_failure`.
 /// - A retry that would land at or past the total deadline appends
 ///   `ActivityTimedOut { ScheduleToClose }`, as any retry does.
-/// - Else it appends the terminal `ActivityTimedOut { Heartbeat }`.
+/// - Else it appends the terminal `ActivityTimedOut` with its own type.
+///
+/// A schedule-to-start or a schedule-to-close timeout is terminal. It goes
+/// to [`finalize_timeout_opened`].
 ///
 /// Returns how the attempt settled, so a caller records a retry.
-fn finalize_silent_attempt(
+fn finalize_timed_out_attempt(
     conn: &mut Connection,
     exec_id: ExecutionId,
     task: &ClaimedTask,
     max_attempts: u32,
     (now, failure_now): (i64, i64),
+    timeout_type: TimeoutType,
     opening: Opening<'_>,
 ) -> SqliteResult<Finalized> {
+    if !matches!(
+        timeout_type,
+        TimeoutType::StartToClose | TimeoutType::Heartbeat
+    ) {
+        finalize_timeout_opened(conn, exec_id, task, timeout_type, opening)?;
+        return Ok(Finalized::Terminal);
+    }
     let tx = conn.transaction()?;
-    // A silent attempt of a lost claim writes nothing, as in
+    // A timed-out attempt of a lost claim writes nothing, as in
     // [`finalize_attempt`].
     if !opening.open(&tx, task)? {
         return Ok(Finalized::Quiet);
     }
-    let error = heartbeat_timeout_error(&task.name);
+    let error = attempt_timeout_error(&timeout_type, &task.name);
     let attempt_num = task.attempt + 1;
     store::record_attempt(&tx, exec_id, &task.name, attempt_num, &Err(error.clone()))?;
     let non_retryable = task
@@ -3871,7 +3954,7 @@ fn finalize_silent_attempt(
             now,
             failure_now,
             &error,
-            TimeoutType::Heartbeat,
+            timeout_type,
         )?
     } else {
         store::append_event(
@@ -3879,7 +3962,7 @@ fn finalize_silent_attempt(
             exec_id,
             &WorkflowEvent::ActivityTimedOut {
                 activity_id: task.activity_id,
-                timeout_type: TimeoutType::Heartbeat,
+                timeout_type,
             },
         )?;
         queue::finish_task(&tx, &task.task_id)?;
@@ -4267,6 +4350,22 @@ mod tests {
     use crate::queue::{self, ClaimedTask};
     use crate::runtime::ActivitySpec;
     use crate::{schema, store};
+
+    #[test]
+    fn a_jittered_zero_backoff_of_a_positive_policy_waits_one_millisecond() {
+        let positive = RetryPolicy::fixed(3, Duration::from_secs(2));
+        assert_eq!(super::retry_backoff_millis(&positive, Duration::ZERO), 1);
+        assert_eq!(
+            super::retry_backoff_millis(&positive, Duration::from_micros(900)),
+            1
+        );
+        assert_eq!(
+            super::retry_backoff_millis(&positive, Duration::from_millis(7)),
+            7
+        );
+        let immediate = RetryPolicy::fixed(3, Duration::ZERO);
+        assert_eq!(super::retry_backoff_millis(&immediate, Duration::ZERO), 0);
+    }
 
     /// A `PENDING`, claimable activity task with `scheduled_at == run_at == 0`,
     /// the raw seed for [`drain_ready`] tests. [`seed_running_task`] instead
@@ -5162,7 +5261,10 @@ mod tests {
         // The cycle starts at 1s, and the body fails at 46s. `fixed(60s)` arms
         // the retry at 106s, not at 61s.
         let run_at = requeued_run_at(
-            Some(RetryPolicy::fixed(3, Duration::from_secs(60))),
+            Some(
+                RetryPolicy::fixed(3, Duration::from_secs(60))
+                    .with_jitter(autumn_harvest::policy::JitterPolicy::None),
+            ),
             1_000,
             46_000,
         );
@@ -5182,7 +5284,10 @@ mod tests {
         // gave 1s + 10s = 11s, ready the moment the body failed. Postgres never
         // does that.
         let run_at = requeued_run_at(
-            Some(RetryPolicy::fixed(3, Duration::from_secs(10))),
+            Some(
+                RetryPolicy::fixed(3, Duration::from_secs(10))
+                    .with_jitter(autumn_harvest::policy::JitterPolicy::None),
+            ),
             1_000,
             46_000,
         );

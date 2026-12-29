@@ -134,9 +134,35 @@ fn fork_failure(exec: ExecutionId, error: HarvestSqliteError) -> (String, Respon
         HarvestSqliteError::Sqlite(SqliteError::AdmissionBlocked { gate_id, reason }) => {
             WorkflowForkError::Harvest(HarvestError::AdmissionBlocked { gate_id, reason })
         }
+        error @ HarvestSqliteError::Sqlite(SqliteError::LoadShed { .. }) => {
+            return shed_refusal(&error);
+        }
         other => return (other.to_string(), map_error(other).into_response()),
     };
     (refusal.to_string(), fork_error_response(refusal))
+}
+
+/// The audit summary and the whole Postgres `429` of a shed fork or rerun.
+///
+/// The owner of a forwarded fork or rerun renders the refusal with no
+/// request of its own. So the route layer of the front cannot add the body
+/// and `Retry-After` there. This answer carries both.
+fn shed_refusal(error: &HarvestSqliteError) -> (String, Response) {
+    let HarvestSqliteError::Sqlite(SqliteError::LoadShed {
+        queue,
+        oldest_pending_age_secs,
+        retry_after_secs,
+    }) = error
+    else {
+        return (
+            error.to_string(),
+            StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        );
+    };
+    (
+        error.to_string(),
+        crate::api::load_shed_response(queue, *oldest_pending_age_secs, *retry_after_secs),
+    )
 }
 
 /// The audit summary and the Postgres answer of a live fork or a rerun
@@ -311,6 +337,7 @@ async fn fork_workflow(
 /// start route, as Postgres does.
 fn rerun_failure(exec: ExecutionId, error: HarvestSqliteError) -> (String, Response) {
     match error {
+        HarvestSqliteError::Sqlite(SqliteError::LoadShed { .. }) => shed_refusal(&error),
         HarvestSqliteError::Sqlite(SqliteError::StoredCallbackTargets { exec_id, error }) => {
             stored_targets_refusal(exec_id, error, "re-run cannot faithfully clone it")
         }
@@ -653,6 +680,52 @@ impl Forward for RerunRun {
         match on_driver(file, move |rt| rt.rerun(exec, rerun)).await {
             Ok(outcome) => Ok(Ok(outcome)),
             Err(error) => Ok(Err(Refused::render(rerun_failure(exec, error)).await)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod load_shed_tests {
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest_sqlite::SqliteError;
+    use autumn_web::reexports::axum;
+
+    use super::{HarvestSqliteError, fork_failure, rerun_failure};
+
+    fn shed() -> HarvestSqliteError {
+        HarvestSqliteError::Sqlite(SqliteError::LoadShed {
+            queue: "default".to_owned(),
+            oldest_pending_age_secs: 120,
+            retry_after_secs: 7,
+        })
+    }
+
+    /// The owner of a forwarded fork or rerun renders the refusal with no
+    /// request of its own. So a shed refusal renders the whole Postgres
+    /// `429` there, with its body and `Retry-After`.
+    #[tokio::test]
+    async fn a_shed_fork_and_rerun_render_the_whole_load_shed_answer() {
+        let exec = ExecutionId::new();
+        for (what, (summary, response)) in [
+            ("fork", fork_failure(exec, shed())),
+            ("rerun", rerun_failure(exec, shed())),
+        ] {
+            assert_eq!(summary, shed().to_string(), "{what}");
+            assert_eq!(response.status().as_u16(), 429, "{what}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()),
+                Some("7"),
+                "{what}"
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("a body");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
+            assert_eq!(body["error"], "load shed", "{what}");
+            assert_eq!(body["retry_after_secs"], 7, "{what}");
         }
     }
 }

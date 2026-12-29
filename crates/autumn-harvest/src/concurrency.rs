@@ -298,7 +298,7 @@ pub struct SupersedeOutcome {
     /// cancellations. MUST only be spawned after the caller's outer commit.
     pub deferred_starts: Vec<crate::completion_trigger::DeferredTriggerStart>,
     /// Unfinished-handler checks produced by those cancellations.
-    pub deferred_checks: Vec<(crate::types::ExecutionId, String)>,
+    pub deferred_checks: Vec<crate::execution::DeferredCheck>,
 }
 
 /// Serialize every latest-wins admission for a key behind an advisory lock.
