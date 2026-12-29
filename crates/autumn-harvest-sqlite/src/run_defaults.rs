@@ -830,7 +830,8 @@ fn write_activity_in(
 /// The update of one batch of [`cap_rewrite_batch`]. `:cap` is the new cap.
 ///
 /// A row with no key takes no cap at claim, so the filter skips it. A row
-/// that holds `:cap` already is not counted, so a loop of batches ends.
+/// that holds `:cap` already is not counted, so a loop of batches ends. The
+/// rows of a DAG node `<activity>@<id>` take the cap too (issue #3235).
 ///
 /// The partial index `idx_harvest_tasks_live_queue` holds only the live
 /// rows. The task table keeps its finished rows until retention. So the
@@ -841,7 +842,8 @@ const CAP_REWRITE_SQL: &str = "\
     WHERE task_id IN ( \
         SELECT task_id FROM harvest_tasks INDEXED BY idx_harvest_tasks_live_queue \
         WHERE state IN ('PENDING', 'RUNNING') \
-          AND name = :activity_name \
+          AND (name = :activity_name \
+               OR substr(name, 1, length(:activity_name) + 1) = :activity_name || '@') \
           AND concurrency_key IS NOT NULL \
           AND concurrency_cap IS NOT :cap \
         LIMIT :batch)";

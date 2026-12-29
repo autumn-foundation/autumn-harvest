@@ -128,7 +128,11 @@ pub(super) fn apply_schedule_activity(
     // anchored to the stable `scheduled_at` (== `now` here). `enqueue_activity`
     // records `now` as `scheduled_at`; the initial `run_at` doubles as it.
     let reserved = autumn_harvest::is_reserved_session_activity_name(name);
-    let frozen = match (reserved, remote, activities.get(name.as_str())) {
+    let frozen = match (
+        reserved,
+        remote,
+        super::activity_spec(activities, name.as_str()),
+    ) {
         (true, _, _) | (false, None, None) => None,
         (false, Some(remote), _) => Some(remote.clone()),
         (false, None, Some(spec)) => Some(frozen_activity(

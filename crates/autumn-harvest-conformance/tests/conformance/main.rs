@@ -102,6 +102,7 @@ corpus! {
         side_effect_after_external,
         dag_binds_one_upstream,
         dag_merges_upstreams,
+        dag_templates_an_input,
         dag_maps_and_fails_fast,
         dag_map_collects_a_failure,
         dag_trigger_rules,

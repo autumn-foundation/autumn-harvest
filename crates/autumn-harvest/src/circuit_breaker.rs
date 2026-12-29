@@ -361,6 +361,16 @@ impl CircuitBreakerRegistry {
         }
     }
 
+    /// The name that a policy is keyed by. A DAG node name `<activity>@<id>`
+    /// (issue #3235) maps to its activity when it has no policy of its own.
+    fn registered<'a>(&self, activity_name: &'a str) -> &'a str {
+        if self.policies.contains_key(activity_name) {
+            activity_name
+        } else {
+            crate::dag::base_activity_name(activity_name)
+        }
+    }
+
     /// An empty registry that tracks nothing (every dispatch is allowed).
     #[must_use]
     pub fn empty() -> Self {
@@ -376,12 +386,14 @@ impl CircuitBreakerRegistry {
     /// The declared policy of `activity_name`, or `None` if it has none.
     #[must_use]
     pub fn policy(&self, activity_name: &str) -> Option<CircuitBreakerPolicy> {
+        let activity_name = self.registered(activity_name);
         self.policies.get(activity_name).copied()
     }
 
     /// Whether `activity_name` has a declared policy.
     #[must_use]
     pub fn has_policy(&self, activity_name: &str) -> bool {
+        let activity_name = self.registered(activity_name);
         self.policies.contains_key(activity_name)
     }
 
@@ -403,6 +415,7 @@ impl CircuitBreakerRegistry {
     /// single probe.
     #[must_use]
     pub fn on_dispatch(&self, activity_name: &str, now: Instant) -> DispatchDecision {
+        let activity_name = self.registered(activity_name);
         let untracked = DispatchDecision::Allow {
             token: DispatchToken {
                 generation: 0,
@@ -495,6 +508,7 @@ impl CircuitBreakerRegistry {
         token: DispatchToken,
         now: Instant,
     ) -> Option<CircuitTransition> {
+        let activity_name = self.registered(activity_name);
         let &policy = self.policies.get(activity_name)?;
         let mut states = self.lock();
         let st = states.get_mut(activity_name)?;
@@ -518,6 +532,7 @@ impl CircuitBreakerRegistry {
         claim: ClaimKey,
         now: Instant,
     ) -> Option<CircuitTransition> {
+        let activity_name = self.registered(activity_name);
         let &policy = self.policies.get(activity_name)?;
         let mut states = self.lock();
         let st = states.get_mut(activity_name)?;
@@ -563,6 +578,7 @@ impl CircuitBreakerRegistry {
         lost_to_timeout: bool,
         now: Instant,
     ) -> Option<CircuitTransition> {
+        let activity_name = self.registered(activity_name);
         let &policy = self.policies.get(activity_name)?;
         let mut states = self.lock();
         let st = states.get_mut(activity_name)?;
@@ -605,6 +621,7 @@ impl CircuitBreakerRegistry {
     /// that mark, so its loss or result waits for the enforcer. Otherwise
     /// the owner could count the timeout, and the enforcer count it again.
     pub fn begin_claim(&self, activity_name: &str, claim: ClaimKey, token: DispatchToken) {
+        let activity_name = self.registered(activity_name);
         if !self.policies.contains_key(activity_name) {
             return;
         }
@@ -630,6 +647,7 @@ impl CircuitBreakerRegistry {
     /// [`ClaimState::Ended`]. Its token then still fences a confirm by
     /// generation. The last rollback removes it.
     pub fn end_claim(&self, activity_name: &str, claim: ClaimKey) {
+        let activity_name = self.registered(activity_name);
         if !self.policies.contains_key(activity_name) {
             return;
         }
@@ -664,6 +682,7 @@ impl CircuitBreakerRegistry {
     /// then keeps the mark. The confirm or the last rollback removes an entry
     /// that no worker registered.
     pub fn mark_claim_timed_out(&self, activity_name: &str, claim: ClaimKey) {
+        let activity_name = self.registered(activity_name);
         if !self.policies.contains_key(activity_name) {
             return;
         }
@@ -715,6 +734,7 @@ impl CircuitBreakerRegistry {
         count_failure: bool,
         now: Instant,
     ) -> Option<CircuitTransition> {
+        let activity_name = self.registered(activity_name);
         let &policy = self.policies.get(activity_name)?;
         let mut states = self.lock();
         let st = states.get_mut(activity_name)?;
@@ -756,6 +776,7 @@ impl CircuitBreakerRegistry {
         claim: ClaimKey,
         now: Instant,
     ) -> Option<CircuitTransition> {
+        let activity_name = self.registered(activity_name);
         let &policy = self.policies.get(activity_name)?;
         let mut states = self.lock();
         let st = states.get_mut(activity_name)?;
@@ -826,6 +847,7 @@ impl CircuitBreakerRegistry {
         activity_name: &str,
         now: Instant,
     ) -> Option<CircuitTransition> {
+        let activity_name = self.registered(activity_name);
         let &policy = self.policies.get(activity_name)?;
         let mut states = self.lock();
         let st = states.get_mut(activity_name)?;
@@ -850,6 +872,7 @@ impl CircuitBreakerRegistry {
     /// Generation-fenced like [`on_result`](Self::on_result): a token predating
     /// the breaker's current generation is stale and ignored.
     pub fn on_cancelled(&self, activity_name: &str, token: DispatchToken, now: Instant) {
+        let activity_name = self.registered(activity_name);
         if !self.policies.contains_key(activity_name) {
             return;
         }
@@ -862,6 +885,7 @@ impl CircuitBreakerRegistry {
 
     /// Operator action: pin the breaker open for manual incident response.
     pub fn force_open(&self, activity_name: &str, now: Instant) {
+        let activity_name = self.registered(activity_name);
         let mut states = self.lock();
         let st = states.entry(activity_name.to_string()).or_default();
         st.forced_open = true;
@@ -884,6 +908,7 @@ impl CircuitBreakerRegistry {
     /// That can mask an outage that re-emerges right after the reset. Only the
     /// first close fences pre-close work.
     pub fn force_close(&self, activity_name: &str) {
+        let activity_name = self.registered(activity_name);
         let mut states = self.lock();
         let st = states.entry(activity_name.to_string()).or_default();
         if !st.forced_open && st.phase == CircuitPhase::Closed {
@@ -912,6 +937,7 @@ impl CircuitBreakerRegistry {
     /// Observable snapshot for a single activity, or `None` if it has no policy.
     #[must_use]
     pub fn snapshot(&self, activity_name: &str, now: Instant) -> Option<CircuitSnapshot> {
+        let activity_name = self.registered(activity_name);
         let &policy = self.policies.get(activity_name)?;
         let mut states = self.lock();
         let st = states.get_mut(activity_name)?;
@@ -1865,6 +1891,26 @@ mod tests {
                 .unwrap()
                 .rolling_failure_count,
             0
+        );
+    }
+
+    /// Issue #3235: a DAG node name `<activity>@<id>` shares the breaker of
+    /// its activity. An open breaker stops the node, and a name that only
+    /// starts with the activity name has no breaker.
+    #[test]
+    fn a_dag_node_name_shares_the_breaker_of_its_activity() {
+        let reg = registry();
+        let now = Instant::now();
+        assert!(reg.has_policy("send_email@welcome"));
+        assert!(!reg.has_policy("send_email_more@welcome"));
+        reg.force_open("send_email", now);
+        assert!(matches!(
+            reg.on_dispatch("send_email@welcome", now),
+            DispatchDecision::ShortCircuit { .. }
+        ));
+        assert_eq!(
+            reg.snapshot("send_email@welcome", now).map(|s| s.state),
+            Some("open")
         );
     }
 

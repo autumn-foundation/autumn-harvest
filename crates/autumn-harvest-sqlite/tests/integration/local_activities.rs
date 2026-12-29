@@ -80,6 +80,14 @@ async fn calls_double(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Issue #3235: a raw local call under a DAG node name `double@node`.
+#[workflow]
+async fn calls_double_as_node(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    ctx.execute_local_activity_raw("double@node", json!(n), None, None)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[workflow]
 async fn calls_flaky(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
     ctx.execute_local_activity(&flaky_info(), n)
@@ -587,4 +595,27 @@ async fn a_cancel_skips_a_local_retry_backoff() {
         "the next attempt ran at once"
     );
     assert_replays(info.name, info.handler, rt.load_history(exec).unwrap()).await;
+}
+
+/// Issue #3235: a local call under `<activity>@<id>` runs the registered
+/// activity, and history keeps the node name.
+#[tokio::test]
+async fn a_local_call_under_a_node_name_runs_its_activity() {
+    let info = calls_double_as_node_info();
+    let mut rt = runtime(&info);
+    let exec = rt.start_workflow(info.name, json!(5)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == 10),
+        "got {state:?}"
+    );
+    let history = rt.load_history(exec).unwrap();
+    assert!(
+        history.iter().any(|e| matches!(
+            e,
+            WorkflowEvent::LocalActivityScheduled { name, .. } if name == "double@node"
+        )),
+        "{history:?}"
+    );
+    assert_replays(info.name, info.handler, history).await;
 }

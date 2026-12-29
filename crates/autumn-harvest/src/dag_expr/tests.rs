@@ -144,6 +144,8 @@ fn identifiers() {
     assert!(!is_identifier("2x"));
     assert!(!is_identifier("a-b"));
     assert!(!is_identifier("in"));
+    assert!(!is_identifier("is"));
+    assert!(!is_identifier("yield"));
     assert!(!is_identifier("upstream"));
 }
 

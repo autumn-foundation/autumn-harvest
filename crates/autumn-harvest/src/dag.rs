@@ -167,14 +167,40 @@ pub enum DagInputBinding {
     Single(usize),
     /// Multiple upstreams merged into a JSON object, one key per source.
     Merged(Vec<DagMergeSource>),
+    /// A static input with `{{ path }}` references to the DAG input and to
+    /// upstream outputs (issue #3235). Set with [`DagTaskRef::with_input`].
+    Template(DagInputTemplate),
+}
+
+/// A node input template and the upstreams that it reads (issue #3235).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DagInputTemplate {
+    /// The parsed template.
+    pub template: crate::dag_template::Template,
+    /// Each node name that the template reads, with its global task index.
+    pub sources: Vec<(String, usize)>,
+}
+
+impl DagInputTemplate {
+    /// Render the input from the DAG input `conf` and the task `outputs`.
+    #[must_use]
+    pub fn render(&self, conf: &Value, outputs: &[Value]) -> Value {
+        self.template.render(conf, |name| {
+            self.sources
+                .iter()
+                .find(|(source, _)| source == name)
+                .and_then(|&(_, index)| outputs.get(index))
+        })
+    }
 }
 
 /// A single keyed source in a [`DagInputBinding::Merged`] binding (issue #702).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DagMergeSource {
-    /// The JSON object key this source's output is inserted under — either an
-    /// explicit alias (from [`DagTaskRef::input_from_aliased`]) or the
-    /// upstream's activity name (from [`DagTaskRef::input_from_all`]).
+    /// The JSON object key of the output of this source. It is an explicit
+    /// alias (from [`DagTaskRef::input_from_aliased`]), or the node name of
+    /// the upstream (from [`DagTaskRef::input_from_all`]). A node name is the
+    /// part after [`NODE_ID_MARK`], or the whole activity name.
     pub key: String,
     /// The global task index of the upstream node whose output supplies the
     /// value.
@@ -195,9 +221,24 @@ struct PendingDagTask {
     /// A condition text from [`DagTaskRef::when`]. The build parses it
     /// against the upstream names (issue #3202).
     when: Option<String>,
+    /// An input template from [`DagTaskRef::with_input`]. The build parses
+    /// it against the upstream names (issue #3235).
+    with: Option<Value>,
     signal: Option<DagSignalGate>,
     input_from: Option<DagInputBinding>,
     compensate: Option<String>,
+}
+
+impl PendingDagTask {
+    /// The node name: the signal name of a gate, else [`node_label`] of the
+    /// activity name.
+    fn node(&self) -> &str {
+        if self.signal.is_some() {
+            &self.activity_name
+        } else {
+            node_label(&self.activity_name)
+        }
+    }
 }
 
 impl fmt::Debug for PendingDagTask {
@@ -213,11 +254,35 @@ impl fmt::Debug for PendingDagTask {
             .field("map_failure_policy", &self.map_failure_policy)
             .field("condition", &self.condition)
             .field("when", &self.when)
+            .field("with", &self.with)
             .field("signal", &self.signal)
             .field("input_from", &self.input_from)
             .field("compensate", &self.compensate)
             .finish()
     }
+}
+
+/// The mark between an activity name and a node id in a dispatched name
+/// (issue #3235).
+///
+/// A DAG node `fetch` that runs the activity `san_mateo_proxy` dispatches the
+/// name `san_mateo_proxy@fetch`. A worker that serves `san_mateo_proxy` runs
+/// it. So one DAG can run one activity in many nodes, and each node keeps a
+/// unique name in history.
+pub const NODE_ID_MARK: char = '@';
+
+/// The activity part of a dispatched name: the text before the first
+/// [`NODE_ID_MARK`], or the whole name.
+#[must_use]
+pub fn base_activity_name(name: &str) -> &str {
+    name.split_once(NODE_ID_MARK).map_or(name, |(base, _)| base)
+}
+
+/// The node part of a dispatched name: the text after the first
+/// [`NODE_ID_MARK`], or the whole name.
+#[must_use]
+pub fn node_label(name: &str) -> &str {
+    name.split_once(NODE_ID_MARK).map_or(name, |(_, id)| id)
 }
 
 /// Immutable task definition produced by [`DagBuilder::build`].
@@ -276,6 +341,17 @@ pub struct DagTask {
 }
 
 impl DagTask {
+    /// The node name: the signal name of a gate, else [`node_label`] of the
+    /// activity name (issue #3235).
+    #[must_use]
+    pub fn node_name(&self) -> &str {
+        if self.signal.is_some() {
+            &self.activity_name
+        } else {
+            node_label(&self.activity_name)
+        }
+    }
+
     /// Compute the dispatch decision for this task.
     ///
     /// `statuses` and `outputs` are indexed by global task index.
@@ -432,6 +508,15 @@ pub enum DagBuildError {
         /// What is wrong, with the byte offset in the text.
         message: String,
     },
+    /// An input template from [`DagTaskRef::with_input`] is bad (issue
+    /// #3235). It does not parse, or it names a node that is not an
+    /// upstream, or its node has another input source.
+    InvalidInputTemplate {
+        /// The activity name of the offending node.
+        task: String,
+        /// What is wrong.
+        message: String,
+    },
 }
 
 impl fmt::Display for DagBuildError {
@@ -472,6 +557,12 @@ impl fmt::Display for DagBuildError {
             ),
             Self::InvalidCondition { task, message } => {
                 write!(f, "dag task '{task}' has an invalid condition: {message}")
+            }
+            Self::InvalidInputTemplate { task, message } => {
+                write!(
+                    f,
+                    "dag task '{task}' has an invalid input template: {message}"
+                )
             }
         }
     }
@@ -620,6 +711,37 @@ impl DagTaskRef {
         })
     }
 
+    /// Give this task a static input template (issue #3235).
+    ///
+    /// The template is a JSON value. A string in it can hold `{{ path }}`
+    /// references: `{{ input.region }}` reads the DAG input, and
+    /// `{{ fetch.items.0 }}` reads the output of the upstream `fetch`. See
+    /// [`crate::dag_template`] for the rules.
+    ///
+    /// Each named node must be an upstream of this task. The template is the
+    /// whole activity input, so it cannot go with an `input_from*` binding,
+    /// a map or a gate. [`DagBuilder::build`] returns
+    /// [`DagBuildError::InvalidInputTemplate`] for a bad template.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use autumn_harvest::DagBuilder;
+    /// use serde_json::json;
+    ///
+    /// let mut dag = DagBuilder::new();
+    /// let list = dag.activity_named("list_stale");
+    /// let _close = dag
+    ///     .activity_named("http_call")
+    ///     .upstream(&list)
+    ///     .with_input(json!({"method": "POST", "ids": "{{ list_stale.ids }}"}));
+    /// assert!(dag.build().is_ok());
+    /// ```
+    #[must_use]
+    pub fn with_input(self, template: Value) -> Self {
+        self.mutate(|task| task.with = Some(template))
+    }
+
     /// Bind this task's activity input to `upstream`'s output, verbatim
     /// (issue #702).
     ///
@@ -658,11 +780,12 @@ impl DagTaskRef {
     }
 
     /// Bind this task's activity input to a JSON object merging every
-    /// `upstream`'s output, keyed by each upstream's activity name (issue #702).
+    /// `upstream`'s output, keyed by each upstream's node name (issue #702).
     ///
-    /// Dependency edges are added automatically. Keys are the upstreams'
-    /// activity names in the given order. Two upstreams that share an activity
-    /// name give a [`DagBuildError::DuplicateInputBindingKey`] at build time.
+    /// Dependency edges are added automatically. Keys are the upstreams' node
+    /// names in the given order. A node name is the activity name, or the
+    /// part after [`NODE_ID_MARK`] (issue #3235). Two upstreams that share a
+    /// node name give a [`DagBuildError::DuplicateInputBindingKey`] at build time.
     /// Use [`input_from_aliased`](Self::input_from_aliased) to disambiguate. An
     /// empty `upstreams` slice is a [`DagBuildError::EmptyInputBinding`].
     ///
@@ -693,7 +816,7 @@ impl DagTaskRef {
             upstreams
                 .iter()
                 .map(|up| DagMergeSource {
-                    key: tasks[up.index].activity_name.clone(),
+                    key: tasks[up.index].node().to_owned(),
                     upstream_index: up.index,
                 })
                 .collect()
@@ -1010,6 +1133,7 @@ impl DagBuilder {
             map_failure_policy: MapFailurePolicy::FailFast,
             condition: None,
             when: None,
+            with: None,
             signal: None,
             input_from: None,
             compensate: None,
@@ -1103,6 +1227,7 @@ impl DagBuilder {
             map_failure_policy: MapFailurePolicy::FailFast,
             condition: None,
             when: None,
+            with: None,
             signal: Some(gate),
             input_from: None,
             compensate: None,
@@ -1125,60 +1250,9 @@ impl DagBuilder {
 
         validate_compensators(&tasks)?;
         compile_conditions(&mut tasks)?;
+        compile_templates(&mut tasks)?;
 
-        // Input-binding validation (issue #702).
-        for task in &tasks {
-            let Some(binding) = &task.input_from else {
-                continue;
-            };
-            // A signal gate dispatches no activity, so a binding's value is
-            // ignored. But its auto-added edge would silently make the gate wait
-            // for that upstream. Reject it, like the map_upstream conflict below.
-            // A stray dependency would hide behind the "ignored" contract.
-            if task.signal.is_some() {
-                return Err(DagBuildError::InputBindingOnGate {
-                    task: task.activity_name.clone(),
-                });
-            }
-            // A binding and a mapped upstream are contradictory input sources.
-            if task.map_upstream.is_some() {
-                return Err(DagBuildError::ConflictingInputBinding {
-                    task: task.activity_name.clone(),
-                });
-            }
-            let indices: Vec<usize> = match binding {
-                DagInputBinding::Single(i) => vec![*i],
-                DagInputBinding::Merged(sources) => {
-                    // An empty merge binding (`input_from_all(&[])` /
-                    // `input_from_aliased(&[])`) would deliver an empty object.
-                    if sources.is_empty() {
-                        return Err(DagBuildError::EmptyInputBinding {
-                            task: task.activity_name.clone(),
-                        });
-                    }
-                    let mut seen = std::collections::HashSet::new();
-                    for source in sources {
-                        if !seen.insert(source.key.as_str()) {
-                            return Err(DagBuildError::DuplicateInputBindingKey {
-                                task: task.activity_name.clone(),
-                                key: source.key.clone(),
-                            });
-                        }
-                    }
-                    sources.iter().map(|s| s.upstream_index).collect()
-                }
-            };
-            // Defensive: every bound source must be a declared upstream. The
-            // public builder methods auto-add the edge, so this is unreachable
-            // via the API, but validate anyway.
-            for idx in indices {
-                if !task.upstreams.contains(&idx) {
-                    return Err(DagBuildError::InputBindingNotAnUpstream {
-                        task: task.activity_name.clone(),
-                    });
-                }
-            }
-        }
+        validate_bindings(&tasks)?;
 
         let mut indegree = vec![0_usize; tasks.len()];
         let mut outgoing = vec![Vec::<usize>::new(); tasks.len()];
@@ -1265,7 +1339,7 @@ impl DagBuilder {
 /// the slice that the walk passes to the condition.
 #[cfg(feature = "stored-dags")]
 fn compile_conditions(tasks: &mut [PendingDagTask]) -> Result<(), DagBuildError> {
-    let names: Vec<String> = tasks.iter().map(|t| t.activity_name.clone()).collect();
+    let names: Vec<String> = tasks.iter().map(|t| t.node().to_owned()).collect();
     for task in tasks.iter_mut() {
         let Some(source) = task.when.take() else {
             continue;
@@ -1282,6 +1356,104 @@ fn compile_conditions(tasks: &mut [PendingDagTask]) -> Result<(), DagBuildError>
             }
         })?;
         task.condition = Some(DagCondition::from_expr(condition));
+    }
+    Ok(())
+}
+
+/// Validate each input binding (issue #702).
+fn validate_bindings(tasks: &[PendingDagTask]) -> Result<(), DagBuildError> {
+    for task in tasks {
+        let Some(binding) = &task.input_from else {
+            continue;
+        };
+        // A signal gate dispatches no activity, so a binding's value is
+        // ignored. But its auto-added edge would silently make the gate wait
+        // for that upstream. Reject it, like the map_upstream conflict below.
+        // A stray dependency would hide behind the "ignored" contract.
+        if task.signal.is_some() {
+            return Err(DagBuildError::InputBindingOnGate {
+                task: task.activity_name.clone(),
+            });
+        }
+        // A binding and a mapped upstream are contradictory input sources.
+        if task.map_upstream.is_some() {
+            return Err(DagBuildError::ConflictingInputBinding {
+                task: task.activity_name.clone(),
+            });
+        }
+        let indices: Vec<usize> = match binding {
+            DagInputBinding::Single(i) => vec![*i],
+            DagInputBinding::Merged(sources) => {
+                // An empty merge binding (`input_from_all(&[])` /
+                // `input_from_aliased(&[])`) would deliver an empty object.
+                if sources.is_empty() {
+                    return Err(DagBuildError::EmptyInputBinding {
+                        task: task.activity_name.clone(),
+                    });
+                }
+                let mut seen = std::collections::HashSet::new();
+                for source in sources {
+                    if !seen.insert(source.key.as_str()) {
+                        return Err(DagBuildError::DuplicateInputBindingKey {
+                            task: task.activity_name.clone(),
+                            key: source.key.clone(),
+                        });
+                    }
+                }
+                sources.iter().map(|s| s.upstream_index).collect()
+            }
+            DagInputBinding::Template(template) => {
+                template.sources.iter().map(|&(_, index)| index).collect()
+            }
+        };
+        // Defensive: every bound source must be a declared upstream. The
+        // public builder methods auto-add the edge, so this is unreachable
+        // via the API, but validate anyway.
+        for idx in indices {
+            if !task.upstreams.contains(&idx) {
+                return Err(DagBuildError::InputBindingNotAnUpstream {
+                    task: task.activity_name.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parse each input template and resolve its node names to upstream indices
+/// (issue #3235).
+fn compile_templates(tasks: &mut [PendingDagTask]) -> Result<(), DagBuildError> {
+    let names: Vec<String> = tasks.iter().map(|t| t.node().to_owned()).collect();
+    for task in tasks.iter_mut() {
+        let Some(source) = task.with.take() else {
+            continue;
+        };
+        let refuse = |message: String| DagBuildError::InvalidInputTemplate {
+            task: task.activity_name.clone(),
+            message,
+        };
+        if task.signal.is_some() || task.map_upstream.is_some() || task.input_from.is_some() {
+            return Err(refuse(
+                "a template is the whole input, so it cannot go with a binding, a map or a gate"
+                    .to_owned(),
+            ));
+        }
+        let template =
+            crate::dag_template::Template::parse(&source).map_err(|e| refuse(e.to_string()))?;
+        let mut sources = Vec::new();
+        for name in template.node_names() {
+            let index = task
+                .upstreams
+                .iter()
+                .copied()
+                .find(|&i| names.get(i).is_some_and(|n| n == name))
+                .ok_or_else(|| refuse(format!("`{name}` is not an upstream of this node")))?;
+            sources.push((name.to_owned(), index));
+        }
+        task.input_from = Some(DagInputBinding::Template(DagInputTemplate {
+            template,
+            sources,
+        }));
     }
     Ok(())
 }
@@ -1351,7 +1523,7 @@ fn validate_compensators(tasks: &[PendingDagTask]) -> Result<(), DagBuildError> 
 /// Resolve a bound node's activity input from upstream outputs (issue #702):
 /// the raw output for a [`DagInputBinding::Single`], or a keyed JSON object for
 /// a [`DagInputBinding::Merged`]. No `dag_task` injection, no `conf` wrapping.
-fn bind_activity_input(binding: &DagInputBinding, outputs: &[Value]) -> Value {
+fn bind_activity_input(binding: &DagInputBinding, conf: &Value, outputs: &[Value]) -> Value {
     // Indices are validated at build time. The defensive
     // `.get(..).unwrap_or(Null)` matches the sibling `dispatch_decision`
     // convention, as defence in depth against an out-of-range index.
@@ -1370,6 +1542,7 @@ fn bind_activity_input(binding: &DagInputBinding, outputs: &[Value]) -> Value {
             }
             Value::Object(obj)
         }
+        DagInputBinding::Template(template) => template.render(conf, outputs),
     }
 }
 
@@ -1394,7 +1567,7 @@ fn resolve_node_input(
     // activity input directly from upstream output(s). It takes the RAW
     // output, with NO `dag_task` injection and NO `conf` wrapping.
     if let Some(binding) = &task.input_from {
-        return bind_activity_input(binding, outputs);
+        return bind_activity_input(binding, conf, outputs);
     }
     let mapped_up = task
         .upstreams

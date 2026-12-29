@@ -149,7 +149,7 @@ pub(super) fn build_activity_enqueue_plan(
         // (queue, retry policy, timeouts), so a worker without the handler
         // cannot persist this workflow decision. Release the *workflow* task for
         // a capable peer instead of terminally failing the run.
-        let activity = registry.activities.get(&scheduled.name).ok_or_else(|| {
+        let activity = registry.activity(&scheduled.name).ok_or_else(|| {
             HarvestError::HandlerNotRegistered {
                 kind: CapabilityMissKind::Activity.as_str(),
                 name: scheduled.name.clone(),

@@ -714,6 +714,23 @@ impl HandlerRegistry {
         )
     }
 
+    /// The registered activity for a dispatched name.
+    ///
+    /// A name of the form `<activity>@<node>` (issue #3235) resolves to
+    /// `<activity>` when no activity has the whole name. A stored DAG uses
+    /// that form to run one activity in many nodes.
+    #[must_use]
+    pub fn activity(&self, name: &str) -> Option<&ActivityInfo> {
+        self.activities.get(name).or_else(|| {
+            let base = crate::dag::base_activity_name(name);
+            if base.len() == name.len() {
+                None
+            } else {
+                self.activities.get(base)
+            }
+        })
+    }
+
     /// The concurrency key and the effective cap of a registered activity.
     ///
     /// The key is the declared `concurrency_key`, or the activity name when
@@ -725,20 +742,20 @@ impl HandlerRegistry {
     /// key and cap here. The call reads memory only.
     #[must_use]
     pub fn activity_concurrency(&self, activity_name: &str) -> (Option<String>, Option<u32>) {
-        let Some(info) = self.activities.get(activity_name) else {
+        let Some(info) = self.activity(activity_name) else {
             return (None, None);
         };
         let key = info
             .concurrency_key
             .or_else(|| info.max_concurrent.map(|_| info.name))
             .map(str::to_string);
-        // The sharer scan runs only when an override exists.
-        let cap =
-            self.run_defaults
-                .effective_activity_cap(activity_name, info.max_concurrent, || {
-                    crate::activity_defaults::key_sharer(self.activities.values(), activity_name)
-                        .is_some()
-                });
+        // The sharer scan runs only when an override exists. A DAG node name
+        // `<activity>@<id>` takes the override of its activity (issue #3235).
+        let cap = self
+            .run_defaults
+            .effective_activity_cap(info.name, info.max_concurrent, || {
+                crate::activity_defaults::key_sharer(self.activities.values(), info.name).is_some()
+            });
         (key, cap)
     }
 
@@ -848,11 +865,17 @@ impl HandlerRegistry {
     }
 
     /// Borrow the WASM sandbox policy for `activity_name`, if it is WASM-backed
-    /// (issue #965).
+    /// (issue #965). A DAG node name `<activity>@<id>` reads the binding of
+    /// its activity (issue #3235).
     #[cfg(feature = "wasm-activities")]
     #[must_use]
     pub fn wasm_binding(&self, activity_name: &str) -> Option<&crate::wasm_store::WasmBinding> {
-        self.wasm_activities.get(activity_name)
+        // Resolve the registration first, so an exact native registration
+        // never takes the binding of another activity.
+        let registered = self
+            .activity(activity_name)
+            .map_or(activity_name, |a| a.name);
+        self.wasm_activities.get(registered)
     }
 
     /// Attach the loaded workflow-module registry of the process (issue #967).
@@ -1359,7 +1382,7 @@ impl HandlerRegistry {
     #[must_use]
     pub fn activity_result_cap(&self, name: &str) -> u64 {
         crate::builder::raised_payload_cap(
-            self.activities.get(name).and_then(|a| a.max_result_bytes),
+            self.activity(name).and_then(|a| a.max_result_bytes),
             self.max_activity_result_bytes,
         )
     }
@@ -1377,7 +1400,7 @@ impl HandlerRegistry {
     #[must_use]
     pub fn activity_input_cap(&self, name: &str) -> u64 {
         crate::builder::raised_payload_cap(
-            self.activities.get(name).and_then(|a| a.max_input_bytes),
+            self.activity(name).and_then(|a| a.max_input_bytes),
             self.max_activity_input_bytes,
         )
     }

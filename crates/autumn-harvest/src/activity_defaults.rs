@@ -825,11 +825,12 @@ mod db {
     const CAP_REWRITE_RETRIES: u32 = 5;
     const CAP_REWRITE_RETRY_WAIT: Duration = Duration::from_millis(100);
 
-    /// The count of the live rows of one activity that hold another cap.
+    /// The count of the live rows of one activity that hold another cap. The
+    /// rows of a DAG node `<activity>@<id>` count too (issue #3235).
     const CAP_REMAINING_SQL: &str = "\
         SELECT COUNT(*) AS remaining \
         FROM harvest_task_queue \
-        WHERE activity_name = $1 \
+        WHERE (activity_name = $1 OR starts_with(activity_name, $1 || '@')) \
           AND task_type = 'activity' \
           AND state IN ('PENDING', 'RUNNING') \
           AND concurrency_key IS NOT NULL \
@@ -843,7 +844,7 @@ mod db {
         WITH batch AS ( \
             SELECT id \
             FROM harvest_task_queue \
-            WHERE activity_name = $1 \
+            WHERE (activity_name = $1 OR starts_with(activity_name, $1 || '@')) \
               AND task_type = 'activity' \
               AND state IN ('PENDING', 'RUNNING') \
               AND concurrency_key IS NOT NULL \

@@ -321,6 +321,7 @@ pub mod dag_retry_envelope;
 pub mod dag_simulator;
 pub mod dag_slack;
 pub mod dag_slot_schedule;
+pub mod dag_template;
 /// Debounced workflow starts — collapse trigger bursts into one run (issue #499).
 pub mod debounce;
 /// Time-travel replay debugger for recorded workflow histories (issue #949).

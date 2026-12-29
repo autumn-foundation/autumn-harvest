@@ -56,17 +56,20 @@ builder fails the build with `DagBuildError::InvalidCondition`.
 ### Node fields
 
 Each node is an activity node (`activity`), a mapped node (`activity` and
-`map_over`) or a gate (`signal_gate`). The node name is the activity name,
-or the signal name for a gate. Node names are unique in a document.
+`map_over`) or a gate (`signal_gate`). The node name is the `id`, else the
+activity name, or the signal name for a gate. Node names are unique in a
+document.
 
 | Field | Meaning |
 |---|---|
+| `id` | The node name, when it is not the activity name. Two nodes can then run one activity. See [Node ids](#node-ids). |
 | `activity` | A registered activity name. |
 | `map_over` | The node whose output array this node maps over. The activity runs once for each item. |
 | `signal_gate` | `{"signal": "<name>", "timeout": "<duration>", "on_timeout": "fail" \| "continue"}`. The node waits for the signal. |
 | `upstream` | The nodes that must end before this node starts. |
 | `trigger_rule` | `all_success` (default), `all_done`, `one_success`, `one_failed`, `all_failed` or `manual`. |
 | `when` | A condition over the upstream outputs. See [Conditions](#conditions). A false condition skips the node. |
+| `with` | A static input with `{{ path }}` references. See [Input templates](#input-templates). It is the whole input, so it cannot go with `input_from` or `map_over`. |
 | `input_from` | `"a"` gives the raw output of `a`. `["a", "b"]` gives `{"a": .., "b": ..}`. `{"x": "a"}` gives `{"x": ..}`. Without it, the activity gets the DAG input. Each named node is also an upstream. |
 | `retry` | `{"max_attempts", "initial_interval", "backoff_coefficient", "max_interval", "non_retryable_errors", "jitter"}`. `jitter` is `none`, `full` (default), `equal` or `decorrelated`. |
 | `timeout` | The start-to-close timeout of one attempt. |
@@ -78,6 +81,53 @@ A duration is a whole number and one unit: `ms`, `s`, `m`, `h` or `d`,
 for example `"250ms"` or `"4h"`. An unknown field refuses the document.
 
 A gate takes only `upstream`, `trigger_rule` and `when`.
+
+### Input templates
+
+`with` gives a node a fixed input, with values from the DAG input and from
+upstream outputs:
+
+```json
+{"id": "close_stale", "activity": "proxy",
+ "when": "list_stale.ids.len() > 0",
+ "with": {"method": "POST", "path": "/issues/close",
+          "body": {"ids": "{{ list_stale.ids }}", "note": "closed after {{ input.days }} days"}}}
+```
+
+- `{{ input.a.b }}` reads the DAG input. `{{ <node>.a.b }}` reads the output
+  of a node. A number segment reads an array item: `{{ list.items.0 }}`.
+- Each node that a template names becomes an upstream of this node.
+- A string that is one reference and nothing else takes the value with its
+  JSON type. In other text, a string value goes in as it is, `null` or a
+  missing value gives no text, and other values give their JSON text.
+- A missing field gives `null`. It does not fail the run.
+- A template has no functions, filters or loops. Object keys are not
+  templates. A node name in a path cannot hold `.`, whitespace or `{`.
+
+### Node ids
+
+Give a node an `id` to run one activity in more than one node:
+
+```json
+{"harvest_dag": 1, "name": "sweep", "tasks": [
+  {"id": "list_stale", "activity": "proxy"},
+  {"id": "close_stale", "activity": "proxy", "input_from": "list_stale",
+   "when": "list_stale.len() > 0"}
+]}
+```
+
+The other fields, `when` and the merged input keys use the `id`. The node
+dispatches the activity name `proxy@list_stale`. A worker that serves
+`proxy` runs it, with the timeouts, caps and handler of `proxy`. History, the
+run graph and retry-from-node show the full name, so each node stays apart.
+
+The `@` mark splits the name, so an activity name and an `id` cannot hold
+`@`. A gate has no `id`: its signal name is its node name.
+
+A node shares the concurrency key, the cap overrides and the circuit
+breaker of its activity. Four settings still match the whole dispatched name:
+a pause, a rate limit, an adaptive limit and a retry budget on `proxy` do not
+cover `proxy@list_stale` yet. Set them on the full name of each node.
 
 ## Conditions
 
@@ -173,7 +223,7 @@ Write the condition with `.when("<expression>")` on the builder instead.
 
 ## What is not here yet
 
-- Templates in a document. A stored DAG has no `with:` parameters.
+- Functions or loops in a template. A template only reads values.
 - A schedule for a stored DAG name.
 - REST routes, a CLI and a UI for the store.
 - Signed documents and the retirement of old versions.
