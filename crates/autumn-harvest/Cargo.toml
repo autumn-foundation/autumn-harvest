@@ -413,7 +413,7 @@ required-features = ["debugger"]
 
 [dev-dependencies]
 # The crate's own tests cover the stored DAG code.
-autumn-harvest = { path = ".", default-features = false, features = ["stored-dags", "builtin-http"] }
+autumn-harvest = { path = ".", default-features = false, features = ["stored-dags", "builtin-steps"] }
 # Self-signed certificates for the in-memory `pq_tls` handshake tests. The
 # Redis adapter already uses the same version.
 rcgen = "0.14"
@@ -456,6 +456,9 @@ serde_yaml = "0.9"
 # The light test path (`harvest_light`, below) also skips it.
 [target.'cfg(not(any(loom, harvest_light)))'.dev-dependencies]
 testcontainers = { workspace = true }
+# The plain HTTP transport of the built-in steps links hyper-util, which needs
+# `tokio::net`, so the same gate applies.
+autumn-harvest = { path = ".", default-features = false, features = ["builtin-http"] }
 testcontainers-modules = { workspace = true }
 
 # The light test path (issue #2487) sets `--cfg harvest_light`. The `sandbox-test`

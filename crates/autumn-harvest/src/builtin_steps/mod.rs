@@ -13,13 +13,15 @@
 //! cannot point a step at a new host or read a secret.
 //!
 //! ```rust,no_run
-//! use std::sync::Arc;
+//! # #[cfg(feature = "db")]
+//! # {
 //! use autumn_harvest::builtin_steps::{BuiltinSteps, PostgresTarget};
 //!
 //! let steps = BuiltinSteps::new()
 //!     .sql("warehouse", PostgresTarget::new("postgres://reader@db/warehouse"));
 //! let activities = autumn_harvest::builtin_steps::activities();
 //! # let _ = (steps, activities);
+//! # }
 //! ```
 //!
 //! A node calls a step with its `with:` input:

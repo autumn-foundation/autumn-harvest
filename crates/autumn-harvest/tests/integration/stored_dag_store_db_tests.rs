@@ -435,6 +435,7 @@ async fn a_worker_runs_one_activity_in_two_nodes_with_ids() {
     assert_eq!(last, Some(json!({ "echo": { "n": 2, "region": "eu" } })));
 }
 
+#[cfg(feature = "builtin-http")]
 #[derive(diesel::QueryableByName)]
 struct Left {
     #[diesel(sql_type = diesel::sql_types::BigInt)]
@@ -443,6 +444,7 @@ struct Left {
 
 /// A one-shot HTTP server on port 0. It reads one request, answers `reply`,
 /// and sends the request text back on the channel.
+#[cfg(feature = "builtin-http")]
 async fn one_shot_http(reply: &'static str) -> (String, tokio::sync::oneshot::Receiver<String>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
