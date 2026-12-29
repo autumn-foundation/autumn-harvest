@@ -104,18 +104,17 @@ async fn the_decision_list_reads_each_slot_file_and_names_its_shard() {
     host.close_all().await;
 }
 
-/// A slot of another host makes the herd report `partial` and names the
-/// slot. The decision list reads that slot through its owner, so it
-/// answers. The run page shows the banner of a partial list. Twins of the
-/// Postgres `get_schedule_herd_partial_names_down_shard`,
-/// `fleet_decisions_name_the_shard_of_each_row` and
-/// `ui_workflows_partial_shard_banner`.
+/// The herd report, the decision list and the run page read a slot of
+/// another host through its owner. So none is partial, and the run page
+/// shows the run of that slot. Twins of the Postgres
+/// `get_schedule_herd_reads_each_shard`,
+/// `fleet_decisions_name_the_shard_of_each_row` and the run page fan-out.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slot_of_another_host_makes_the_schedule_reads_partial() {
+async fn a_slot_of_another_host_is_read_by_the_schedule_reads() {
     let dir = tempfile::tempdir().unwrap();
     let a = boot(dir.path(), "a", 2, Some(("host-a", "0-8191")));
     let b = boot(dir.path(), "b", 2, Some(("host-b", "8192-16383")));
-    start(
+    let far = start(
         &b.client,
         "slot_flow",
         &id_on(2, "slot_flow", slot(8192), "far"),
@@ -126,11 +125,8 @@ async fn a_slot_of_another_host_makes_the_schedule_reads_partial() {
     let response = a.client.get("/harvest/admin/schedules/herd").send().await;
     response.assert_ok();
     let report: Value = response.json();
-    assert_eq!(report["status"], "partial", "{report}");
-    assert_eq!(
-        report["unavailable_shards"][0]["shard_id"], 8192,
-        "{report}"
-    );
+    assert_eq!(report["status"], "complete", "{report}");
+    assert_eq!(report["unavailable_shards"], json!([]), "{report}");
 
     let response = a
         .client
@@ -145,8 +141,8 @@ async fn a_slot_of_another_host_makes_the_schedule_reads_partial() {
     let page = a.client.get("/harvest/ui/workflows").send().await;
     page.assert_ok();
     let html = String::from_utf8(page.body.clone()).unwrap();
-    assert!(html.contains("Partial results"), "{html}");
-    assert!(html.contains("Unavailable shard(s): 8192"), "{html}");
+    assert!(!html.contains("Partial results"), "{html}");
+    assert!(html.contains(&far), "{html}");
     a.close_all().await;
     b.close_all().await;
 }

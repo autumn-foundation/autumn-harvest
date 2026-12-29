@@ -26,9 +26,23 @@ use super::terminal::{
     CycleClock, CycleFailure, TerminalCycle, TerminalDrain, persist_terminal_pending_commands,
 };
 
+/// One failure seal of a run: `event` closes `exec` `FAILED` with `error`.
+///
+/// `now` is the cycle clock, which the signal plan uses. `closed_at` is the
+/// instant of the close.
+#[derive(Clone, Copy)]
+pub(super) struct FailSeal<'a> {
+    pub(super) exec: ExecutionId,
+    pub(super) event: &'a WorkflowEvent,
+    pub(super) error: &'a str,
+    pub(super) now: i64,
+    pub(super) closed_at: i64,
+    pub(super) dead_letter: DeadLetter,
+}
+
 /// Whether a failure seal writes the dead letter of the run.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DeadLetter {
+pub(super) enum DeadLetter {
     /// A history cap: the seal writes one row.
     Write,
     /// Any other failure: the seal writes none.
@@ -79,7 +93,11 @@ impl SqliteRuntime {
         failure_now: &(dyn Fn() -> i64 + Send + Sync),
     ) -> SqliteResult<RunState> {
         if let Err(SqliteError::InvalidSessionInput { reason, .. }) = &result {
-            return self.fail_for_session_input(exec, reason.clone(), now, failure_now());
+            let sealed = self.fail_for_session_input(exec, reason.clone(), now, failure_now())?;
+            // The Postgres worker records the `failed` terminal after its
+            // write. The watch of the cycle reports the unfinished handlers.
+            self.record_seal_after_error(exec, WorkflowStatus::Failed);
+            return Ok(sealed);
         }
         // A child whose quota key is over its cap fails its parent. The
         // Postgres worker fails the run with the same admission error.
@@ -134,18 +152,7 @@ impl SqliteRuntime {
         failure.ingest.apply(&tx, exec)?;
         let effects = super::completion::terminal_effects!(self);
         let drain = TerminalDrain {
-            registry: composition::Registry {
-                workflows: &self.workflows,
-                policies: &self.workflow_policies,
-                ceilings: self.run_ceilings,
-                fire: Fire::All(&effects),
-                metrics: effects.metrics,
-                delivery: super::delivery_of(
-                    self.shard_identity.as_ref(),
-                    self.fleet_occupancy.is_some(),
-                ),
-                frozen: self.remote_decisions.frozen.as_ref(),
-            },
+            registry: effects.registry(&self.workflows),
             history: failure.history,
             cycle: TerminalCycle::Failing,
             now: clock.decided_at,
@@ -310,6 +317,16 @@ impl SqliteRuntime {
     /// asks to cancel counts its end at its next cycle. Only a supersede
     /// counts `harvest.concurrency.superseded`, as on Postgres.
     fn count_superseded(&self) -> SqliteResult<()> {
+        // A child that a committed parent-close cascade closed records its
+        // terminal and its unfinished handlers, as the Postgres cascade does.
+        for child in super::cascade_closed::drain(&self.conn)? {
+            self.record_cascade_closed(
+                child.exec,
+                &child.workflow_name,
+                &child.queue_name,
+                child.status,
+            );
+        }
         for run in super::superseded_runs::drain(&self.conn)? {
             if run.ended {
                 self.record_call_seal(run.exec, WorkflowStatus::Cancelled);
@@ -561,7 +578,37 @@ impl SqliteRuntime {
         closed_at: i64,
         dead_letter: DeadLetter,
     ) -> SqliteResult<()> {
+        let seal = FailSeal {
+            exec,
+            event,
+            error,
+            now,
+            closed_at,
+            dead_letter,
+        };
+        self.seal_failed_after(&seal, |_| Ok(true)).map(|_| ())
+    }
+
+    /// The seal of `seal`, after the fenced writes of `before` in the same
+    /// transaction. `before` answers `false` when its fence failed. Then
+    /// nothing commits, and the answer is `false`.
+    pub(super) fn seal_failed_after(
+        &mut self,
+        seal: &FailSeal<'_>,
+        before: impl FnOnce(&rusqlite::Transaction<'_>) -> SqliteResult<bool>,
+    ) -> SqliteResult<bool> {
+        let FailSeal {
+            exec,
+            event,
+            error,
+            now,
+            closed_at,
+            dead_letter,
+        } = *seal;
         let tx = self.conn.transaction()?;
+        if !before(&tx)? {
+            return Ok(false);
+        }
         // The failed cycle replayed the staged signals, and its transaction
         // rolled back. A new plan at the same `now` gives the same events, so
         // the terminal history holds the input that the cycle saw (#2020).
@@ -588,7 +635,7 @@ impl SqliteRuntime {
         tx.commit()?;
         self.workflow_panic_strikes.remove(&exec);
         self.workflow_task_timeout_strikes.remove(&exec);
-        Ok(())
+        Ok(true)
     }
 
     /// The run settings of a cross-type successor, from its own type. A
@@ -661,18 +708,7 @@ impl SqliteRuntime {
         let history = store::load_history(&tx, exec)?;
         let effects = super::completion::terminal_effects!(self);
         let drain = TerminalDrain {
-            registry: composition::Registry {
-                workflows: &self.workflows,
-                policies: &self.workflow_policies,
-                ceilings: self.run_ceilings,
-                fire: Fire::All(&effects),
-                metrics: effects.metrics,
-                delivery: super::delivery_of(
-                    self.shard_identity.as_ref(),
-                    self.fleet_occupancy.is_some(),
-                ),
-                frozen: self.remote_decisions.frozen.as_ref(),
-            },
+            registry: effects.registry(&self.workflows),
             history: &history,
             cycle: TerminalCycle::Completing,
             now,
@@ -732,6 +768,7 @@ impl SqliteRuntime {
                 admission: None,
                 frozen_keys: None,
                 gated: None,
+                shed: None,
                 mint: IdMint::new(self.shard_identity.as_ref(), self.shard_router.as_ref()),
                 superseded: Fire::Off,
                 metrics: &*self.metrics,

@@ -13,7 +13,7 @@ use axum::extract::{Query, State};
 use maud::Markup;
 
 use super::super::api::ApiState;
-use super::super::{HarvestSqliteError, fanout, workers};
+use super::super::{fanout, workers};
 use crate::ui::{PausedQueueScan, ShardWorkerResult, WorkerListParams};
 
 /// `GET ui/workers`. The page reads the fleet with no filter, so the fleet
@@ -45,9 +45,9 @@ pub(super) async fn list(
 /// holds of each shard. A file that cannot be read is an unreadable shard.
 /// Its holds are unknown, so the banner warns.
 async fn paused_queues(state: &ApiState) -> PausedQueueScan {
-    let observations = fanout::observe(state, |shard, handle| async move {
-        let rows = handle.list_paused_queues().await?;
-        Ok::<_, HarvestSqliteError>(rows.into_iter().map(|row| (shard, row)).collect())
+    // A slot of another host answers through its owner.
+    let observations = fanout::observe_owned(state, |shard| {
+        super::super::pause::ReadPausedQueues::of(shard)
     })
     .await;
     let mut per_shard = Vec::new();

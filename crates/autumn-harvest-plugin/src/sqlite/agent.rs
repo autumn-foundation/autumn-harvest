@@ -88,6 +88,7 @@ async fn signal(
             queue: None,
             start_source: None,
             start_source_ref: None,
+            load_shed: false,
         })
         .await
 }

@@ -247,6 +247,10 @@ pub struct Registry {
     /// store. It is `fleet_gates` with a control database, else the gates
     /// of the control file.
     pub gate_store: Option<Arc<dyn autumn_harvest_sqlite::GateStore>>,
+    /// The load shedder of this process. Each runtime checks it at each
+    /// fresh start of an API route, as the Postgres start routes check the
+    /// shedder of their gate cache. `None` sheds no start.
+    pub load_shedder: Option<Arc<autumn_harvest::load_shed::LoadShedder>>,
     /// The gates of a fleet app on its control database, which every host
     /// shares. The control runtime reads them too, and moves the gates of
     /// its own file to them at its open. `None` without a fleet or without
@@ -294,6 +298,23 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// The queues that a driver of this process claims and decides in its
+    /// own file. `None` means each queue.
+    ///
+    /// In slot mode, they are the queues of the task market. A single file
+    /// keeps the queues of a driver with no market: with no queue list,
+    /// its driver serves each queue, as before the market. With a list,
+    /// the market takes the tasks of each other queue.
+    pub(crate) fn driver_queues(&self) -> Option<Vec<String>> {
+        match self.relay.as_ref() {
+            Some(relay) if relay.routes() => relay
+                .market()
+                .map(|market| market.served().to_vec())
+                .or_else(|| self.served_queues.clone()),
+            _ => self.served_queues.clone(),
+        }
+    }
+
     /// A registry with no definition, for a test.
     #[cfg(test)]
     pub fn empty() -> Self {
@@ -331,6 +352,7 @@ impl Registry {
             history_archiver: None,
             payload_ref_scope: None,
             gate_store: None,
+            load_shedder: None,
             fleet_gates: None,
             circuit_breakers: None,
             rate_gauges: Arc::default(),
@@ -926,6 +948,11 @@ pub struct SignalWithStartParams {
     /// The start source reference of a new run. `None` records the
     /// idempotency key, else the workflow id, as on Postgres.
     pub start_source_ref: Option<String>,
+    /// Whether load shedding can refuse the run that the call would
+    /// create. Only the HTTP route sets it, as on Postgres. A row of an
+    /// older front has no field, and reads as `false`.
+    #[serde(default)]
+    pub load_shed: bool,
 }
 
 /// An owned update-with-start request. See [`UpdateWithStart`].
@@ -952,6 +979,11 @@ pub struct UpdateWithStartParams {
     pub idempotency_key: Option<String>,
     /// The task queue of a new run. `None` runs on `default`.
     pub queue: Option<String>,
+    /// Whether load shedding can refuse the run that the call would
+    /// create. Only the HTTP route sets it, as on Postgres. A row of an
+    /// older front has no field, and reads as `false`.
+    #[serde(default)]
+    pub load_shed: bool,
 }
 
 /// The most continue-as-new hops that a `/result` walk follows, as on
@@ -1245,6 +1277,7 @@ impl Driver {
         // The recorder goes in before the first drive, so that no start
         // goes to the default recorder.
         runtime.set_metrics(Arc::clone(&registry.metrics));
+        runtime.set_load_shedder(registry.load_shedder.clone());
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             register(&mut runtime, registry);
         }))
@@ -1266,11 +1299,7 @@ impl Driver {
         // With a task market, the driver claims and decides only the served
         // queues. The market takes each other task and decision.
         let market = registry.relay.as_ref().and_then(|relay| relay.market());
-        runtime.set_served_queues(
-            market
-                .map(|market| market.served().to_vec())
-                .or_else(|| registry.served_queues.clone()),
-        );
+        runtime.set_served_queues(registry.driver_queues());
         runtime.set_decision_market(market.is_some());
         // The first market sync adopts the claimed decisions of the file.
         // Until then a keyed run of this driver waits. So does an inline
@@ -1639,8 +1668,10 @@ fn after_pass(runtime: &mut SqliteRuntime, hub: &StreamHub, relay: Option<&Relay
         return true;
     }
     if let Some((relay, own)) = relay {
-        relay.pass(runtime, own);
-        relay.children(runtime, own);
+        if relay.routes() {
+            relay.pass(runtime, own);
+            relay.children(runtime, own);
+        }
         if let Some(market) = relay.market() {
             market.pass(runtime, own);
         }
@@ -1924,6 +1955,7 @@ async fn handle(runtime: &mut SqliteRuntime, command: Command) {
                     idempotency_key: request.idempotency_key.as_deref(),
                     tenant: None,
                     queue: request.queue.as_deref(),
+                    load_shed: request.load_shed,
                 })
                 .await;
             let _ = reply.send(outcome);
@@ -2136,6 +2168,7 @@ fn signal_with_start(
             idempotency_key: request.idempotency_key.as_deref(),
             tenant: None,
             queue: request.queue.as_deref(),
+            load_shed: request.load_shed,
         },
         request
             .start_source

@@ -202,14 +202,16 @@ impl CriticalPathAnalyzer {
                     duration_lookup.as_ref().map_or_else(
                         || {
                             self.activity_durations
-                                .get(&task.activity_name)
+                                .get(crate::dag::base_activity_name(&task.activity_name))
                                 .copied()
                                 .unwrap_or(self.default_duration)
                         },
                         |lookup| {
                             lookup
                                 .iter()
-                                .find(|(name, _)| *name == task.activity_name)
+                                .find(|(name, _)| {
+                                    *name == crate::dag::base_activity_name(&task.activity_name)
+                                })
                                 .map_or(self.default_duration, |&(_, duration)| duration)
                         },
                     )

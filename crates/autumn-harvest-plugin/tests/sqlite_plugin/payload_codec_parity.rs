@@ -691,7 +691,7 @@ mod mcp_tasks {
 
 /// Writes [`lookalike`] as its checkpoint and fails on its first call. The
 /// retry waits a minute, so the task stays open with its checkpoint.
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn stack_step(ctx: &ActivityContext, input: Value) -> Result<Value, String> {
     if ctx.attempt() == 1 {
         ctx.heartbeat(lookalike())
@@ -812,7 +812,7 @@ const WIDE_BYTES: usize = 3 * 1024 * 1024;
 /// Declares caps over the global caps. Its first attempt writes a wide
 /// checkpoint and fails. The retry waits a minute, so the task stays open.
 #[activity(
-    retry = RetryPolicy::fixed(3, Duration::from_secs(60)),
+    retry = RetryPolicy::fixed(3, Duration::from_secs(60)).with_jitter(autumn_harvest::policy::JitterPolicy::None),
     max_input_bytes = "4MiB",
     max_result_bytes = "4MiB"
 )]

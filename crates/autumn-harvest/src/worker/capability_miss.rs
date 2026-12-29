@@ -906,7 +906,7 @@ pub(super) fn first_persist_capability_miss(
     for cmd in commands {
         match cmd {
             WorkflowCommand::ScheduleActivity { name, .. } => {
-                if !registry.activities.contains_key(name.as_str()) {
+                if registry.activity(name).is_none() {
                     return Some((CapabilityMissKind::Activity.as_str(), name.clone()));
                 }
             }
@@ -1035,9 +1035,7 @@ pub(super) fn missing_local_activity_handler<'a>(
     commands: &'a [WorkflowCommand],
 ) -> Option<&'a str> {
     commands.iter().find_map(|cmd| match cmd {
-        WorkflowCommand::RunLocalActivity { name, .. }
-            if !registry.activities.contains_key(name.as_str()) =>
-        {
+        WorkflowCommand::RunLocalActivity { name, .. } if registry.activity(name).is_none() => {
             Some(name.as_str())
         }
         _ => None,

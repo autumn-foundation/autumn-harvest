@@ -20,8 +20,7 @@ use uuid::Uuid;
 use crate::completion_trigger::DeferredTriggerStart;
 use crate::error::{HarvestError, HarvestResult, TimeoutType, database_error};
 use crate::execution::{
-    CancelledWorkflowExecution, StartWorkflowParams, StartedWorkflowExecution,
-    check_and_report_unfinished_handlers, load_execution,
+    CancelledWorkflowExecution, StartWorkflowParams, StartedWorkflowExecution, load_execution,
     start_or_load_workflow_execution_collect_with_codecs,
     start_or_load_workflow_execution_with_codecs,
 };
@@ -956,7 +955,7 @@ impl WorkflowHandleClient {
                 Box::pin(conn.transaction::<(
                     StartedWorkflowExecution,
                     Vec<DeferredTriggerStart>,
-                    Vec<(ExecutionId, String)>,
+                    Vec<crate::execution::DeferredCheck>,
                     Vec<crate::execution::StartCancelledRun>,
                 ), HarvestError, _>(async |conn| {
                     let params = params;
@@ -1322,7 +1321,7 @@ impl WorkflowHandleClient {
     ) -> HarvestResult<(
         StartedWorkflowExecution,
         Vec<DeferredTriggerStart>,
-        Vec<(ExecutionId, String)>,
+        Vec<crate::execution::DeferredCheck>,
         Vec<crate::execution::StartCancelledRun>,
     )> {
         let new_exec_id = params.exec_id;
@@ -1339,7 +1338,7 @@ impl WorkflowHandleClient {
         Box::pin(conn.transaction::<(
             StartedWorkflowExecution,
             Vec<DeferredTriggerStart>,
-            Vec<(ExecutionId, String)>,
+            Vec<crate::execution::DeferredCheck>,
             Vec<crate::execution::StartCancelledRun>,
         ), HarvestError, _>(async |conn| {
             let params = params;
@@ -1537,7 +1536,7 @@ struct ResolvedStartDefaults {
 #[derive(Debug, Default)]
 struct PendingStartFollowUps {
     starts: Vec<DeferredTriggerStart>,
-    checks: Vec<(ExecutionId, String)>,
+    checks: Vec<crate::execution::DeferredCheck>,
     cancel_metrics: Vec<crate::execution::StartCancelledRun>,
     /// Dispatch hints the start raised (issue #1312), held until the caller's
     /// transaction commits.
@@ -1604,15 +1603,14 @@ impl TransactionalStartOutcome {
             let pool = self.client.inner.pools.pool_for(self.shard);
             match crate::replication::fenced_checkout(pool).await {
                 Ok(mut fresh_conn) => {
-                    for (exec_id, workflow_name) in self.deferred.checks {
-                        let _ = check_and_report_unfinished_handlers(
-                            &mut fresh_conn,
-                            exec_id,
-                            &workflow_name,
-                            Some(self.client.inner.metrics.as_ref()
-                                as &(dyn crate::telemetry::MetricsRecorder + Send + Sync)),
-                        )
-                        .await;
+                    for check in self.deferred.checks {
+                        let _ = check
+                            .report(
+                                &mut fresh_conn,
+                                Some(self.client.inner.metrics.as_ref()
+                                    as &(dyn crate::telemetry::MetricsRecorder + Send + Sync)),
+                            )
+                            .await;
                     }
                 }
                 Err(e) => {

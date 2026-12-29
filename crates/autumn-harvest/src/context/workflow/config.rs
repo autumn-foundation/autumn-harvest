@@ -277,9 +277,7 @@ impl WorkflowContext {
         }
         let global = self.payload_max_activity_input;
         let cap = self
-            .activity_input_cap_overrides
-            .get(name)
-            .copied()
+            .activity_input_override(name)
             .map_or(global, |over| global.max(over));
         let observed = serde_json::to_string(input).map_or(0, |s| s.len() as u64);
         cap == 0 || observed <= cap || self.offload_will_apply(observed)
@@ -323,6 +321,18 @@ impl WorkflowContext {
             Some(threshold) if threshold <= cap => None,
             _ => Some(cap),
         }
+    }
+
+    /// The input cap override of an activity. A DAG node name
+    /// `<activity>@<id>` reads the override of its activity (issue #3235).
+    pub(crate) fn activity_input_override(&self, name: &str) -> Option<u64> {
+        self.activity_input_cap_overrides
+            .get(name)
+            .or_else(|| {
+                self.activity_input_cap_overrides
+                    .get(crate::dag::base_activity_name(name))
+            })
+            .copied()
     }
 
     /// Add or replace a per-activity input cap override.

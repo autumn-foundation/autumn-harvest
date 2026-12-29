@@ -38,10 +38,9 @@ use super::support::duration_to_millis_saturating;
 ///   non-retryable list).
 /// - `start_to_close_override`: honored. It is persisted (milliseconds), and
 ///   the worker enforces it as a post-execution outcome. A body exceeding its
-///   budget records a terminal `ActivityTimedOut { StartToClose }`. `None` = no
-///   budget (unbounded). Postgres differs here: it retries a start-to-close
-///   timeout per the retry policy (issue #1809, ADR 0005). This backend does
-///   not.
+///   budget fails its attempt, which retries per the retry policy, as on
+///   Postgres (issue #1809, ADR 0005). The last attempt records
+///   `ActivityTimedOut { StartToClose }`. `None` = no budget (unbounded).
 /// - `schedule_to_close` (the `ActivityInfo::default_schedule_to_close`, issue
 ///   #378) and the other three resolved defaults: FROZEN onto the row here when
 ///   the activity is already registered (issue #1068). It is not a command
@@ -129,7 +128,11 @@ pub(super) fn apply_schedule_activity(
     // anchored to the stable `scheduled_at` (== `now` here). `enqueue_activity`
     // records `now` as `scheduled_at`; the initial `run_at` doubles as it.
     let reserved = autumn_harvest::is_reserved_session_activity_name(name);
-    let frozen = match (reserved, remote, activities.get(name.as_str())) {
+    let frozen = match (
+        reserved,
+        remote,
+        super::activity_spec(activities, name.as_str()),
+    ) {
         (true, _, _) | (false, None, None) => None,
         (false, Some(remote), _) => Some(remote.clone()),
         (false, None, Some(spec)) => Some(frozen_activity(

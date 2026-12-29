@@ -9,7 +9,9 @@ use super::extract::{
 use super::history_cap::HistoryCapBreach;
 use super::kept_local::KeptLocalAttempt;
 use super::registry::HandlerRegistry;
-use super::retry_timing::{local_policy_delay, local_retry_delay};
+use super::retry_timing::{
+    local_policy_delay, local_retry_delay, owed_local_backoff, secs_since_last_local_failure,
+};
 use super::side_effects::emit_update_result_metrics;
 use super::strikes::handler_panic_activity_envelope;
 use super::timer_lifecycle::apply_race_loser_cancellations;
@@ -601,12 +603,11 @@ pub(super) async fn run_local_activity_inline(
     // frames up, before the caller commits the batch's sibling side effects.
     // This lookup still yields the `&ActivityInfo`, so it stays as the backstop
     // that keeps the two honest.
-    // Both consult `registry.activities`, so they cannot disagree about
+    // Both consult `registry.activity`, so they cannot disagree about
     // *whether* a handler exists; only about how much work happened first.
     let activity =
         registry
-            .activities
-            .get(&run.name)
+            .activity(&run.name)
             .ok_or_else(|| HarvestError::HandlerNotRegistered {
                 kind: CapabilityMissKind::Activity.as_str(),
                 name: run.name.clone(),
@@ -814,6 +815,25 @@ pub(super) async fn run_local_activity_inline(
     let interceptors = registry.activity_interceptors();
     let invocation = crate::interceptor::ActivityInvocation::new(&run.name, true, queue_name);
     let metrics = registry.telemetry().metrics.as_ref();
+
+    // A pause or a crash can end a cycle between a failed attempt and its
+    // backoff. The resumed cycle then waits the rest of that backoff, from
+    // the stored time of the failure. A backoff that passed costs nothing.
+    if start_attempt > 1 {
+        let policy_delay = local_policy_delay(
+            run.retry_policy.as_ref(),
+            exec_id,
+            run.activity_id,
+            start_attempt - 1,
+        );
+        let elapsed = secs_since_last_local_failure(conn, exec_id).await?;
+        if let Some(wait) = policy_delay.and_then(|delay| owed_local_backoff(delay, elapsed)) {
+            tokio::time::sleep(wait).await;
+            if owning_execution_is_paused(conn, exec_id).await? {
+                return Ok(LocalActivityInlineOutcome::Paused(all_new_events));
+            }
+        }
+    }
 
     for attempt in start_attempt..=max_attempts {
         // Issue #783: the earlier of two budgets. One is this attempt's own
@@ -1134,7 +1154,8 @@ pub(super) async fn run_local_activity_inline(
                     });
                 }
                 // The retry waits for the resume. History records this
-                // attempt, so the resumed cycle starts at the next one.
+                // attempt, so the resumed cycle starts at the next one. That
+                // cycle first waits the rest of the backoff of this attempt.
                 if paused {
                     return Ok(LocalActivityInlineOutcome::Paused(all_new_events));
                 }

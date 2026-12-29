@@ -65,20 +65,19 @@ fn registered_dag(handle: &HarvestSqlite, name: &str) -> Result<RegisteredDag, A
 pub(super) async fn list(State(state): State<ApiState>) -> Result<Markup, AutumnError> {
     let handle = state.handle()?;
     let dags = catalog(&handle)?;
-    let observations = fanout::observe(&state, |_, handle| async move {
-        let rows = handle
-            .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
-            .await?;
-        Ok::<_, super::super::HarvestSqliteError>(
-            rows.iter()
-                .map(|row| {
-                    let id = handle.schedule_id(&row.workflow_name);
-                    super::schedules::ui_row(row, id)
-                })
-                .collect::<Vec<_>>(),
-        )
+    // A slot of another host answers through its owner.
+    let files = fanout::observe_read(&state, |_| super::super::owned_reads::FileRead::Schedules {
+        recent_decisions: 0,
     })
     .await;
+    let observations =
+        fanout::flat_rows(files, |_, file: super::super::owned_reads::ScheduleFile| {
+            file.schedules
+                .iter()
+                .zip(&file.ids)
+                .map(|(row, id)| super::schedules::ui_row(row, *id))
+                .collect::<Vec<_>>()
+        });
     let schedules = observations
         .into_iter()
         .map(|observation| {

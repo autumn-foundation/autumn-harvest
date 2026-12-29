@@ -630,7 +630,7 @@ directory `app.harvest-slots`.
   schema violations and quota fields included. A refusal that the driver
   renders keeps its problem code, its problem type and its field errors.
   So a quota refusal of a fork or a rerun has the same body on each
-  process. The audit row keeps the summary of the driver. A front needs a control database. See
+  process. The audit row keeps the summary of the driver. A front needs a control database. A single file with no `database.url` gets a control file beside the Harvest file. See
   [Front processes](sqlite-backend.md#front-processes-issue-2948).
 - **A front reads what the driver process stores.** These routes read the
   file through the reader of the front, so they answer as on the driver
@@ -841,23 +841,36 @@ Each file is one shard, and each row names the shard of its file:
   admission views (`/admin/debounce`, `/batches/pending`,
   `/admin/start-throttle`, `/admin/concurrency` and `/admin/quotas`),
   `GET {api}/admin/queues/paused`, `GET {api}/dead-letters`, the fleet
-  decision log and the ramp guard.
+  decision log and the ramp guard. The run list, the Vantage pages, the
+  stalled and bloat lists, the dead-letter aggregate, the schedule and DAG
+  lists, the herd forecast, the schedule overrides, the usage and codec
+  rotation reports, the version gate reports, the hold and handoff lists,
+  the queue coverage and fairness reports, the shard health report and the
+  status summary do so too.
+- **A by-id schedule route reaches a slot of another host.** The run
+  history, the decision log and the forecast of one schedule forward
+  their read to the owner of its slot. So each answers `200` on each host.
 - **A slot that this process cannot open is unavailable.** A file that
   cannot open, or a host that does not answer, is one. A soft read then
   answers `partial` and names the slot in `unavailable_shards`, never an
   empty list. A hard read, such as the summaries and the held starts,
   fails the request with `503`, as on Postgres.
-- **Some fleet reads still miss a slot of another host.** The run list,
-  the Vantage run list, the stalled and bloat lists, the dead-letter
-  aggregate, the schedule and DAG lists, the herd forecast, the schedule
-  overrides, the usage and codec rotation reports, the version gate
-  reports, the hold and handoff lists, the queue coverage and fairness
-  reports, the shard health report, the status summary, the replay
-  canary, the history exports and the Vantage pages read only the files
-  that this host can open. Each treats a slot of another host as a down
-  shard. Postgres reads every shard, so this is a gap of the SQLite
-  backend. A by-id schedule route on a slot of another host answers
-  `503`.
+- **The replay canary replays a run of another host on its owner.** The
+  canary reads the candidates of each file first, with no history. The
+  owner of each file then replays the sampled runs of that file and
+  answers the reports only. So no history crosses the inbox, and the
+  sample covers every slot, as on Postgres.
+- **The history exports load a run of another host through its owner.**
+  The owner reads the candidates of its file and loads one history per
+  answer. A history over 16 MiB of JSON fails its own run with a reason
+  that names its size, so one answer on the control database stays
+  bounded. The default `max_bytes` of an export is 10 MiB, so a usual
+  export never meets that bound. A host that does not answer fails the
+  rest of its runs at once, so an export waits one deadline per host.
+- **An erasure reaches a read answer in the inbox.** A front removes the
+  row of a read once it holds the answer. A row can stay when the front
+  times out. A read answer can hold payloads of many runs, so an erasure
+  of any run tombstones each read answer that the inbox still holds.
 - **A fan-out write reaches a slot of another host through the inbox.**
   This covers each admin write over the slot files: a hold, a calendar
   write, a pacing write and its clear, a build routing write, a
@@ -867,9 +880,11 @@ Each file is one shard, and each row names the shard of its file:
   file with nothing to change. So each route answers as it does on one
   host. An owner that does not answer in ten seconds makes the slot a
   failed shard. Each later slot of that owner host in the same call then
-  fails at once, with no forward. So a host that is down costs one wait
-  of ten seconds, not one for each of its slots. A retry sends each
-  forward again.
+  fails at once, with no forward. The first forward of a call also pings
+  each other owner host of the call, all at once. A host that does not
+  answer its ping in ten seconds fails its slots at once. So any number of
+  hosts that are down cost one wait of ten seconds together, not one for
+  each host or each slot. A retry sends each forward again.
 - **A lineage read reaches every file at each level.** The children read
   and the tree read of a slot run read each slot file and the control
   file. A slot of another host answers through its owner. One owner watch
@@ -962,9 +977,11 @@ Each file is one shard, and each row names the shard of its file:
   the same submission sends it again. A retry with another submission
   names the stored job and changes no file, as on Postgres. A status
   filter of the job list applies to the merged status of each job.
-- **Some routes stay on one file.** The canary probes and the preflight
-  checks read and write the file of the request. Each names the shard of
-  that file. Issue #2949 tracks the rest of the fan-out.
+- **The preflight reads each slot file.** `GET {api}/admin/preflight`
+  runs its file checks on the control file and on each slot file of this
+  host. A check names each slot file that fails it. A slot of another host
+  is a `warn` in `shard_availability`, because the preflight of its owner
+  checks it. A slot with no file holds no row, so it has no check.
 - **One process keeps one set of circuit breakers.** A Postgres worker
   process keeps one breaker registry for all of its shards. In slot mode
   the control file and each slot file of one process share one registry.
@@ -1017,8 +1034,8 @@ thresholds of `HarvestPlugin::with_status_thresholds`.
   at the critical threshold plus one, as on Postgres.
 - **Workers.** The block reads the worker registry on the control file.
   A failed read of the registry makes the control shard unavailable.
-- **An unavailable file.** A file that this process cannot read, such as
-  a slot of another host, is in `unavailable_shards`. Each block except
+- **An unavailable file.** A file that no owner can read, such as a slot
+  of a host that is down, is in `unavailable_shards`. Each block except
   `shards` is then at least `degraded` with `shard_unreachable`.
 
 The workers block lists outliers, as on Postgres. Each process keeps a
@@ -1789,7 +1806,7 @@ status codes. Both backends give the verdict with `finish` of
   registered requirements. Its first claim freezes them, as on Postgres.
 - A run has no workflow task row. A run that a drive has work for reports a
   `PENDING` workflow task, so it is not `no_pending_work`.
-- In a slot fleet, a task or a decision that waits in the task market is
+- In a slot fleet or a single file, a task or a decision that waits in the task market is
   `PENDING`. Its worker is a live registry row that lists its queue,
   registers its type and has the labels that it requires. With no such row
   the report is `activity_no_worker` or `workflow_no_worker`, with the
@@ -1871,13 +1888,17 @@ status codes. Both backends run `run_change_stream` of `stream_core`. See
   within 500 ms plus the one-second frame gap. A tenant file that a
   sibling creates joins the poll within 5 s. The control file of a
   sibling joins it too, so a standby process serves the stream.
-- A row change of another process, such as a triage change or a search
-  attribute upsert, appends no event. No poll counts it. The list shows it
-  at its next safety fetch. A Postgres stream hears it.
-- A slot of another host is not on this volume, so no poll reads it, and
-  its runs send no frame here. The list on this host reports that slot as
-  an unavailable shard, so it cannot show those runs either. A Postgres
-  stream hears every node.
+- A row change, such as a triage change or a search attribute upsert,
+  appends no event. A trigger of the file adds one to the count in
+  `harvest_row_marks` at each such change. A poll reads that count too.
+  So a row change of a sibling process sends a frame, as on Postgres.
+- A slot of another host is not on this volume, so no poll reads it. Each
+  host with slot ownership adds the changes of the files that it drives to
+  its own row of `harvest_fleet_change_marks` on the control database. It
+  writes at most about five times each second. A poll reads the rows of
+  the other hosts, and counts the growth of each row. So a run on another
+  host sends a frame here within about one second plus the frame gap, as a
+  Postgres stream hears every node.
 - A file that moves between this process and a sibling can count one
   change twice. A frame is a hint to fetch the list again.
 
@@ -1922,6 +1943,9 @@ steps. Each body names the shard of each file that it reads.
   mount. A front runs no probe, because it writes through the driver of
   its sibling. A front does not know the scheduler state of that driver,
   so the schedule check fails only on a local driver with no scheduler.
+  In slot mode the file checks run on each slot file of the host too, as
+  a Postgres preflight runs them on each shard. Each merged check takes
+  the worst status and names each failed shard.
 
 ### Synthetic liveness canary
 
@@ -2073,9 +2097,10 @@ that replaces its live prior are such calls too. Each one also reports the
 unfinished update handlers of the run, as on Postgres. A pending cancel
 that ends a run that no drive can advance records the `cancelled`
 terminal, as the Postgres cancel route does. A parent-close cascade
-reports none for the children that it closes. Postgres reports them. A
-session acquire with an input that is not a session id fails the run, and
-neither backend records its terminal status.
+records the terminal of each child that it closes, and reports the
+unfinished update handlers of the child, as the Postgres cross-shard
+cascade does. A session acquire with an input that is not a session id
+fails the run. It records the `failed` terminal, as on Postgres.
 
 The engine recorder also gets `harvest.admission.gates_active`. A create
 and a lift on `/admin/gates` record it, as the Postgres routes do. The gate
@@ -2243,8 +2268,8 @@ reads merge the files and name the diverged queues and pairs.
   waiter. That covers a mutex release for the first waiter of the key, the
   close of an awaited run, and a task that the driver can claim again after
   a backoff, a rate limit refill or an operator resume. A task that a
-  concurrency cap or a cost hold skips stays ready, so its run publishes on
-  each pass. A settle that rolls back, such as a child over its quota,
+  concurrency cap or a cost hold skips does not end the wait, so its run
+  publishes again only when the gate lets a task go. A settle that rolls back, such as a child over its quota,
   parks nothing, so the run tries again after its backoff.
 - A run has one decision at a time. Input that arrives while it is out
   waits for its verdict. A verdict whose local activity ran settles with
@@ -2431,6 +2456,9 @@ coverage. So the body has the Postgres shape.
   the clear, so no codec decodes them.
 - A run over `max_bytes` is a failure in the body. The request still
   answers `200`.
+- A slot of another host is read through its owner. See
+  [Shard ids in slot mode](#shard-ids-in-slot-mode) for the bound on one
+  history.
 
 ### Replay sample export
 
@@ -3379,8 +3407,9 @@ it under `{path}/tenants/{key}/ui`:
 - `ui/workflows`: the runs, newest first, with the state, workflow and
   workflow id prefix filters, and a next-page link. A bad filter shows
   inline and is not applied. In slot mode the page merges the runs of each
-  slot file and the control file. A file that it cannot read shows the
-  partial banner of the Postgres page, with the shard of that file.
+  slot file and the control file. The owner of a slot of another host
+  reads that slot. A file that no owner can read shows the partial banner
+  of the Postgres page, with the shard of that file.
 - `ui/workflows/{id}`: the run, its input, output and error, its first 50
   children, and its history in pages of 100 events. It links to the JSON
   routes and to the timeline. When an archiver is set, the `404` page of a
@@ -3429,8 +3458,10 @@ it under `{path}/tenants/{key}/ui`:
   and goes back to the page.
 
 The pages render with the Postgres render functions, so the two backends
-show the same markup. A list reads every file of a slot fleet, and a page
-of one run or one schedule reads the file that holds it. A form post
+show the same markup. A list reads every file of a slot fleet. A slot of
+another host answers through its owner, by the inbox. A page of one run
+or one schedule reads the file that holds it. A slot that no host answers
+for shows as a shard that the page cannot read. A form post
 passes the same-origin check and the #1802 mutation gate, as on Postgres.
 `maud` escapes every stored value.
 
@@ -3582,7 +3613,7 @@ no-op would let an app believe a protection or a feature is on.
 | `harvest.sqlite.path`, `sqlite_per_tenant()` or `sqlite_slots` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_slots` together with `sqlite_per_tenant()` | both modes write slot keys to one wake table. See [Slot mode](#slot-mode) |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |
-| `harvest.worker_enabled = false` with no control database (no `database.url`) | [#3195](https://github.com/autumn-foundation/autumn-harvest/issues/3195): the boot fails with an error that names `database.url`. A front sends each write through the inbox of the control database, so it cannot run without one. Postgres has no such refusal. A role that turns off `harvest.worker`, `web` included, does not stop the driver ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)): only `harvest.worker_enabled = false` makes a front |
+| `harvest.worker_enabled = false` with per-tenant files and no control database (no `database.url`) | [#3195](https://github.com/autumn-foundation/autumn-harvest/issues/3195): the boot fails with an error that names `database.url`. A front sends each write through the inbox of the control database, so it cannot run without one. Postgres has no such refusal. A single file with no `database.url` keeps its inbox in a control file beside the Harvest file, so its front boots. A role that turns off `harvest.worker`, `web` included, does not stop the driver ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)): only `harvest.worker_enabled = false` makes a front |
 
 The `sqlite::parity` unit tests fail while the build refuses an option that
 `OPTION_GAPS` does not list with its issue. They cover the options of the
@@ -3602,21 +3633,18 @@ this backend does not have: `worker(..)` other than
 `max_workflow_pause_duration`, the durable-route limits, the status
 thresholds and `harvest.outbox.claim_ttl_ms`.
 
-`load_shed` does nothing on SQLite yet. This is a gap, not a design
-choice: the plugin accepts the option, but no sampler reads the backlog of
-a queue, so no start answers `429` for load. An app that needs load
-shedding runs on Postgres. Issue #3195 ports the sampler. See
+`load_shed` works on SQLite. The plugin samples the backlog of each
+Harvest file, and a shed API start answers the Postgres `429` with
+`Retry-After`. See
 [Automatic load shedding](operations/load-shedding.md#sqlite).
 
-A dispatched activity retries with no jitter on SQLite. A `RetryPolicy`
-with a `JitterPolicy` waits the base delay of the policy, and Postgres
-applies the seeded jitter. Issue #3195 ports it too. See
+A dispatched activity retries with the seeded jitter of Postgres. The
+seed comes from the run id and the activity id, so a retry of one
+activity waits the same delay on both backends. See
 [Retry jitter](retry-jitter.md#sqlite).
 
-A start-to-close timeout of an activity is terminal on SQLite. Postgres
-retries it per the retry policy. This backend seals the activity with
-`ActivityTimedOut { StartToClose }` and makes no retry. Issue #3195 ports
-the retry.
+A start-to-close timeout of an activity retries per the retry policy, as
+on Postgres. The last attempt records `ActivityTimedOut { StartToClose }`.
 
 `ramp_guard` runs on SQLite. The guard reads and clears each Harvest file,
 and writes its audit row to the control store. A slot of another host

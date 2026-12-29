@@ -708,7 +708,7 @@ pub(super) fn workflow_result_response(result: WorkflowResult) -> axum::response
 /// `Retry-After` carries the policy delay in whole seconds. The body names the
 /// shed queue. The `429` status tells a caller that overload refused the
 /// start, not a manual gate.
-pub(super) fn load_shed_response(
+pub fn load_shed_response(
     queue: &str,
     oldest_pending_age_secs: u64,
     retry_after_secs: u64,

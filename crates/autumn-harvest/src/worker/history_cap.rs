@@ -54,7 +54,7 @@ pub async fn move_workflow_to_dlq_for_history_cap(
     codecs: &crate::payload_codec::PayloadCodecs,
 ) -> HarvestResult<(
     Vec<DeferredTriggerStart>,
-    Vec<(ExecutionId, String)>,
+    Vec<crate::execution::DeferredCheck>,
     Vec<crate::execution::StartCancelledRun>,
 )> {
     dead_letter_for_history_cap(
@@ -92,7 +92,7 @@ async fn dead_letter_for_history_cap(
     boundary: Option<&WorkflowEvent>,
 ) -> HarvestResult<(
     Vec<DeferredTriggerStart>,
-    Vec<(ExecutionId, String)>,
+    Vec<crate::execution::DeferredCheck>,
     Vec<crate::execution::StartCancelledRun>,
 )> {
     // Issue #1815: the cap failure's write is an outcome persist.

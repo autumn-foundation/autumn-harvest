@@ -144,31 +144,47 @@ fn identifiers() {
     assert!(!is_identifier("2x"));
     assert!(!is_identifier("a-b"));
     assert!(!is_identifier("in"));
+    assert!(!is_identifier("is"));
+    assert!(!is_identifier("yield"));
     assert!(!is_identifier("upstream"));
     assert!(!is_identifier("is"));
 }
 
-/// Each name of up to two characters that passes [`is_identifier`] also
-/// compiles as a name in a condition. Rhai reserves short words such as
-/// `is`, so a gap in [`RESERVED`] makes a valid node id fail its condition.
+/// Each short name that [`is_identifier`] accepts compiles as a condition
+/// name. Rhai reserves some words that are not keywords, such as `is`.
 #[test]
-fn each_short_identifier_compiles_in_a_condition() {
-    let first = ('a'..='z').chain('A'..='Z');
-    let rest: Vec<char> = ('a'..='z')
-        .chain('A'..='Z')
-        .chain('0'..='9')
-        .chain(['_'])
-        .collect();
-    let names = first.flat_map(|a| {
-        std::iter::once(a.to_string()).chain(rest.iter().map(move |b| format!("{a}{b}")))
-    });
-    for name in names.filter(|name| is_identifier(name)) {
-        let source = format!("{name} != ()");
-        assert!(
-            Condition::compile(&source, &[name.as_str()]).is_ok(),
-            "{name} passes is_identifier but does not compile"
-        );
+fn each_accepted_short_name_compiles() {
+    let tail: Vec<char> = ('a'..='z').chain('0'..='9').chain(['_']).collect();
+    let mut names = Vec::new();
+    for first in 'a'..='z' {
+        names.push(first.to_string());
+        for second in &tail {
+            names.push(format!("{first}{second}"));
+            for third in &tail {
+                names.push(format!("{first}{second}{third}"));
+            }
+        }
     }
+    for name in names.iter().filter(|n| is_identifier(n)) {
+        let compiled = Condition::compile(&format!("{name} != ()"), &[name.as_str()]);
+        assert!(compiled.is_ok(), "{name}: {compiled:?}");
+    }
+}
+
+/// The engine takes each name that `is_identifier` accepts. The test tries
+/// every short lowercase name, because `RESERVED` is a copy of the engine
+/// list and once missed `is`.
+#[test]
+fn a_condition_can_use_each_short_identifier() {
+    let letters = || (b'a'..=b'z').map(char::from);
+    let pairs = letters().flat_map(|a| letters().map(move |b| format!("{a}{b}")));
+    let refused: Vec<String> = letters()
+        .map(String::from)
+        .chain(pairs)
+        .filter(|name| is_identifier(name))
+        .filter(|name| Condition::compile(&format!("{name} != ()"), &[name.as_str()]).is_err())
+        .collect();
+    assert!(refused.is_empty(), "the engine refuses {refused:?}");
 }
 
 /// The `=` pin in `Cargo.toml` and the lock file name the release that

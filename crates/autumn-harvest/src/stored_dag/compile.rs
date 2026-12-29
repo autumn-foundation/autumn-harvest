@@ -76,14 +76,15 @@ impl StoredDagDocument {
                     node: name.to_string(),
                 });
             }
+            let dispatch = task.dispatch_name().unwrap_or_default();
             let handle = match (&task.signal_gate, &task.map_over) {
                 (Some(gate), _) => Handle::Plain(add_gate(&mut builder, gate)),
                 (None, Some(_)) => {
-                    let mapped = builder.map_activity_named(name);
+                    let mapped = builder.map_activity_named(dispatch);
                     let plain = mapped.task_ref();
                     Handle::Mapped(mapped, plain)
                 }
-                (None, None) => Handle::Plain(builder.activity_named(name)),
+                (None, None) => Handle::Plain(builder.activity_named(dispatch)),
             };
             handles.push(handle);
         }
@@ -124,6 +125,18 @@ impl StoredDagDocument {
                         node.input_from_aliased(&pairs)
                     }
                 };
+            }
+            if let Some(with) = &task.with {
+                let template = crate::dag_template::Template::parse(with).map_err(|e| {
+                    StoredDagError::Build(crate::dag::DagBuildError::InvalidInputTemplate {
+                        task: task.dispatch_name().unwrap_or_default(),
+                        message: e.to_string(),
+                    })
+                })?;
+                for source in template.node_names() {
+                    node = node.upstream(&lookup(name, source)?);
+                }
+                node = node.with_input(with.clone());
             }
             if let (Handle::Mapped(mapped, _), Some(source)) = (handle, &task.map_over) {
                 let _ = mapped.clone().over(&lookup(name, source)?);
@@ -190,6 +203,22 @@ fn check_task(index: usize, task: &StoredTask) -> Result<(), StoredDagError> {
         return Err(StoredDagError::NodeKind { index });
     };
     check_name("node", name)?;
+    // The mark splits a dispatched name into its activity and its node, so
+    // neither part can hold it.
+    for (kind, part) in [
+        ("activity", task.activity.as_deref()),
+        ("node id", task.id.as_deref()),
+    ] {
+        if let Some(part) = part {
+            check_name(kind, part)?;
+            if part.contains(crate::dag::NODE_ID_MARK) {
+                return Err(StoredDagError::InvalidName {
+                    kind,
+                    name: part.to_string(),
+                });
+            }
+        }
+    }
     if let Some(queue) = &task.queue {
         check_name("queue", queue)?;
     }
@@ -200,11 +229,13 @@ fn check_task(index: usize, task: &StoredTask) -> Result<(), StoredDagError> {
         let misplaced = [
             ("map_over", task.map_over.is_some()),
             ("input_from", task.input_from.is_some()),
+            ("with", task.with.is_some()),
             ("retry", task.retry.is_some()),
             ("timeout", task.timeout.is_some()),
             ("queue", task.queue.is_some()),
             ("map_failure", task.map_failure.is_some()),
             ("compensate", task.compensate.is_some()),
+            ("id", task.id.is_some()),
         ];
         if let Some((field, _)) = misplaced.iter().find(|(_, set)| *set) {
             return Err(StoredDagError::GateField {
@@ -272,7 +303,7 @@ impl StoredDagDocument {
         definition: &DagDefinition,
     ) -> Result<Self, StoredDagError> {
         let tasks = definition.tasks();
-        let names: Vec<&str> = tasks.iter().map(|t| t.activity_name.as_str()).collect();
+        let names: Vec<&str> = tasks.iter().map(crate::dag::DagTask::node_name).collect();
         let mut seen = std::collections::HashSet::new();
         for task_name in &names {
             if !seen.insert(*task_name) {
@@ -285,7 +316,8 @@ impl StoredDagDocument {
 
         let mut out = Vec::with_capacity(tasks.len());
         for task in tasks {
-            let node = task.activity_name.as_str();
+            let node = task.node_name();
+            let activity = crate::dag::base_activity_name(&task.activity_name);
             let when = match &task.condition {
                 None => None,
                 Some(condition) => {
@@ -319,23 +351,14 @@ impl StoredDagDocument {
                 });
                 continue;
             }
-            let input_from = task.input_from.as_ref().map(|binding| match binding {
-                DagInputBinding::Single(i) => StoredInput::One(name_of(*i)),
-                DagInputBinding::Merged(sources)
-                    if sources.iter().all(|s| s.key == name_of(s.upstream_index)) =>
-                {
-                    StoredInput::All(sources.iter().map(|s| name_of(s.upstream_index)).collect())
-                }
-                DagInputBinding::Merged(sources) => StoredInput::Aliased(
-                    sources
-                        .iter()
-                        .map(|s| (s.key.clone(), name_of(s.upstream_index)))
-                        .collect::<BTreeMap<_, _>>(),
-                ),
-            });
+            let (input_from, with) = stored_input(task.input_from.as_ref(), &name_of);
             let map_over = task.map_upstream.map(name_of);
             out.push(StoredTask {
-                activity: Some(node.to_string()),
+                id: task
+                    .activity_name
+                    .contains(crate::dag::NODE_ID_MARK)
+                    .then(|| node.to_string()),
+                activity: Some(activity.to_string()),
                 map_failure: (map_over.is_some()
                     && task.map_failure_policy != MapFailurePolicy::FailFast)
                     .then_some(task.map_failure_policy),
@@ -344,6 +367,7 @@ impl StoredDagDocument {
                 trigger_rule,
                 when,
                 input_from,
+                with,
                 retry: task
                     .retry_policy
                     .as_ref()
@@ -382,5 +406,33 @@ impl StoredDagDocument {
         (info.builder)(&mut builder);
         let definition = builder.build().map_err(StoredDagError::Build)?;
         Self::from_definition(info.name, info.default_queue, &definition)
+    }
+}
+
+/// The `input_from` and the `with` of a document task, from the binding of a
+/// compiled task.
+fn stored_input(
+    binding: Option<&DagInputBinding>,
+    name_of: &dyn Fn(usize) -> String,
+) -> (Option<StoredInput>, Option<serde_json::Value>) {
+    match binding {
+        None => (None, None),
+        Some(DagInputBinding::Template(template)) => {
+            (None, Some(template.template.source().clone()))
+        }
+        Some(DagInputBinding::Single(i)) => (Some(StoredInput::One(name_of(*i))), None),
+        Some(DagInputBinding::Merged(sources))
+            if sources.iter().all(|s| s.key == name_of(s.upstream_index)) =>
+        {
+            let all = sources.iter().map(|s| name_of(s.upstream_index)).collect();
+            (Some(StoredInput::All(all)), None)
+        }
+        Some(DagInputBinding::Merged(sources)) => {
+            let aliased = sources
+                .iter()
+                .map(|s| (s.key.clone(), name_of(s.upstream_index)))
+                .collect::<BTreeMap<_, _>>();
+            (Some(StoredInput::Aliased(aliased)), None)
+        }
     }
 }

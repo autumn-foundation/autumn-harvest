@@ -41,6 +41,8 @@ use autumn_harvest_sqlite::{Admission, RunState, SqliteError, SqliteRuntime, Sta
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
+use super::dispatch_support::end_breaker_cooldown;
+
 /// 2026-01-01T00:00:00Z in epoch milliseconds.
 const T0: i64 = 1_767_225_600_000;
 
@@ -154,7 +156,7 @@ async fn lm_panics(_ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
 #[activity(circuit_breaker = CircuitBreakerPolicy::new(
     2,
     Duration::from_secs(30),
-    Duration::from_millis(300)
+    Duration::from_secs(60)
 ))]
 async fn lm_charge(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
@@ -613,11 +615,11 @@ async fn a_breaker_records_its_trip_its_deferrals_and_its_close() {
         "an open breaker defers the task"
     );
 
-    // The cooldown runs on the real clock, and the deferred task waits on
-    // the runtime clock. So both move past the cooldown.
+    // The deferred task waits on the runtime clock, so that clock moves past
+    // the cooldown too.
     failing.store(false, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(450)).await;
-    f.advance(1_000);
+    end_breaker_cooldown(&f.rt, "lm_charge");
+    f.advance(60_000);
     let state = f.rt.run_until_blocked(exec).await.unwrap();
     assert!(
         matches!(state, RunState::Completed(ref v) if v == &json!("completed 5")),

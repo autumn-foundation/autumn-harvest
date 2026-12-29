@@ -27,7 +27,7 @@ use autumn_harvest::payload_codec::{LossyDecodeOutcome, PayloadCodecs};
 use autumn_harvest::version_gate_retirement::{RetirementCheckShardRow, SAMPLE_BLOCKER_LIMIT};
 use autumn_harvest::version_usage::{VersionExecutionStateGroup, VersionUsageShardRow};
 use autumn_harvest::{ExecutionId, HarvestError, WorkflowEvent};
-use autumn_harvest_sqlite::{MarkerVersion, SqliteError, VersionMarkerRow};
+use autumn_harvest_sqlite::{MarkerVersion, VersionMarkerRow};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use autumn_web::session::Session;
@@ -42,6 +42,7 @@ use serde::Deserialize;
 
 use super::HarvestSqlite;
 use super::api::{ApiState, map_error, parse_exec};
+use super::owned_reads::FileRead;
 use crate::api::HarvestApiState;
 use crate::replay_diagnosis::ReplayDiagnosisResponse;
 use crate::shard_fanout::ShardObservation;
@@ -94,27 +95,29 @@ const fn in_group(group: VersionExecutionStateGroup, terminal: bool) -> bool {
     }
 }
 
-/// Run `read` on each file, by its shard. A `shard_id` filter keeps the
-/// observation of that shard only. A filter that names no file gives one
-/// unavailable shard, as a shard with no pool does on Postgres.
-async fn observe<R, F>(
+/// Read each file with `read`, and map each answer of a file with its
+/// shard. A slot of another host answers through its owner, as Postgres
+/// reads each shard.
+///
+/// `shard_filter` keeps one shard only. A filter that names no shard of
+/// the request reads as an unavailable shard, as a Postgres pool with no
+/// such shard does.
+async fn observe<W, R>(
     state: &ApiState,
     shard_filter: Option<i32>,
-    read: F,
+    read: FileRead,
+    map: impl Fn(W, i32) -> Vec<R>,
 ) -> Vec<ShardObservation<R>>
 where
-    R: Send + 'static,
-    F: Fn(&autumn_harvest_sqlite::SqliteReader, i32) -> Result<Vec<R>, SqliteError>
-        + Clone
-        + Send
-        + Sync
-        + 'static,
+    W: serde::de::DeserializeOwned,
 {
-    let observations = super::fanout::observe(state, |shard, handle| {
-        let read = read.clone();
-        async move { handle.read(move |reader| read(reader, shard)).await }
+    let answers: Vec<ShardObservation<W>> = super::fanout::observe_read_some(state, |shard| {
+        shard_filter
+            .is_none_or(|wanted| wanted == shard)
+            .then(|| read.clone())
     })
     .await;
+    let observations = super::fanout::flat_rows(answers, |shard, answer| map(answer, shard));
     let Some(shard_id) = shard_filter else {
         return observations;
     };
@@ -143,10 +146,18 @@ async fn version_usage(
     let group = state_group(query.state_group.as_deref())?;
     let (workflow_name, change_id) = (query.workflow_name.clone(), query.change_id.clone());
     let recorded_version = query.recorded_version;
-    let observations = observe(&state, query.shard_id, move |reader, shard| {
-        let markers = reader.version_markers(workflow_name.as_deref(), change_id.as_deref())?;
-        Ok(usage_rows(&markers, recorded_version, group, shard))
-    })
+    let read = FileRead::VersionMarkers {
+        workflow_name,
+        change_id,
+    };
+    let observations = observe(
+        &state,
+        query.shard_id,
+        read,
+        |markers: Vec<VersionMarkerRow>, shard| {
+            usage_rows(&markers, recorded_version, group, shard)
+        },
+    )
     .await;
     Ok(Json(crate::version_usage::build_report_from_observations(
         observed_at,
@@ -275,31 +286,33 @@ async fn retirement_check(
     let group = state_group(query.state_group.as_deref())?;
     let (workflow_name, change_id) = (query.workflow_name.clone(), query.change_id.clone());
     let min_safe_version = query.min_safe_version;
-    let observations = observe(&state, query.shard_id, move |reader, shard| {
-        let markers = reader.version_markers(workflow_name.as_deref(), Some(&change_id))?;
-        let pre_gate = match workflow_name.as_deref() {
-            Some(name) => reader.runs_without_marker(name, &change_id)?,
-            None => Vec::new(),
-        };
-        let pre_gate = pre_gate
-            .into_iter()
-            .map(|run| VersionMarkerRow {
-                exec_id: run.exec_id,
-                workflow_name: workflow_name.clone().unwrap_or_default(),
-                terminal: run.terminal,
-                started_at: run.started_at,
-                change_id: change_id.clone(),
-                version: MarkerVersion::Plain(0),
-            })
-            .collect::<Vec<_>>();
-        Ok(retirement_rows(
-            &markers,
-            &pre_gate,
-            min_safe_version,
-            group,
-            shard,
-        ))
-    })
+    let read = FileRead::MarkersAndPreGate {
+        workflow_name: workflow_name.clone(),
+        change_id: change_id.clone(),
+    };
+    let observations = observe(
+        &state,
+        query.shard_id,
+        read,
+        |(markers, pre_gate): (
+            Vec<VersionMarkerRow>,
+            Vec<autumn_harvest_sqlite::RunStartRow>,
+        ),
+         shard| {
+            let pre_gate = pre_gate
+                .into_iter()
+                .map(|run| VersionMarkerRow {
+                    exec_id: run.exec_id,
+                    workflow_name: workflow_name.clone().unwrap_or_default(),
+                    terminal: run.terminal,
+                    started_at: run.started_at,
+                    change_id: change_id.clone(),
+                    version: MarkerVersion::Plain(0),
+                })
+                .collect::<Vec<_>>();
+            retirement_rows(&markers, &pre_gate, min_safe_version, group, shard)
+        },
+    )
     .await;
     Ok(Json(
         crate::version_gate_retirement::build_report_from_observations(
@@ -398,10 +411,11 @@ async fn reachability(
         .chain(catalog.dags.iter().map(|dag| dag.name.to_owned()))
         .collect();
     let filter = query.workflow_type.clone();
-    let observations = observe(&state, None, move |reader, _| {
-        reader.open_runs_by_workflow(filter.as_deref(), REACHABILITY_SAMPLE_CAP)
-    })
-    .await;
+    let read = FileRead::OpenRunsByWorkflow {
+        workflow_type: filter,
+        sample_cap: REACHABILITY_SAMPLE_CAP,
+    };
+    let observations = observe(&state, None, read, |row, _| vec![row]).await;
     Ok(Json(
         crate::workflow_reachability::build_report_from_observations(
             observed_at,
@@ -614,46 +628,113 @@ async fn replay_canary(
     result.map(Json).map_err(map_error)
 }
 
+/// A replay of one sampled run: its workflow name, its id and its report.
+pub(super) type CanaryResult = (String, ExecutionId, autumn_harvest::testing::ReplayReport);
+
 /// The sample and the replays of one canary. The sample reads every file,
 /// so a slot-mode canary sees the runs of each slot. A file that cannot be
 /// read fails the canary, so a report never reads as clean over it.
+///
+/// It reads in two steps. The candidates of each file come first, with no
+/// history. Then the owner of each file replays the runs of the sample in
+/// that file and answers the reports only. So a slot of another host joins
+/// the sample, and no history crosses the inbox.
 async fn run_replay_canary(
     state: &ApiState,
     handle: &HarvestSqlite,
     options: autumn_harvest::testing::ReplayCanaryOptions,
 ) -> Result<autumn_harvest::testing::ReplayCanaryReport, super::HarvestSqliteError> {
-    use futures::StreamExt as _;
-
     let sample_size = options.effective_sample_size();
     let catalog = handle.catalog();
     let dags = catalog.dags.iter().map(|dag| dag.name.to_owned());
     let skipped = autumn_harvest::testing::canary_skipped_names(dags, |name| {
         catalog.workflows.iter().any(|info| info.name == name)
     });
-    let (workflow_name, queue_name) = (options.workflow_name, options.queue_name);
+    let candidates: Vec<ShardObservation<Vec<autumn_harvest_sqlite::CanaryCandidate>>> =
+        super::fanout::observe_read(state, |_| FileRead::CanaryCandidates {
+            workflow_name: options.workflow_name.clone(),
+            queue_name: options.queue_name.clone(),
+            skipped: skipped.clone(),
+            limit: sample_size.saturating_add(1),
+        })
+        .await;
     let mut rows = Vec::new();
-    let mut files = super::fanout::files(state, false);
-    while let Some(file) = files.next().await {
-        let Some(file) = file.file? else {
-            continue;
-        };
-        let (workflow_name, skipped) = (workflow_name.clone(), skipped.clone());
-        let queue_name = queue_name.clone();
-        let read = file.read(move |reader| {
-            reader.canary_sample(
-                workflow_name.as_deref(),
-                queue_name.as_deref(),
-                &skipped,
-                sample_size.saturating_add(1),
-            )
-        });
-        rows.extend(read.await?);
+    for observation in candidates {
+        if let Some(error) = observation.error {
+            return Err(super::HarvestSqliteError::Read(format!(
+                "shard {}: {error}",
+                observation.shard_id
+            )));
+        }
+        let shard = observation.shard_id;
+        rows.extend(
+            observation
+                .rows
+                .into_iter()
+                .flatten()
+                .map(|row| (shard, row)),
+        );
     }
     let (sample, truncated) =
-        autumn_harvest::testing::select_canary_sample(rows, sample_size, |row| {
+        autumn_harvest::testing::select_canary_sample(rows, sample_size, |(_, row)| {
             (row.started_at, row.exec_id.as_uuid())
         });
 
+    let mut by_shard: BTreeMap<i32, Vec<(ExecutionId, String)>> = BTreeMap::new();
+    for (shard, row) in &sample {
+        by_shard
+            .entry(*shard)
+            .or_default()
+            .push((row.exec_id, row.workflow_name.clone()));
+    }
+    let replays: Vec<ShardObservation<Vec<CanaryResult>>> =
+        super::fanout::observe_read_some(state, |shard| {
+            by_shard
+                .get(&shard)
+                .map(|runs| FileRead::CanaryReplay { runs: runs.clone() })
+        })
+        .await;
+    let mut reports: std::collections::HashMap<ExecutionId, autumn_harvest::testing::ReplayReport> =
+        std::collections::HashMap::new();
+    for observation in replays {
+        if let Some(error) = observation.error {
+            // A file whose owner cannot replay fails each run of it.
+            for (exec, _) in by_shard.get(&observation.shard_id).into_iter().flatten() {
+                let failure = autumn_harvest::testing::canary_loading_failure(*exec, &error);
+                reports.insert(*exec, failure);
+            }
+            continue;
+        }
+        for (_, exec, report) in observation.rows.into_iter().flatten() {
+            reports.insert(exec, report);
+        }
+    }
+    let results = sample.into_iter().map(|(_, row)| {
+        let report = reports.remove(&row.exec_id).unwrap_or_else(|| {
+            autumn_harvest::testing::canary_loading_failure(row.exec_id, "the owner sent no report")
+        });
+        (row.workflow_name, row.exec_id, report)
+    });
+    Ok(autumn_harvest::testing::fold_canary_reports(
+        results, truncated,
+    ))
+}
+
+/// Replay each run of `runs` in the file `handle`, for the canary.
+///
+/// The owner of the file runs it, so the history stays in its process. A
+/// run whose history cannot load fails its own report only, as on Postgres.
+///
+/// # Errors
+///
+/// Returns the error of the replay settings read or of the history read.
+pub(super) async fn replay_canary_runs(
+    handle: &HarvestSqlite,
+    runs: Vec<(ExecutionId, String)>,
+) -> Result<Vec<CanaryResult>, super::HarvestSqliteError> {
+    use futures::StreamExt as _;
+
+    let catalog = handle.catalog();
     let (history_policy, _) = replay_settings(handle).await?;
     let mut replayer = autumn_harvest::testing::WorkflowReplayer::new()
         .with_shared_state(catalog.state())
@@ -661,27 +742,32 @@ async fn run_replay_canary(
     for info in &catalog.workflows {
         replayer = replayer.register_fn(info.name.to_owned(), info.handler);
     }
+    let inputs = handle
+        .read(move |reader| {
+            Ok(runs
+                .into_iter()
+                .map(|(exec, name)| (exec, name, reader.replay_input(exec)))
+                .collect::<Vec<_>>())
+        })
+        .await?;
     let replayer = &replayer;
-    let results = futures::stream::iter(sample)
-        .map(|row| async move {
-            let report = match row.replay {
+    Ok(futures::stream::iter(inputs)
+        .map(|(exec, name, replay)| async move {
+            let report = match replay {
                 Ok(replay) => {
                     let workflow_id = replay.workflow_id().to_owned();
                     let events = replay.history().to_vec();
                     let headers = replay.context_headers().cloned();
-                    let snapshot = snapshot(row.exec_id, workflow_id, &replay, headers, events);
+                    let snapshot = snapshot(exec, workflow_id, &replay, headers, events);
                     replayer.replay_canary_snapshot(snapshot).await
                 }
-                Err(error) => autumn_harvest::testing::canary_loading_failure(row.exec_id, error),
+                Err(error) => autumn_harvest::testing::canary_loading_failure(exec, error),
             };
-            (row.workflow_name, row.exec_id, report)
+            (name, exec, report)
         })
         .buffered(CANARY_CONCURRENCY)
         .collect::<Vec<_>>()
-        .await;
-    Ok(autumn_harvest::testing::fold_canary_reports(
-        results, truncated,
-    ))
+        .await)
 }
 
 /// The route template of the diagnosis, for its decode audit row.

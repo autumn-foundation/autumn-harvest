@@ -13,7 +13,7 @@ use rusqlite::{Connection, params};
 use crate::error::SqliteResult;
 
 /// The filters of one batch history export.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct HistoryExportFilter {
     /// Only runs of this workflow type.
     pub workflow_name: Option<String>,
@@ -28,7 +28,7 @@ pub struct HistoryExportFilter {
 }
 
 /// One run that the batch history export selects.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HistoryExportRow {
     /// The run.
     pub exec_id: autumn_harvest::ExecutionId,
@@ -130,7 +130,7 @@ fn parse_exec(text: &str, column: &'static str) -> SqliteResult<autumn_harvest::
 }
 
 /// The filters of one stratified sample read.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HistorySampleFilter {
     /// Only runs in one of these states. The plugin passes in-flight states
     /// only.
@@ -146,7 +146,7 @@ pub struct HistorySampleFilter {
 }
 
 /// One run that the stratified sample read selects.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HistorySampleRow {
     /// The run.
     pub exec_id: autumn_harvest::ExecutionId,

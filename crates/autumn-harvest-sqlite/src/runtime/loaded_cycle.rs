@@ -968,18 +968,7 @@ impl SqliteRuntime {
                 // terminal event, in command order, inside the SAME transaction —
                 // mirroring the Postgres `persist_terminal_outcome_commands`.
                 let drain = TerminalDrain {
-                    registry: composition::Registry {
-                        workflows: &self.workflows,
-                        policies: &self.workflow_policies,
-                        ceilings: self.run_ceilings,
-                        fire: Fire::All(&effects),
-                        metrics: effects.metrics,
-                        delivery: super::delivery_of(
-                            self.shard_identity.as_ref(),
-                            self.fleet_occupancy.is_some(),
-                        ),
-                        frozen: self.remote_decisions.frozen.as_ref(),
-                    },
+                    registry: effects.registry(&self.workflows),
                     history,
                     cycle: TerminalCycle::Completing,
                     now: decided_at,

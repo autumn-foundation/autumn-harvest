@@ -638,6 +638,24 @@ pub(crate) fn mark_attempt_recorded(conn: &Connection, task_id: &str) -> SqliteR
     Ok(())
 }
 
+/// Mark that a reclaim records the attempt metrics of the current remote
+/// claim of `task_id`, inside the transaction that gives the claim back.
+/// Returns `false` when another path recorded them already, see
+/// [`mark_attempt_recorded`].
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub(crate) fn mark_unrecorded_attempt(conn: &Connection, task_id: &str) -> SqliteResult<bool> {
+    let changed = conn
+        .prepare_cached(
+            "UPDATE harvest_tasks SET remote_attempt_recorded = 1 \
+             WHERE task_id = ?1 AND remote_attempt_recorded = 0",
+        )?
+        .execute(params![task_id])?;
+    Ok(changed > 0)
+}
+
 /// Take the attempt of the remote claim `key` that another path took, if no
 /// driver recorded it yet. Returns the activity name and the queue of the
 /// task. The caller then records the attempt.
@@ -934,23 +952,34 @@ pub(crate) fn clear_start_deadline(conn: &Connection, task_id: &str) -> SqliteRe
 
 /// Write the activity dead letter of the task `task_id`, with `error` at
 /// `failed_at` epoch microseconds. The row copies the triage tags, the type
-/// and the quota key of the run, as a run dead letter does.
+/// and the quota key of the run, as a run dead letter does. The input keeps
+/// one envelope layer under the shared `dead_letter_input` rule, as the
+/// Postgres `dead_letter_with_codecs` keeps it. An input that does not
+/// decode stays as it is.
 ///
 /// # Errors
 ///
-/// Returns a persistence error.
+/// Returns a persistence error, or the codec error when the input cannot be
+/// encoded.
 pub(crate) fn dead_letter(
     conn: &Connection,
+    codecs: &autumn_harvest::payload_codec::PayloadCodecs,
     task_id: &str,
     error: &str,
     failed_at: i64,
 ) -> SqliteResult<()> {
+    let stored: String = conn
+        .prepare_cached("SELECT input_json FROM harvest_tasks WHERE task_id = ?1")?
+        .query_row(params![task_id], |row| row.get(0))?;
+    let stored: serde_json::Value = serde_json::from_str(&stored)?;
+    let input = autumn_harvest::dlq_model::dead_letter_input(codecs, &stored)
+        .map_err(crate::codec::user_error)?;
     conn.prepare_cached(
         "INSERT INTO harvest_dead_letters \
            (id, original_task_id, queue_name, task_type, exec_id, activity_name, \
             input_json, error, attempts, failed_at, owner, severity, workflow_name, \
             quota_key) \
-         SELECT ?2, t.task_id, t.queue, 'activity', t.exec_id, t.name, t.input_json, ?3, \
+         SELECT ?2, t.task_id, t.queue, 'activity', t.exec_id, t.name, ?5, ?3, \
                 t.attempt + 1, ?4, e.owner, e.severity, e.workflow_name, e.quota_key \
            FROM harvest_tasks t JOIN harvest_executions e ON e.exec_id = t.exec_id \
           WHERE t.task_id = ?1",
@@ -959,7 +988,8 @@ pub(crate) fn dead_letter(
         task_id,
         uuid::Uuid::new_v4().to_string(),
         error,
-        failed_at
+        failed_at,
+        input.to_string()
     ])?;
     Ok(())
 }

@@ -461,9 +461,7 @@ impl WorkflowContext {
                     self.check_payload_depth(PayloadKind::ActivityInput, Some(name), input)?;
                     let effective_cap = {
                         let global = self.payload_max_activity_input;
-                        self.activity_input_cap_overrides
-                            .get(name)
-                            .copied()
+                        self.activity_input_override(name)
                             .map_or(global, |ov| global.max(ov))
                     };
                     let observed = serde_json::to_string(input).map_or(0, |s| s.len() as u64);

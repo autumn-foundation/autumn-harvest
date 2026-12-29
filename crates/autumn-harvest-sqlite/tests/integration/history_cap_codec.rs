@@ -451,6 +451,7 @@ fn start_request(workflow_id: &str, update_id: UpdateId, input: Value) -> Update
         idempotency_key: None,
         tenant: None,
         queue: None,
+        load_shed: false,
     }
 }
 

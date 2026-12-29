@@ -2098,6 +2098,117 @@ async fn a_pause_in_a_failed_local_attempt_holds_the_retry() {
     );
 }
 
+/// Fires when the first body of [`attempt_pause_local`] starts.
+static ATTEMPT_PAUSE_STARTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Lets the first body of [`attempt_pause_local`] end.
+static ATTEMPT_PAUSE_RELEASE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// The start times of the bodies of [`attempt_pause_local`].
+static ATTEMPT_PAUSE_RUNS: std::sync::Mutex<Vec<std::time::Instant>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The backoff of [`attempt_pause_wf`].
+const ATTEMPT_PAUSE_BACKOFF: Duration = Duration::from_secs(4);
+
+/// Local activity handler whose first body waits for the test, then fails.
+/// A later body succeeds at once.
+fn attempt_pause_local<'a>(
+    _ctx: &'a autumn_harvest::ActivityContext,
+    _input: Value,
+) -> Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        let run = {
+            let mut runs = ATTEMPT_PAUSE_RUNS.lock().expect("lock");
+            runs.push(std::time::Instant::now());
+            runs.len()
+        };
+        if run == 1 {
+            ATTEMPT_PAUSE_STARTED.notify_one();
+            ATTEMPT_PAUSE_RELEASE.notified().await;
+            return Err("the first attempt fails".to_string());
+        }
+        Ok(serde_json::json!("retried"))
+    })
+}
+
+/// Runs [`attempt_pause_local`] with three attempts and a fixed backoff.
+fn attempt_pause_wf<'a>(
+    ctx: &'a WorkflowContext,
+    _input: Value,
+) -> Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        ctx.execute_local_activity_raw(
+            "attempt_pause_local",
+            Value::Null,
+            Some(
+                autumn_harvest::policy::RetryPolicy::fixed(3, ATTEMPT_PAUSE_BACKOFF)
+                    .with_jitter(autumn_harvest::policy::JitterPolicy::None),
+            ),
+            Some(30),
+        )
+        .await
+        .map_err(|e| e.to_string())
+    })
+}
+
+/// A pause that lands in a failed local attempt keeps the backoff of the
+/// retry.
+///
+/// The cycle parks the run before the backoff. A resume at once must not
+/// skip it: the resumed cycle waits the rest of the backoff, from the
+/// failure. So the second body starts no earlier than the backoff after
+/// the first failure. The `SQLite` driver stores the retry time, so a resume
+/// there waits for it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_after_a_failed_local_attempt_keeps_its_backoff() {
+    let (url, _c) = setup().await;
+    let mut conn = connect(&url).await;
+    let exec_id = start(&mut conn, "attempt_pause_wf", "local-pause-attempt-backoff").await;
+
+    let registry = Arc::new(HandlerRegistry::new(
+        vec![wf_info("attempt_pause_wf", attempt_pause_wf)],
+        vec![local_info("attempt_pause_local", attempt_pause_local)],
+    ));
+    let worker = Arc::new(make_worker(registry));
+    let pool = build_pool(&url);
+    let runner = Arc::clone(&worker);
+    let handle = tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(40), runner.run(&pool)).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(30), ATTEMPT_PAUSE_STARTED.notified())
+        .await
+        .expect("the body starts");
+    pause_workflow_execution(&mut conn, exec_id, Some("contain"), "oncall", &NoOpMetrics)
+        .await
+        .expect("pause should succeed");
+    ATTEMPT_PAUSE_RELEASE.notify_one();
+    wait_for_event(&mut conn, exec_id, |e| {
+        matches!(e, WorkflowEvent::LocalActivityFailed { .. })
+    })
+    .await;
+    let failed_at = std::time::Instant::now();
+    wait_for_state(&mut conn, exec_id, &["PAUSED"]).await;
+
+    resume_workflow_execution(&mut conn, exec_id, "oncall", &NoOpMetrics)
+        .await
+        .expect("resume should succeed");
+    wait_for_state(&mut conn, exec_id, &["COMPLETED", "FAILED"]).await;
+    worker.shutdown();
+    let _ = handle.await;
+
+    assert_eq!(get_state(&mut conn, exec_id).await, "COMPLETED");
+    let runs = ATTEMPT_PAUSE_RUNS.lock().expect("lock").clone();
+    assert_eq!(runs.len(), 2, "the resume runs the second attempt");
+    // The failure lands a little before the test sees it. Allow one second.
+    let waited = runs[1].saturating_duration_since(failed_at);
+    assert!(
+        waited + Duration::from_secs(1) >= ATTEMPT_PAUSE_BACKOFF,
+        "the second attempt waits the backoff after the failure, waited {waited:?}"
+    );
+}
+
 /// Fires when the body of [`first_in_pause_local`] starts.
 static FIRST_IN_PAUSE_STARTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 

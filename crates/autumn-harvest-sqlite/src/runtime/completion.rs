@@ -39,7 +39,6 @@
 
 use std::collections::HashMap;
 
-use autumn_harvest::WorkflowIdReusePolicy;
 use autumn_harvest::completion_callback::{
     CallbackRuntimeConfig, DeliveryFacts, plan_deliveries, stored_callback_targets_text,
 };
@@ -51,13 +50,15 @@ use autumn_harvest::event::ForkEffects;
 use autumn_harvest::info::WorkflowInfo;
 use autumn_harvest::payload_codec::PayloadCodecs;
 use autumn_harvest::telemetry::MetricsRecorder;
-use autumn_harvest::types::{ExecutionId, StartSource};
+use autumn_harvest::types::{ExecutionId, ShardId, StartSource};
+use autumn_harvest::{WorkflowHandlerFn, WorkflowIdReusePolicy};
 use rusqlite::Connection;
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::completion_callback::{DeliveryRun, insert_delivery};
 use crate::completion_trigger::{self as stored, NewOutboxRow, SourceRun, TriggerFire};
+use crate::composition::{Delivery, Registry};
 use crate::error::{SqliteError, SqliteResult};
 use crate::remote_decision::FrozenRun;
 use crate::shard_identity::IdMint;
@@ -101,6 +102,34 @@ pub struct TerminalEffects<'a> {
     /// reads the frozen target first, see `frozen_or`. `None` outside a
     /// remote settle.
     pub frozen: Option<&'a crate::frozen::FrozenRuns>,
+}
+
+impl TerminalEffects<'_> {
+    /// What the composition commands of a cycle read, over the handlers
+    /// `workflows` of the same runtime.
+    ///
+    /// Each commit path of a cycle builds its registry here. So a new field
+    /// reaches the suspending, the completing, the failing, the continuing
+    /// and the cancelled cycle at once.
+    pub fn registry<'a>(
+        &'a self,
+        workflows: &'a HashMap<String, WorkflowHandlerFn>,
+    ) -> Registry<'a> {
+        Registry {
+            workflows,
+            policies: self.policies,
+            ceilings: self.ceilings,
+            fire: Fire::All(self),
+            metrics: self.metrics,
+            // A file with a fleet occupancy probe sits in slot mode, beside
+            // other files.
+            delivery: Delivery {
+                caller_slot: self.mint.slot.unwrap_or(ShardId::UNENCODED),
+                multi_file: self.fleet.is_some(),
+            },
+            frozen: self.frozen,
+        }
+    }
 }
 
 /// Build the [`TerminalEffects`] of the runtime `$rt`.
@@ -662,6 +691,7 @@ pub(super) fn start_target_run(
                 admission,
                 frozen_keys: frozen_keys.as_ref(),
                 gated: None,
+                shed: None,
                 mint: effects.mint,
                 superseded: Fire::All(effects),
                 metrics: effects.metrics,

@@ -84,7 +84,7 @@ const PAYLOAD_COLUMNS: [&str; 16] = [
 ];
 
 /// One stored field, read without failing its row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Stored<T> {
     /// The field holds a value of the expected type.
     Value(T),
@@ -125,7 +125,9 @@ impl<T> Stored<T> {
 ///
 /// [`ExecutionFilter::before`] takes it to read the next page. It is the
 /// table `rowid`, which grows in insert order. A `VACUUM` can renumber it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct ListCursor(i64);
 
 impl ListCursor {
@@ -143,7 +145,9 @@ impl ListCursor {
 }
 
 /// The order of a listing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum ListOrder {
     /// The newest row first.
     #[default]
@@ -159,7 +163,7 @@ pub enum ListOrder {
 // Each bool is one opt-in filter, as in the Postgres `WorkflowFilters`. An
 // enum would hide the map from a list key to a field.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ExecutionFilter {
     /// Only runs of this workflow.
     pub workflow_name: Option<String>,
@@ -396,7 +400,7 @@ impl ExecutionFilter {
 }
 
 /// One execution as a listing shows it. It carries no payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExecutionSummary {
     /// The position of this row. Pass it to [`ExecutionFilter::before`].
     pub cursor: ListCursor,
@@ -488,7 +492,7 @@ pub struct ExecutionDescription {
 }
 
 /// One page of a listing, newest first.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExecutionPage {
     /// The rows of this page.
     pub executions: Vec<ExecutionSummary>,
@@ -1187,6 +1191,28 @@ impl SqliteReader {
         crate::version_reads::canary_sample(&self.conn, workflow_name, queue_name, skipped, limit)
     }
 
+    /// The running runs that the replay canary can sample, as
+    /// [`canary_sample`](Self::canary_sample) reads them, with no history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn canary_candidates(
+        &self,
+        workflow_name: Option<&str>,
+        queue_name: Option<&str>,
+        skipped: &[String],
+        limit: usize,
+    ) -> SqliteResult<Vec<crate::CanaryCandidate>> {
+        crate::version_reads::canary_candidates(
+            &self.conn,
+            workflow_name,
+            queue_name,
+            skipped,
+            limit,
+        )
+    }
+
     /// The newest runs of the synthetic liveness canary, at most `limit`.
     ///
     /// The newest close comes first, and an open run comes last. The read
@@ -1278,6 +1304,33 @@ impl SqliteReader {
     /// Returns [`SqliteError::Sqlite`] if the query fails.
     pub fn claimable_pending_by_queue(&self, now: Timestamp) -> SqliteResult<Vec<(String, i64)>> {
         crate::operator::claimable_pending_by_queue(&self.conn, now)
+    }
+
+    /// The age in seconds of the oldest claimable task of each queue in
+    /// `queues`, as the Postgres `queue::oldest_pending_ages` reads it. The
+    /// load shed sampler reads it.
+    ///
+    /// A task counts when a process may take it now: a `PENDING` task, or a
+    /// market task that waits for a claim. It is due and inside its close
+    /// deadline. No operator hold holds it, and its run is not `PAUSED`.
+    /// Its concurrency key is under its cap. Its rate limit bucket holds a
+    /// token, unless its activity is in `circuit_breaker_activities`, as at
+    /// the claim.
+    ///
+    /// The age runs from the later of the run time and the first schedule.
+    /// Workflows run on the driver, so no workflow task counts. A queue with
+    /// no claimable task has no entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn oldest_pending_ages(
+        &self,
+        now: Timestamp,
+        queues: &[String],
+        circuit_breaker_activities: &[String],
+    ) -> SqliteResult<Vec<(String, f64)>> {
+        crate::operator::oldest_pending_ages(&self.conn, now, queues, circuit_breaker_activities)
     }
 
     /// The ids of the `RUNNING` activity tasks, in id order, at most

@@ -208,6 +208,9 @@ mod eligibility_parity;
 #[path = "sqlite_plugin/build_routing_parity.rs"]
 mod build_routing_parity;
 
+#[path = "sqlite_plugin/load_shed_parity.rs"]
+mod load_shed_parity;
+
 #[path = "sqlite_plugin/ramp_guard_parity.rs"]
 mod ramp_guard_parity;
 

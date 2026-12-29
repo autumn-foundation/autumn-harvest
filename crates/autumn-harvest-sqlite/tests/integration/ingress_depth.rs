@@ -294,6 +294,7 @@ async fn signal_with_start_refuses_a_deep_input_or_payload() {
         idempotency_key: None,
         tenant: None,
         queue: None,
+        load_shed: false,
     };
     // An attach used to skip the input check, and drop the input by recursion.
     assert_too_deep(
@@ -350,6 +351,7 @@ async fn update_with_start_refuses_a_deep_input_or_update_input() {
         idempotency_key: key,
         tenant: None,
         queue: None,
+        load_shed: false,
     };
     // The schema check used to run before any depth check.
     assert_too_deep(

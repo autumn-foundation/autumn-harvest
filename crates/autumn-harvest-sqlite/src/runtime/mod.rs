@@ -14,6 +14,7 @@ mod callback_delivery;
 mod callbacks;
 mod cancel;
 mod cancel_seal;
+mod cascade_closed;
 mod checks;
 mod codec_rotation;
 mod commands;
@@ -98,6 +99,7 @@ pub use admission::{admit_child, llm_budget, refuse_child_quota_key};
 pub use batch_reset::{BATCH_RESET_MAX_COHORT, BatchResetReport, BatchResetRequest};
 pub use batch_start::{BatchStartReport, BatchStartRequest};
 pub use callback_delivery::{COMPLETION_DELIVERY_BATCH, DeliveryClaim, DeliveryReport};
+pub use cascade_closed::record as record_cascade_closed;
 pub use completion::TerminalEffects;
 pub use completion::{Fire, fire_closed};
 pub use erase::{ChildElsewhere, EraseElsewhere, TriggerTargetElsewhere};
@@ -113,6 +115,7 @@ pub use pause::{
 pub use progress::ProgressSink;
 pub use rate_gauges::RateGaugeBoard;
 pub use rerun::SqliteRerunRequest;
+pub use spec::activity_spec;
 pub use spec::chain_deadline_at;
 pub use spec::child_run_config;
 pub use spec::{
@@ -316,6 +319,9 @@ pub struct SqliteRuntime {
     /// The gate store of the fleet of this file. `None` reads the gates of
     /// this file only. See [`GateStore`](admission::gate::GateStore).
     gate_store: Option<std::sync::Arc<dyn admission::gate::GateStore>>,
+    /// The load shedder of the process. `None` sheds no start. See
+    /// [`set_load_shedder`](Self::set_load_shedder).
+    load_shedder: Option<std::sync::Arc<autumn_harvest::load_shed::LoadShedder>>,
     /// The runtime clock, in epoch milliseconds, of the last pass that
     /// recorded `harvest.admission.gates_active`. `None` before the first.
     gates_gauge_at: Option<i64>,
@@ -378,15 +384,3 @@ enum Checkpointer {
 /// and usable across the async drivers. The closure runs synchronously and is
 /// never held across an `.await`.
 type NowFn = std::sync::Arc<dyn Fn() -> Timestamp + Send + Sync>;
-
-/// Where the external requests of a run of this file go. A file with a
-/// fleet occupancy probe sits in slot mode, beside other files.
-pub fn delivery_of(
-    identity: Option<&crate::shard_identity::ShardIdentity>,
-    multi_file: bool,
-) -> crate::composition::Delivery {
-    crate::composition::Delivery {
-        caller_slot: identity.map_or(autumn_harvest::types::ShardId::UNENCODED, |id| id.slot),
-        multi_file,
-    }
-}

@@ -27,6 +27,7 @@ mod actions;
 mod build_routing;
 mod dags;
 mod dead_letters;
+pub(super) use dead_letters::{UiDeadLetter, ui_dead_letters};
 mod gates;
 mod run_forms;
 mod schedule_drilldowns;

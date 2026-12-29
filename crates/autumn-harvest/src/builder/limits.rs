@@ -422,6 +422,13 @@ impl HarvestBuilder {
         self
     }
 
+    /// The load shed config of [`Self::load_shed`]. The SQLite plugin reads
+    /// it at its start. The default config is empty and sheds no queue.
+    #[must_use]
+    pub fn load_shed_config(&self) -> crate::load_shed::LoadShedConfig {
+        self.load_shed.clone()
+    }
+
     /// Turn on the build ramp guard (issue #1814).
     ///
     /// The guard aborts a build ramp when the target build fails or ND-blocks

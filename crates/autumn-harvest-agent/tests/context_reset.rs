@@ -913,7 +913,11 @@ async fn a_reset_keeps_the_steers_of_the_op() {
     let mut rt = runtime(&db, harness(model.clone()).agent(profile));
     let agent = agent_id("acct-3");
     sqlite::send(&mut rt, &agent, &AgentOp::message("audit the ledger"), None).unwrap();
-    sqlite::drive(&mut rt, &agent).await.unwrap();
+    // A fixed clock keeps the op in its backoff. The backoff has jitter and
+    // can be a few milliseconds, which a wall-clock drive can pass.
+    let run = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+    let now = autumn_harvest::jiff::Timestamp::now();
+    rt.run_until_blocked_as_of(run, now).await.unwrap();
     let steer = AgentOp::urgent(
         "also check row 9",
         "s-1",
@@ -1635,7 +1639,11 @@ async fn a_full_round_reset_keeps_the_steers_of_the_op() {
     let mut rt = runtime(&db, wide_harness(model.clone()).agent(profile));
     let agent = agent_id("acct-5");
     sqlite::send(&mut rt, &agent, &AgentOp::message("audit the ledger"), None).unwrap();
-    sqlite::drive(&mut rt, &agent).await.unwrap();
+    // A fixed clock keeps the op in its backoff. The backoff has jitter and
+    // can be a few milliseconds, which a wall-clock drive can pass.
+    let run = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+    let now = autumn_harvest::jiff::Timestamp::now();
+    rt.run_until_blocked_as_of(run, now).await.unwrap();
     let steer = AgentOp::urgent(
         "also check row 9",
         "s-1",

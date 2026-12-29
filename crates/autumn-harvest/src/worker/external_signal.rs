@@ -321,7 +321,7 @@ type InlinePersistResult = (
     i32,
     Vec<crate::completion_trigger::DeferredTriggerStart>,
     Vec<(String, String)>,
-    Vec<(ExecutionId, String)>,
+    Vec<crate::execution::DeferredCheck>,
 );
 
 /// Deliver the signal, cancel and await items inline and append their events.
@@ -437,7 +437,7 @@ pub(super) async fn persist_external_signal_inline(
             // (workflow_name, queue_name) of targets newly cancelled inline,
             // so the terminal metric is recorded after commit.
             let mut cancel_metrics: Vec<(String, String)> = Vec::new();
-            let mut deferred_checks: Vec<(ExecutionId, String)> = Vec::new();
+            let mut deferred_checks: Vec<crate::execution::DeferredCheck> = Vec::new();
             // Resolved once per batch rather than per item: it reads the
             // process-global router/pool, which cannot change inside this
             // transaction (issue #1146).

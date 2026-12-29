@@ -81,6 +81,9 @@ tokio::task_local! {
     /// timed out or the file is between two drivers. [`map_error`] sets
     /// it, and [`front_retry_after`] reads it.
     static RETRY_AFTER: std::cell::Cell<Option<u64>>;
+    /// The load shed refusal of the current request. [`map_error`] sets it,
+    /// and [`front_retry_after`] answers it with the Postgres `429` body.
+    static LOAD_SHED: std::cell::Cell<Option<autumn_harvest::load_shed::ShedDecision>>;
 }
 
 /// How often a `/result` long poll reads the file. SQLite has no `LISTEN`.
@@ -207,13 +210,30 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
 ///
 /// The error type of a route carries no header. So [`map_error`] notes the
 /// seconds in a task-local of the request, and this layer reads it.
+///
+/// A start that load shedding refuses gets the Postgres `429` body and its
+/// `Retry-After` header on each route, also when another host refused it.
 async fn front_retry_after(request: axum::extract::Request, next: middleware::Next) -> Response {
-    let (retry, mut response) = RETRY_AFTER
+    let (retry, shed, mut response) = RETRY_AFTER
         .scope(std::cell::Cell::new(None), async {
-            let response = next.run(request).await;
-            (RETRY_AFTER.with(std::cell::Cell::get), response)
+            LOAD_SHED
+                .scope(std::cell::Cell::new(None), async {
+                    let response = next.run(request).await;
+                    let retry = RETRY_AFTER.with(std::cell::Cell::get);
+                    (retry, LOAD_SHED.with(std::cell::Cell::take), response)
+                })
+                .await
         })
         .await;
+    if let Some(shed) = shed
+        && response.status() == StatusCode::TOO_MANY_REQUESTS
+    {
+        return crate::api::load_shed_response(
+            &shed.queue,
+            shed.oldest_pending_age_secs,
+            shed.retry_after_secs,
+        );
+    }
     if let Some(secs) = retry
         && response.status() == StatusCode::SERVICE_UNAVAILABLE
     {
@@ -894,6 +914,14 @@ fn sqlite_error(error: HarvestSqliteError) -> Result<SqliteError, AutumnError> {
     })
 }
 
+/// Note the shed `decision` for the route layer, and give the `429`
+/// error of `message`. The layer then answers the Postgres body and
+/// `Retry-After`.
+fn note_shed(decision: autumn_harvest::load_shed::ShedDecision, message: String) -> AutumnError {
+    let _ = LOAD_SHED.try_with(|shed| shed.set(Some(decision)));
+    AutumnError::bad_request_msg(message).with_status(StatusCode::TOO_MANY_REQUESTS)
+}
+
 /// The HTTP form of a SQLite error.
 fn map_sqlite_error(error: SqliteError) -> AutumnError {
     let message = error.to_string();
@@ -952,6 +980,20 @@ fn map_sqlite_error(error: SqliteError) -> AutumnError {
         | SqliteError::BuiltInCalendar(_)
         | SqliteError::InvalidGate(_)
         | SqliteError::InvalidAdmission(_) => AutumnError::bad_request_msg(message),
+        // A shed start is `429` on Postgres. The route layer gives it the
+        // Postgres body and `Retry-After`.
+        SqliteError::LoadShed {
+            queue,
+            oldest_pending_age_secs,
+            retry_after_secs,
+        } => note_shed(
+            autumn_harvest::load_shed::ShedDecision {
+                queue,
+                oldest_pending_age_secs,
+                retry_after_secs,
+            },
+            message,
+        ),
         // A full gate cap is `429` on Postgres.
         SqliteError::GateLimitReached { .. } => {
             AutumnError::bad_request_msg(message).with_status(StatusCode::TOO_MANY_REQUESTS)
@@ -1511,9 +1553,9 @@ async fn list_stalled(
         include_sleeping,
     };
     let observations = if super::fanout::expected(state).len() > 1 {
-        super::fanout::observe(state, |_shard, handle| {
-            let stalled = stalled.clone();
-            async move { handle.stalled(stalled).await }
+        // A slot of another host answers through its owner.
+        super::fanout::observe_read(state, |_| {
+            super::owned_reads::FileRead::Stalled(stalled.clone())
         })
         .await
     } else {
@@ -1563,9 +1605,9 @@ async fn list_bloat(
         min_events,
     };
     let observations = if super::fanout::expected(state).len() > 1 {
-        super::fanout::observe(state, |_shard, handle| {
-            let bloat = bloat.clone();
-            async move { handle.history_bloat(bloat).await }
+        // A slot of another host answers through its owner.
+        super::fanout::observe_read(state, |_| {
+            super::owned_reads::FileRead::Bloat(bloat.clone())
         })
         .await
     } else {
@@ -1636,12 +1678,14 @@ async fn list_files(state: &ApiState, query: ListQuery) -> Result<Response, Autu
     let positions = query.positions.clone().unwrap_or_default();
     let base = query.into_filter();
     let order = base.order;
-    let observations = super::fanout::observe(state, |shard, handle| {
+    // A slot of another host answers through its owner.
+    let pages = super::fanout::observe_read(state, |shard| {
         let mut filter = base.clone();
         filter.before = positions.get(&shard).copied();
-        async move { handle.list(filter).await.map(|page| vec![(shard, page)]) }
+        super::owned_reads::FileRead::List(filter)
     })
     .await;
+    let observations = super::fanout::map_rows(pages, |shard, page| (shard, page));
     let collected = crate::shard_fanout::collect_fanout_rows(observations);
     let (rows, next) = super::fanout::merge_pages(collected.rows, positions, size, order);
     let rows: Vec<Value> = rows.iter().map(summary_json).collect();
@@ -2412,6 +2456,9 @@ pub(super) async fn start(
     // The route records the `api` source, as the Postgres start route does.
     // A held start keeps it until its fire.
     options.start_source = Some(autumn_harvest::StartSource::Api);
+    // An API create sheds on load, as on Postgres. The webhook and connector
+    // triggers keep the default, so they never shed.
+    options.load_shed = true;
     let keyed = idempotency_key.is_some();
     options.idempotency_key = idempotency_key.clone();
     let admitted = handle
@@ -2669,6 +2716,7 @@ struct SignalWithStartBody {
 ///
 /// Each later outcome writes the Postgres `workflow.signal_with_start` row,
 /// in the Postgres order of the checks.
+#[allow(clippy::too_many_lines)] // each Postgres refusal runs in its own order
 async fn signal_with_start(
     State(state): State<ApiState>,
     Path(NameParams { workflow_name }): Path<NameParams>,
@@ -2768,6 +2816,7 @@ async fn signal_with_start(
         queue: body.queue,
         start_source: None,
         start_source_ref: None,
+        load_shed: true, // an API create sheds on load, as on Postgres
     };
     let result = handle.signal_with_start_state(request).await;
     if let Some(row) = signal_with_start_row(&workflow_name, &result) {

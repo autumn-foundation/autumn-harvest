@@ -79,7 +79,7 @@ async fn awaits_target(ctx: &WorkflowContext, target: ExecutionId) -> Result<Val
 
 /// Fails its first attempt. A retry comes after a backoff of 30 s. The
 /// activity runs on the `default` queue, so the driver runs it.
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(30)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(30)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn flaky(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     if ctx.attempt() == 1 {
         return Err("the first attempt fails".to_owned());
@@ -110,7 +110,40 @@ async fn paced_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
         .map_err(|e| e.to_string())
 }
 
+/// One slot of the `busy` key on the served `default` queue.
+#[activity(max_concurrent = 1, concurrency_key = "busy")]
+async fn capped(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// One slot of the `busy` key on the `elsewhere` queue, which the driver
+/// does not serve. Its admitted task holds the slot.
+#[activity(queue = "elsewhere", max_concurrent = 1, concurrency_key = "busy")]
+async fn capped_far(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Runs [`capped`] once.
+#[workflow]
+async fn capped_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity::<_, i64>(&capped_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Runs [`capped_far`] once.
+#[workflow]
+async fn holds_busy(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity::<_, i64>(&capped_far_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 fn register(rt: &mut SqliteRuntime) {
+    rt.register_workflow(&capped_flow_info());
+    rt.register_workflow(&holds_busy_info());
+    rt.register_activity(&capped_info());
+    rt.register_activity(&capped_far_info());
     rt.register_workflow(&holds_k_info());
     rt.register_workflow(&quota_kid_info());
     rt.register_workflow(&quota_parent_info());
@@ -236,6 +269,7 @@ async fn assert_all_replay(name: &str, histories: Vec<Vec<WorkflowEvent>>) {
         "awaits_target" => awaits_target_info(),
         "flaky_flow" => flaky_flow_info(),
         "paced_flow" => paced_flow_info(),
+        "capped_flow" => capped_flow_info(),
         _ => quota_parent_info(),
     };
     for history in histories {
@@ -482,4 +516,40 @@ async fn a_remote_run_runs_its_held_activity_after_the_resume() {
         "the task runs after the resume: {state:?}"
     );
     assert_all_replay("paced_flow", histories(&rt, &[exec])).await;
+}
+
+// A remote run calls an activity whose concurrency key is full. The claim
+// skips the task, and the run parks. A full key appends no event, and it
+// does not end the wait, so the driver publishes no decision on each pass.
+// A Postgres task of a full key gets no claim, and its run gets no workflow
+// task. Once the key frees, the driver runs the task.
+#[tokio::test]
+async fn a_remote_run_of_a_full_key_publishes_nothing_until_the_key_frees() {
+    let (mut rt, _clock) = driver();
+    let mut far = decider();
+    let holder = rt.start_workflow("holds_busy", json!(0)).unwrap();
+    rt.run_until_blocked(holder).await.unwrap();
+    let held = rt.publish_remote_tasks(16).unwrap().remove(0);
+    let admitted = rt.admit_remote_start(&held.key(), "").unwrap();
+    assert!(
+        matches!(admitted, autumn_harvest_sqlite::RemoteAdmit::Admitted(_)),
+        "{admitted:?}"
+    );
+
+    let exec = start_on(&mut rt, "capped_flow", json!(4), FAR);
+    let state = settle(&mut rt, &mut far, exec).await;
+    assert!(
+        !matches!(state, RunState::Completed(_)),
+        "the full key skips the task: {state:?}"
+    );
+    publishes_nothing(&mut rt, exec, "the key is still full").await;
+    publishes_nothing(&mut rt, exec, "a second pass publishes nothing").await;
+
+    assert!(rt.return_remote_task(&held.key()).unwrap());
+    let state = settle(&mut rt, &mut far, exec).await;
+    assert!(
+        matches!(state, RunState::Completed(ref v) if *v == json!(4)),
+        "the task runs once the key frees: {state:?}"
+    );
+    assert_all_replay("capped_flow", histories(&rt, &[exec])).await;
 }

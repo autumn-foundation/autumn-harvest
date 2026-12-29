@@ -283,6 +283,30 @@ impl HarvestSqlite {
         handle
     }
 
+    /// Mark this front handle as the handle of a file of another host. A
+    /// read of the fan-out then goes to its owner. Any other handle stays
+    /// as it is.
+    #[must_use]
+    pub(crate) fn of_another_host(mut self) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner)
+            && let Some(front) = inner.front.take()
+        {
+            inner.front = Some(match Arc::try_unwrap(front) {
+                Ok(front) => Arc::new(front.of_another_host()),
+                Err(shared) => shared,
+            });
+        }
+        self
+    }
+
+    /// Whether this is the front handle of a file of another host.
+    pub(crate) fn is_of_another_host(&self) -> bool {
+        self.inner
+            .front
+            .as_ref()
+            .is_some_and(|front| front.is_of_another_host())
+    }
+
     fn with_reads(
         sender: mpsc::Sender<Command>,
         reads: Reads,

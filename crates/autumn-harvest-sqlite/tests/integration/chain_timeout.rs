@@ -438,6 +438,7 @@ async fn signal_with_start_applies_fleet_wide_chain_ceiling() {
             idempotency_key: None,
             tenant: None,
             queue: None,
+            load_shed: false,
         })
         .unwrap();
     assert!(outcome.started_fresh);
@@ -1154,6 +1155,7 @@ async fn signal_with_start_replaces_a_run_past_its_chain_deadline() {
             idempotency_key: None,
             tenant: None,
             queue: None,
+            load_shed: false,
         })
         .unwrap();
     assert_ne!(outcome.exec_id, old);

@@ -30,7 +30,7 @@ use std::time::Duration;
 use autumn_harvest::policy::{OverlapPolicy, Schedule, WorkflowSchedule};
 use autumn_harvest::prelude::*;
 use autumn_harvest::telemetry::{MetricsRecorder, WorkflowStatus};
-use autumn_harvest::{UpdateId, WorkflowIdReusePolicy};
+use autumn_harvest::{ParentClosePolicy, UpdateId, WorkflowIdReusePolicy};
 use autumn_harvest_sqlite::{
     ExecutionFilter, ExecutionSummary, RunState, SqliteError, SqliteRuntime, StartOptions, Stored,
 };
@@ -66,6 +66,22 @@ async fn sm_stuck_cleanup(ctx: &WorkflowContext, n: i64) -> Result<(), String> {
 /// Waits for `go` with a one-second execution timeout.
 #[workflow(execution_timeout = "1s")]
 async fn sm_bounded(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Spawns a detached `sm_hold` child, then completes on `go`. The input
+/// `terminate` picks the `Terminate` parent-close policy, else
+/// `RequestCancel`.
+#[workflow]
+async fn sm_parent(ctx: &WorkflowContext, terminate: bool) -> Result<(), String> {
+    let policy = if terminate {
+        ParentClosePolicy::Terminate
+    } else {
+        ParentClosePolicy::RequestCancel
+    };
+    ctx.spawn_child_workflow_detached_raw("sm_hold", json!(1), policy)
+        .map_err(|e| e.to_string())?;
     ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -166,6 +182,7 @@ fn runtime_at(path: &Path, clock: &Arc<AtomicI64>, spy: &Arc<Spy>) -> SqliteRunt
     rt.register_workflow(&sm_hold_info());
     rt.register_workflow(&sm_bounded_info());
     rt.register_workflow(&sm_stuck_cleanup_info());
+    rt.register_workflow(&sm_parent_info());
     let ticks = clock.clone();
     rt.set_clock(move || Timestamp::from_millisecond(ticks.load(Ordering::SeqCst)).unwrap());
     rt.set_metrics(spy.clone());
@@ -557,5 +574,71 @@ async fn a_cancel_of_a_run_that_no_drive_can_advance_records_the_cancelled_termi
     assert_eq!(
         f.spy.calls(),
         vec![terminal("sm_stuck_cleanup", WorkflowStatus::Cancelled)]
+    );
+}
+
+/// Start `sm_parent` with `terminate`, park its detached child with an
+/// unfinished update, then complete the parent. Return the recorded calls
+/// of the child.
+async fn cascade_calls(terminate: bool) -> Vec<Call> {
+    let mut f = Fixture::new();
+    let parent = f.rt.start_workflow("sm_parent", json!(terminate)).unwrap();
+    let parked = f.rt.run_until_blocked_as_of(parent, f.now()).await;
+    assert!(
+        matches!(parked, Ok(RunState::WaitingSignal(_))),
+        "{parked:?}"
+    );
+    let child = f.hold_runs()[0].execution_id().unwrap();
+    let held = f.rt.run_until_blocked_as_of(child, f.now()).await;
+    assert!(matches!(held, Ok(RunState::WaitingSignal(_))), "{held:?}");
+    f.admit_unfinished_update(child);
+    f.spy.clear();
+
+    f.rt.send_signal(parent, "go", json!(null)).unwrap();
+    let done = f.rt.run_until_blocked_as_of(parent, f.now()).await;
+    assert!(matches!(done, Ok(RunState::Completed(_))), "{done:?}");
+    let expected = if terminate { "FAILED" } else { "CANCELLED" };
+    assert_eq!(state(&f.hold_runs()[0]), expected);
+    f.spy
+        .calls()
+        .into_iter()
+        .filter(|c| match c {
+            Call::Terminal(name, ..) | Call::Unfinished(name, ..) | Call::Duration(name, ..) => {
+                name == "sm_hold"
+            }
+            _ => false,
+        })
+        .collect()
+}
+
+/// Twin of the Postgres cross-shard cascade, which records the child
+/// `cancelled`.
+///
+/// A `request_cancel` parent-close cascade seals the detached child in the
+/// close of its parent. The close records the `cancelled` terminal of the
+/// child once and no duration. It reports the update that the child left
+/// unfinished.
+#[tokio::test]
+async fn a_request_cancel_cascade_records_the_cancelled_terminal_of_its_child() {
+    assert_eq!(
+        cascade_calls(false).await,
+        vec![
+            terminal("sm_hold", WorkflowStatus::Cancelled),
+            unfinished("sm_hold"),
+        ]
+    );
+}
+
+/// A `terminate` parent-close cascade records the `terminated` terminal of
+/// the child once, as the Postgres cascade does. It reports the update that
+/// the child left unfinished.
+#[tokio::test]
+async fn a_terminate_cascade_records_the_terminated_terminal_of_its_child() {
+    assert_eq!(
+        cascade_calls(true).await,
+        vec![
+            terminal("sm_hold", WorkflowStatus::Terminated),
+            unfinished("sm_hold"),
+        ]
     );
 }

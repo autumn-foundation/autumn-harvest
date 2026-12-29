@@ -100,7 +100,7 @@ async fn waits_for_a_slot(ctx: &WorkflowContext, _n: i64) -> Result<Value, Strin
 }
 
 /// Fails on each attempt. Its retry waits one hour.
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(3_600)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(3_600)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn always_fails(_ctx: &ActivityContext, _n: i64) -> Result<Value, String> {
     Err("boom".to_string())
 }
@@ -125,7 +125,7 @@ async fn member_retries(ctx: &WorkflowContext, n: i64) -> Result<Value, String> 
 }
 
 /// Fails on the first attempt only. Its retry waits one second.
-#[activity(retry = RetryPolicy::fixed(2, Duration::from_secs(1)))]
+#[activity(retry = RetryPolicy::fixed(2, Duration::from_secs(1)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn fails_once(ctx: &ActivityContext, n: i64) -> Result<Value, String> {
     if ctx.attempt() < 2 {
         return Err("first".to_string());
@@ -475,6 +475,69 @@ async fn a_drop_release_leaves_a_local_activity_batch() {
     assert_eq!(out["out"], json!(14));
     assert_eq!(session_of(&rt, &out).state, SessionState::Completed);
     assert_replays(rt.load_history(exec).unwrap(), "drops_then_runs_locally").await;
+}
+
+/// Records each terminal and unfinished-handler call.
+#[derive(Default)]
+struct EndSpy(std::sync::Mutex<Vec<String>>);
+
+impl autumn_harvest::telemetry::MetricsRecorder for EndSpy {
+    fn record_workflow_terminal(
+        &self,
+        workflow_name: &str,
+        queue: &str,
+        outcome: autumn_harvest::telemetry::WorkflowStatus,
+    ) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("terminal {workflow_name} {queue} {outcome:?}"));
+    }
+
+    fn record_workflow_unfinished_handlers(&self, workflow_name: &str, kind: &str, count: u64) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("unfinished {workflow_name} {kind} {count}"));
+    }
+}
+
+/// Twin of the Postgres
+/// `a_session_acquire_input_that_is_not_a_session_id_records_the_failed_terminal`.
+///
+/// An acquire input that is not a session id fails the run. The seal records
+/// the `failed` terminal once, as each other failed run does.
+#[tokio::test]
+async fn an_acquire_input_that_is_not_a_session_id_records_the_failed_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    let (mut rt, clock) = clocked(Some(&path));
+    let spy = Arc::new(EndSpy::default());
+    rt.set_metrics(spy.clone());
+    rt.set_max_concurrent_sessions(0);
+    let exec = rt.start_workflow("waits_for_a_slot", json!(0)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::WaitingTimer), "{state:?}");
+    let changed = rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE harvest_tasks SET input_json = '7' WHERE exec_id = ?1 AND name = ?2",
+            [
+                exec.to_string(),
+                autumn_harvest::context::SESSION_ACQUIRE_ACTIVITY_NAME.to_owned(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "the acquire task holds the wrong input");
+    rt.set_max_concurrent_sessions(1);
+    clock.fetch_add(60_000, Ordering::SeqCst);
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    assert_eq!(
+        spy.0.lock().unwrap().clone(),
+        vec!["terminal waits_for_a_slot default Failed".to_owned()]
+    );
 }
 
 // Mirrors `an_input_that_does_not_decode_is_not_a_session_id`. Postgres

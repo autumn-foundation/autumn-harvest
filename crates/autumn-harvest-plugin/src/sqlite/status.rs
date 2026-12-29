@@ -11,8 +11,9 @@
 //!
 //! [`crate::status_summary`] merges the reads and classifies them, so both
 //! backends apply the same thresholds in the same order. Each Harvest file
-//! is a shard, as [`super::fanout`] names it. A file that this process
-//! cannot read is an unavailable shard. It degrades each block except
+//! is a shard, as [`super::fanout`] names it. The owner of each slot reads
+//! its counts, so a slot of another host counts too. A file that no owner
+//! can read is an unavailable shard. It degrades each block except
 //! `shards`, as a down Postgres shard does.
 //!
 //! - The claimable count is the one of `GET /admin/shards/health`: due
@@ -40,6 +41,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use super::api::ApiState;
 use super::market::claim_state;
+use super::owned_reads::{FileRead, StatusCounts};
 use crate::api::HarvestApiState;
 use crate::shard_fanout::ShardObservation;
 use crate::status_summary::{
@@ -82,35 +84,47 @@ async fn bundles(
         include_sleeping: false,
     };
     let cap = thresholds.stalled_critical_count.saturating_add(1);
-    let mut observations = super::fanout::observe(state, |_shard, handle| {
-        let stalled = stalled.clone();
-        async move {
-            let key = claim_state::key_of(&handle);
-            let (mut bundle, claimable, remote) = handle
-                .read(move |reader| {
-                    let bundle = ShardBundle {
-                        dlq_total: reader.dead_letter_count()?,
-                        dlq_newest_age_secs: reader
-                            .dead_letter_newest_age_secs(now)?
-                            .map(|age| age.max(0)),
-                        stalled_count: reader.count_stalled(&stalled, cap)?,
-                        ..ShardBundle::default()
-                    };
-                    let claimable = reader.claimable_pending_by_queue(now)?;
-                    Ok((bundle, claimable, reader.remote_tasks(now)?))
-                })
-                .await
-                .map_err(|error| error.to_string())?;
+    let counts: Vec<ShardObservation<StatusCounts>> =
+        super::fanout::observe_read(state, |_| FileRead::StatusCounts {
+            now,
+            stalled: stalled.clone(),
+            cap,
+        })
+        .await;
+    let mut observations = Vec::with_capacity(counts.len());
+    for observation in counts {
+        let mut rows = Vec::with_capacity(observation.rows.len());
+        let mut error = observation.error;
+        for counts in observation.rows {
             // A remote task that waits in the task market is claimable
             // demand, as its Postgres row is.
-            bundle.by_queue = claim_state::claimable_with_remote(state, &key, claimable, remote)
-                .await?
-                .into_iter()
-                .collect();
-            Ok::<_, String>(vec![bundle])
+            match claim_state::claimable_with_remote(
+                state,
+                &counts.key,
+                counts.claimable,
+                counts.remote,
+            )
+            .await
+            {
+                Ok(by_queue) => rows.push(ShardBundle {
+                    dlq_total: counts.dlq_total,
+                    dlq_newest_age_secs: counts.dlq_newest_age_secs.map(|age| age.max(0)),
+                    stalled_count: counts.stalled_count,
+                    by_queue: by_queue.into_iter().collect(),
+                    ..ShardBundle::default()
+                }),
+                Err(failed) => error = Some(failed),
+            }
         }
-    })
-    .await;
+        if error.is_some() {
+            rows.clear();
+        }
+        observations.push(ShardObservation {
+            shard_id: observation.shard_id,
+            rows,
+            error,
+        });
+    }
     with_registry(state, &mut observations).await;
     observations
 }

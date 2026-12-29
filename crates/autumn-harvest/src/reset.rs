@@ -89,7 +89,7 @@ pub async fn reset_workflow_execution(
             ResetResult,
             Vec<DeferredTriggerStart>,
             String,
-            Vec<(ExecutionId, String)>,
+            Vec<crate::execution::DeferredCheck>,
         ), WorkflowResetError, _>(async |conn| {
             let source = load_source_execution(conn, exec_id, true).await?;
             validate_source_execution(exec_id, &source, request.allow_terminal_source)?;
@@ -271,17 +271,10 @@ pub async fn reset_workflow_execution(
         );
     }
 
-    for (child_id, child_name) in closed_children {
-        if let Err(e) = crate::execution::check_and_report_unfinished_handlers(
-            conn,
-            child_id,
-            &child_name,
-            metrics,
-        )
-        .await
-        {
+    for child in closed_children {
+        if let Err(e) = child.report(conn, metrics).await {
             tracing::error!(
-                child_id = %child_id,
+                child_id = %child.exec_id,
                 err = %e,
                 "Failed to check and report unfinished handlers on cascaded child in reset"
             );
@@ -641,7 +634,13 @@ async fn terminate_source_execution(
     request: &WorkflowResetRequest,
     source_next_event_id: i32,
     codecs: &crate::payload_codec::PayloadCodecs,
-) -> Result<(Vec<DeferredTriggerStart>, Vec<(ExecutionId, String)>), WorkflowResetError> {
+) -> Result<
+    (
+        Vec<DeferredTriggerStart>,
+        Vec<crate::execution::DeferredCheck>,
+    ),
+    WorkflowResetError,
+> {
     crate::store::append_events(
         conn,
         source_exec_id,
