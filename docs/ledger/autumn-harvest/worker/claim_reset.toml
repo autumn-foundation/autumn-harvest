@@ -8,7 +8,7 @@ tables = ["harvest_task_queue"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/worker.md"
 
-["reset_timed_out_workflow_task"]
+["reset_claim"]
 driver = "per_task"
 backend = ["postgres"]
 kind = ["write"]

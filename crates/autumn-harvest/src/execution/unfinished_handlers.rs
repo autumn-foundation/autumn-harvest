@@ -48,6 +48,110 @@ pub async fn check_and_report_unfinished_handlers(
 /// not by the whole batch.
 const UNFINISHED_HANDLER_CHECK_CHUNK: usize = 100;
 
+/// One run whose unfinished update handlers a caller reports after its
+/// transaction commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredCheck {
+    /// The run.
+    pub exec_id: ExecutionId,
+    /// The workflow type of the run.
+    pub workflow_name: String,
+    /// The terminal counter that the report records for a child that a
+    /// parent-close cascade closed. `None` for any other run: its caller
+    /// records its terminal itself.
+    pub cascade_terminal: Option<CascadeTerminal>,
+}
+
+/// The terminal counter of a child that a parent-close cascade closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CascadeTerminal {
+    /// The queue of the child, the `queue` label of the counter.
+    pub queue_name: String,
+    /// `Cancelled` for a `RequestCancel` policy, `Terminated` for a
+    /// `Terminate` policy. The cross-shard cascade records the same.
+    pub status: crate::telemetry::WorkflowStatus,
+}
+
+impl DeferredCheck {
+    /// A check with no terminal counter.
+    #[must_use]
+    pub const fn new(exec_id: ExecutionId, workflow_name: String) -> Self {
+        Self {
+            exec_id,
+            workflow_name,
+            cascade_terminal: None,
+        }
+    }
+
+    /// A check for a child that a parent-close cascade closed.
+    #[must_use]
+    pub fn cascade_closed(
+        exec_id: ExecutionId,
+        workflow_name: &str,
+        queue_name: &str,
+        status: crate::telemetry::WorkflowStatus,
+    ) -> Self {
+        Self {
+            exec_id,
+            workflow_name: workflow_name.to_string(),
+            cascade_terminal: Some(CascadeTerminal {
+                queue_name: queue_name.to_string(),
+                status,
+            }),
+        }
+    }
+}
+
+impl DeferredCheck {
+    /// Record the terminal counter of a cascade-closed child. Does nothing
+    /// for any other check. Call it only after the cascade commits.
+    pub fn emit_cascade_terminal(
+        &self,
+        metrics: Option<&(dyn crate::telemetry::MetricsRecorder + Send + Sync)>,
+    ) {
+        if let (Some(metrics), Some(terminal)) = (metrics, &self.cascade_terminal) {
+            crate::telemetry::emit_workflow_terminal(
+                metrics,
+                &self.workflow_name,
+                &terminal.queue_name,
+                terminal.status,
+            );
+        }
+    }
+
+    /// Record the cascade terminal of this check, then report its unfinished
+    /// update handlers. Call it only after the caller's transaction commits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`check_and_report_unfinished_handlers`]. The
+    /// terminal counter is recorded first, so an error does not drop it.
+    pub async fn report(
+        &self,
+        conn: &mut AsyncPgConnection,
+        metrics: Option<&(dyn crate::telemetry::MetricsRecorder + Send + Sync)>,
+    ) -> HarvestResult<()> {
+        self.emit_cascade_terminal(metrics);
+        check_and_report_unfinished_handlers(conn, self.exec_id, &self.workflow_name, metrics).await
+    }
+}
+
+impl From<(ExecutionId, String)> for DeferredCheck {
+    fn from((exec_id, workflow_name): (ExecutionId, String)) -> Self {
+        Self::new(exec_id, workflow_name)
+    }
+}
+
+/// Record the terminal counter of each cascade-closed child in `checks`.
+fn emit_cascade_terminals(
+    metrics: Option<&(dyn crate::telemetry::MetricsRecorder + Send + Sync)>,
+    checks: &[DeferredCheck],
+) {
+    for check in checks {
+        check.emit_cascade_terminal(metrics);
+    }
+}
+
 /// Batched form of [`check_and_report_unfinished_handlers`] for many
 /// executions closed in the same operation.
 ///
@@ -80,16 +184,30 @@ const UNFINISHED_HANDLER_CHECK_CHUNK: usize = 100;
 /// reports on already-committed workflow history, which never disagreed
 /// with this shape before commit. The fixture and integration suite that
 /// exercise this path would already fail if it ever did.
+///
+/// # Cascade terminals
+///
+/// A check that a parent-close cascade made carries the terminal of its
+/// child. This function records each such terminal counter first, before
+/// any query, so a query failure does not drop it. Each caller calls this
+/// function once, after its transaction commits. A rollback then records
+/// nothing.
 pub async fn check_and_report_unfinished_handlers_batch(
     conn: &mut AsyncPgConnection,
-    checks: &[(ExecutionId, String)],
+    checks: &[DeferredCheck],
     metrics: Option<&(dyn crate::telemetry::MetricsRecorder + Send + Sync)>,
 ) -> HarvestResult<()> {
+    emit_cascade_terminals(metrics, checks);
     for chunk in checks.chunks(UNFINISHED_HANDLER_CHECK_CHUNK) {
-        let exec_ids: Vec<ExecutionId> = chunk.iter().map(|(id, _)| *id).collect();
+        let exec_ids: Vec<ExecutionId> = chunk.iter().map(|check| check.exec_id).collect();
         let mut histories = store::load_histories_undecoded_batch(conn, &exec_ids).await?;
 
-        for (exec_id, workflow_name) in chunk {
+        for DeferredCheck {
+            exec_id,
+            workflow_name,
+            ..
+        } in chunk
+        {
             // `remove`, not `get` + `.clone()` (review finding on PR #1739).
             // Each `exec_id` is looked up at most once per
             // chunk. Taking ownership here avoids a full deep copy of the

@@ -1062,13 +1062,12 @@ pub(super) async fn batch_start_workflows(
                         start.spawn();
                     }
                     for check in checks {
-                        let _ = autumn_harvest::execution::check_and_report_unfinished_handlers(
-                            &mut conn,
-                            check.0,
-                            &check.1,
-                            Some(runtime.registry.telemetry().metrics.as_ref()),
-                        )
-                        .await;
+                        let _ = check
+                            .report(
+                                &mut conn,
+                                Some(runtime.registry.telemetry().metrics.as_ref()),
+                            )
+                            .await;
                     }
                     let m = runtime.registry.telemetry().metrics.as_ref();
                     // Route through the single choke point. Then a synthetic liveness canary never

@@ -118,7 +118,7 @@ async fn naps(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
 }
 
 /// A typed activity with a fixed 60 s retry backoff.
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn flaky_step(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }

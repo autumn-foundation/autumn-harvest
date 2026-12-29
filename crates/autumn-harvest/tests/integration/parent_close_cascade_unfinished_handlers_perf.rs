@@ -38,7 +38,7 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncC
 
 use autumn_harvest::event::WorkflowEvent;
 use autumn_harvest::execution::{
-    check_and_report_unfinished_handlers, check_and_report_unfinished_handlers_batch,
+    DeferredCheck, check_and_report_unfinished_handlers, check_and_report_unfinished_handlers_batch,
 };
 use autumn_harvest::store::append_events;
 use autumn_harvest::telemetry::MetricsRecorder;
@@ -169,7 +169,8 @@ async fn batched_check_agrees_with_the_per_child_loop() {
     }
 
     let after = UnfinishedHandlerRecorder::default();
-    check_and_report_unfinished_handlers_batch(&mut conn, &checks, Some(&after))
+    let batch: Vec<DeferredCheck> = checks.iter().cloned().map(DeferredCheck::from).collect();
+    check_and_report_unfinished_handlers_batch(&mut conn, &batch, Some(&after))
         .await
         .expect("batched check");
 
@@ -333,7 +334,8 @@ async fn capture_after(
 ) -> Vec<(String, u64)> {
     reset_pg_stat_statements(conn).await;
     let recorder = UnfinishedHandlerRecorder::default();
-    check_and_report_unfinished_handlers_batch(conn, checks, Some(&recorder))
+    let batch: Vec<DeferredCheck> = checks.iter().cloned().map(DeferredCheck::from).collect();
+    check_and_report_unfinished_handlers_batch(conn, &batch, Some(&recorder))
         .await
         .expect("batched check");
     let stats = capture_pg_stat_statements(conn).await;

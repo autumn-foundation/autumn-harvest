@@ -79,7 +79,11 @@ impl SqliteRuntime {
         failure_now: &(dyn Fn() -> i64 + Send + Sync),
     ) -> SqliteResult<RunState> {
         if let Err(SqliteError::InvalidSessionInput { reason, .. }) = &result {
-            return self.fail_for_session_input(exec, reason.clone(), now, failure_now());
+            let sealed = self.fail_for_session_input(exec, reason.clone(), now, failure_now())?;
+            // The Postgres worker records the `failed` terminal after its
+            // write. The watch of the cycle reports the unfinished handlers.
+            self.record_seal_after_error(exec, WorkflowStatus::Failed);
+            return Ok(sealed);
         }
         // A child whose quota key is over its cap fails its parent. The
         // Postgres worker fails the run with the same admission error.
@@ -310,6 +314,16 @@ impl SqliteRuntime {
     /// asks to cancel counts its end at its next cycle. Only a supersede
     /// counts `harvest.concurrency.superseded`, as on Postgres.
     fn count_superseded(&self) -> SqliteResult<()> {
+        // A child that a committed parent-close cascade closed records its
+        // terminal and its unfinished handlers, as the Postgres cascade does.
+        for child in super::cascade_closed::drain(&self.conn)? {
+            self.record_cascade_closed(
+                child.exec,
+                &child.workflow_name,
+                &child.queue_name,
+                child.status,
+            );
+        }
         for run in super::superseded_runs::drain(&self.conn)? {
             if run.ended {
                 self.record_call_seal(run.exec, WorkflowStatus::Cancelled);

@@ -24,7 +24,7 @@ const fn t0() -> Timestamp {
     Timestamp::constant(4_000_000, 0)
 }
 
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(10)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(10)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn notice(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }

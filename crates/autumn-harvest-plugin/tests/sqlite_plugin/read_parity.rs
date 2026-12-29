@@ -66,7 +66,7 @@ async fn handoff(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(3600)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(3600)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn flaky(_ctx: &ActivityContext, _n: i64) -> Result<i64, String> {
     Err("flaky".to_string())
 }

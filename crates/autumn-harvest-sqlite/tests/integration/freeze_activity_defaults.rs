@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use autumn_harvest::HarvestError;
-use autumn_harvest::policy::RetryPolicy;
+use autumn_harvest::policy::{JitterPolicy, RetryPolicy};
 use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{ActivitySpec, RunState, SqliteError, SqliteRuntime};
 use jiff::Timestamp;
@@ -97,7 +97,7 @@ fn column_exists(raw: &rusqlite::Connection, table: &str, column: &str) -> bool 
 // CLAIM TIME. A re-registration between attempts then changed them. Now they freeze
 // onto the row at schedule time and stay fixed for the rest of the run.
 
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn flaky(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
@@ -219,7 +219,8 @@ async fn stc_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
 fn stc_info_with_deadline(deadline: Duration) -> ActivityInfo {
     let mut info = stc_act_info();
     info.default_schedule_to_close = Some(deadline);
-    info.default_retry_policy = Some(RetryPolicy::fixed(10, Duration::from_secs(240)));
+    info.default_retry_policy =
+        Some(RetryPolicy::fixed(10, Duration::from_secs(240)).with_jitter(JitterPolicy::None));
     info
 }
 
@@ -305,7 +306,8 @@ fn stc2_info(start_to_close: Duration) -> ActivityInfo {
     info.default_start_to_close = Some(start_to_close);
     // A generous 60s retry policy (2 attempts) so attempt 1 backs off and attempt 2
     // runs after the re-registration.
-    info.default_retry_policy = Some(RetryPolicy::fixed(2, Duration::from_secs(60)));
+    info.default_retry_policy =
+        Some(RetryPolicy::fixed(2, Duration::from_secs(60)).with_jitter(JitterPolicy::None));
     info
 }
 
@@ -485,7 +487,7 @@ fn frozen_columns(path: &std::path::Path, exec: ExecutionId) -> (Option<i64>, i6
     .unwrap()
 }
 
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn stable_act(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
@@ -556,7 +558,7 @@ async fn stable_registration_unchanged() {
 // (`defaults_frozen = 0`). The FIRST claim after registration freezes it. A later
 // re-registration under a hostile cap must NOT change the frozen cap.
 
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn late_act(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }

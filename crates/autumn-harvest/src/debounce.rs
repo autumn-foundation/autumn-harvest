@@ -771,7 +771,7 @@ type FiredDebounce = (
     String,
     String,
     Vec<crate::completion_trigger::DeferredTriggerStart>,
-    Vec<(crate::types::ExecutionId, String)>,
+    Vec<crate::execution::DeferredCheck>,
     Vec<crate::execution::StartCancelledRun>,
 );
 
@@ -953,13 +953,7 @@ pub(crate) async fn fire_due_debounced_starts_on_conn_shard(
                 start.spawn();
             }
             for check in deferred_checks {
-                let _ = crate::execution::check_and_report_unfinished_handlers(
-                    conn,
-                    check.0,
-                    &check.1,
-                    Some(metrics),
-                )
-                .await;
+                let _ = check.report(conn, Some(metrics)).await;
             }
             crate::execution::emit_start_cancel_metrics(metrics, &cancel_metrics);
             // Issue #618, F1: the debounce scanner relays a start that the gate

@@ -143,7 +143,7 @@ pub(super) use with_start_params;
 /// Deferred starts, unfinished-handler checks, and cancel metrics of one start.
 type DeferredStartWork = (
     Vec<DeferredTriggerStart>,
-    Vec<(ExecutionId, String)>,
+    Vec<crate::execution::DeferredCheck>,
     Vec<StartCancelledRun>,
 );
 
@@ -151,7 +151,7 @@ type DeferredStartWork = (
 #[derive(Default)]
 pub(super) struct StartEffects {
     pub(super) starts: Vec<DeferredTriggerStart>,
-    pub(super) checks: Vec<(ExecutionId, String)>,
+    pub(super) checks: Vec<crate::execution::DeferredCheck>,
     pub(super) cancels: Vec<StartCancelledRun>,
 }
 
@@ -699,7 +699,7 @@ mod with_start_shared_unit_tests {
 
     #[test]
     fn absorb_appends_every_deferred_list() {
-        let check = || (ExecutionId::new(), "wf".to_string());
+        let check = || crate::execution::DeferredCheck::new(ExecutionId::new(), "wf".to_string());
         let cancel = || StartCancelledRun::terminated("wf".to_string(), "q".to_string());
         let mut effects = StartEffects::default();
         effects.absorb((Vec::new(), vec![check()], vec![cancel(), cancel()]));

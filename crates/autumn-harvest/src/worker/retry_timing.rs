@@ -203,6 +203,47 @@ pub(super) async fn db_clock_now(conn: &mut AsyncPgConnection) -> HarvestResult<
         .map_err(crate::error::database_error)
 }
 
+/// The seconds since the last `LocalActivityFailed` of `exec_id`, by the
+/// database clock. `None` when the history holds none.
+///
+/// A local activity runs alone in its cycle. So the last failure of the
+/// history is the last failure of the local activity that resumes.
+///
+/// # Errors
+///
+/// Returns a database error when the query fails.
+pub(super) async fn secs_since_last_local_failure(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+) -> HarvestResult<Option<f64>> {
+    use crate::schema::harvest_events;
+    use diesel::OptionalExtension;
+    harvest_events::table
+        .filter(harvest_events::workflow_exec_id.eq(exec_id.as_uuid()))
+        .filter(harvest_events::event_type.eq("LocalActivityFailed"))
+        .order(harvest_events::event_id.desc())
+        .select(diesel::dsl::sql::<diesel::sql_types::Double>(
+            "EXTRACT(EPOCH FROM clock_timestamp() - \"harvest_events\".\"timestamp\")::float8",
+        ))
+        .first::<f64>(conn)
+        .await
+        .optional()
+        .map_err(crate::error::database_error)
+}
+
+/// The part of the backoff of a failed local attempt that is still due.
+///
+/// `delay` is the backoff of the attempt. `elapsed_secs` is the time since
+/// its failure. `None` when no wait is due.
+pub(super) fn owed_local_backoff(delay: Duration, elapsed_secs: Option<f64>) -> Option<Duration> {
+    let elapsed = elapsed_secs?;
+    if !elapsed.is_finite() {
+        return None;
+    }
+    let remaining = delay.as_secs_f64() - elapsed.max(0.0);
+    (remaining > 0.0).then(|| Duration::from_secs_f64(remaining.min(delay.as_secs_f64())))
+}
+
 /// Converts a whole number of seconds to a [`jiff::SignedDuration`] within
 /// [`MAX_ACTIVITY_DURATION`].
 ///

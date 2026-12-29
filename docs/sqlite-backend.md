@@ -1842,8 +1842,13 @@ the Postgres cancel route does. A start that replaces a live prior records
 the `cancelled` terminal of the prior. None of them records a duration or
 a history size. The Postgres routes, the history ceiling scan and the
 Postgres start record none either. A session acquire with an input that
-is not a session id fails the run. Neither backend records a
-terminal status for that failure. Each start path counts: a start, a
+is not a session id fails the run. Both backends record the `failed`
+terminal for it, with no duration, and report its unfinished update
+handlers. A parent-close cascade records the terminal of each detached
+child that it closes: `cancelled` for `RequestCancel` and `terminated` for
+`Terminate`. The Postgres cascade records the same, on one shard and
+across shards. It reports the unfinished update handlers of the child
+too. Each start path counts: a start, a
 delayed start, a signal-with-start, an update-with-start, a child, a successor, a
 fork, a reset, a rerun, a schedule run and a DAG run. Each start writes a
 marker on the run row, and the first drive clears it before the body runs.
@@ -4996,6 +5001,11 @@ implementation does not ship. The silent gaps follow the list.
 
 The silent gaps have issues too. Each one has a port issue, #3195:
 
+- **Load shedding does not run.** The plugin accepts the `load_shed`
+  option and stores its config, but no sampler reads the backlog of a
+  SQLite queue. So no start answers `429` for load. A SQLite app accepts
+  each start that the manual admission gates admit. See
+  [Automatic load shedding](operations/load-shedding.md#sqlite).
 - **A dispatched activity retries with no jitter.** A `RetryPolicy` with
   `JitterPolicy::Full`, `Equal` or `Decorrelated` waits the base delay of
   the policy on this backend. Postgres applies the seeded jitter. A local

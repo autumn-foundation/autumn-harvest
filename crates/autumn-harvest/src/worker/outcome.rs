@@ -49,6 +49,14 @@ use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use std::collections::HashSet;
 
+/// The post-commit check of the run that a persist function sealed. An empty
+/// name tells the worker check to load the name from the row.
+fn root_check(
+    (exec_id, workflow_name): (ExecutionId, Option<String>),
+) -> crate::execution::DeferredCheck {
+    crate::execution::DeferredCheck::new(exec_id, workflow_name.unwrap_or_default())
+}
+
 /// Persists `outcome` on the connection of the caller, with no transaction
 /// of its own.
 ///
@@ -108,7 +116,7 @@ pub(super) async fn persist_workflow_outcome(
     // that early decision; the arm then resolves it itself. Every other
     // outcome arm ignores this.
     continue_as_new_verdict: Option<ContinueAsNewVerdict>,
-) -> HarvestResult<(bool, Vec<(ExecutionId, Option<String>)>)> {
+) -> HarvestResult<(bool, Vec<crate::execution::DeferredCheck>)> {
     let parent_exec_id = execution.parent_id.map(ExecutionId::from_uuid);
     // A detached child has parent_close_policy set (non-null). Detached children
     // do NOT wake their parent on completion or failure.
@@ -136,7 +144,7 @@ pub(super) async fn persist_workflow_outcome(
                 pending_cancel_metrics,
             )
             .await?;
-            Ok((false, vec![res]))
+            Ok((false, vec![root_check(res)]))
         }
         (WorkflowOutcome::Completed { output, .. }, _) => {
             // Root workflow or detached child completing — no parent wake.
@@ -165,7 +173,7 @@ pub(super) async fn persist_workflow_outcome(
                 )
                 .await;
             }
-            Ok((false, vec![res]))
+            Ok((false, vec![root_check(res)]))
         }
         (
             WorkflowOutcome::Failed {
@@ -202,7 +210,7 @@ pub(super) async fn persist_workflow_outcome(
                 )
                 .await;
             }
-            Ok((false, vec![res]))
+            Ok((false, vec![root_check(res)]))
         }
         (
             WorkflowOutcome::Failed {
@@ -249,7 +257,7 @@ pub(super) async fn persist_workflow_outcome(
                 )
                 .await;
             }
-            Ok((retry_scheduled, vec![res]))
+            Ok((retry_scheduled, vec![root_check(res)]))
         }
         (WorkflowOutcome::Suspended { commands }, _) => {
             // Issue #1034: one arm-level self-wake when a same-shard external op
@@ -332,7 +340,10 @@ pub(super) async fn persist_workflow_outcome(
                 .await
                 .map(|redirected| {
                     *continue_as_new_redirected_to_failure = redirected;
-                    (false, vec![(exec_id, Some(workflow_name))])
+                    (
+                        false,
+                        vec![crate::execution::DeferredCheck::new(exec_id, workflow_name)],
+                    )
                 })
         }
     }
@@ -526,7 +537,7 @@ pub(super) enum WorkflowPersistFlow {
     /// counter must then be suppressed until the retry chain is exhausted.
     Persisted {
         retry_scheduled: bool,
-        deferred_checks: Vec<(ExecutionId, Option<String>)>,
+        deferred_checks: Vec<crate::execution::DeferredCheck>,
         /// `ctx.race()` loser-cancellation completion-trigger starts (issue
         /// #600), gathered from `persist_terminal_outcome_commands` — empty
         /// when the outcome path did not run `apply_race_loser_cancellations`.
@@ -677,7 +688,7 @@ pub(super) async fn persist_terminal_outcome_commands(
     seal: TerminalSeal<'_>,
 ) -> HarvestResult<(
     bool,
-    Vec<(ExecutionId, Option<String>)>,
+    Vec<crate::execution::DeferredCheck>,
     Vec<crate::completion_trigger::DeferredTriggerStart>,
 )> {
     // Re-read the true next event id under the execution row lock this
@@ -832,8 +843,7 @@ pub(super) async fn persist_terminal_outcome_commands(
             crate::execution::StartCancelledRun::terminated(workflow_name, queue_name)
         }));
         race_deferred_triggers.extend(starts);
-        let checks = checks.into_iter().map(|(id, name)| (id, Some(name)));
-        return Ok((false, checks.collect(), race_deferred_triggers));
+        return Ok((false, checks, race_deferred_triggers));
     }
 
     // `persist_search_attrs_from_commands` above wrote the UpsertSearchAttributes

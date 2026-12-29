@@ -260,7 +260,7 @@ async fn a_fresh_heartbeat_does_not_defeat_start_to_close() {
 
 #[activity(
     schedule_to_close = "2s",
-    retry = RetryPolicy::fixed(3, Duration::from_secs(5))
+    retry = RetryPolicy::fixed(3, Duration::from_secs(5)).with_jitter(autumn_harvest::policy::JitterPolicy::None)
 )]
 async fn bounded_beat(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)

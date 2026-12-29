@@ -224,7 +224,7 @@ async fn wf_live(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
 }
 
 /// Sends a chunk, and fails its first attempt.
-#[activity(retry = RetryPolicy::exponential(2, Duration::from_millis(100)))]
+#[activity(retry = RetryPolicy::exponential(2, Duration::from_millis(100)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn flaky_live_step(ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
     let attempt = ctx.info().attempt;
     ctx.publish_progress(json!({"attempt_seen": attempt}))

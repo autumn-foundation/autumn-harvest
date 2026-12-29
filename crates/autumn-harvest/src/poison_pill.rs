@@ -647,7 +647,7 @@ mod scanner {
     ) -> HarvestResult<(
         Option<(String, String, Option<uuid::Uuid>, Option<String>, i32)>,
         Vec<DeferredTriggerStart>,
-        Vec<(ExecutionId, String)>,
+        Vec<crate::execution::DeferredCheck>,
         Vec<crate::execution::StartCancelledRun>,
     )> {
         use crate::schema::harvest_workflow_executions::dsl as exec_dsl;
@@ -916,7 +916,7 @@ mod scanner {
                 bool,
                 Option<(String, String, Option<uuid::Uuid>, Option<String>, i32)>,
                 Vec<DeferredTriggerStart>,
-                Vec<(ExecutionId, String)>,
+                Vec<crate::execution::DeferredCheck>,
                 Vec<crate::execution::StartCancelledRun>,
             ), HarvestError, _>(
                 async |conn| {
@@ -1061,17 +1061,10 @@ mod scanner {
                 .await;
             }
 
-            for (child_id, child_name) in closed_children {
-                if let Err(e) = crate::execution::check_and_report_unfinished_handlers(
-                    conn,
-                    child_id,
-                    &child_name,
-                    Some(metrics),
-                )
-                .await
-                {
+            for child in closed_children {
+                if let Err(e) = child.report(conn, Some(metrics)).await {
                     tracing::error!(
-                        child_id = %child_id,
+                        child_id = %child.exec_id,
                         err = %e,
                         "Failed to check and report unfinished handlers on cascaded child in poison pill"
                     );
