@@ -3546,9 +3546,7 @@ impl Serving {
                 return;
             }
         };
-        let Some(fleet) = self.fleet.get() else {
-            return;
-        };
+        let fleet = self.fleet.get();
         for name in keys {
             // A settled row with no live remote work is an orphan. Only a
             // marked pass syncs a driver that lists no remote work, and the
@@ -3565,6 +3563,10 @@ impl Serving {
                 poke(&own);
                 continue;
             }
+            // A single file has no fleet. Its driver is in `drivers`.
+            let Some(fleet) = fleet else {
+                continue;
+            };
             let files = fleet.database_fleet();
             let Ok(key) = files.key_for_name(&name) else {
                 continue;

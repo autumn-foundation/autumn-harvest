@@ -3596,8 +3596,9 @@ own transaction. When an erasure tombstoned the input of the run, the
 record takes the tombstone in each payload field. The driver runs one
 command at a time, so in either order the applied set keeps no output.
 
-A single-file deployment has a control database and its inbox too. A front
-sends its ops of the control file through that inbox. The erase route
+A single-file deployment has a control database and its inbox too. With no
+`database.url`, its control database is a control file beside the Harvest
+file. A front sends its ops of the control file through that inbox. The erase route
 tombstones those rows in the same way, with or without a fleet of files.
 
 A row that an older build wrote names no run, and a start that a debounce,
@@ -4240,7 +4241,9 @@ real processes against one fleet root and proves each rule above.
 ### The task market (issue #2948)
 
 A Postgres worker polls only its own queues. Each driving process of a slot
-fleet serves the queues of its `WorkerConfig::queues` in the same way. The
+fleet serves the queues of its `WorkerConfig::queues` in the same way. A
+single file has a market too, with one queue rule of its own: see the end
+of this section. The
 driver of a file claims inline only the tasks of those queues, and each
 session task. It hands each other ready activity task to the task market,
 the table `harvest_fleet_tasks` on the control database. It decides only
@@ -4717,12 +4720,22 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   See [Queue admin routes](sqlite-plugin.md#queue-admin-routes) and
   [Stall diagnosis](sqlite-plugin.md#stall-diagnosis).
 
-A process with no control database, a front, a single-file deployment and a
-per-tenant deployment have no market. With no `[harvest.worker] queues`
-and no role pin, their drivers claim and decide each queue. With either
-one, a driver claims and decides only the polled queues, as a Postgres
-worker does. A run of another queue then waits for a process that serves
-it.
+A single-file deployment has a market too. With no `database.url`, the
+market lives in a control file beside the Harvest file, which each process
+of the volume opens. The driver of the file keeps the queue rule of a
+driver with no market. With no `[harvest.worker] queues` and no role pin,
+it claims and decides each queue, as one driver of a file did before the
+market. With either one, it claims and decides only the polled queues, and
+it hands each other task and decision to the market. A standby process
+claims from the market the rows of its own polled queues. So a second
+process of the file can serve a queue that the driver does not serve.
+
+A front and a per-tenant deployment have no market. A front drives no
+file. The drivers of a per-tenant deployment claim and decide each queue
+with no list. With a list, they claim and decide only the polled queues,
+as a Postgres worker does. A run of another queue then waits for a
+process that serves it. Issue #3195 tracks the market of a per-tenant
+deployment.
 
 #### `[harvest.worker] queues` (issue #2479)
 
@@ -4754,10 +4767,13 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
 - **A front drives nothing.** It opens no runtime, runs no task, writes no
   worker row and joins no slot ownership. It keeps the token and audit
   store of the control file, as a standby does.
-- **It needs a control database.** The inbox lives there. With no control
-  database, the boot refuses `harvest.worker_enabled = false`, because the
-  process could not write at all. Postgres has no such refusal, so this is
-  a gap. Issue #3195 tracks it.
+- **It needs a control database.** The inbox lives there. A single file
+  with no `database.url` gets a control file beside the Harvest file:
+  `app.harvest.db` gives `app.harvest.control.db`. The worker registry
+  lives there too. Each process of the volume opens it, so a front of a single file boots with no app database,
+  as a Postgres API replica does. A per-tenant front with no control
+  database still fails the boot, because the process could not write at
+  all. Issue #3195 tracks it.
 - **The writes are start, signal, signal by workflow id, cancel, terminate
   and update.** Each one runs on the driver through the same call as a
   request there. A signal by workflow id resolves its key on the driver, in
@@ -5017,7 +5033,7 @@ implementation does not ship. The silent gaps follow the list.
   process that drives its file and the takeover of the control Harvest
   file across hosts: #2948.
   The activity tasks and the decisions of a queue go to the processes
-  that serve it, through the task market of slot mode. The worker registry records no
+  that serve it, through the task market of slot mode or of a single file. The worker registry records no
   task statistics, so the workers block of `GET /admin/status` lists no
   outliers. The driver claims its own
   tasks in FIFO order. Only the task market claims by priority and

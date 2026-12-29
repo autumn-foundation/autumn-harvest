@@ -630,7 +630,7 @@ directory `app.harvest-slots`.
   schema violations and quota fields included. A refusal that the driver
   renders keeps its problem code, its problem type and its field errors.
   So a quota refusal of a fork or a rerun has the same body on each
-  process. The audit row keeps the summary of the driver. A front needs a control database. See
+  process. The audit row keeps the summary of the driver. A front needs a control database. A single file with no `database.url` gets a control file beside the Harvest file. See
   [Front processes](sqlite-backend.md#front-processes-issue-2948).
 - **A front reads what the driver process stores.** These routes read the
   file through the reader of the front, so they answer as on the driver
@@ -1791,7 +1791,7 @@ status codes. Both backends give the verdict with `finish` of
   registered requirements. Its first claim freezes them, as on Postgres.
 - A run has no workflow task row. A run that a drive has work for reports a
   `PENDING` workflow task, so it is not `no_pending_work`.
-- In a slot fleet, a task or a decision that waits in the task market is
+- In a slot fleet or a single file, a task or a decision that waits in the task market is
   `PENDING`. Its worker is a live registry row that lists its queue,
   registers its type and has the labels that it requires. With no such row
   the report is `activity_no_worker` or `workflow_no_worker`, with the
@@ -3586,7 +3586,7 @@ no-op would let an app believe a protection or a feature is on.
 | `harvest.sqlite.path`, `sqlite_per_tenant()` or `sqlite_slots` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_slots` together with `sqlite_per_tenant()` | both modes write slot keys to one wake table. See [Slot mode](#slot-mode) |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |
-| `harvest.worker_enabled = false` with no control database (no `database.url`) | [#3195](https://github.com/autumn-foundation/autumn-harvest/issues/3195): the boot fails with an error that names `database.url`. A front sends each write through the inbox of the control database, so it cannot run without one. Postgres has no such refusal. A role that turns off `harvest.worker`, `web` included, does not stop the driver ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)): only `harvest.worker_enabled = false` makes a front |
+| `harvest.worker_enabled = false` with per-tenant files and no control database (no `database.url`) | [#3195](https://github.com/autumn-foundation/autumn-harvest/issues/3195): the boot fails with an error that names `database.url`. A front sends each write through the inbox of the control database, so it cannot run without one. Postgres has no such refusal. A single file with no `database.url` keeps its inbox in a control file beside the Harvest file, so its front boots. A role that turns off `harvest.worker`, `web` included, does not stop the driver ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)): only `harvest.worker_enabled = false` makes a front |
 
 The `sqlite::parity` unit tests fail while the build refuses an option that
 `OPTION_GAPS` does not list with its issue. They cover the options of the
