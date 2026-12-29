@@ -180,7 +180,7 @@ fn words(text: &str, value: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut word = String::new();
     let mut open = false;
-    let mut chars = text.chars().peekable();
+    let mut chars = text.chars();
     while let Some(c) = chars.next() {
         match c {
             '\'' | '"' => {
@@ -257,9 +257,9 @@ fn defect(command: &Documented) -> Option<String> {
             // The pages set `HARVEST_DATABASE_URL`, and the test does not.
             args.extend(["--database-url", "postgres://localhost/x"].map(str::to_owned));
         }
-        let error = match Cli::try_parse_from(std::iter::once("harvest".to_owned()).chain(args)) {
-            Ok(_) => return None,
-            Err(error) => error,
+        let argv = std::iter::once("harvest".to_owned()).chain(args);
+        let Err(error) = Cli::try_parse_from(argv) else {
+            return None;
         };
         let correct = match error.kind() {
             ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => true,

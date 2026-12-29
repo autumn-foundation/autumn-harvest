@@ -61,11 +61,11 @@ harvest schedule runs <schedule-id> --state FAILED --state TIMED_OUT --since 24h
 
 `--since` accepts an RFC 3339 timestamp or a relative duration (`24h`, `7d`).
 `--state` is repeatable. Take an `execution_id` from a failed row and inspect its
-history to find the root cause:
+history to find the root cause. The response holds the run and its event
+history:
 
 ```bash
 harvest workflow get <execution_id>
-harvest workflow history <execution_id>
 ```
 
 ### Step 3 — Tell cadence apart from noise

@@ -4,13 +4,32 @@
 
 ---
 
+## Install the `harvest` CLI
+
+This chapter and the runbooks use the `harvest` command. Install it from
+crates.io:
+
+```bash
+cargo install autumn-harvest-cli --locked
+```
+
+The build needs a C compiler and CMake. The package also installs
+`harvest-replay`. In a clone of this repository, `cargo run -p
+autumn-harvest-cli --` runs the same CLI without an install.
+
+**Use the CLI version of your `autumn-harvest` crate.** `harvest --version`
+prints it. The CLI contains the Harvest migrations of its own version. An older
+CLI does not know the newer migrations, so `harvest migrate status --check`
+exits `0` while they are still pending. When you upgrade Harvest, run the
+install command again first. To install a version that is not the latest, add
+`--version`, for example `--version 0.12.0`.
+
 ## Preflight
 
 Before promoting a Harvest service, run the deploy gate:
 
 ```bash
-cargo run -p autumn-harvest-cli -- \
-  --base-url http://localhost:3000/api/harvest preflight
+harvest --base-url http://localhost:3000/api/harvest preflight
 ```
 
 Exit codes are CI-friendly: `0 = pass`, `2 = warn`, `1 = fail`. The same
@@ -189,8 +208,15 @@ the target database:
   before you enable a [broker connector](13-broker-connectors.md):
 
   ```bash
-  harvest migrate run --include-dir crates/autumn-harvest-plugin/migrations/harvest
+  PLUGIN_DIR=$(dirname "$(cargo metadata --format-version 1 \
+    | jq -r '.packages[] | select(.name == "autumn-harvest-plugin") | .manifest_path')")
+  harvest migrate run --include-dir "$PLUGIN_DIR/migrations/harvest"
   ```
+
+  That directory ships in the `autumn-harvest-plugin` crate, not in the
+  `harvest` binary. Run the block in your app's directory: `cargo metadata`
+  finds the crate that your app builds with. If the deploy host has no source
+  tree, copy the directory there.
 
   To gate a deploy without applying anything, `harvest migrate status --check`
   exits non-zero while any migration is still pending (and `harvest migrate run
@@ -200,7 +226,7 @@ the target database:
 
   ```bash
   harvest migrate status --check \
-    --include-dir crates/autumn-harvest-plugin/migrations/harvest
+    --include-dir "$PLUGIN_DIR/migrations/harvest"
   ```
 
   Do not roll replicas if any command fails.
@@ -250,7 +276,8 @@ page-by-page reference to every tab.
 
 ## CLI
 
-The `harvest` binary is a thin client for the management API:
+The `harvest` binary is a thin client for the management API. See
+[Install the `harvest` CLI](#install-the-harvest-cli).
 
 ```bash
 harvest workflow list --state RUNNING
