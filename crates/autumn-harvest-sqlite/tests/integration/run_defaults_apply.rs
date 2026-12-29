@@ -1069,6 +1069,7 @@ fn uws(workflow_id: &str) -> UpdateWithStart<'_> {
         idempotency_key: None,
         tenant: None,
         queue: None,
+        load_shed: false,
     }
 }
 
@@ -1132,6 +1133,7 @@ async fn signal_with_start_takes_the_overrides() {
             idempotency_key: None,
             tenant: None,
             queue: None,
+            load_shed: false,
         })
         .unwrap();
     assert!(outcome.started_fresh);

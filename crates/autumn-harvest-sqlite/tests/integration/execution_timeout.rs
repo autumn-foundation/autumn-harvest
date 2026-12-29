@@ -348,6 +348,7 @@ async fn signal_with_start_replaces_an_overdue_run() {
             idempotency_key: None,
             tenant: None,
             queue: None,
+            load_shed: false,
         })
         .unwrap();
     assert_ne!(outcome.exec_id, old);

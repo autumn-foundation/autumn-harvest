@@ -680,6 +680,77 @@ async fn a_control_gate_blocks_a_start_in_each_tenant_file() {
     fx.fleet.close_all().await;
 }
 
+/// Calls an activity that the app does not register, so its task stays
+/// pending on `default`.
+#[workflow]
+async fn tenant_backlog(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.execute_activity_raw("charge_card", input, "default")
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Move each task of the Harvest file `file` `secs` seconds into the past.
+/// Returns the count of moved tasks.
+fn age_tasks(file: &Path, secs: i64) -> usize {
+    let conn = rusqlite::Connection::open(file).expect("the file");
+    let at = jiff::Timestamp::now().as_millisecond() - secs * 1000;
+    conn.execute(
+        "UPDATE harvest_tasks SET run_at = ?1, scheduled_at = ?1",
+        rusqlite::params![at],
+    )
+    .expect("the update")
+}
+
+/// The load shed sampler reads each tenant file that this process drives.
+/// A backlog that only one tenant file holds trips its queue, and a fresh
+/// API start then gets the Postgres `429`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_load_shed_sampler_reads_each_tenant_file() {
+    let policy = autumn_harvest::load_shed::LoadShedPolicy::new(
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+        Duration::from_secs(7),
+    )
+    .expect("a valid policy");
+    let plugin = HarvestPlugin::new()
+        .workflows(workflows![tenant_flow, tenant_backlog])
+        .activities(activities![whoami])
+        .sqlite_per_tenant()
+        .api("/harvest")
+        .load_shed(
+            autumn_harvest::load_shed::LoadShedConfig::new()
+                .with_sample_interval(Duration::from_secs(1))
+                .queue("default", policy),
+        );
+    let fx = boot_plugin("dev", "tenant", &[], plugin);
+    provision(&fx.fleet, &["acme"]).await;
+    fx.client
+        .post("/harvest/tenants/acme/workflows/tenant_backlog/start")
+        .json(&json!({ "input": 1 }))
+        .send()
+        .await
+        .assert_status(201);
+    let file = harvest_file(&fx.fleet, "acme");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while age_tasks(&file, 120) == 0 {
+        assert!(Instant::now() < deadline, "the backlog task never landed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (status, body) = try_start(&fx.client, "acme").await;
+        if status == 429 {
+            assert_eq!(body["error"], "load shed", "{body}");
+            assert_eq!(body["queue"], "default", "{body}");
+            break;
+        }
+        assert_eq!(status, 201, "{body}");
+        assert!(Instant::now() < deadline, "the tenant backlog never shed");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    fx.fleet.close_all().await;
+}
+
 /// One request, sent to the control route and to the same route of tenant
 /// `acme`. Each tenant route reads its parameters by name, so it answers
 /// as the control route does. Returns the shared status.

@@ -446,6 +446,8 @@ async fn update_with_start(
         update_id,
         idempotency_key: body.idempotency_key.clone(),
         queue: body.queue,
+        // An API create sheds on load, as on Postgres.
+        load_shed: true,
     };
     // This backend never stores a run with a blank id, so no keyed retry
     // can need one.

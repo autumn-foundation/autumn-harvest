@@ -96,6 +96,7 @@ fn stage_to(rt: &mut SqliteRuntime, workflow_name: &str, message: EntityMessage<
         idempotency_key: None,
         tenant: None,
         queue: None,
+        load_shed: false,
     })
     .unwrap();
 }
