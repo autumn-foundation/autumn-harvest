@@ -3552,6 +3552,63 @@ async fn a_single_file_with_no_control_database_serves_a_front_and_a_market() {
     }
 }
 
+/// A single file with no control database shares one worker registry
+/// between its processes. So the market sweep of the driver sees the
+/// heartbeat of the standby, and a claim that outlasts the stale window
+/// stays with the standby: its body runs once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_claim_of_a_single_file_with_no_control_database_runs_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let bare = (LAYOUT_VAR, "bare");
+    let both = (QUEUES_VAR, "default,remote");
+    let beat = (BEAT_VAR, "100");
+    let mut driver = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &[
+            bare,
+            both,
+            beat,
+            ("AUTUMN_HARVEST__WORKER__QUEUES", "default"),
+        ],
+    );
+    let standby = Sibling::spawn_with(
+        dir.path(),
+        "drive",
+        &[],
+        &[
+            bare,
+            both,
+            beat,
+            (SLEEP_VAR, "1500"),
+            ("AUTUMN_HARVEST__WORKER__QUEUES", "remote"),
+        ],
+    );
+    let (status, body) = driver.call(
+        "POST",
+        "/harvest/workflows/remote_flow/start",
+        &json!({ "workflow_id": "bare-long", "input": null }),
+    );
+    assert_eq!(status, 201, "{body}");
+    let exec = body["execution_id"].as_str().expect("an id").to_owned();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let body = loop {
+        let (_, body) = driver.call("GET", &format!("/harvest/workflows/{exec}"), &Value::Null);
+        if body["execution"]["state"] == "COMPLETED" || Instant::now() >= deadline {
+            break body;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(body["execution"]["state"], "COMPLETED", "{body}");
+    let bodies = standby
+        .lines
+        .try_iter()
+        .filter(|line| line == "PROBE:BODY")
+        .count();
+    assert_eq!(bodies, 1, "no sweep takes the live claim back: {body}");
+}
+
 /// A front lists the completion triggers that the driver process stores.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_front_lists_the_completion_triggers_of_the_driver_process() {

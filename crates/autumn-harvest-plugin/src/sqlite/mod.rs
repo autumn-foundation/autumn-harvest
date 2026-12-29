@@ -1634,7 +1634,14 @@ async fn start(
         ),
     });
     let spread = ControlSpread::of(&files);
-    let workers = WorkersBoot::of(&parts.worker_config, &registry, &path, front, &queues);
+    let workers = WorkersBoot::of(
+        &parts.worker_config,
+        &registry,
+        &path,
+        front,
+        &queues,
+        control.as_ref(),
+    );
     let inbox = control_inbox(state, control.as_ref(), &path, &registry.codecs).await?;
     handles.keep_inbox(inbox.as_ref());
     // Slot mode gives its relay the inbox when its fleet starts. The market
@@ -1756,6 +1763,10 @@ struct WorkersBoot {
     /// The queues that the code declares. The boot warns about each one
     /// that no live worker serves.
     declared_queues: Vec<String>,
+    /// The control database of the market and the inbox. The worker
+    /// registry lives there too, so a market sweep sees the heartbeat of
+    /// each process. With none, the registry of this process is private.
+    control: Option<ControlPool>,
 }
 
 impl WorkersBoot {
@@ -1765,6 +1776,7 @@ impl WorkersBoot {
         control_path: &Path,
         front: bool,
         queues: &crate::worker_queues::WorkerQueues,
+        control: Option<&ControlPool>,
     ) -> Self {
         Self {
             worker_config: worker_config.clone(),
@@ -1772,6 +1784,7 @@ impl WorkersBoot {
             control_path: control_path.to_owned(),
             front,
             declared_queues: queues.declared().to_vec(),
+            control: control.cloned(),
         }
     }
 
@@ -1906,7 +1919,7 @@ impl WorkersBoot {
             None
         };
         let registry = workers::Workers::open(
-            state.pool().cloned(),
+            self.control.clone(),
             self.control_path.clone(),
             &self.registry.activities,
             owners,

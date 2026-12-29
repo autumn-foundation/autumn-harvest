@@ -4769,8 +4769,8 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
   store of the control file, as a standby does.
 - **It needs a control database.** The inbox lives there. A single file
   with no `database.url` gets a control file beside the Harvest file:
-  `app.harvest.db` gives `app.harvest.control.db`. Each process of the
-  volume opens it, so a front of a single file boots with no app database,
+  `app.harvest.db` gives `app.harvest.control.db`. The worker registry
+  lives there too. Each process of the volume opens it, so a front of a single file boots with no app database,
   as a Postgres API replica does. A per-tenant front with no control
   database still fails the boot, because the process could not write at
   all. Issue #3195 tracks it.

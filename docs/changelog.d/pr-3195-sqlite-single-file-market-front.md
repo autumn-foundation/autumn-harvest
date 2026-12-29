@@ -18,10 +18,13 @@ section "queues, several workers, several processes".
   `app.harvest.control.db`). The inbox and the market live there. So a
   front, which sends each write through the inbox, now boots, as a
   Postgres API replica does. A standby gets a front handle through the
-  same inbox. A per-tenant front with no control database still fails the
+  same inbox. The worker registry lives in the same control file, so a
+  market sweep sees the heartbeat of each process and leaves a live claim
+  alone. A per-tenant front with no control database still fails the
   boot with an error that names `database.url`.
 - **Tests.** `tests/sqlite_plugin_processes.rs` runs real processes on a
   plain single-file deployment: a front that starts, signals and reads
   runs through the driver; a standby that runs a queue that the driver
-  does not serve; and a driver, a standby and a front with no control
-  database. The per-tenant market stays open in issue #3195.
+  does not serve; a driver, a standby and a front with no control
+  database; and a claim that outlasts the stale window with no control
+  database, which runs its body once. The per-tenant market stays open in issue #3195.
