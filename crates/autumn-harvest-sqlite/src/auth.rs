@@ -572,9 +572,9 @@ impl SqliteAuthStore {
         Ok(value)
     }
 
-    /// Whether the store writes the database file at `path`. A store and
-    /// a second writer of one file must share one write turn: a second
-    /// connection waits for the turn of the first and fails.
+    /// Whether the store writes the database file at `path`. Two writers
+    /// of one file must share one write turn. A second connection waits
+    /// for the turn of the first and fails.
     #[must_use]
     pub fn writes_file(&self, path: &Path) -> bool {
         let own = self
