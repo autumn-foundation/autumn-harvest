@@ -1161,6 +1161,7 @@ async fn seed_scheduled_activity_task_from_url(
                 name: activity_name.to_string(),
                 input: activity_input.clone(),
                 queue: "default".to_string(),
+                result_cap: None,
             },
         ],
         0,

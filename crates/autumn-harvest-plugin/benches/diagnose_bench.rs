@@ -346,6 +346,7 @@ async fn seed_execution(conn: &mut AsyncPgConnection, history_activities: u64) -
             name: "noop".into(),
             input: json!(i),
             queue: "default".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id: id,

@@ -71,6 +71,17 @@ fn words(filler: Filler, seed: u64, n: usize) -> String {
     out
 }
 
+/// One `ActivityScheduled` event on the `agent` queue.
+fn scheduled(activity_id: ActivityExecId, name: &str, input: serde_json::Value) -> WorkflowEvent {
+    WorkflowEvent::ActivityScheduled {
+        activity_id,
+        name: name.into(),
+        input,
+        queue: "agent".into(),
+        result_cap: None,
+    }
+}
+
 /// The events of one agent loop: model turn, tool call, model turn, ...
 fn agent_loop_history(filler: Filler) -> Vec<WorkflowEvent> {
     let mut messages = vec![
@@ -114,12 +125,11 @@ fn agent_loop_history(filler: Filler) -> Vec<WorkflowEvent> {
             arguments: serde_json::json!({"query": words(filler, 100 + turn as u64, 8)}),
         };
         let model_id = ActivityExecId::new();
-        events.push(WorkflowEvent::ActivityScheduled {
-            activity_id: model_id,
-            name: "agent_model_turn".into(),
-            input: serde_json::to_value(&request).unwrap(),
-            queue: "agent".into(),
-        });
+        events.push(scheduled(
+            model_id,
+            "agent_model_turn",
+            serde_json::to_value(&request).unwrap(),
+        ));
         let reply = ModelTurn {
             cost_usd_micros: None,
             content: vec![
@@ -150,12 +160,11 @@ fn agent_loop_history(filler: Filler) -> Vec<WorkflowEvent> {
         });
         let result = words(filler, 300 + turn as u64, TOOL_RESULT_WORDS);
         let tool_id = ActivityExecId::new();
-        events.push(WorkflowEvent::ActivityScheduled {
-            activity_id: tool_id,
-            name: "agent_tool_call".into(),
-            input: serde_json::json!({"run_id": "run-2009", "step": turn, "call": call}),
-            queue: "agent".into(),
-        });
+        events.push(scheduled(
+            tool_id,
+            "agent_tool_call",
+            serde_json::json!({"run_id": "run-2009", "step": turn, "call": call}),
+        ));
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id: tool_id,
             output: serde_json::json!({"content": result}),

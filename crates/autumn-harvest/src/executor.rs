@@ -3369,6 +3369,7 @@ mod tests {
                 name: "send_email".into(),
                 input: input.clone(),
                 queue: "default".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id,
@@ -3471,6 +3472,7 @@ mod tests {
                 name: "some_activity".into(),
                 input: Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
         ];
 
@@ -3754,6 +3756,7 @@ mod tests {
             name: "send_email".to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         }
     }
 
@@ -4075,6 +4078,7 @@ mod tests {
                 name: "send_email".into(),
                 input: input.clone(),
                 queue: "default".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id,
@@ -4963,6 +4967,7 @@ mod tests {
                 name: crate::context::SESSION_ACQUIRE_ACTIVITY_NAME.into(),
                 input: Value::Null,
                 queue: "gpu".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id: acquire_id,
@@ -5071,6 +5076,7 @@ mod tests {
             name: crate::context::SESSION_ACQUIRE_ACTIVITY_NAME.into(),
             input: Value::Null,
             queue: "gpu".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id: second_acquire,

@@ -1442,6 +1442,7 @@ mod tests {
                 name: "download_file".to_string(),
                 input: serde_json::json!({}),
                 queue: "default".to_string(),
+                result_cap: None,
             },
             WorkflowEvent::WorkflowCompleted {
                 output: serde_json::json!({}),
@@ -1785,6 +1786,7 @@ mod tests {
                     name: "charge_card".to_string(),
                     input: serde_json::json!({ "cvv": "123" }),
                     queue: "payments".to_string(),
+                    result_cap: None,
                 },
                 WorkflowEvent::SignalReceived {
                     signal_name: "manager_override".to_string(),
@@ -1943,6 +1945,7 @@ mod tests {
             name: "test".to_string(),
             input: serde_json::json!({}),
             queue: "default".to_string(),
+            result_cap: None,
         };
         let _ = exporter.handle_workflow_event(&event);
     }

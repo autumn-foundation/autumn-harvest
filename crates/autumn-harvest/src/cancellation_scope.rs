@@ -1127,6 +1127,7 @@ mod tests {
             name: name.into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         }
     }
 

@@ -223,6 +223,7 @@ mod tests {
             name: agent_authorization_notice_info().name.to_owned(),
             input: serde_json::to_value(parked).unwrap(),
             queue: "default".to_owned(),
+            result_cap: None,
         }
     }
 

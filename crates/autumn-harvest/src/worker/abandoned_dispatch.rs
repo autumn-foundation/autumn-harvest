@@ -263,6 +263,7 @@ pub(super) fn abandoned_dispatch_events(
                     name: name.clone(),
                     input: input.clone(),
                     queue: queue.clone(),
+                    result_cap: None,
                 },
                 WorkflowEvent::ActivityFailed {
                     activity_id: *activity_id,

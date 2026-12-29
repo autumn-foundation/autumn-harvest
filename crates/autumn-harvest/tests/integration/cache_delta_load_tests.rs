@@ -99,6 +99,7 @@ fn make_activity_events(count: usize) -> Vec<WorkflowEvent> {
             name: format!("step_{i}"),
             input: serde_json::json!({"step": i}),
             queue: "default".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id,

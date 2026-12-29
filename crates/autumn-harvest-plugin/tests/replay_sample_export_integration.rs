@@ -292,6 +292,7 @@ async fn seed_execution(
             name: "step_one".to_string(),
             input: json!({ "secret": "plaintext-payload" }),
             queue: "default".to_string(),
+            result_cap: None,
         },
     ];
     store::append_events(&mut conn, exec_id, &events, 0)
@@ -1058,6 +1059,7 @@ async fn seed_in_flight_two_step(url: &str, shard: ShardId, workflow_id: &str) -
             name: "step_one".to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         },
     ];
     store::append_events(&mut conn, exec_id, &events, 0)
@@ -1321,6 +1323,7 @@ async fn seed_in_flight_named(
             name: "step_one".to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         },
     ];
     store::append_events(&mut conn, exec_id, &events, 0)

@@ -768,6 +768,7 @@ async fn history_export_decodes_each_event_under_full_policy() {
                 name: "charge_card".to_string(),
                 input: envelope_for(&json!({"card": "pii-alpha"})),
                 queue: "default".to_string(),
+                result_cap: None,
             },
             WorkflowEvent::WorkflowCompleted {
                 output: envelope_for(&json!({"receipt": "pii-beta"})),
@@ -960,6 +961,7 @@ async fn describe_and_history_pages_emit_decoded_payloads() {
             name: "charge_card".to_string(),
             input: envelope_for(&json!({"card": "pii-beta"})),
             queue: "default".to_string(),
+            result_cap: None,
         }],
     )
     .await;
@@ -1020,6 +1022,7 @@ async fn stack_pending_activity_input_is_decoded() {
             name: "charge_card".to_string(),
             input: activity_input,
             queue: "default".to_string(),
+            result_cap: None,
         }],
     )
     .await;
@@ -1884,12 +1887,14 @@ async fn bad_envelope_degrades_per_field_response_still_200_with_marker() {
                 name: "good".to_string(),
                 input: envelope_for(&json!({"ok": "pii-alpha"})),
                 queue: "default".to_string(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityScheduled {
                 activity_id: ActivityExecId::new(),
                 name: "bad".to_string(),
                 input: unknown_codec_envelope(),
                 queue: "default".to_string(),
+                result_cap: None,
             },
         ],
     )

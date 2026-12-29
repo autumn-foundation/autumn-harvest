@@ -4243,6 +4243,7 @@ async fn workflow_non_determinism_metric_and_search_attrs_are_recorded() {
                 name: "step_1".into(),
                 input: serde_json::Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
         ],
         0,

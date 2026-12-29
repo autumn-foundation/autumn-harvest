@@ -1039,6 +1039,7 @@ fn scheduled(id: ActivityExecId, name: &str) -> WorkflowEvent {
         name: name.into(),
         input: Value::Null,
         queue: "default".into(),
+        result_cap: None,
     }
 }
 

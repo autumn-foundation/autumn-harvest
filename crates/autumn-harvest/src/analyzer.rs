@@ -279,12 +279,14 @@ mod tests {
                 name: "EmailTask".to_string(),
                 input: serde_json::Value::Null,
                 queue: "default".to_string(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityScheduled {
                 activity_id: id2,
                 name: "BillingTask".to_string(),
                 input: serde_json::Value::Null,
                 queue: "default".to_string(),
+                result_cap: None,
             },
             // Failed once, below threshold
             WorkflowEvent::ActivityFailed {
@@ -332,6 +334,7 @@ mod tests {
                 name: "ChargeCard".to_string(),
                 input: serde_json::Value::Null,
                 queue: "default".to_string(),
+                result_cap: None,
             },
             // Non-terminal retry-attempt event under a synthetic id, as
             // WorkflowSimulator's retry loop emits for observability.
@@ -436,6 +439,7 @@ mod tests {
                 name: "FailTask".to_string(),
                 input: serde_json::Value::Null,
                 queue: "default".to_string(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityFailed {
                 activity_id: ActivityExecId::new(), // Technically mismatch ID but rule checks just the event for simplicity/demo

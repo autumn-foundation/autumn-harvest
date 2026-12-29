@@ -169,6 +169,7 @@ async fn lowered_handler_replays_linear_dag_all_success() {
             name: "extract_users".into(),
             input: dag_task_input("extract_users"),
             queue: "etl-workers".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_extract,
@@ -179,6 +180,7 @@ async fn lowered_handler_replays_linear_dag_all_success() {
             name: "load_users".into(),
             input: dag_task_input("load_users"),
             queue: "etl-workers".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_load,
@@ -223,6 +225,7 @@ async fn lowered_handler_skips_all_success_downstream_on_upstream_failure() {
             name: "extract_users".into(),
             input: dag_task_input("extract_users"),
             queue: "etl-workers".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityFailed {
             activity_id: id_extract,
@@ -279,6 +282,7 @@ async fn lowered_handler_runs_alldone_downstream_on_upstream_failure() {
             name: "extract_users".into(),
             input: dag_task_input("extract_users"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityFailed {
             activity_id: id_extract,
@@ -294,6 +298,7 @@ async fn lowered_handler_runs_alldone_downstream_on_upstream_failure() {
             name: "load_users".into(),
             input: dag_task_input("load_users"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_load,
@@ -334,6 +339,7 @@ async fn lowered_handler_propagates_activity_replay_mismatch() {
             name: "renamed_extract_users".into(),
             input: dag_task_input("extract_users"),
             queue: "etl-workers".into(),
+            result_cap: None,
         },
     ];
 
@@ -489,6 +495,7 @@ async fn lowered_handler_merges_dag_task_into_object_workflow_input() {
             name: "extract_users".into(),
             input: json!({ "tenant": "acme", "run": 42, "dag_task": "extract_users" }),
             queue: "test-queue".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_extract,
@@ -526,6 +533,7 @@ async fn lowered_handler_wraps_scalar_workflow_input_with_conf_and_dag_task() {
             name: "extract_users".into(),
             input: json!({ "conf": "manual-run", "dag_task": "extract_users" }),
             queue: "test-queue".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_extract,
@@ -743,6 +751,7 @@ async fn lowered_handler_replays_fanout_dag() {
             name: "extract_users".into(),
             input: dag_task_input("extract_users"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_extract,
@@ -754,12 +763,14 @@ async fn lowered_handler_replays_fanout_dag() {
             name: "load_users".into(),
             input: dag_task_input("load_users"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: id_notify,
             name: "notify_complete".into(),
             input: dag_task_input("notify_complete"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_load,
@@ -927,6 +938,7 @@ async fn condition_false_branch_replays_with_skip_marker() {
             name: "score_payment".into(),
             input: risk_input("score_payment"),
             queue: "risk-workers".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_score,
@@ -943,6 +955,7 @@ async fn condition_false_branch_replays_with_skip_marker() {
             name: "auto_approve".into(),
             input: risk_input("auto_approve"),
             queue: "risk-workers".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_auto,
@@ -954,6 +967,7 @@ async fn condition_false_branch_replays_with_skip_marker() {
             name: "notify_result".into(),
             input: risk_input("notify_result"),
             queue: "risk-workers".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_notify,
@@ -1005,6 +1019,7 @@ async fn condition_true_branch_schedules_activity() {
             name: "score_payment".into(),
             input: risk_input("score_payment"),
             queue: "risk-workers".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_score,
@@ -1024,6 +1039,7 @@ async fn condition_true_branch_schedules_activity() {
             name: "manual_review".into(),
             input: risk_input("manual_review"),
             queue: "risk-workers".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_review,
@@ -1035,6 +1051,7 @@ async fn condition_true_branch_schedules_activity() {
             name: "notify_result".into(),
             input: risk_input("notify_result"),
             queue: "risk-workers".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_notify,
@@ -1141,6 +1158,7 @@ async fn condition_flip_is_reported_as_nondeterminism() {
             name: "score_payment".into(),
             input: risk_input("score_payment"),
             queue: "risk-workers".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_score,
@@ -1270,6 +1288,7 @@ async fn condition_branch_replay_sweep_1000() {
                 name: "score_payment".into(),
                 input: risk_input("score_payment"),
                 queue: "risk-workers".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id: id_score,
@@ -1295,6 +1314,7 @@ async fn condition_branch_replay_sweep_1000() {
             name: run_task_name.into(),
             input: risk_input(run_task_name),
             queue: "risk-workers".into(),
+            result_cap: None,
         });
         // low score (even i): auto_approve outputs "approved"
         // high score (odd i):  manual_review outputs "reviewed"
@@ -1313,6 +1333,7 @@ async fn condition_branch_replay_sweep_1000() {
             name: "notify_result".into(),
             input: risk_input("notify_result"),
             queue: "risk-workers".into(),
+            result_cap: None,
         });
         h.push(WorkflowEvent::ActivityCompleted {
             activity_id: id_notify,

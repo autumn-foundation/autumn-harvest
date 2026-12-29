@@ -417,6 +417,10 @@ pub(super) fn build_activity_enqueue_plan(
             name: scheduled.name.clone(),
             input: scheduled.input.clone(),
             queue: queue_name.clone(),
+            // The cap that a real result of this occurrence meets. A fork
+            // override of it reads this value. A reserved session activity
+            // has no declared cap and records none, as on SQLite.
+            result_cap: (!is_reserved).then(|| registry.activity_result_cap(&scheduled.name)),
         });
 
         params.trace_context = tracing::info_span!(

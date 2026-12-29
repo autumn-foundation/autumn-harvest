@@ -75,6 +75,7 @@ fn build_history(n: usize) -> Vec<WorkflowEvent> {
             name: format!("activity_{}", i % 12),
             input: payload(lines, i),
             queue: "default".to_string(),
+            result_cap: None,
         });
         if i % 25 == 0 {
             for attempt in 1..=4 {

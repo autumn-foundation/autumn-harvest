@@ -148,6 +148,7 @@ where
                         name: name.clone(),
                         input: input.clone(),
                         queue: queue.clone(),
+                        result_cap: None,
                     });
                     history.push(match output_fn(input) {
                         Ok(output) => WorkflowEvent::ActivityCompleted {
@@ -562,6 +563,7 @@ fn scheduled(id: ActivityExecId, i: u64) -> WorkflowEvent {
         name: "item".into(),
         input: json!(i),
         queue: "default".into(),
+        result_cap: None,
     }
 }
 

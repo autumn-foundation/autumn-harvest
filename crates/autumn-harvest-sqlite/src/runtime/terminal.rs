@@ -351,6 +351,7 @@ fn record_abandoned_activity(
             name: name.clone(),
             input: input.clone(),
             queue: queue.clone(),
+            result_cap: None,
         },
     )?;
     store::append_event(

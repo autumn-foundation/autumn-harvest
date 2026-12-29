@@ -631,6 +631,7 @@ fn scheduled_activity_event() -> WorkflowEvent {
         name: "charge_card".into(),
         input: json!({"amount": 42}),
         queue: "payments".into(),
+        result_cap: None,
     }
 }
 

@@ -414,6 +414,7 @@ fn scheduled(name: &str, activity_id: crate::types::ActivityExecId) -> WorkflowE
         name: name.to_string(),
         input: serde_json::Value::Null,
         queue: "default".to_string(),
+        result_cap: None,
     }
 }
 

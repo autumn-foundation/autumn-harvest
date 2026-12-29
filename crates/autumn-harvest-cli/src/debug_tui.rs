@@ -363,6 +363,7 @@ mod tests {
                     name: "charge".to_string(),
                     input: serde_json::json!({}),
                     queue: "default".to_string(),
+                    result_cap: None,
                 },
                 WorkflowEvent::ActivityCompleted {
                     activity_id,

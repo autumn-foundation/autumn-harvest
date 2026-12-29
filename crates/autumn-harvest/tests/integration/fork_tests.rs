@@ -1450,6 +1450,7 @@ async fn a_served_stored_result_keeps_its_blob() {
                 name: "fork_charge".to_string(),
                 input: input.clone(),
                 queue: queue.clone(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id: charge,
@@ -1512,6 +1513,7 @@ async fn a_stored_result_with_no_reference_fails_closed() {
                 name: "fork_charge".to_string(),
                 input: input.clone(),
                 queue: queue.clone(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id: charge,
@@ -1724,6 +1726,7 @@ async fn a_live_fork_does_not_read_the_source_history() {
             name: "fork_charge".to_string(),
             input: json!({ "blob": "X".repeat(512) }),
             queue: queue.clone(),
+            result_cap: None,
         }],
         1,
         Some(&offloader),
@@ -3323,4 +3326,64 @@ async fn a_fork_in_flight_at_the_delete_keeps_the_source() {
         "the delete saw the held fork"
     );
     assert_deleted_once_closed(&url, &pool, &tenant, source, &forks).await;
+}
+
+/// The source run records the result cap of each activity that it
+/// schedules. A fork on a process that registers a lower cap checks an
+/// override output against the recorded cap. The SQLite twin is
+/// `fork::an_override_reads_the_cap_that_the_source_recorded`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_override_reads_the_cap_that_the_source_recorded() {
+    const RAISED: u64 = 3 * 1024 * 1024;
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let pool = build_test_pool(&url);
+    let queue = unique("recorded-cap");
+    let mut conn = connect(&url).await;
+    let source = seed_run(&mut conn, &queue, &json!({ "tag": queue, "amount": 1 })).await;
+    // The build of the source raises the cap of `fork_charge`.
+    let mut charge = fork_charge_info();
+    charge.max_result_bytes = Some(RAISED);
+    let raised = Arc::new(HandlerRegistry::new(
+        vec![fork_pay_wf_info()],
+        vec![charge, fork_receipt_info(), fork_lookup_info()],
+    ));
+    let running = Running::start_with(&queue, &pool, raised);
+    wait_for_execution_state(&url, source, "COMPLETED").await;
+    running.stop().await;
+
+    let (_, events) = snapshot(&url, source).await;
+    let recorded: Vec<Option<u64>> = events
+        .iter()
+        .filter(|(_, kind, _)| kind == "ActivityScheduled")
+        .map(|(_, _, data)| data["data"]["result_cap"].as_u64())
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            Some(RAISED),
+            Some(autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES)
+        ],
+        "each schedule records the cap of its activity"
+    );
+
+    // The fork runs on the default build: its own cap is 2 MiB.
+    let with = |bytes: usize| {
+        let mut capped = request(ForkEffects::Recorded);
+        capped.activity_overrides = vec![ForkActivityOverride {
+            activity_name: "fork_charge".to_string(),
+            occurrence: 1,
+            output: json!("X".repeat(bytes)),
+        }];
+        capped
+    };
+    fork_workflow_execution(&mut conn, source, with(2_500_000), Some(&registry()))
+        .await
+        .expect("an output under the recorded cap passes");
+    let error = fork_workflow_execution(&mut conn, source, with(3_200_000), Some(&registry()))
+        .await
+        .expect_err("an output over the recorded cap is refused");
+    assert!(
+        matches!(&error, WorkflowForkError::InvalidOverride { message } if message.contains("over the cap of 3145728")),
+        "unexpected error: {error}"
+    );
 }

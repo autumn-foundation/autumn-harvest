@@ -389,6 +389,7 @@ mod unified {
                 name: "extract_users".into(),
                 input: json!({"conf": Value::Null, "dag_task": "extract_users"}),
                 queue: "gate-q".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id: id_extract,
@@ -570,6 +571,7 @@ mod unified {
             name: name.into(),
             input,
             queue: "gate-q".into(),
+            result_cap: None,
         }
     }
 

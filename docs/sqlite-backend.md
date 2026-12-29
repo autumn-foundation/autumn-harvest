@@ -1267,11 +1267,12 @@ decider of an older build froze has no digest. No input matches it, so
 its frozen keys never apply. The start resolves the keys with the key
 expressions of the driver, also for the input of a changed mapping. A cancel seal counts a
 task row with frozen defaults as a registered activity, so it records
-`CancelSealed`. A fork override of an activity reads the result cap from
-the registry of the process that serves the fork, as on Postgres. A
-declared `max_result_bytes` of that registration raises the cap. An
-activity that only a process of another build registers gets the global
-cap. The
+`CancelSealed`. A fork override of an activity reads the result cap that
+the source run recorded on the `ActivityScheduled` event of that
+occurrence, as on Postgres. The driver records the cap of the task row, so
+a fork on a process of another build checks the cap that the source used.
+An event with no recorded cap, such as one from an older build, falls back
+to the registry of the process that serves the fork. The
 first deadline of
 the run is frozen into each decision. That is the run deadline or the chain
 deadline. No remote local attempt starts past it, as no inline attempt

@@ -209,6 +209,7 @@ fn codec_encoded_compensation_dispatch(
             "output": Value::Null,
         }),
         queue: "default".to_string(),
+        result_cap: None,
     };
     let encoded = reversing_codecs()
         .encode_event(&plain)
@@ -274,6 +275,7 @@ fn sched(name: &str, id: ActivityExecId) -> WorkflowEvent {
         name: name.to_string(),
         input: json!({ "dag_task": name }),
         queue: "default".to_string(),
+        result_cap: None,
     }
 }
 

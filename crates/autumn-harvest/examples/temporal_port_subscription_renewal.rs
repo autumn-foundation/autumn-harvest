@@ -302,6 +302,7 @@ mod tests {
                     cycles: 3,
                 }),
                 queue: "default".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id,

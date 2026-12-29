@@ -1169,6 +1169,7 @@ mod tests {
                 name: COMPENSATE.to_owned(),
                 input: serde_json::to_value(&request).expect("encodes"),
                 queue: "default".to_owned(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityTimedOut {
                 activity_id,
@@ -1196,6 +1197,7 @@ mod tests {
             input: serde_json::to_value(CompensateRequest::new(call.exec.clone(), call))
                 .expect("encodes"),
             queue: "default".to_owned(),
+            result_cap: None,
         };
         let upper = CallRef::new(call(1).exec.to_uppercase(), 1, "w1");
         let events = vec![attempt(call(1)), attempt(upper)];

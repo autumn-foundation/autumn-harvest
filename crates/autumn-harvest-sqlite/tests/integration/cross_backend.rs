@@ -153,6 +153,7 @@ async fn pg_shaped_history_with_activity_started_is_replay_equivalent() {
             name: "work".to_string(),
             input: json!(4),
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityStarted {
             activity_id,

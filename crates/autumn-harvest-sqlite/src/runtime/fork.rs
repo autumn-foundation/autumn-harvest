@@ -222,17 +222,16 @@ impl SqliteRuntime {
             .get(&source.workflow_name)
             .map(|policy| policy.admission().clone())
             .unwrap_or_default();
+        // The decoded history, as the Postgres fork reads it.
+        let events = store::load_history(&tx, exec)?;
         Self::check_overrides(
             &self.workflow_infos,
             &self.activities,
             self.payload_offloader.as_deref(),
             &source.workflow_name,
             &admission,
-            &request,
+            (&request, &events),
         )?;
-
-        // The decoded history, as the Postgres fork reads it.
-        let events = store::load_history(&tx, exec)?;
         let fork_event_id = match &request.fork_point {
             None => 0,
             Some(point) => resolve_reset_point(&events, point).map_err(skip_reason_to_error)?,
@@ -311,12 +310,17 @@ impl SqliteRuntime {
         offloader: Option<&autumn_harvest::payload_store::PayloadOffloader>,
         workflow_name: &str,
         admission: &AdmissionPolicy,
-        request: &WorkflowForkRequest,
+        (request, source_events): (&WorkflowForkRequest, &[WorkflowEvent]),
     ) -> Result<(), WorkflowForkError> {
         if let Some(input) = &request.input {
             Self::check_input_override(workflow_infos, workflow_name, admission, input)?;
         }
-        Self::check_override_outputs(activities, offloader, &request.activity_overrides)
+        Self::check_override_outputs(
+            activities,
+            offloader,
+            source_events,
+            &request.activity_overrides,
+        )
     }
 
     /// Apply the start checks of `workflow_name` to an input override: the
@@ -359,22 +363,31 @@ impl SqliteRuntime {
     /// output, with the Postgres text. An output that the store of
     /// `offloader` takes out of line is exempt, as for a real result.
     ///
-    /// The cap is the shared Postgres rule `raised_payload_cap` over the
-    /// registry of this process, as on Postgres. An activity that this
-    /// process does not register has the default cap.
+    /// The cap is the one that the source run recorded for the occurrence,
+    /// as on Postgres. A source occurrence with no recorded cap reads the
+    /// shared rule `raised_payload_cap` over the registry of this process. An
+    /// activity that this process does not register then has the default cap.
     fn check_override_outputs(
         activities: &HashMap<String, ActivitySpec>,
         offloader: Option<&autumn_harvest::payload_store::PayloadOffloader>,
+        source_events: &[WorkflowEvent],
         overrides: &[ForkActivityOverride],
     ) -> Result<(), WorkflowForkError> {
         for item in overrides {
-            let declared = activities
-                .get(&item.activity_name)
-                .and_then(|spec| spec.dispatch.max_result_bytes);
-            let cap = autumn_harvest::builder::raised_payload_cap(
-                declared,
-                DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
+            let recorded = autumn_harvest::fork_plan::recorded_result_cap(
+                source_events,
+                &item.activity_name,
+                item.occurrence,
             );
+            let cap = recorded.unwrap_or_else(|| {
+                let declared = activities
+                    .get(&item.activity_name)
+                    .and_then(|spec| spec.dispatch.max_result_bytes);
+                autumn_harvest::builder::raised_payload_cap(
+                    declared,
+                    DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
+                )
+            });
             let observed = serde_json::to_vec(&item.output).map_or(0, |bytes| bytes.len() as u64);
             let offload_applies =
                 offloader.is_some_and(|offloader| observed > offloader.threshold());

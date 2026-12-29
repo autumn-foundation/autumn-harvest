@@ -1091,6 +1091,7 @@ mod tests {
                 name: agent_model_turn_info().name.to_owned(),
                 input: json!({"run_id": "run-1", "flow_labels": ["seen"]}),
                 queue: "default".to_owned(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id: turn,

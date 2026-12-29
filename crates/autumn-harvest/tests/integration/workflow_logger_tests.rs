@@ -163,6 +163,7 @@ fn make_full_history() -> Vec<WorkflowEvent> {
             name: "step_1".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: act1,
@@ -173,6 +174,7 @@ fn make_full_history() -> Vec<WorkflowEvent> {
             name: "step_2".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: act2,
@@ -183,6 +185,7 @@ fn make_full_history() -> Vec<WorkflowEvent> {
             name: "step_3".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: act3,
@@ -277,6 +280,7 @@ async fn logger_suppresses_events_during_full_replay() {
             name: "step_1".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: act1,
@@ -315,6 +319,7 @@ async fn direct_log_methods_suppressed_during_replay() {
             name: "step_1".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: act1,
@@ -686,6 +691,7 @@ async fn replayer_produces_zero_log_events() {
             name: "step_1".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: act1,

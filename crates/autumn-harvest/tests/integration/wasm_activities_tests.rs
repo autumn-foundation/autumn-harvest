@@ -2013,7 +2013,7 @@ fn build_mixed_registry(
     )
 }
 
-/// Correlate `ActivityScheduled { name }` → its `ActivityCompleted { output }`
+/// Correlate `ActivityScheduled { name, result_cap: None }` → its `ActivityCompleted { output }`
 /// via the shared `activity_id`, so a caller can read a named activity's output.
 fn completed_output_for(
     history: &[WorkflowEvent],

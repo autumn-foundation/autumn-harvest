@@ -17,6 +17,16 @@ use super::commands::persist_scheduled_activity;
 use super::spec::ActivitySpec;
 use super::support::duration_to_millis_saturating;
 
+/// The result cap that the `ActivityScheduled` event records: the effective
+/// cap of a known activity, as a real result meets it. A reserved session
+/// activity and an unknown activity have no frozen row, so they record none.
+const fn recorded_cap(frozen: &FrozenActivity) -> u64 {
+    autumn_harvest::builder::raised_payload_cap(
+        frozen.max_result_bytes,
+        autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
+    )
+}
+
 /// Apply one [`WorkflowCommand::ScheduleActivity`] inside the cycle transaction
 /// (extracted from [`SqliteRuntime::apply_commands`](crate::SqliteRuntime::apply_commands)).
 ///
@@ -196,6 +206,7 @@ pub(super) fn apply_schedule_activity(
         start_to_close_ms,
         schedule_to_close_at,
         defaults_frozen,
+        frozen.as_ref().map(recorded_cap),
     )?;
     if session_id.is_some() || session_worker_id.is_some() {
         queue::set_session_fields(conn, &task_id, *session_id, session_worker_id.as_deref())?;

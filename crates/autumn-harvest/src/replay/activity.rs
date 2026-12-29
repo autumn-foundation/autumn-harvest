@@ -10,7 +10,7 @@ use crate::types::ActivityExecId;
 impl HistoryMatcher {
     /// Match an `execute_activity` command against history.
     ///
-    /// Expects `ActivityScheduled { name }` at the current cursor position,
+    /// Expects `ActivityScheduled { name, result_cap: None }` at the current cursor position,
     /// then scans forward for `ActivityCompleted` or `ActivityFailed` with
     /// the same `activity_id`, skipping heartbeat and started events.
     ///

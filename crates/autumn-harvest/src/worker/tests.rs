@@ -547,6 +547,7 @@ fn scheduled(activity_id: ActivityExecId, at: jiff::Timestamp) -> (jiff::Timesta
             name: "charge_card".to_string(),
             input: serde_json::Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         },
     )
 }
@@ -13843,6 +13844,7 @@ fn a_dispatch_already_in_history_is_never_recorded_again() {
             name: "charge".to_string(),
             input: serde_json::json!({ "a": 1 }),
             queue: "default".to_string(),
+            result_cap: None,
         },
     ];
     let plan = AbandonedDispatchPlan::with_recorded_history(&history);
@@ -13899,6 +13901,7 @@ fn recorded_dispatch_ids_collects_both_kinds_from_history() {
             name: "a".to_string(),
             input: Value::Null,
             queue: String::new(),
+            result_cap: None,
         },
     ]);
     assert!(ids.child_ids.contains(&child_id));
@@ -17593,6 +17596,7 @@ mod pending_activity_read {
                 name: name.to_string(),
                 input: serde_json::json!({"n": 1}),
                 queue: "q".to_string(),
+                result_cap: None,
             },
             1 => WorkflowEvent::ActivityStarted {
                 activity_id,
@@ -17709,6 +17713,7 @@ mod earlier_starts_count {
                 name: "charge".to_string(),
                 input: serde_json::json!({}),
                 queue: "q".to_string(),
+                result_cap: None,
             },
             started(probe, "w-1"),
             started(other, "w-1"),

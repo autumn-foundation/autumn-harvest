@@ -151,6 +151,7 @@ async fn offload_round_trips_through_postgres_with_tiny_event_row() {
             name: "produce".into(),
             input: serde_json::json!({}),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,

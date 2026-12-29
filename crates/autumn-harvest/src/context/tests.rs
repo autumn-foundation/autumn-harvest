@@ -341,6 +341,7 @@ async fn register_signal_handler_does_not_fire_before_an_unconsumed_activity_is_
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -396,6 +397,7 @@ async fn signal_handlers_dispatch_in_history_order_across_names_not_registration
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -844,6 +846,7 @@ async fn signal_after_a_drain_is_observable_by_a_subsequent_drain() {
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -892,6 +895,7 @@ fn workflow_context_history_event_count_reports_loaded_history() {
             name: "poll_for_work".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -2419,6 +2423,7 @@ async fn workflow_context_continue_as_new_divergence_is_nondeterministic() {
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
 
@@ -3101,6 +3106,7 @@ async fn context_replays_completed_activity() -> Result<(), crate::error::Harves
             name: "send_email".into(),
             input: serde_json::json!({"to": "alice@example.com"}),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -3170,6 +3176,7 @@ fn completed_send_email(input: &Value) -> Vec<WorkflowEvent> {
             name: "send_email".into(),
             input: input.clone(),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -3229,6 +3236,7 @@ async fn context_replays_failed_activity() {
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityFailed {
             activity_id,
@@ -3277,6 +3285,7 @@ async fn context_replays_circuit_open_failure_with_typed_metadata() {
             name: "charge_card".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityFailed {
             activity_id,
@@ -3319,6 +3328,7 @@ async fn context_replays_timed_out_activity() {
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityTimedOut {
             activity_id,
@@ -3380,6 +3390,7 @@ fn context_side_effect_returns_diverged_error_when_mismatched() {
             name: "some_activity".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
 
@@ -3474,6 +3485,7 @@ async fn context_patched_returns_false_on_replay_without_marker() {
             name: "some_activity".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -3552,6 +3564,7 @@ async fn context_deprecate_patch_consumes_marker_anywhere_and_residual_patched_r
             name: "some_activity".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -3590,6 +3603,7 @@ async fn context_deprecate_patch_tolerates_pre_patch_history() {
             name: "some_activity".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -3631,6 +3645,7 @@ async fn context_deprecate_patch_consumes_version_marker_interop() {
             name: "some_activity".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -3810,6 +3825,7 @@ async fn cancel_timer_blocked_by_unreplayed_command_records_deferred_nd_in_norma
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -3854,6 +3870,7 @@ async fn await_timer_fire_blocked_by_unreplayed_command_records_deferred_nd_in_n
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -5675,6 +5692,7 @@ fn builtin_primitive_records_deferred_nd_on_divergence() {
             name: "some_activity".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     let ctx = WorkflowContext::for_replay(ExecutionId::new(), events);
@@ -5825,6 +5843,7 @@ async fn context_reparks_inflight_activity_without_rescheduling() {
                 name: "send_email".into(),
                 input: Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
         ],
     ));
@@ -5868,6 +5887,7 @@ async fn context_detects_non_deterministic_activity() {
             name: "charge_payment".into(),
             input: Value::Null,
             queue: "billing".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -5910,6 +5930,7 @@ async fn context_replays_multiple_activities_in_sequence() -> Result<(), crate::
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id1,
@@ -5920,6 +5941,7 @@ async fn context_replays_multiple_activities_in_sequence() -> Result<(), crate::
             name: "charge_payment".into(),
             input: Value::Null,
             queue: "billing".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id2,
@@ -6046,6 +6068,7 @@ async fn context_timer_detects_divergence() {
             name: "foo".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
 
@@ -6680,6 +6703,7 @@ async fn context_replays_child_with_interleaved_activity_without_live_commands()
             name: "send_email".into(),
             input: serde_json::json!({"id":"A"}),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -7310,6 +7334,7 @@ async fn wait_for_signal_timeout_diverges_on_unrelated_history() {
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     let ctx = WorkflowContext::for_replay(ExecutionId::new(), history);
@@ -7520,6 +7545,7 @@ async fn execute_local_activity_divergence_is_nondeterministic() {
             name: "other_activity".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     let ctx = WorkflowContext::for_replay(crate::types::ExecutionId::new(), events);
@@ -8413,6 +8439,7 @@ fn upsert_search_attrs_replay_is_noop() {
             name: "step_1".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     let ctx = WorkflowContext::for_replay(ExecutionId::new(), events);
@@ -8963,6 +8990,7 @@ async fn signal_external_workflow_after_activity_replays_correctly() {
             name: "step_one".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -9649,6 +9677,7 @@ async fn cancel_external_workflow_after_activity_replays_correctly() {
             name: "step_one".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -9832,6 +9861,7 @@ async fn execute_activity_typed_replays_completed_output() {
             name: "greet".into(),
             input: serde_json::json!("Alice"),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -9863,6 +9893,7 @@ async fn execute_activity_with_opts_uses_default_queue_from_info() {
             name: "crunch".into(),
             input: serde_json::json!(42u64),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -11364,12 +11395,14 @@ async fn race_activity_replays_winner_and_records_marker_plus_cancel_losers()
             name: "fetch_a".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: winner_id,
             name: "fetch_b".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: winner_id,
@@ -11439,12 +11472,14 @@ async fn race_with_in_flight_activity_loser_does_not_wedge_a_follow_on_command()
             name: "fetch_a".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: loser_id,
             name: "fetch_b".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityStarted {
             activity_id: loser_id,
@@ -11523,18 +11558,21 @@ async fn race_with_multiple_in_flight_losers_does_not_wedge_a_follow_on_command(
             name: "fetch_a".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: loser1_id,
             name: "fetch_b".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: loser2_id,
             name: "fetch_c".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityStarted {
             activity_id: loser1_id,
@@ -11620,12 +11658,14 @@ async fn join_of_two_races_each_with_an_in_flight_loser_does_not_wedge_a_follow_
             name: "r1a".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: r1_los,
             name: "r1b".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::MarkerRecorded {
             name: "race:2".to_string(),
@@ -11636,12 +11676,14 @@ async fn join_of_two_races_each_with_an_in_flight_loser_does_not_wedge_a_follow_
             name: "r2a".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: r2_los,
             name: "r2b".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityStarted {
             activity_id: r1_los,
@@ -11737,12 +11779,14 @@ async fn race_activity_verifies_previously_recorded_winner_without_new_commands(
             name: "fetch_a".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: winner_id,
             name: "fetch_b".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: winner_id,
@@ -11811,12 +11855,14 @@ async fn race_verifies_previously_recorded_winner_across_an_interleaved_sibling_
             name: "a1".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: a2,
             name: "a2".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         // Race #2 (a sibling driven concurrently via futures::join!) is
         // dispatched but never resolves in this history snapshot.
@@ -11829,12 +11875,14 @@ async fn race_verifies_previously_recorded_winner_across_an_interleaved_sibling_
             name: "b1".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: b2,
             name: "b2".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         // Race #1 resolves and is fully recorded, all positioned *after*
         // race #2's still-open branch schedules above.
@@ -11892,6 +11940,7 @@ async fn race_activity_diverges_when_recorded_winner_disagrees_with_replay() {
             name: "fetch_a".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         // branch_a never resolves in this history (still in progress).
         WorkflowEvent::ActivityScheduled {
@@ -11899,6 +11948,7 @@ async fn race_activity_diverges_when_recorded_winner_disagrees_with_replay() {
             name: "fetch_b".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: branch_b,
@@ -11962,6 +12012,7 @@ async fn race_activity_failed_winner_propagates_error_after_recording_marker()
             name: "fetch_a".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityFailed {
             activity_id: winner_id,
@@ -11976,6 +12027,7 @@ async fn race_activity_failed_winner_propagates_error_after_recording_marker()
             name: "fetch_b".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     let ctx = WorkflowContext::for_replay(ExecutionId::new(), events);
@@ -12165,6 +12217,7 @@ async fn race_mixed_activity_beats_timer_and_cancels_the_loser_timer() -> Result
             name: "fetch_quote".to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::TimerStarted {
             timer_id: TimerId::new("__race:1:1"),
@@ -12227,6 +12280,7 @@ async fn race_mixed_timer_beats_activity_and_cancels_the_loser_activity() -> Res
             name: "fetch_quote".to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::TimerStarted {
             timer_id: TimerId::new("__race:1:1"),
@@ -12276,6 +12330,7 @@ async fn race_mixed_signal_beats_activity() -> Result<(), HarvestError> {
             name: "long_running".to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::SignalReceived {
             signal_name: "abort".to_string(),
@@ -12512,6 +12567,7 @@ async fn race_mixed_signal_branch_crosses_multiple_sibling_events() -> Result<()
             name: "long_running".to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityStarted {
             activity_id,
@@ -12553,6 +12609,7 @@ async fn race_losing_signal_branch_does_not_steal_a_later_wait() -> Result<(), H
             name: "fetch".to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -12608,6 +12665,7 @@ async fn race_mixed_signal_is_not_stolen_by_a_push_handler() -> Result<(), Harve
             name: "long_running".to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::SignalReceived {
             signal_name: "abort".to_string(),
@@ -12925,6 +12983,7 @@ async fn race_activity_winner_is_stable_across_randomized_completion_positions()
                 name: format!("provider_{i}"),
                 input: Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             });
         }
         // Only the designated winner has a terminal in this history; every
@@ -13191,6 +13250,7 @@ async fn create_session_replay_recovers_host_worker_id_from_acquire_output() {
             name: SESSION_ACQUIRE_ACTIVITY_NAME.to_string(),
             input: Value::Null,
             queue: "gpu-workers".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -13228,6 +13288,7 @@ async fn create_session_maps_schedule_to_start_timeout_to_session_acquire_timeou
             name: SESSION_ACQUIRE_ACTIVITY_NAME.to_string(),
             input: Value::Null,
             queue: "gpu-workers".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityTimedOut {
             activity_id,
@@ -13299,6 +13360,7 @@ async fn create_session_emits_timed_out_metric_on_first_discovery() {
             name: SESSION_ACQUIRE_ACTIVITY_NAME.to_string(),
             input: Value::Null,
             queue: "gpu-workers".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityTimedOut {
             activity_id,
@@ -13349,6 +13411,7 @@ async fn create_session_does_not_reemit_timed_out_metric_on_later_replay() {
             name: SESSION_ACQUIRE_ACTIVITY_NAME.to_string(),
             input: Value::Null,
             queue: "gpu-workers".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityTimedOut {
             activity_id,
@@ -13392,6 +13455,7 @@ async fn session_execute_activity_raw_hard_pins_to_host_worker() {
             name: SESSION_ACQUIRE_ACTIVITY_NAME.to_string(),
             input: Value::Null,
             queue: "gpu-workers".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: host_activity_id,
@@ -13449,6 +13513,7 @@ async fn session_complete_dispatches_release_activity_hard_pinned_to_host() {
             name: SESSION_ACQUIRE_ACTIVITY_NAME.to_string(),
             input: Value::Null,
             queue: "gpu-workers".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: host_activity_id,
@@ -13507,6 +13572,7 @@ fn open_session_history(session_uuid: uuid::Uuid) -> Vec<WorkflowEvent> {
             name: SESSION_ACQUIRE_ACTIVITY_NAME.to_string(),
             input: Value::Null,
             queue: "gpu-workers".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: acquire_id,
@@ -13573,6 +13639,7 @@ async fn a_completed_session_issues_no_drop_release() {
         name: SESSION_RELEASE_ACTIVITY_NAME.to_string(),
         input: Value::from(session_uuid.to_string()),
         queue: "gpu-workers".to_string(),
+        result_cap: None,
     });
     events.push(WorkflowEvent::ActivityCompleted {
         activity_id: release_id,
@@ -13649,6 +13716,7 @@ async fn a_dropped_complete_future_after_its_release_was_scheduled_still_release
         name: SESSION_RELEASE_ACTIVITY_NAME.to_string(),
         input: Value::from(session_uuid.to_string()),
         queue: "gpu-workers".to_string(),
+        result_cap: None,
     });
     let ctx = WorkflowContext::for_replay(ExecutionId::new(), events);
     let session = ctx
@@ -13681,6 +13749,7 @@ async fn a_recorded_drop_release_is_not_issued_again() {
         name: SESSION_DROP_RELEASE_ACTIVITY_NAME.to_string(),
         input: Value::from(session_uuid.to_string()),
         queue: "gpu-workers".to_string(),
+        result_cap: None,
     });
     let ctx = WorkflowContext::for_replay(ExecutionId::new(), events);
     let session = ctx
@@ -14352,6 +14421,7 @@ async fn info_history_event_count_is_consumed_position_replay_stable() {
         name: "step".into(),
         input: Value::Null,
         queue: "default".into(),
+        result_cap: None,
     };
     let completed = WorkflowEvent::ActivityCompleted {
         activity_id,
@@ -14373,6 +14443,7 @@ async fn info_history_event_count_is_consumed_position_replay_stable() {
             name: "step2".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
 

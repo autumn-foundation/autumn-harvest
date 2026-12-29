@@ -168,6 +168,7 @@ fn build_workload(
                 name,
                 input: payload(i),
                 queue,
+                result_cap: None,
             },
         ));
         if i % 10 == 9 {

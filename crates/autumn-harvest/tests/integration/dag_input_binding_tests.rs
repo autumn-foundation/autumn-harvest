@@ -226,6 +226,7 @@ async fn bound_etl_history_replays_successfully() {
             name: "bound_extract".into(),
             input: dag_task_input("bound_extract"),
             queue: String::new(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_extract,
@@ -237,6 +238,7 @@ async fn bound_etl_history_replays_successfully() {
             name: "bound_transform".into(),
             input: json!([1, 2, 3]),
             queue: String::new(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_transform,
@@ -248,6 +250,7 @@ async fn bound_etl_history_replays_successfully() {
             name: "bound_load".into(),
             input: dag_task_input("bound_load"),
             queue: String::new(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_load,
@@ -308,12 +311,14 @@ async fn bound_etl_replay_sweep_1000() {
                 name: "src_a".into(),
                 input: dag_task_input("src_a"),
                 queue: String::new(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityScheduled {
                 activity_id: id_b,
                 name: "src_b".into(),
                 input: dag_task_input("src_b"),
                 queue: String::new(),
+                result_cap: None,
             },
         ];
 
@@ -341,6 +346,7 @@ async fn bound_etl_replay_sweep_1000() {
             name: "sink_c".into(),
             input: json!({ "a": a_out, "b": b_out }),
             queue: String::new(),
+            result_cap: None,
         });
         history.push(WorkflowEvent::ActivityCompleted {
             activity_id: id_c,
@@ -401,18 +407,21 @@ async fn merged_three_source_replay_sweep_1000() {
                 name: "src_a".into(),
                 input: dag_task_input("src_a"),
                 queue: String::new(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityScheduled {
                 activity_id: id_b,
                 name: "src_b".into(),
                 input: dag_task_input("src_b"),
                 queue: String::new(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityScheduled {
                 activity_id: id_c,
                 name: "src_c".into(),
                 input: dag_task_input("src_c"),
                 queue: String::new(),
+                result_cap: None,
             },
         ];
 
@@ -444,6 +453,7 @@ async fn merged_three_source_replay_sweep_1000() {
             name: "sink_c".into(),
             input: json!({ "a": a_out, "b": b_out, "c": c_out }),
             queue: String::new(),
+            result_cap: None,
         });
         history.push(WorkflowEvent::ActivityCompleted {
             activity_id: id_sink,
@@ -592,6 +602,7 @@ async fn bound_to_failed_upstream_yields_null() {
             name: "fail_root".into(),
             input: dag_task_input("fail_root"),
             queue: String::new(),
+            result_cap: None,
         },
         // Root FAILED — no ActivityCompleted, so its output slot stays null.
         WorkflowEvent::ActivityFailed {
@@ -608,6 +619,7 @@ async fn bound_to_failed_upstream_yields_null() {
             name: "fail_final".into(),
             input: Value::Null,
             queue: String::new(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id_final,

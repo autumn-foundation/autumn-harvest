@@ -7245,7 +7245,7 @@ impl WorkflowTestEnv {
                     activity_id,
                     name: name.clone(),
                     input: act_input.clone(),
-                    queue,
+                    queue, result_cap: None,
                 });
                 // Worker-level retry sequence takes priority over per-call mocks.
                 // Increment the per-name call counter regardless. Later
@@ -8156,6 +8156,7 @@ mod tests {
                 name: "do_work".into(),
                 input: Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id: aid,
@@ -8375,6 +8376,7 @@ mod tests {
                 name: "do_work".into(),
                 input: Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id,

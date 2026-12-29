@@ -218,6 +218,7 @@ fn sched(name: &str, id: ActivityExecId) -> WorkflowEvent {
         name: name.to_string(),
         input: json!({ "dag_task": name }),
         queue: "default".to_string(),
+        result_cap: None,
     }
 }
 

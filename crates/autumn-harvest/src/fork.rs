@@ -161,6 +161,7 @@ async fn fork_in_transaction(
 
     let rows = crate::reset::load_event_rows(conn, source_id).await?;
     let events = decode_rows(&rows, codecs)?;
+    check_override_outputs(registry, offloader, &events, &request.activity_overrides)?;
     let fork_event_id = match &request.fork_point {
         None => 0,
         Some(point) => {
@@ -325,9 +326,6 @@ async fn load_fork_source(
     }
     if let (Some(input), Some(registry)) = (&request.input, registry) {
         check_input_override(registry, &source.workflow_name, input)?;
-    }
-    if let Some(registry) = registry {
-        check_override_outputs(registry, &request.activity_overrides)?;
     }
     Ok(source)
 }
@@ -950,22 +948,36 @@ fn check_input_override(
 }
 
 /// Apply the result byte cap of each named activity to its override output.
+/// A real result passes the same cap, so an override cannot pass the payload
+/// guard of the deployment.
 ///
-/// A real result passes the same cap (issue #252), so an override cannot
-/// bypass the payload guard of the deployment. An output that the offloader
-/// stores out of line is exempt, as for a real result.
+/// The cap is the one that the source run recorded for the occurrence, see
+/// [`recorded_result_cap`](crate::fork_plan::recorded_result_cap). A source
+/// occurrence with no recorded cap reads the registry of this process. With
+/// neither, the output is not checked. An output that the offloader takes out
+/// of line is exempt, as a real result is.
 fn check_override_outputs(
-    registry: &HandlerRegistry,
+    registry: Option<&HandlerRegistry>,
+    offloader: Option<&crate::payload_store::PayloadOffloader>,
+    source_events: &[WorkflowEvent],
     overrides: &[ForkActivityOverride],
 ) -> Result<(), WorkflowForkError> {
+    let offloader = offloader.or_else(|| registry.and_then(HandlerRegistry::payload_offloader));
     for item in overrides {
-        let cap = registry.activity_result_cap(&item.activity_name);
+        let recorded = crate::fork_plan::recorded_result_cap(
+            source_events,
+            &item.activity_name,
+            item.occurrence,
+        );
+        let Some(cap) = recorded
+            .or_else(|| registry.map(|registry| registry.activity_result_cap(&item.activity_name)))
+        else {
+            continue;
+        };
         let observed = serde_json::to_vec(&item.output).map_or(0, |bytes| bytes.len() as u64);
         // The offloader stores a large output as a small envelope. The worker
         // exempts a real result for the same reason.
-        let offload_applies = registry
-            .payload_offloader()
-            .is_some_and(|offloader| observed > offloader.threshold());
+        let offload_applies = offloader.is_some_and(|offloader| observed > offloader.threshold());
         if cap > 0 && observed > cap && !offload_applies {
             return Err(WorkflowForkError::InvalidOverride {
                 message: format!(
@@ -1469,9 +1481,9 @@ mod tests {
                 output,
             }]
         };
-        assert!(check_override_outputs(&registry, &with(json!("small"))).is_ok());
+        assert!(check_override_outputs(Some(&registry), None, &[], &with(json!("small"))).is_ok());
         assert!(matches!(
-            check_override_outputs(&registry, &with(json!("X".repeat(64)))),
+            check_override_outputs(Some(&registry), None, &[], &with(json!("X".repeat(64)))),
             Err(WorkflowForkError::InvalidOverride { .. })
         ));
         // An output over the offload threshold is stored as a small envelope,
@@ -1484,7 +1496,50 @@ mod tests {
         let mut offloading =
             HandlerRegistry::new(vec![], vec![]).with_payload_offloader(Some(offloader.into()));
         offloading.max_activity_result_bytes = 16;
-        assert!(check_override_outputs(&offloading, &with(json!("X".repeat(64)))).is_ok());
+        assert!(
+            check_override_outputs(Some(&offloading), None, &[], &with(json!("X".repeat(64))))
+                .is_ok()
+        );
+    }
+
+    /// The cap that the source run recorded wins over the registry of this
+    /// process, also when this process does not register the activity. A
+    /// source occurrence with no recorded cap reads the registry.
+    #[test]
+    fn an_override_output_passes_the_recorded_cap_of_the_source() {
+        let scheduled = |cap: Option<u64>| WorkflowEvent::ActivityScheduled {
+            activity_id: crate::types::ActivityExecId::new(),
+            name: "charge".to_string(),
+            input: json!(null),
+            queue: "default".to_string(),
+            result_cap: cap,
+        };
+        let source = vec![scheduled(Some(100)), scheduled(None)];
+        let at = |occurrence: u32, bytes: usize| {
+            vec![ForkActivityOverride {
+                activity_name: "charge".to_string(),
+                occurrence,
+                output: json!("X".repeat(bytes)),
+            }]
+        };
+        let mut registry = HandlerRegistry::new(vec![], vec![]);
+        registry.max_activity_result_bytes = 16;
+        // Over the cap of this process, under the recorded cap.
+        assert!(check_override_outputs(Some(&registry), None, &source, &at(1, 60)).is_ok());
+        assert!(check_override_outputs(None, None, &source, &at(1, 60)).is_ok());
+        let refused = check_override_outputs(Some(&registry), None, &source, &at(1, 200));
+        assert!(
+            matches!(&refused, Err(WorkflowForkError::InvalidOverride { message }) if message.contains("over the cap of 100")),
+            "{refused:?}"
+        );
+        // No recorded cap: the registry of this process applies.
+        let refused = check_override_outputs(Some(&registry), None, &source, &at(2, 60));
+        assert!(
+            matches!(&refused, Err(WorkflowForkError::InvalidOverride { message }) if message.contains("over the cap of 16")),
+            "{refused:?}"
+        );
+        // No recorded cap and no registry: nothing to check against.
+        assert!(check_override_outputs(None, None, &source, &at(2, 60)).is_ok());
     }
 
     /// A registration of `name` whose result cap is `max_result_bytes`.
@@ -1549,17 +1604,23 @@ mod tests {
         };
         // 42 bytes: over the default cap, under the declared cap.
         let mid = json!("X".repeat(40));
-        assert!(check_override_outputs(&registry, &with("charge", mid.clone())).is_ok());
-        let Err(WorkflowForkError::InvalidOverride { message }) =
-            check_override_outputs(&registry, &with("charge", json!("X".repeat(80))))
-        else {
+        assert!(
+            check_override_outputs(Some(&registry), None, &[], &with("charge", mid.clone()))
+                .is_ok()
+        );
+        let Err(WorkflowForkError::InvalidOverride { message }) = check_override_outputs(
+            Some(&registry),
+            None,
+            &[],
+            &with("charge", json!("X".repeat(80))),
+        ) else {
             panic!("an output over the declared cap is refused");
         };
         assert!(message.contains("over the cap of 64"), "{message}");
         // No declared cap, and no registration: the default cap applies.
         for name in ["refund", "unregistered"] {
             let Err(WorkflowForkError::InvalidOverride { message }) =
-                check_override_outputs(&registry, &with(name, mid.clone()))
+                check_override_outputs(Some(&registry), None, &[], &with(name, mid.clone()))
             else {
                 panic!("{name}: an output over the default cap is refused");
             };

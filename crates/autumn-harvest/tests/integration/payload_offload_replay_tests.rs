@@ -122,6 +122,7 @@ async fn offloaded_history_replays_with_full_byte_fidelity() {
             name: "produce_blob".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,

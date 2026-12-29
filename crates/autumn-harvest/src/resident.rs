@@ -1125,6 +1125,7 @@ mod tests {
                     name: name.clone(),
                     input: input.clone(),
                     queue: queue.clone(),
+                    result_cap: None,
                 }),
                 WorkflowCommand::StartTimer {
                     timer_id,
@@ -1762,6 +1763,7 @@ mod tests {
             name: name.into(),
             input: json!({}),
             queue: "default".into(),
+            result_cap: None,
         };
         let history = vec![
             started(Value::Null),
@@ -1963,6 +1965,7 @@ mod tests {
                 name: "a".into(),
                 input: json!({}),
                 queue: "default".into(),
+                result_cap: None,
             },
         ];
         let (outcome, resident) = start(

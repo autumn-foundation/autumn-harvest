@@ -548,6 +548,7 @@ fn replay_span_has_replay_true_and_no_activity_execute_span() {
                         name: "telem_act_a".to_string(),
                         input: Value::Null,
                         queue: "default".into(),
+                        result_cap: None,
                     },
                     WorkflowEvent::ActivityCompleted {
                         activity_id: act_id,

@@ -1329,6 +1329,7 @@ mod replayed_activity_tests {
             name: name.to_owned(),
             input: serde_json::Value::Null,
             queue: "default".to_owned(),
+            result_cap: None,
         }
     }
 

@@ -1088,6 +1088,7 @@ async fn pre_801_history_mid_unwind_replays_clean_and_uncounted() {
                 name: "reserve".into(),
                 input: Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id: reserve_id,
@@ -1098,6 +1099,7 @@ async fn pre_801_history_mid_unwind_replays_clean_and_uncounted() {
                 name: "release".into(),
                 input: serde_json::json!("rsv-1"),
                 queue: "default".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id: release_id,
@@ -1182,6 +1184,7 @@ async fn trailing_unawaited_signal_does_not_suppress_the_failure_counter() {
                 name: "release".into(),
                 input: serde_json::json!("rsv-1"),
                 queue: "default".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityFailed {
                 activity_id: release_id,
@@ -1405,6 +1408,7 @@ async fn known_limitation_durable_compensation_after_recorded_cancel_fails_and_i
                 name: "book_flight".into(),
                 input: Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id: book_id,

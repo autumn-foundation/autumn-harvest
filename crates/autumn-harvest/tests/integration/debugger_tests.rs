@@ -37,6 +37,7 @@ fn scheduled(id: ActivityExecId, name: &str) -> WorkflowEvent {
         name: name.to_string(),
         input: json!({}),
         queue: "default".to_string(),
+        result_cap: None,
     }
 }
 
@@ -1546,6 +1547,7 @@ fn fixture_pair_events(activity_name: &str) -> Vec<WorkflowEvent> {
             name: activity_name.to_string(),
             input: serde_json::json!({"amount": 100}),
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,

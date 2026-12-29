@@ -122,6 +122,7 @@ fn history(len: usize) -> (Vec<WorkflowEvent>, Vec<usize>) {
             name: NAMES[step % NAMES.len()].to_string(),
             input: payload(step),
             queue: "default".to_string(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityStarted {
             activity_id: id,

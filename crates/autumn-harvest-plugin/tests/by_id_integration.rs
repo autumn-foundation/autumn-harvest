@@ -297,6 +297,7 @@ async fn seed_query_run(
             name: "process_item".into(),
             input: json!(item),
             queue: "default".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id: id,

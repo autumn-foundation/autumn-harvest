@@ -151,6 +151,7 @@ fn activity(name: &str, input: Value, output: Value) -> [WorkflowEvent; 2] {
             name: name.to_owned(),
             input,
             queue: "default".to_owned(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,

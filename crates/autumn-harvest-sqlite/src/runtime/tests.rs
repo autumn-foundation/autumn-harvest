@@ -310,6 +310,7 @@ fn schedule_activity_pair_rolls_back_together() {
             None,
             None,
             false,
+            None,
         )
         .unwrap();
         // Drop `tx` WITHOUT commit → rollback.
@@ -348,6 +349,7 @@ fn schedule_activity_pair_commits_together() {
             None,
             None,
             false,
+            None,
         )
         .unwrap();
         tx.commit().unwrap();

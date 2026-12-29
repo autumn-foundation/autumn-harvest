@@ -52,6 +52,7 @@ fn build_fixture_json(activity_count: usize) -> String {
             name: format!("activity_{i}"),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id,

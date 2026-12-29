@@ -91,6 +91,7 @@ fn scheduled(activity_id: ActivityExecId, name: &str) -> WorkflowEvent {
         name: name.to_string(),
         input: serde_json::json!({"step": activity_id.as_uuid().to_string()}),
         queue: "history-read".to_string(),
+        result_cap: None,
     }
 }
 

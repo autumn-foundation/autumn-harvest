@@ -205,6 +205,7 @@ fn sched(name: &str, id: ActivityExecId) -> WorkflowEvent {
         name: name.to_string(),
         input: Value::Null,
         queue: "default".to_string(),
+        result_cap: None,
     }
 }
 

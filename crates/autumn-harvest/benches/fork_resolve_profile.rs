@@ -132,6 +132,7 @@ fn scheduled(id: ActivityExecId, i: usize) -> WorkflowEvent {
         name: "charge".to_string(),
         input: payload(i),
         queue: "default".to_string(),
+        result_cap: None,
     }
 }
 
@@ -208,6 +209,7 @@ mod shapes {
             name: "charge".to_string(),
             input,
             queue: "default".to_string(),
+            result_cap: None,
         }
     }
 

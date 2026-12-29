@@ -522,6 +522,7 @@ mod end_to_end {
                     name: first.into(),
                     input,
                     queue: "default".into(),
+                    result_cap: None,
                 },
                 WorkflowEvent::ActivityCompleted {
                     activity_id: id,

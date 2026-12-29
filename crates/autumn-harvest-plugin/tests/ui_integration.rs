@@ -4782,6 +4782,7 @@ async fn detail_page_shows_activity_attempts_panel() {
             name: "send_email".to_string(),
             input: serde_json::json!({}),
             queue: "default".to_string(),
+            result_cap: None,
         },
         autumn_harvest::WorkflowEvent::ActivityCompleted {
             activity_id: activity_exec_id,
@@ -4911,6 +4912,7 @@ async fn detail_page_event_labels_human_readable() {
         name: "charge_card".to_string(),
         input: serde_json::json!({}),
         queue: "payments".to_string(),
+        result_cap: None,
     }];
     insert_workflow_events(&database_url, exec_id, &events, 1).await;
 
@@ -5182,6 +5184,7 @@ async fn detail_page_event_timeline_has_collapsible_payload() {
         name: "do_work".to_string(),
         input: serde_json::json!({"amount": 42}),
         queue: "default".to_string(),
+        result_cap: None,
     }];
     insert_workflow_events(&database_url, exec_id, &events, 1).await;
 
@@ -7048,6 +7051,7 @@ async fn workflow_detail_ui_renders_decoded_input() {
                 name: "charge_card".to_string(),
                 input: timeline_input.clone(),
                 queue: "default".to_string(),
+                result_cap: None,
             }],
             timeline_event_id,
         )
@@ -7340,6 +7344,7 @@ async fn workflow_detail_ui_writes_no_audit_row_when_only_hidden_fields_carry_en
                     name: "charge_card".to_string(),
                     input: envelope_608(&json!({"card": "pii-hidden-event-input"})),
                     queue: "default".to_string(),
+                    result_cap: None,
                 },
                 autumn_harvest::WorkflowEvent::SignalReceived {
                     signal_name: "approval".to_string(),
@@ -7534,6 +7539,7 @@ fn dag957_sched(name: &str, id: autumn_harvest::ActivityExecId) -> autumn_harves
         name: name.to_string(),
         input: json!({ "dag_task": name }),
         queue: "default".to_string(),
+        result_cap: None,
     }
 }
 fn dag957_started(id: autumn_harvest::ActivityExecId) -> autumn_harvest::WorkflowEvent {
@@ -8496,6 +8502,7 @@ fn tl960_act_sched(
         name: name.to_string(),
         input: json!({}),
         queue: "default".to_string(),
+        result_cap: None,
     }
 }
 fn tl960_act_started(id: autumn_harvest::ActivityExecId) -> autumn_harvest::WorkflowEvent {

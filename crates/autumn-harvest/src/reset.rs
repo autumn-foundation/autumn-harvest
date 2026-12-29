@@ -1388,6 +1388,7 @@ pub(crate) mod tests {
                 name: "charge_card".into(),
                 input: Value::Null,
                 queue: "billing".into(),
+                result_cap: None,
             },
             WorkflowEvent::MarkerRecorded {
                 name: "after-schedule".into(),
@@ -1738,6 +1739,7 @@ pub(crate) mod tests {
             name: name.to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         }
     }
 
@@ -1816,6 +1818,7 @@ pub(crate) mod tests {
                 name: "a".to_string(),
                 input: Value::Null,
                 queue: "default".to_string(),
+                result_cap: None,
             },
             activity_completed(act_id),
         ];
@@ -1885,6 +1888,7 @@ pub(crate) mod tests {
                 name: "a".to_string(),
                 input: Value::Null,
                 queue: "default".to_string(),
+                result_cap: None,
             },
             activity_completed(act_id),
             WorkflowEvent::workflow_failed("oops".to_string()),
@@ -1923,6 +1927,7 @@ pub(crate) mod tests {
                 name: "b".to_string(),
                 input: Value::Null,
                 queue: "default".to_string(),
+                result_cap: None,
             },
             activity_completed(act_id),
             WorkflowEvent::WorkflowExecutionTimedOut {
@@ -1953,6 +1958,7 @@ pub(crate) mod tests {
                 name: "a".to_string(),
                 input: Value::Null,
                 queue: "default".to_string(),
+                result_cap: None,
             },
             activity_completed(act_id),
             WorkflowEvent::workflow_failed("transient".to_string()),
@@ -2011,6 +2017,7 @@ pub(crate) mod tests {
                 name: "a".to_string(),
                 input: Value::Null,
                 queue: "default".to_string(),
+                result_cap: None,
             },
             activity_completed(act_id),
             boundary(),

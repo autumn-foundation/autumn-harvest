@@ -96,6 +96,7 @@ fn history(shape: &str, n: usize) -> Vec<WorkflowEvent> {
                     name: "charge".into(),
                     input: payload(i),
                     queue: "default".into(),
+                    result_cap: None,
                 });
                 events.push(WorkflowEvent::ActivityCompleted {
                     activity_id,

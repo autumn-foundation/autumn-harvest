@@ -556,13 +556,14 @@ async fn a_cancel_seal_reads_a_frozen_task_as_registered() {
     assert_eq!(SLOW.load(Ordering::SeqCst), 0, "the dropped task never ran");
 }
 
-// A fork override checks its output against the registry of the process
-// that serves the fork, as on Postgres. This process does not register
-// `fw_big`, so the 2 MiB default applies, and a 3 MiB output is refused.
-// The cap that the decider froze on the source rows does not apply. Twin
-// of the Postgres fork route, which reads only its own registry.
+// A fork override checks its output against the cap that the source run
+// recorded, as on Postgres. This process does not register `fw_big`, so its
+// own cap is the 2 MiB default. The decider froze the 8 MiB cap of `fw_big`
+// on the task row, and the driver recorded that cap on the schedule event.
+// So a 3 MiB output passes, and a 9 MiB output is refused. Twin of the
+// Postgres `fork_tests::an_override_reads_the_cap_that_the_source_recorded`.
 #[tokio::test]
-async fn a_fork_override_takes_the_result_cap_of_this_process() {
+async fn a_fork_override_takes_the_cap_that_the_source_recorded() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fork.db");
     let mut rt = driver(&path);
@@ -582,22 +583,25 @@ async fn a_fork_override_takes_the_result_cap_of_this_process() {
     drive_until_closed(&mut rt, &mut far, &path, exec).await;
     assert_eq!(run_state(&path, exec), "COMPLETED");
 
-    let request = WorkflowForkRequest {
+    let request = |bytes: usize| WorkflowForkRequest {
         reason: "what-if".to_owned(),
         operator_id: "tester".to_owned(),
         effects: ForkEffects::Recorded,
         activity_overrides: vec![ForkActivityOverride {
             activity_name: "fw_big".to_owned(),
             occurrence: 1,
-            output: json!("x".repeat(3 * 1024 * 1024)),
+            output: json!("x".repeat(bytes)),
         }],
         ..WorkflowForkRequest::default()
     };
-    let forked = rt.fork(exec, request);
-    let refusal = forked.expect_err("the default cap of this process applies");
+    rt.fork(exec, request(3 * 1024 * 1024))
+        .expect("the recorded cap of 8 MiB applies, not the 2 MiB of this process");
+    let refusal = rt
+        .fork(exec, request(9 * 1024 * 1024))
+        .expect_err("an output over the recorded cap is refused");
     assert!(
-        refusal.to_string().contains("fw_big"),
-        "the refusal names the activity: {refusal}"
+        refusal.to_string().contains("over the cap of 8388608"),
+        "the refusal names the recorded cap: {refusal}"
     );
 }
 

@@ -155,6 +155,7 @@ async fn a_failed_history_with_a_trailing_boundary_reproduces_the_failure() {
             name: "reserve".into(),
             input: json!({}),
             queue: "default".into(),
+            result_cap: None,
         },
         boundary("build-a"),
         WorkflowEvent::ActivityCompleted {

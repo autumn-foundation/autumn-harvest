@@ -478,6 +478,7 @@ async fn durable_promise_token_replays_under_a_new_execution_id() {
             name: "publish_token".to_string(),
             input: json!(token),
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,

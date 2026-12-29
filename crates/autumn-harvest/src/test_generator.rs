@@ -190,6 +190,7 @@ mod tests {
                 name: "send_email".into(),
                 input: serde_json::Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id: act_id,
@@ -230,6 +231,7 @@ mod tests {
                 name: "charge_card".into(),
                 input: serde_json::Value::Null,
                 queue: "default".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityFailed {
                 activity_id: act_id,

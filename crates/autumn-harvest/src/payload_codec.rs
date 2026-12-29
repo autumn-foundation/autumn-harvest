@@ -2726,6 +2726,7 @@ mod tests {
                 name: "a".into(),
                 input: json!(0),
                 queue: "q".into(),
+                result_cap: None,
             },
             WorkflowEvent::ActivityCompleted {
                 activity_id: ActivityExecId::new(),

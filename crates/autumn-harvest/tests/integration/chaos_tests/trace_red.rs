@@ -210,6 +210,7 @@ async fn seed_activity(
             name: ACTIVITY.to_string(),
             input: json!({}),
             queue: queue_name.clone(),
+            result_cap: None,
         }],
         event_id,
     )

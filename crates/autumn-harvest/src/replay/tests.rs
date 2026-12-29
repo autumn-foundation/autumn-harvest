@@ -98,6 +98,7 @@ fn activity_completed_events(name: &str, output: Value) -> (ActivityExecId, Vec<
             name: name.into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id,
@@ -120,6 +121,7 @@ fn activity_failed_events(
             name: name.into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityFailed {
             activity_id: id,
@@ -464,6 +466,7 @@ fn matcher_replays_timed_out_activity() {
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityTimedOut {
             activity_id,
@@ -520,6 +523,7 @@ fn matcher_detects_non_determinism_wrong_activity_name() {
         name: "charge_payment".into(),
         input: Value::Null,
         queue: "default".into(),
+        result_cap: None,
     }];
 
     let mut matcher = HistoryMatcher::new(events);
@@ -546,6 +550,7 @@ fn matcher_skips_heartbeats_during_replay() {
             name: "import_data".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityStarted {
             activity_id: id,
@@ -800,6 +805,7 @@ fn matcher_timer_or_cancel_still_stops_at_foreign_command() {
             name: "work".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         tf("idle"),
     ]);
@@ -827,6 +833,7 @@ fn matcher_activity_scan_skips_interleaved_timer_cancel() {
             name: "work".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         tc("idle"),
         WorkflowEvent::ActivityCompleted {
@@ -892,6 +899,7 @@ fn matcher_activity_scan_skips_interleaved_timer_started() {
             name: "work".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         tc("idle"),
         ts("idle", 300),
@@ -918,6 +926,7 @@ fn matcher_timer_detects_divergence() {
         name: "foo".into(),
         input: Value::Null,
         queue: "default".into(),
+        result_cap: None,
     }];
 
     let mut matcher = HistoryMatcher::new(events);
@@ -1356,6 +1365,7 @@ fn matcher_saga_marker_absent_on_foreign_event_leaves_cursor() {
             name: "release_reservation".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -1739,6 +1749,7 @@ fn matcher_child_workflow_keeps_interleaved_activity_replayable() {
             name: "send_email".into(),
             input: serde_json::json!({"id":"A"}),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -1782,6 +1793,7 @@ fn matcher_activity_scan_skips_consumed_interleaved_child_terminal() {
             name: "send_email".into(),
             input: serde_json::json!({"id":"A"}),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ChildWorkflowCompleted {
             child_id,
@@ -1818,6 +1830,7 @@ fn matcher_activity_scan_skips_interleaved_child_start() {
             name: "send_email".into(),
             input: serde_json::json!({"id":"A"}),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ChildWorkflowStarted {
             child_id,
@@ -1852,6 +1865,7 @@ fn matcher_activity_replay_preserves_interleaved_child_start_for_later_child_mat
             name: "send_email".into(),
             input: serde_json::json!({"id":"A"}),
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ChildWorkflowStarted {
             child_id,
@@ -1990,6 +2004,7 @@ fn matcher_replays_multiple_activities_in_sequence() {
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id1,
@@ -2000,6 +2015,7 @@ fn matcher_replays_multiple_activities_in_sequence() {
             name: "charge_payment".into(),
             input: Value::Null,
             queue: "billing".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: id2,
@@ -2030,6 +2046,7 @@ fn matcher_rewinds_to_later_sibling_when_earlier_activity_is_in_progress() {
             name: "slow_task".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityStarted {
             activity_id: earlier_id,
@@ -2040,6 +2057,7 @@ fn matcher_rewinds_to_later_sibling_when_earlier_activity_is_in_progress() {
             name: "fast_task".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: later_id,
@@ -2085,6 +2103,7 @@ fn matcher_treats_reset_fork_marker_as_informational() {
             name: "resume_work".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -2313,6 +2332,7 @@ fn claim_pending_signal_claims_events_already_stashed_by_another_scan() {
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -2343,6 +2363,7 @@ fn claim_pending_signal_does_not_advance_past_an_unconsumed_activity() {
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -2703,6 +2724,7 @@ fn try_claim_pending_signal_does_not_advance_past_an_unconsumed_activity() {
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -2858,6 +2880,7 @@ fn matcher_activity_skips_signal_ingested_before_activity_scheduled() {
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -3223,6 +3246,7 @@ fn matcher_activity_skips_pause_resume_between_scheduled_and_completed() {
             name: "charge".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::WorkflowExecutionPaused {
             paused_at: jiff::Timestamp::now(),
@@ -3271,6 +3295,7 @@ fn redrive_marks_superseded_failed_and_redrive_transparent() {
             name: "charge".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityFailed {
             activity_id,
@@ -3440,6 +3465,7 @@ fn a_failed_event_followed_by_real_history_is_not_a_tail() {
             name: "charge".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
     ];
     let matcher = HistoryMatcher::new(events);
@@ -3532,12 +3558,14 @@ fn drop_release_history(session: uuid::Uuid) -> Vec<WorkflowEvent> {
             name: crate::context::SESSION_DROP_RELEASE_ACTIVITY_NAME.into(),
             input: Value::from(session.to_string()),
             queue: "gpu".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: charge_id,
             name: "charge".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityStarted {
             activity_id: release_id,
@@ -3663,6 +3691,7 @@ fn a_redrive_makes_abandoned_dispatch_records_transparent() {
             name: "charge".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityFailed {
             activity_id,
@@ -3811,6 +3840,7 @@ fn a_marker_from_an_earlier_completed_cycle_stays_opaque_across_a_redrive() {
             name: "charge".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         // This completion ends the earlier cycle: everything before it,
         // including the marker above, is settled, non-superseded history.
@@ -3865,6 +3895,7 @@ fn a_redriven_run_still_reads_an_earlier_cycles_version_marker() {
             name: "charge".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         // This completion ends the earlier cycle: the version marker
         // above is settled, non-superseded history.
@@ -4088,6 +4119,7 @@ fn a_marker_after_an_abandoned_activity_dispatch_still_re_dispatches_live() {
             name: "charge".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityFailed {
             activity_id,
@@ -4355,6 +4387,7 @@ fn a_genuine_activity_failure_quoting_the_reason_is_not_an_abandoned_record() {
             name: "charge".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         // Same message, but a real activity terminal: a retried attempt,
         // retryable, and carrying structured details.
@@ -4371,6 +4404,7 @@ fn a_genuine_activity_failure_quoting_the_reason_is_not_an_abandoned_record() {
             name: "refund".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityFailed {
             activity_id: engine_written,
@@ -4427,6 +4461,7 @@ fn a_genuine_activity_failure_with_an_intervening_started_is_not_an_abandoned_re
             name: "charge".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityStarted {
             activity_id,
@@ -4479,6 +4514,7 @@ fn a_later_genuine_activity_does_not_mask_an_earlier_synthetic_pair() {
             name: "charge".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityFailed {
             activity_id: synthetic_activity,
@@ -4499,6 +4535,7 @@ fn a_later_genuine_activity_does_not_mask_an_earlier_synthetic_pair() {
             name: "refund".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityStarted {
             activity_id: genuine_activity,
@@ -4721,6 +4758,7 @@ fn failing_frontier_requires_every_pre_terminal_event_consumed() {
             name: "charge".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -5036,6 +5074,7 @@ fn matcher_replays_sequential_local_and_regular_activities() {
             name: "send_email".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: regular_id,
@@ -5070,6 +5109,7 @@ fn matcher_activity_skips_signal_interleaved_between_scheduled_and_completed() {
             name: "import_data".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::SignalReceived {
             signal_name: "cancel".into(),
@@ -5110,6 +5150,7 @@ fn matcher_activity_preserves_detached_spawn_interleaved_before_completion() {
             name: "import_data".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ChildWorkflowSpawnedDetached {
             child_id,
@@ -5566,6 +5607,7 @@ fn signal_or_timer_diverges_on_unrelated_event() {
         name: "send_email".into(),
         input: Value::Null,
         queue: "default".into(),
+        result_cap: None,
     }];
     let mut matcher = HistoryMatcher::new(events);
 
@@ -5641,6 +5683,7 @@ fn signal_or_timer_signal_wins_across_interleaved_activity() {
             name: "audit_log".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::SignalReceived {
             signal_name: "approval".into(),
@@ -5686,6 +5729,7 @@ fn signal_or_timer_timer_wins_across_interleaved_activity() {
             name: "audit_log".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::TimerFired {
             timer_id: timer_id.clone(),
@@ -5726,6 +5770,7 @@ fn signal_or_timer_in_progress_rewinds_to_interleaved_command() {
             name: "audit_log".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -5838,6 +5883,7 @@ fn signal_or_timer_timer_win_late_signal_exemption_survives_stashing() {
             name: "notify".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -5978,6 +6024,7 @@ fn unconsumed_signals_by_name_counts_a_stashed_but_unconsumed_signal() {
             name: "work".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,
@@ -6587,6 +6634,7 @@ fn child_or_timer_diverges_on_wrong_child_start() {
         name: "send_email".into(),
         input: Value::Null,
         queue: "default".into(),
+        result_cap: None,
     }];
     let mut matcher = HistoryMatcher::new(events);
     let result = matcher.match_child_or_timer(
@@ -6683,6 +6731,7 @@ fn child_or_timer_child_win_across_interleaved_sibling_activity() {
             name: "audit_log".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ChildWorkflowCompleted {
             child_id,
@@ -7202,6 +7251,7 @@ fn match_external_await_concurrent_with_activity_replays_both() {
             name: "compute".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ExternalAwaitResolved {
             await_id,
@@ -7342,6 +7392,7 @@ fn scan_activity_terminal_stashes_interleaved_external_cancel_triplet() {
             name: "compute".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         requested,
         delivered,
@@ -8141,6 +8192,7 @@ fn scheduled(name: &str) -> WorkflowEvent {
         name: name.into(),
         input: Value::Null,
         queue: "default".into(),
+        result_cap: None,
     }
 }
 
@@ -8311,6 +8363,7 @@ fn mixed_history(child_id: ExecutionId) -> Vec<WorkflowEvent> {
             name: "charge".into(),
             input: Value::Null,
             queue: "default".into(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id,

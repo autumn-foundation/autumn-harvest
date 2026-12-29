@@ -685,6 +685,35 @@ fn scheduled_occurrence(
     Some((name, u32::try_from(earlier + 1).unwrap_or(u32::MAX), input))
 }
 
+/// The result cap that `source_events` recorded for occurrence `occurrence`
+/// of the activity `name`.
+///
+/// A fork override output meets this cap first, so a fork on another build
+/// checks the cap that the source run used. `None` when the source has no
+/// such occurrence, or when its schedule event holds no cap. The caller then
+/// reads the registry of its own process. The count of occurrences is the
+/// count of the fork resolution: `ActivityScheduled` events with that name.
+#[must_use]
+pub fn recorded_result_cap(
+    source_events: &[WorkflowEvent],
+    name: &str,
+    occurrence: u32,
+) -> Option<u64> {
+    let index = usize::try_from(occurrence.checked_sub(1)?).ok()?;
+    source_events
+        .iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::ActivityScheduled {
+                name: other,
+                result_cap,
+                ..
+            } if other == name => Some(*result_cap),
+            _ => None,
+        })
+        .nth(index)
+        .flatten()
+}
+
 /// The override for occurrence `occurrence` of `name`.
 fn override_for<'a>(events: &'a [WorkflowEvent], name: &str, occurrence: u32) -> Option<&'a Value> {
     own_override_indices(events)
@@ -834,6 +863,63 @@ mod tests {
     use super::*;
     use crate::fork_plan::test_events::*;
     use crate::types::{ExecutionId, ExternalSignalId, ExternalTarget};
+
+    fn capped(name: &str, cap: Option<u64>) -> WorkflowEvent {
+        WorkflowEvent::ActivityScheduled {
+            activity_id: ActivityExecId::new(),
+            name: name.to_string(),
+            input: json!(null),
+            queue: "default".to_string(),
+            result_cap: cap,
+        }
+    }
+
+    /// Each occurrence reads the cap of its own schedule event. Another name
+    /// does not count. An occurrence past the source, occurrence 0 and an
+    /// event with no cap read `None`.
+    #[test]
+    fn the_recorded_cap_follows_the_occurrence() {
+        let source = vec![
+            started(json!({})),
+            capped("charge", Some(10)),
+            capped("ship", Some(99)),
+            capped("charge", None),
+            capped("charge", Some(30)),
+        ];
+        assert_eq!(recorded_result_cap(&source, "charge", 1), Some(10));
+        assert_eq!(recorded_result_cap(&source, "charge", 2), None);
+        assert_eq!(recorded_result_cap(&source, "charge", 3), Some(30));
+        assert_eq!(recorded_result_cap(&source, "charge", 4), None);
+        assert_eq!(recorded_result_cap(&source, "charge", 0), None);
+        assert_eq!(recorded_result_cap(&source, "ship", 1), Some(99));
+        assert_eq!(recorded_result_cap(&source, "refund", 1), None);
+    }
+
+    /// An old event with no `result_cap` key reads `None`, and an event
+    /// with no cap writes no key. So an old history keeps its bytes.
+    #[test]
+    fn an_old_schedule_event_reads_no_cap() {
+        let old = json!({
+            "type": "ActivityScheduled",
+            "data": {
+                "activity_id": ActivityExecId::new(),
+                "name": "charge",
+                "input": null,
+                "queue": "default"
+            }
+        });
+        let event: WorkflowEvent = serde_json::from_value(old.clone()).expect("an old event reads");
+        assert!(matches!(
+            event,
+            WorkflowEvent::ActivityScheduled {
+                result_cap: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&event).expect("encodes"), old);
+        let with_cap = serde_json::to_value(capped("charge", Some(7))).expect("encodes");
+        assert_eq!(with_cap["data"]["result_cap"], json!(7));
+    }
 
     /// The one-pass index gives the same answer as the per-loser scans. The
     /// history repeats names, interleaves them, and schedules one id twice.

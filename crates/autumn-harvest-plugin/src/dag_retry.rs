@@ -867,6 +867,7 @@ mod tests {
             name: name.to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         }
     }
 
@@ -889,6 +890,7 @@ mod tests {
                 "output": Value::Null,
             }),
             queue: "default".to_string(),
+            result_cap: None,
         }
     }
 
@@ -1056,6 +1058,7 @@ mod tests {
                     "output": Value::Null,
                 }),
                 queue: "default".to_string(),
+                result_cap: None,
             },
             completed(ia),
         ];
@@ -1528,6 +1531,7 @@ mod tests {
                     "output": Value::Null,
                 }),
                 queue: "default".to_string(),
+                result_cap: None,
             },
             activity_started(iu),
             completed(iu),
@@ -1595,6 +1599,7 @@ mod tests {
                     name: "undo_a_v1_RENAMED".to_string(),
                     input,
                     queue: "default".to_string(),
+                    result_cap: None,
                 },
                 activity_started(iu),
                 completed(iu),
@@ -1660,6 +1665,7 @@ mod tests {
                 name: "a".to_string(),
                 input: mimic,
                 queue: "default".to_string(),
+                result_cap: None,
             },
             completed(ia),
             scheduled("b", ib),
@@ -1704,6 +1710,7 @@ mod tests {
                     "output": Value::Null,
                 }),
                 queue: "default".to_string(),
+                result_cap: None,
             },
             activity_started(iu),
             completed(iu),
@@ -1798,6 +1805,7 @@ mod tests {
                     "output": Value::Null,
                 }),
                 queue: "default".to_string(),
+                result_cap: None,
             },
             activity_started(iu),
             completed(iu),
@@ -1869,6 +1877,7 @@ mod tests {
                 // The ordinary unbound-node forward envelope.
                 input: serde_json::json!({"conf": Value::Null, "dag_task": "a"}),
                 queue: "default".to_string(),
+                result_cap: None,
             },
             completed(ia),
             scheduled("b", ib),
@@ -1993,6 +2002,7 @@ mod tests {
                 name: "undo_a".to_string(),
                 input: tombstone,
                 queue: "default".to_string(),
+                result_cap: None,
             },
             activity_started(iu),
             completed(iu),

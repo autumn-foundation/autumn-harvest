@@ -219,6 +219,7 @@ fn complete_history(items: &[&str], should_fail: bool) -> (ExecutionId, Value, V
             name: "process_item".into(),
             input: json!(item),
             queue: "default".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id: id,
@@ -245,6 +246,7 @@ fn insufficient_history(
             name: "process_item".into(),
             input: json!(item),
             queue: "default".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id: id,
@@ -290,6 +292,7 @@ fn sealed_mid_activity_history(
             name: "process_item".into(),
             input: json!(item),
             queue: "default".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id: id,
@@ -302,6 +305,7 @@ fn sealed_mid_activity_history(
         name: "process_item".into(),
         input: json!(pending),
         queue: "default".into(),
+        result_cap: None,
     });
     events.push(seal);
     (exec_id, input, events)
@@ -983,6 +987,7 @@ fn deadline_probe_history(
             name: "process_item".into(),
             input: json!(item),
             queue: "default".into(),
+            result_cap: None,
         });
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id: id,

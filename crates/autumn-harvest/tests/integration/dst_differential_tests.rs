@@ -527,6 +527,7 @@ async fn seed_task(conn: &mut AsyncPgConnection, queue: &str) -> PgTask {
                 name: ACTIVITY.to_string(),
                 input: serde_json::json!({}),
                 queue: queue.to_string(),
+                result_cap: None,
             },
         ],
         0,

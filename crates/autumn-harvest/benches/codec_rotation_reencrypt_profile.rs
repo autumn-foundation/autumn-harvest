@@ -130,6 +130,7 @@ fn event_under(codecs: &PayloadCodecs, key_id: &str, i: usize) -> Value {
             name: "charge_card".to_string(),
             input: order_payload(i),
             queue: "default".to_string(),
+            result_cap: None,
         }
     } else {
         WorkflowEvent::ActivityCompleted {

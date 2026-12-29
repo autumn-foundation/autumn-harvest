@@ -1013,6 +1013,7 @@ fn cancel_forward_history() -> Vec<WorkflowEvent> {
             name: "c_ok".into(),
             input: wrapped_dag_task_input(&Value::Null, "c_ok"),
             queue: String::new(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: ok,
@@ -1023,6 +1024,7 @@ fn cancel_forward_history() -> Vec<WorkflowEvent> {
             name: "c_bad".into(),
             input: wrapped_dag_task_input(&Value::Null, "c_bad"),
             queue: String::new(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityFailed {
             activity_id: bad,
@@ -1129,6 +1131,7 @@ async fn cancel_landing_mid_unwind_terminates_and_never_nd_blocks() {
                 "output": "ok",
             }),
             queue: String::new(),
+            result_cap: None,
         },
         WorkflowEvent::WorkflowCancelled {
             reason: "operator shutdown mid-unwind".into(),
@@ -1781,6 +1784,7 @@ async fn a_compensator_inherits_no_retry_or_timeout_override_from_its_node() {
             name: "rt_flaky".into(),
             input: wrapped_dag_task_input(&Value::Null, "rt_flaky"),
             queue: String::new(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: ok,
@@ -1791,6 +1795,7 @@ async fn a_compensator_inherits_no_retry_or_timeout_override_from_its_node() {
             name: "rt_after".into(),
             input: wrapped_dag_task_input(&Value::Null, "rt_after"),
             queue: String::new(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityFailed {
             activity_id: bad,
@@ -1859,6 +1864,7 @@ fn interrupted_unwind_history() -> Vec<WorkflowEvent> {
             name: "f_a".into(),
             input: wrapped_dag_task_input(&Value::Null, "f_a"),
             queue: String::new(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: ia,
@@ -1869,6 +1875,7 @@ fn interrupted_unwind_history() -> Vec<WorkflowEvent> {
             name: "f_b".into(),
             input: wrapped_dag_task_input(&Value::Null, "f_b"),
             queue: String::new(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: ib,
@@ -1879,6 +1886,7 @@ fn interrupted_unwind_history() -> Vec<WorkflowEvent> {
             name: "f_bad".into(),
             input: wrapped_dag_task_input(&Value::Null, "f_bad"),
             queue: String::new(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityFailed {
             activity_id: ibad,
@@ -1902,6 +1910,7 @@ fn interrupted_unwind_history() -> Vec<WorkflowEvent> {
                 "output": "b",
             }),
             queue: String::new(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: iundo_b,
@@ -2452,6 +2461,7 @@ async fn an_oversized_activity_input_still_unwinds_the_succeeded_upstream() {
             name: "pc_root".to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: root_id,
@@ -2462,6 +2472,7 @@ async fn an_oversized_activity_input_still_unwinds_the_succeeded_upstream() {
             name: "pc_big".to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: big_id,
@@ -2566,6 +2577,7 @@ async fn known_limitation_raising_the_cap_mid_unwind_diverges() {
             name: "pc_root".to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: root_id,
@@ -2576,6 +2588,7 @@ async fn known_limitation_raising_the_cap_mid_unwind_diverges() {
             name: "pc_big".to_string(),
             input: Value::Null,
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: big_id,
@@ -2590,6 +2603,7 @@ async fn known_limitation_raising_the_cap_mid_unwind_diverges() {
                 "output": Value::Null,
             }),
             queue: "default".to_string(),
+            result_cap: None,
         },
         WorkflowEvent::ActivityCompleted {
             activity_id: undo_id,
