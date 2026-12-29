@@ -2,8 +2,8 @@
 //!
 //! A stored DAG named `sweep` runs as the workflow type
 //! `harvest_stored_dag@sweep`. One handler, `harvest_stored_dag`, runs every
-//! such type. So each stored DAG name gets its own schedule row, its own run
-//! list and its own limits, and a new name needs no new registration.
+//! such type. So each stored DAG name gets its own schedule row, run list and
+//! limits. A new name needs no new registration.
 //!
 //! [`WorkflowTable`] is the map of the registered workflows. A lookup of a
 //! stored DAG type finds the `harvest_stored_dag` entry when no entry has the
