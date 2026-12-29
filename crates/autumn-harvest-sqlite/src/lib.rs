@@ -1078,6 +1078,8 @@ mod auth;
 mod batch;
 mod bloat;
 mod build_routing;
+#[cfg(feature = "builtin-steps")]
+pub mod builtin_steps;
 mod calendar;
 pub mod change_notes;
 mod codec;

@@ -434,3 +434,249 @@ async fn a_worker_runs_one_activity_in_two_nodes_with_ids() {
     });
     assert_eq!(last, Some(json!({ "echo": { "n": 2, "region": "eu" } })));
 }
+
+#[derive(diesel::QueryableByName)]
+struct Left {
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    n: i64,
+}
+
+/// A one-shot HTTP server on port 0. It reads one request, answers `reply`,
+/// and sends the request text back on the channel.
+async fn one_shot_http(reply: &'static str) -> (String, tokio::sync::oneshot::Receiver<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut buf = vec![0u8; 16 * 1024];
+        let mut text = String::new();
+        // Read until the headers end and the declared body is in.
+        loop {
+            let n = socket.read(&mut buf).await.expect("read");
+            text.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text[..end]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if text.len() >= end + 4 + length {
+                    break;
+                }
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        let body = reply;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.expect("write");
+        let _ = tx.send(text);
+    });
+    (format!("http://{addr}"), rx)
+}
+
+/// Issue #3246: a stored DAG sweeps stale rows with the built-in SQL step
+/// and reports them with the built-in HTTP step. The worker registers no
+/// activity of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one end-to-end sweep reads best in one place"
+)]
+async fn a_stored_dag_sweeps_with_built_in_sql_and_http_steps() {
+    use std::any::{Any, TypeId};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use autumn_harvest::builtin_steps::{
+        self, BuiltinSteps, HttpEndpoint, HttpMethod, PostgresTarget, ReqwestTransport,
+    };
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::stored_dag::{STORED_DAG_WORKFLOW, StoredDagStart, workflow_info};
+    use autumn_harvest::worker::{HandlerRegistry, Worker};
+    use autumn_harvest::{ExecutionId, StartWorkflowParams, start_or_load_workflow_execution};
+
+    use crate::integration_e2e::{
+        build_test_pool, load_history_from_url, runtime_config, spawn_test_worker,
+        wait_for_execution_state_with_timeout,
+    };
+
+    let (url, _container) = setup_db().await;
+    let table = unique("carts");
+    let mut conn = connect(&url).await;
+    for statement in [
+        format!("CREATE TABLE {table} (id int PRIMARY KEY, age_days int NOT NULL)"),
+        format!("INSERT INTO {table} VALUES (1, 40), (2, 3), (3, 90)"),
+    ] {
+        diesel::sql_query(statement)
+            .execute(&mut conn)
+            .await
+            .expect("table");
+    }
+
+    let (base, request) = one_shot_http(r#"{"accepted":2}"#).await;
+    let steps = BuiltinSteps::new()
+        .sql("main", PostgresTarget::new(url.clone()).allow_writes())
+        .http(
+            "hooks",
+            HttpEndpoint::new(&base, ReqwestTransport::new().expect("client"))
+                .expect("endpoint")
+                .header("x-api-key", "k-123")
+                .expect("header")
+                .methods(&[HttpMethod::Post]),
+        );
+    let mut state: HashMap<TypeId, Box<dyn Any + Send + Sync>> = HashMap::new();
+    state.insert(TypeId::of::<BuiltinSteps>(), Box::new(steps));
+
+    let queue = format!("sdb-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let text = json!({
+        "harvest_dag": 1,
+        "name": unique("sweep"),
+        "default_queue": queue,
+        "tasks": [
+            {"id": "stale", "activity": "harvest_sql",
+             "with": {"database": "main",
+                      "statement": format!("SELECT id FROM {table} WHERE age_days > $1::int ORDER BY id"),
+                      "params": ["{{ input.days }}"]}},
+            {"id": "purge", "activity": "harvest_sql", "upstream": ["stale"],
+             "when": "stale.row_count > 0",
+             "with": {"database": "main", "mode": "execute",
+                      "statement": format!("DELETE FROM {table} WHERE age_days > $1::int"),
+                      "params": ["{{ input.days }}"]}},
+            {"id": "notify", "activity": "harvest_http",
+             "with": {"endpoint": "hooks", "method": "POST", "path": "/sweeps",
+                      "body": {"purged": "{{ purge.rows_affected }}", "ids": "{{ stale.rows }}"}}}
+        ]
+    });
+    let catalog = autumn_harvest::stored_dag::ActivityCatalog::from_activity_infos(
+        &builtin_steps::activities(),
+    );
+    let dag = check_document(&text.to_string(), &catalog).expect("valid document");
+
+    let registry = Arc::new(HandlerRegistry::with_state(
+        vec![workflow_info()],
+        builtin_steps::activities(),
+        Arc::new(state),
+    ));
+    let mut config = runtime_config("w-sdb", 2, 4, Duration::from_secs(10));
+    config.queues = vec![queue.clone()];
+    let handle = spawn_test_worker(
+        Arc::new(Worker::new(config, registry).expect("worker")),
+        build_test_pool(&url),
+    );
+
+    let start = StoredDagStart::new(dag.document().clone(), json!({"days": 30})).expect("start");
+    let exec_id = start_or_load_workflow_execution(
+        &mut conn,
+        StartWorkflowParams::new(
+            STORED_DAG_WORKFLOW,
+            &unique("sdb-run"),
+            ExecutionId::new(),
+            start.to_value().expect("start json"),
+            &queue,
+        ),
+        None,
+    )
+    .await
+    .expect("start")
+    .exec_id;
+    wait_for_execution_state_with_timeout(&url, exec_id, "COMPLETED", Duration::from_secs(30))
+        .await;
+    handle.abort();
+
+    let sent = request.await.expect("the endpoint got a request");
+    assert!(sent.starts_with("POST /sweeps HTTP/1.1\r\n"), "{sent}");
+    assert!(sent.to_ascii_lowercase().contains("x-api-key: k-123"));
+    let body = &sent[sent.find("\r\n\r\n").expect("body") + 4..];
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).expect("json body"),
+        json!({"purged": 2, "ids": [{"id": 1}, {"id": 3}]})
+    );
+
+    let left: Left = diesel::sql_query(format!("SELECT count(*) AS n FROM {table}"))
+        .get_result(&mut conn)
+        .await
+        .expect("count");
+    assert_eq!(left.n, 1);
+
+    let history = load_history_from_url(&url, exec_id).await;
+    let last = history.events.iter().rev().find_map(|event| match event {
+        WorkflowEvent::ActivityCompleted { output, .. } => Some(output.clone()),
+        _ => None,
+    });
+    assert_eq!(last.expect("notify output")["body"], json!({"accepted": 2}));
+}
+
+/// Issue #3246: the read-only `query` mode cannot write, even through a
+/// data-changing statement that returns rows.
+#[tokio::test]
+async fn the_sql_step_query_mode_is_read_only_on_postgres() {
+    use autumn_harvest::builtin_steps::{BuiltinSteps, PostgresTarget, sql};
+
+    let (url, _container) = setup_db().await;
+    let table = unique("ro");
+    let mut conn = connect(&url).await;
+    for statement in [
+        format!("CREATE TABLE {table} (id int)"),
+        format!("INSERT INTO {table} VALUES (1)"),
+    ] {
+        diesel::sql_query(statement)
+            .execute(&mut conn)
+            .await
+            .expect("table");
+    }
+    let steps = BuiltinSteps::new().sql("main", PostgresTarget::new(url.clone()).allow_writes());
+
+    let e = sql::run(
+        &steps,
+        json!({"database": "main",
+        "statement": format!("DELETE FROM {table} RETURNING id")}),
+    )
+    .await
+    .expect_err("a read-only transaction refuses a write");
+    assert!(e.is_permanent());
+
+    let out = sql::run(
+        &steps,
+        json!({"database": "main", "max_rows": 2,
+        "statement": "SELECT g AS n, 'x' || g AS s, NULL::int AS z FROM generate_series(1, 5) g"}),
+    )
+    .await
+    .expect("query");
+    assert_eq!(
+        out,
+        json!({"row_count": 2, "truncated": true,
+        "rows": [{"n": 1, "s": "x1", "z": null}, {"n": 2, "s": "x2", "z": null}]})
+    );
+
+    let e = sql::run(&steps, json!({"database": "main", "statement": "SELEC 1"}))
+        .await
+        .expect_err("syntax error");
+    assert_eq!(e.error_type(), "SqlRefused");
+    assert!(e.is_permanent());
+
+    let steps = BuiltinSteps::new().sql(
+        "main",
+        PostgresTarget::new("postgres://nobody@127.0.0.1:1/x"),
+    );
+    let e = sql::run(&steps, json!({"database": "main", "statement": "SELECT 1"}))
+        .await
+        .expect_err("no server");
+    assert_eq!(e.error_type(), "SqlConnectFailed");
+    assert!(
+        !e.is_permanent(),
+        "a failed connect sent nothing, so it retries"
+    );
+}

@@ -291,6 +291,9 @@ pub mod cost_hold;
 // Issue #1821 exempts this module. Each workflow poll runs under
 // `catch_unwind`, so a panic here fails one workflow task, and replay builds a
 // new context. Recovery from a poisoned lock can keep partial replay state.
+/// Built-in SQL and HTTP steps for stored DAGs (issue #3246).
+#[cfg(feature = "builtin-steps")]
+pub mod builtin_steps;
 #[allow(
     clippy::expect_used,
     clippy::unwrap_used,

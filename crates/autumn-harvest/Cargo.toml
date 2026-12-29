@@ -18,6 +18,11 @@ unified-dag-execution = ["autumn-harvest-macros/unified-dag-execution"]
 # default: Rhai adds `Add` impls for `String`, so `s + &other` stops compiling
 # in a crate that links it. Write `s + other.as_str()` there.
 stored-dags = ["dep:rhai"]
+# Built-in SQL and HTTP steps (issue #3246): generic activities that a stored
+# DAG names with no compiled code. The worker names the databases and the
+# endpoints. `builtin-http` adds the plain `reqwest` transport.
+builtin-steps = []
+builtin-http = ["builtin-steps", "pq-tls", "dep:reqwest"]
 # The Ledger census hook (issues #2414 and #2429). It records each SQL
 # statement and its caller when `HARVEST_LEDGER_CENSUS` is set. It hooks
 # Diesel and SQLite. Only a census run enables it.
@@ -169,6 +174,9 @@ diesel_migrations = { workspace = true, optional = true }
 # 0.7.18 is the first release with the RUSTSEC advisory fix; pin the floor so a
 # downstream lockfile can't silently resolve back to a vulnerable 0.7.x.
 tokio-postgres = { version = "0.7.18", optional = true }
+# The plain transport of the built-in HTTP step (`builtin-http`). The agent
+# crate already uses this version and these features.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
 # Decodes URL parts of a DSN in `pg_tls`.
 percent-encoding = { version = "2", optional = true }
 # The `tls` feature. These are the versions the CLI already uses for
@@ -405,7 +413,7 @@ required-features = ["debugger"]
 
 [dev-dependencies]
 # The crate's own tests cover the stored DAG code.
-autumn-harvest = { path = ".", default-features = false, features = ["stored-dags"] }
+autumn-harvest = { path = ".", default-features = false, features = ["stored-dags", "builtin-http"] }
 # Self-signed certificates for the in-memory `pq_tls` handshake tests. The
 # Redis adapter already uses the same version.
 rcgen = "0.14"
