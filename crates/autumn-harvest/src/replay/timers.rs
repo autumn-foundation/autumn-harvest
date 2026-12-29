@@ -18,23 +18,10 @@ impl HistoryMatcher {
                 continue;
             }
             match &self.events[idx] {
-                WorkflowEvent::SignalReceived { .. } => {
+                ev if Self::is_transparent_external_event(ev) || Self::is_update_event(ev) => {
                     idx += 1;
                 }
-                ev if Self::is_update_event(ev) => {
-                    idx += 1;
-                }
-                WorkflowEvent::ExternalSignalRequested { .. }
-                | WorkflowEvent::ExternalSignalDelivered { .. }
-                | WorkflowEvent::ExternalSignalFailed { .. }
-                | WorkflowEvent::ExternalCancelRequested { .. }
-                | WorkflowEvent::ExternalCancelDelivered { .. }
-                | WorkflowEvent::ExternalCancelFailed { .. }
-                // External await event triplets are transparent here (issue #757).
-                | WorkflowEvent::ExternalAwaitRequested { .. }
-                | WorkflowEvent::ExternalAwaitResolved { .. }
-                | WorkflowEvent::ExternalAwaitFailed { .. }
-                | WorkflowEvent::ChildWorkflowSpawnedDetached { .. }
+                WorkflowEvent::ChildWorkflowSpawnedDetached { .. }
                 // A cancellable-timer cancel (issue #768) is transparent here.
                 | WorkflowEvent::TimerCancelled { .. } => {
                     idx += 1;
