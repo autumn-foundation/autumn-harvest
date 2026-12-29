@@ -3198,9 +3198,10 @@ standalone note rather than part of the claim-path attribution table above:
   24-layer graph. Only a dispatch builds the input now: -24.39% `Ir` and
   -42.42% heap blocks for that graph.
 * [`docs/performance-stored-dag-drive.md`](performance-stored-dag-drive.md)
-  — a stored DAG from its store row to its end, on `SqliteRuntime`. The
-  dispatch decision of a node is 32.17% of all `Ir` of a cold run with 80
-  list-then-act pairs.
+  — a stored DAG from its store row to its end, on `SqliteRuntime`. Each
+  `when` check copied every upstream output up to three times: 32.17% of all
+  `Ir` of a cold run with 80 list-then-act pairs. It now copies only an
+  output that the text names, and once: -14.08% `Ir` for that run.
 * [`docs/performance-race-settle.md`](performance-race-settle.md)
   — a run that waits for a signal or a child with a deadline, `N` times, on
   `SqliteRuntime`. Each settled race read the history to its end, so a

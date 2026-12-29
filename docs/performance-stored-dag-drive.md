@@ -6,7 +6,9 @@ not do. Each cold decision parses, checks and builds the document again. Each
 decision evaluates the `when` texts that it walks past. No page measured
 this.
 
-Baseline at `trunk-dev` `95a2884`.
+Baseline at `trunk-dev` `95a2884`. The [change](#change) below copies no
+output that a condition does not read: -14.08% `Ir` for a cold run of 80
+pairs, and -19.95% heap blocks for 40 pairs.
 
 ## Workload
 
@@ -93,3 +95,78 @@ Heap totals, dhat, whole program:
 
 Share of the heap blocks below `DagTask::dispatch_decision`: 15.03%, 29.87%,
 9.04% and 36.87%, in the order of the rows.
+
+## Hypothesis
+
+One `when` check copied each upstream output up to three times:
+
+1. `dispatch_decision` cloned each output into a new `Vec<Value>`.
+2. `dag_expr::bind` converted each clone to a Rhai `Dynamic`.
+3. `bind` cloned that `Dynamic`. The node name took one copy and the
+   `upstream` map took the other.
+
+A usual text, such as `list_3.items.len() > 0`, reads one name and never
+reads `upstream`. So copies 1 and 3 have no reader. A replay evaluates each
+condition again, so a cold run pays for them once per decision.
+
+## Change
+
+- `DagCondition` keeps a condition text as a `Condition`, not as a closure.
+  `dispatch_decision` lends it the outputs, with no clone.
+- A closure with one upstream borrows its output as a slice of one. A closure
+  with more upstreams still gets a cloned slice, because its signature is
+  public.
+- `bind` converts an output for a name only when the text contains that name.
+  It fills the `upstream` map only when the text contains `upstream`. An
+  unread name stays in the scope as `()`, because Rhai resolves a name by its
+  place in the compile scope.
+
+No result changes. The property test `an_unread_output_changes_no_result`
+compares each evaluation with one that binds every output. The walker is
+shared code, so Postgres and SQLite both run the change.
+
+## Result
+
+`Ir`, callgrind, whole program, on the same machine in the same session. Totals of repeated runs differ by up to 0.2%:
+
+| Shape | N | Mode | Before | After | Delta |
+|---|---:|---|---:|---:|---:|
+| `orders` | 200 | resident | 357,161,302 | 343,932,244 | -3.70% |
+| `orders` | 800 | resident | 1,617,588,508 | 1,565,936,222 | -3.19% |
+| `orders` | 1600 | resident | 4,189,087,033 | 4,095,085,768 | -2.24% |
+| `orders` | 200 | cold | 355,392,545 | 330,969,907 | -6.87% |
+| `orders` | 800 | cold | 1,220,854,500 | 1,123,881,832 | -7.94% |
+| `orders` | 1600 | cold | 2,385,922,604 | 2,189,127,699 | -8.25% |
+| `steps` | 20 | resident | 166,851,732 | 163,145,087 | -2.22% |
+| `steps` | 40 | resident | 302,396,930 | 294,954,450 | -2.46% |
+| `steps` | 80 | resident | 669,700,152 | 654,953,926 | -2.20% |
+| `steps` | 20 | cold | 341,112,815 | 306,776,496 | -10.07% |
+| `steps` | 40 | cold | 981,985,148 | 857,214,067 | -12.71% |
+| `steps` | 80 | cold | 3,355,652,348 | 2,883,307,754 | -14.08% |
+
+Heap, dhat, whole program:
+
+| Shape | N | Mode | Bytes before | After | Delta | Blocks before | After | Delta |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| `orders` | 800 | resident | 1,361,861,025 | 1,350,252,740 | -0.85% | 1,151,013 | 1,058,151 | -8.07% |
+| `orders` | 800 | cold | 1,047,958,005 | 1,027,613,312 | -1.94% | 1,013,098 | 850,583 | -16.04% |
+| `steps` | 40 | resident | 138,551,458 | 136,905,145 | -1.19% | 264,178 | 251,258 | -4.89% |
+| `steps` | 40 | cold | 260,364,171 | 224,953,623 | -13.60% | 1,392,668 | 1,114,888 | -19.95% |
+
+`DagTask::dispatch_decision` itself, inclusive `Ir`:
+
+| Run | Before | After | Delta |
+|---|---:|---:|---:|
+| `orders` N=800 resident | 103,279,221 | 50,706,282 | -50.90% |
+| `orders` N=800 cold | 176,976,745 | 88,737,356 | -49.86% |
+| `steps` N=80 cold | 1,079,627,999 | 569,282,604 | -47.27% |
+
+A resident run gains less, because it evaluates each condition once.
+
+## Ideas, not implemented
+
+| Idea | Upper bound | Why not here |
+|---|---|---|
+| Keep the built DAG of a document between cold decisions, by its hash | `StoredDagDocument::compile`, 24.02% of the cold `steps` run at N=80 after the change | It needs a cache with a size limit. That is a design decision. |
+| Encode the document once per decision. `content_hash` and `compile` each encode it | About half of `canonical_json`, 4.89% of the same run before the change | It is a separate, small change. |
+| Convert only the fields that a condition reads | The rest of `dispatch_decision`, 19.74% of the same run after the change | It needs the Rhai syntax tree, which is behind the `internals` feature. |

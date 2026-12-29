@@ -236,7 +236,7 @@ impl Condition {
             }
         }
         let mut scope = Scope::new();
-        bind(&mut scope, upstreams, &[]);
+        bind(&mut scope, upstreams, source, |_| None);
         let ast = engine()
             .compile_expression_with_scope(&scope, source)
             .map_err(|e| ExprError {
@@ -262,7 +262,13 @@ impl Condition {
     /// An evaluation error or a result that is not a bool gives `false`.
     #[must_use]
     pub fn evaluate(&self, outputs: &[Value]) -> bool {
-        matches!(self.run(outputs), Ok(result) if result.as_bool() == Ok(true))
+        self.evaluate_with(|i| outputs.get(i))
+    }
+
+    /// Evaluate the condition as [`Condition::evaluate`] does, but borrow the
+    /// output of upstream `i` from `output(i)`. `None` reads as `()`.
+    pub(crate) fn evaluate_with<'v>(&self, output: impl Fn(usize) -> Option<&'v Value>) -> bool {
+        matches!(self.run(output), Ok(result) if result.as_bool() == Ok(true))
     }
 
     /// Evaluate the condition and return the value as JSON, or the error
@@ -272,14 +278,14 @@ impl Condition {
     ///
     /// Returns the evaluation error as text.
     pub fn evaluate_value(&self, outputs: &[Value]) -> Result<Value, String> {
-        let result = self.run(outputs)?;
+        let result = self.run(|i| outputs.get(i))?;
         rhai::serde::from_dynamic(&result).map_err(|e| e.to_string())
     }
 
-    fn run(&self, outputs: &[Value]) -> Result<Dynamic, String> {
+    fn run<'v>(&self, output: impl Fn(usize) -> Option<&'v Value>) -> Result<Dynamic, String> {
         let names: Vec<&str> = self.upstreams.iter().map(String::as_str).collect();
         let mut scope = Scope::new();
-        bind(&mut scope, &names, outputs);
+        bind(&mut scope, &names, &self.source, output);
         engine()
             .eval_ast_with_scope::<Dynamic>(&mut scope, &self.ast)
             .map_err(|e| e.to_string())
@@ -287,14 +293,36 @@ impl Condition {
 }
 
 /// Push each upstream output as a constant, and the [`UPSTREAM_MAP`] map.
-fn bind(scope: &mut Scope<'_>, names: &[&str], outputs: &[Value]) {
+///
+/// The copy of an output costs far more than most conditions. So a name that
+/// is not in `source` gets `()` in place of its output. The language has no
+/// way to read a variable whose name is not in the text, so no result
+/// changes. The search is for a substring, so it can only bind too much.
+///
+/// The placeholder must stay. Rhai resolves a name to its place in the
+/// compile scope, and `is_def_var` tests if a name is there.
+fn bind<'v>(
+    scope: &mut Scope<'_>,
+    names: &[&str],
+    source: &str,
+    output: impl Fn(usize) -> Option<&'v Value>,
+) {
+    let reads_map = source.contains(UPSTREAM_MAP);
     let mut all = Map::new();
     for (i, name) in names.iter().enumerate() {
-        let value = outputs.get(i).map_or(Dynamic::UNIT, to_dynamic);
+        let convert = || output(i).map_or(Dynamic::UNIT, to_dynamic);
+        let in_map = reads_map.then(convert);
         if is_identifier(name) {
-            scope.push_constant_dynamic(name.to_string(), value.clone());
+            let value = match &in_map {
+                _ if !source.contains(name) => Dynamic::UNIT,
+                Some(value) => value.clone(),
+                None => convert(),
+            };
+            scope.push_constant_dynamic((*name).to_string(), value);
         }
-        all.insert((*name).into(), value);
+        if let Some(value) = in_map {
+            all.insert((*name).into(), value);
+        }
     }
     scope.push_constant(UPSTREAM_MAP, all);
 }

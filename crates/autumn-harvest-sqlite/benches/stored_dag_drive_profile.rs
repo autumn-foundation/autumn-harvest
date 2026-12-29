@@ -212,17 +212,18 @@ fn main() {
     let exec = engine
         .start_workflow(STORED_DAG_WORKFLOW, input)
         .expect("start_workflow");
-    let mut state = rt
+    let parked = rt
         .block_on(engine.run_until_blocked(exec))
         .expect("run_until_blocked");
-    if shape == "orders" {
+    let state = if shape == "orders" {
         engine
             .send_signal(exec, "approved", json!("ops"))
             .expect("send_signal");
-        state = rt
-            .block_on(engine.run_until_blocked(exec))
-            .expect("run_until_blocked");
-    }
+        rt.block_on(engine.run_until_blocked(exec))
+            .expect("run_until_blocked")
+    } else {
+        parked
+    };
     assert!(
         matches!(state, RunState::Completed(_)),
         "the stored DAG must complete: {state:?}"

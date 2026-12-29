@@ -38,10 +38,18 @@ use crate::policy::{MapFailurePolicy, RetryPolicy, TaskStatus, TriggerRule};
 #[allow(clippy::type_complexity)]
 #[derive(Clone)]
 pub struct DagCondition {
-    predicate: Arc<dyn Fn(&[Value]) -> bool + Send + Sync>,
-    /// The text of a condition from [`DagTaskRef::when`] (issue #3202).
-    /// `None` for a closure.
-    source: Option<Arc<str>>,
+    predicate: Predicate,
+}
+
+/// The two forms of a [`DagCondition`].
+#[allow(clippy::type_complexity)]
+#[derive(Clone)]
+enum Predicate {
+    /// A closure over the upstream outputs.
+    Closure(Arc<dyn Fn(&[Value]) -> bool + Send + Sync>),
+    /// A condition text from [`DagTaskRef::when`] (issue #3202).
+    #[cfg(feature = "stored-dags")]
+    Expr(Arc<crate::dag_expr::Condition>),
 }
 
 impl DagCondition {
@@ -51,8 +59,7 @@ impl DagCondition {
         F: Fn(&[Value]) -> bool + Send + Sync + 'static,
     {
         Self {
-            predicate: Arc::new(f),
-            source: None,
+            predicate: Predicate::Closure(Arc::new(f)),
         }
     }
 
@@ -60,10 +67,8 @@ impl DagCondition {
     #[cfg(feature = "stored-dags")]
     #[must_use]
     pub fn from_expr(condition: crate::dag_expr::Condition) -> Self {
-        let source = Some(Arc::from(condition.source()));
         Self {
-            predicate: Arc::new(move |outputs| condition.evaluate(outputs)),
-            source,
+            predicate: Predicate::Expr(Arc::new(condition)),
         }
     }
 
@@ -71,13 +76,48 @@ impl DagCondition {
     /// no text, so a stored DAG cannot hold it.
     #[must_use]
     pub fn source(&self) -> Option<&str> {
-        self.source.as_deref()
+        match &self.predicate {
+            Predicate::Closure(_) => None,
+            #[cfg(feature = "stored-dags")]
+            Predicate::Expr(condition) => Some(condition.source()),
+        }
     }
 
     /// Evaluate the predicate against the given upstream outputs.
     #[must_use]
     pub fn evaluate(&self, upstream_outputs: &[Value]) -> bool {
-        (self.predicate)(upstream_outputs)
+        match &self.predicate {
+            Predicate::Closure(predicate) => predicate(upstream_outputs),
+            #[cfg(feature = "stored-dags")]
+            Predicate::Expr(condition) => condition.evaluate(upstream_outputs),
+        }
+    }
+
+    /// Evaluate the predicate for a node with these `upstreams`. `outputs`
+    /// holds the output of each task, by global index.
+    ///
+    /// A replay evaluates each condition again, so this copies an output
+    /// only for a closure with more than one upstream. That closure needs
+    /// its outputs in one slice.
+    fn evaluate_for(&self, upstreams: &[usize], outputs: &[Value]) -> bool {
+        match &self.predicate {
+            Predicate::Closure(predicate) => {
+                if let [only] = upstreams
+                    && let Some(output) = outputs.get(*only)
+                {
+                    return predicate(std::slice::from_ref(output));
+                }
+                let gathered: Vec<Value> = upstreams
+                    .iter()
+                    .map(|&i| outputs.get(i).cloned().unwrap_or(Value::Null))
+                    .collect();
+                predicate(&gathered)
+            }
+            #[cfg(feature = "stored-dags")]
+            Predicate::Expr(condition) => {
+                condition.evaluate_with(|position| outputs.get(*upstreams.get(position)?))
+            }
+        }
     }
 }
 
@@ -369,15 +409,10 @@ impl DagTask {
         if !self.trigger_rule.should_run(&upstream_statuses) {
             return DagDispatchDecision::SkipByTriggerRule;
         }
-        if let Some(cond) = &self.condition {
-            let upstream_outputs: Vec<Value> = self
-                .upstreams
-                .iter()
-                .map(|&i| outputs.get(i).cloned().unwrap_or(Value::Null))
-                .collect();
-            if !cond.evaluate(&upstream_outputs) {
-                return DagDispatchDecision::SkipByCondition;
-            }
+        if let Some(cond) = &self.condition
+            && !cond.evaluate_for(&self.upstreams, outputs)
+        {
+            return DagDispatchDecision::SkipByCondition;
         }
         DagDispatchDecision::Run
     }
@@ -2516,6 +2551,65 @@ mod tests {
         assert_eq!(
             dag.tasks()[2].dispatch_decision(&statuses, &outputs),
             DagDispatchDecision::Run,
+        );
+    }
+
+    #[test]
+    fn one_upstream_condition_gets_its_own_output() {
+        let mut builder = DagBuilder::new();
+        let _other = builder.activity(dummy_activity);
+        let up = builder.activity(dummy_activity2);
+        let _gated = builder
+            .activity(dummy_activity3)
+            .upstream(&up)
+            .condition(|ups| ups.len() == 1 && ups[0] == serde_json::json!("up"));
+        let dag = builder.build().unwrap();
+        let statuses = [TaskStatus::Succeeded; 2];
+        let outputs = [serde_json::json!("other"), serde_json::json!("up")];
+        assert_eq!(
+            dag.tasks()[2].dispatch_decision(&statuses, &outputs),
+            DagDispatchDecision::Run
+        );
+        // A missing output reads as null, and the slice still has one item.
+        assert_eq!(
+            dag.tasks()[2].dispatch_decision(&statuses, &outputs[..1]),
+            DagDispatchDecision::SkipByCondition
+        );
+    }
+
+    #[cfg(feature = "stored-dags")]
+    #[test]
+    fn a_condition_text_reads_the_outputs_of_its_upstreams() {
+        let decide = |when: &str, outputs: &[Value]| {
+            let mut builder = DagBuilder::new();
+            let _other = builder.activity(dummy_activity);
+            let left = builder.activity_named("left");
+            let right = builder.activity_named("right");
+            let _gated = builder
+                .activity(dummy_activity3)
+                .upstream(&right)
+                .upstream(&left)
+                .when(when);
+            let dag = builder.build().unwrap();
+            dag.tasks()[3].dispatch_decision(&[TaskStatus::Succeeded; 3], outputs)
+        };
+        let outputs = [0, 1, 2].map(Value::from);
+        for when in [
+            "left == 1",
+            "right == 2",
+            "left == 1 && right == 2",
+            "upstream.left == 1 && upstream.right == 2",
+            "upstream.left == left",
+        ] {
+            assert_eq!(decide(when, &outputs), DagDispatchDecision::Run, "{when}");
+        }
+        assert_eq!(
+            decide("right == 1", &outputs),
+            DagDispatchDecision::SkipByCondition
+        );
+        assert_eq!(
+            decide("right == ()", &outputs[..2]),
+            DagDispatchDecision::Run
         );
     }
 
