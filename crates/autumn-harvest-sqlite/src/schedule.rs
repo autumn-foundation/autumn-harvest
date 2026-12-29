@@ -45,7 +45,7 @@ pub const ORIGIN_MANUAL_TRIGGER: &str = "manual_trigger";
 ///
 /// It is `non_exhaustive`, so a later field is not a breaking change. It has
 /// no `PartialEq`, because [`Schedule`] has none.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct ScheduleSummary {
     /// The workflow that each fire starts. It is also the schedule key.
@@ -119,7 +119,7 @@ pub struct ScheduleSummary {
 ///
 /// The fields and the reason codes are those of the Postgres decision log.
 /// It is `non_exhaustive`, so a later field is not a breaking change.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct ScheduleDecision {
     /// The row id. A later decision has a higher id.

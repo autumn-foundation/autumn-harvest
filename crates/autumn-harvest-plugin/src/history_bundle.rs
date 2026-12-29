@@ -35,7 +35,7 @@ pub const VANISHED_REASON: &str =
 pub const NO_POOL_REASON: &str = "shard pool is not configured";
 
 /// The history of one candidate, as its backend loads it.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum CandidateHistory {
     /// The stored history, and the deadline fields read after it.
     Loaded {

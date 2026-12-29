@@ -37,6 +37,9 @@
 //! - A front process posts its writes here too, with a `front` op. The
 //!   driver claims each one before it applies it through its own handle. A
 //!   withdraw leaves a claimed row. See [`super::front`].
+//! - A front read answer can hold payloads of many runs, so no run names
+//!   its row. An erasure of any run tombstones each DONE read answer, and a
+//!   read DONE write after an erasure tombstones its own answer.
 //! - A drain answers a front read on its own task. So a slow replay never
 //!   holds a later row of the file.
 //! - Each commit on the control database wakes the sweep, the relay and
@@ -80,6 +83,11 @@ use super::handle::{HarvestSqlite, HarvestSqliteError};
 /// erased, with the time in epoch milliseconds. A DONE write reads it, so a
 /// drain that applied an op before the erasure writes no payload back. The
 /// prune removes a record after the keep window.
+///
+/// `harvest_fleet_change_marks` holds one change count for each owner host.
+/// A host adds the changes of the files that it drives to its own row. A
+/// change stream on another host reads the rows, so it hears a run on a
+/// slot that is not on its volume. See [`super::change_feed`].
 pub const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS harvest_fleet_inbox (
     delivery_id  TEXT   PRIMARY KEY,
@@ -103,6 +111,11 @@ CREATE INDEX IF NOT EXISTS idx_harvest_fleet_inbox_done
 CREATE TABLE IF NOT EXISTS harvest_fleet_inbox_erased (
     target_exec  TEXT   PRIMARY KEY,
     erased_at    BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS harvest_fleet_change_marks (
+    owner_id     TEXT   PRIMARY KEY,
+    seq          BIGINT NOT NULL,
+    marked_at    BIGINT NOT NULL
 );";
 
 /// Whether the inbox table has a column. A table of an older build lacks
@@ -147,6 +160,19 @@ const ERASED_SQL: &str = "INSERT INTO harvest_fleet_inbox_erased (target_exec, e
 const OF_ERASED_SQL: &str = "SELECT delivery_id, op, outcome FROM harvest_fleet_inbox \
      WHERE delivery_id = ? \
      AND target_exec IN (SELECT target_exec FROM harvest_fleet_inbox_erased)";
+
+/// The DONE rows of front reads. A read answer can hold data of many runs,
+/// so no run names the row. An erasure tombstones each such answer.
+const READ_ROWS_SQL: &str = "SELECT delivery_id, op, outcome FROM harvest_fleet_inbox \
+     WHERE state = 'DONE' AND json_extract(op, '$.write.kind') = 'read_file'";
+
+/// The row `delivery_id` when it is a front read that an erasure can race.
+/// A read that the driver applied before an erasure can write its DONE
+/// answer after it. So an erasure at or after the post tombstones it.
+const OF_ERASED_READ_SQL: &str = "SELECT delivery_id, op, outcome FROM harvest_fleet_inbox \
+     WHERE delivery_id = ? AND json_extract(op, '$.write.kind') = 'read_file' \
+     AND EXISTS (SELECT 1 FROM harvest_fleet_inbox_erased AS erased \
+                 WHERE erased.erased_at >= harvest_fleet_inbox.posted_at)";
 
 /// Remove the erasure records older than a time.
 const PRUNE_ERASED_SQL: &str = "DELETE FROM harvest_fleet_inbox_erased WHERE erased_at < ?";
@@ -209,6 +235,14 @@ const DISCARD_SQL: &str =
     "DELETE FROM harvest_fleet_inbox WHERE delivery_id = ? AND state = 'DONE'";
 
 /// Remove the DONE rows older than a time.
+/// Add changes to the change count of one owner host.
+const MARK_CHANGES_SQL: &str = "INSERT INTO harvest_fleet_change_marks (owner_id, seq, marked_at) \
+     VALUES (?, ?, ?) \
+     ON CONFLICT (owner_id) DO UPDATE SET seq = seq + excluded.seq, marked_at = excluded.marked_at";
+
+/// The change count of each owner host.
+const CHANGE_MARKS_SQL: &str = "SELECT owner_id, seq FROM harvest_fleet_change_marks";
+
 const PRUNE_SQL: &str = "DELETE FROM harvest_fleet_inbox WHERE state = 'DONE' AND done_at < ?";
 
 /// The files with PENDING rows after a cursor, in key order. With `ranges`
@@ -1069,6 +1103,13 @@ impl Inbox {
                         changed += erase_held(conn, row)?;
                     }
                 }
+                if !runs.is_empty() {
+                    let reads: Vec<Held> =
+                        diesel::RunQueryDsl::load(diesel::sql_query(READ_ROWS_SQL), conn)?;
+                    for row in reads {
+                        changed += erase_held(conn, row)?;
+                    }
+                }
                 Ok(changed)
             })
         })
@@ -1161,6 +1202,52 @@ impl Inbox {
         Ok(pruned)
     }
 
+    /// Add `count` changes to the change count of the owner host `owner`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the write fails.
+    pub(crate) async fn mark_changes(&self, owner: &str, count: u64) -> Result<(), String> {
+        let count = i64::try_from(count).unwrap_or(i64::MAX);
+        self.write(
+            diesel::sql_query(MARK_CHANGES_SQL)
+                .into_boxed::<autumn_web::db::RuntimeBackend>()
+                .bind::<Text, _>(owner.to_owned())
+                .bind::<BigInt, _>(count)
+                .bind::<BigInt, _>(now_ms()),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// The change count of each owner host.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the read fails.
+    pub(crate) async fn change_marks(&self) -> Result<HashMap<String, i64>, String> {
+        #[derive(diesel::QueryableByName)]
+        struct Row {
+            #[diesel(sql_type = Text)]
+            owner_id: String,
+            #[diesel(sql_type = BigInt)]
+            seq: i64,
+        }
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|error| format!("change marks: no connection: {error}"))?;
+        let rows: Vec<Row> = diesel::sql_query(CHANGE_MARKS_SQL)
+            .load(&mut *conn)
+            .await
+            .map_err(|error| format!("change marks: {error}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.owner_id, row.seq))
+            .collect())
+    }
+
     /// Prune the DONE rows older than `keep`, and log a failure.
     ///
     /// Each loop that drains the inbox calls it at the head of each pass.
@@ -1234,7 +1321,11 @@ async fn mark_done_in(
                 diesel::sql_query(OF_ERASED_SQL).bind::<Text, _>(&id),
                 conn,
             )?;
-            for row in erased {
+            let raced: Vec<Held> = diesel::RunQueryDsl::load(
+                diesel::sql_query(OF_ERASED_READ_SQL).bind::<Text, _>(&id),
+                conn,
+            )?;
+            for row in erased.into_iter().chain(raced) {
                 erase_held(conn, row)?;
             }
             Ok(true)
@@ -1528,6 +1619,7 @@ impl InboxSweep {
     /// database, until `stop`.
     pub fn spawn(self, every: Duration, stop: CancellationToken) -> JoinHandle<()> {
         tokio::spawn(async move {
+            let marks = super::change_feed::ChangeMarks::spawn(&self.fleet, &self.inbox);
             let mut wake = self.inbox.wake();
             loop {
                 self.sweep_once().await;
@@ -1536,6 +1628,9 @@ impl InboxSweep {
                     () = tokio::time::sleep(every) => {}
                     () = wake.changed() => {}
                 }
+            }
+            if let Some(marks) = marks {
+                marks.abort();
             }
         })
     }
@@ -2584,6 +2679,60 @@ mod tests {
             .unwrap();
         let (op, _) = row_of(&inbox, "done").await;
         assert!(!op.contains("signal-payload"), "a second post: {op}");
+    }
+
+    /// The text that the read answer test looks for.
+    const READ_MARKER: &str = "read-answer-marker";
+
+    /// A front read answer names no run, and can hold payloads of many
+    /// runs. An erasure of any run tombstones each DONE read answer. A read
+    /// whose DONE write comes after the erasure loses its answer too.
+    #[tokio::test]
+    async fn an_erasure_tombstones_each_front_read_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = inbox(dir.path()).await;
+        let read = FrontOp::Write {
+            write: super::super::owned_reads::ReadFile::from(
+                super::super::owned_reads::FileRead::Ping,
+            )
+            .into(),
+            erase: Vec::new(),
+        };
+        let answer = InboxOutcome::Front(json!({
+            "answer": "wrote",
+            "exec": null,
+            "output": [{ "input": READ_MARKER }],
+            "erase": ["/output"],
+        }));
+        for id in ["front:done", "front:late"] {
+            inbox
+                .post_front(id, CONTROL_KEY, -1, &read)
+                .await
+                .expect("post");
+        }
+        assert!(
+            inbox
+                .mark_done("front:done", &answer, None, 1)
+                .await
+                .unwrap()
+        );
+
+        let erased = inbox
+            .erase_outcomes(&[ExecutionId::new().to_string()])
+            .await
+            .unwrap();
+        assert_eq!(erased, 1, "the DONE read answer");
+        assert!(
+            inbox
+                .mark_done("front:late", &answer, None, 1)
+                .await
+                .unwrap()
+        );
+        for id in ["front:done", "front:late"] {
+            let stored = serde_json::to_string(&inbox.outcome(id).await.unwrap()).unwrap();
+            assert!(!stored.contains(READ_MARKER), "{id}: {stored}");
+            assert!(stored.contains("_harvest_erased"), "{id}: {stored}");
+        }
     }
 
     /// A front op as the inbox holds it.

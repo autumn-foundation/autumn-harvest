@@ -136,3 +136,10 @@ backend = ["sqlite"]
 kind = ["ddl", "read"]
 tables = ["harvest_inbox_applied"]
 measured = "unmeasured"
+
+["add_row_marks"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl", "write"]
+tables = ["harvest_executions", "harvest_row_marks"]
+measured = "unmeasured"

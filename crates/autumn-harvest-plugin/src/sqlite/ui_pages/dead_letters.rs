@@ -20,7 +20,6 @@ use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use maud::Markup;
 
-use super::super::HarvestSqlite;
 use super::super::api::ApiState;
 use super::super::fanout;
 use super::super::ops::{Audit, AuditOutcome, audit_outcome};
@@ -106,48 +105,62 @@ fn run_details(
     Ok(Some((name, events)))
 }
 
-/// The rows of one file that the page reads: each match up to `limit`,
-/// with the workflow name and the last events of its run.
-async fn file_rows(
-    handle: &HarvestSqlite,
-    shard: ShardId,
-    selection: DeadLetterSelection,
+/// One dead letter of the page, with the workflow name and the last events
+/// of its run. The owner of a slot of another host reads it for the page.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UiDeadLetter {
+    /// The dead letter, in the Postgres row shape.
+    pub dead_letter: DeadLetter,
+    /// The workflow name of its run, if the file still holds the run.
+    pub workflow_name: Option<String>,
+    /// The last events of its run.
+    pub events: Vec<HarvestEvent>,
+}
+
+/// The rows of one file that the page reads, and the count of the
+/// selection. The rows are each match up to `limit`. Each row has the
+/// workflow name and the last events of its run.
+///
+/// # Errors
+///
+/// Returns the error of a failed read.
+pub fn ui_dead_letters(
+    reader: &SqliteReader,
+    selection: &DeadLetterSelection,
     limit: i64,
-) -> Result<Vec<DeadLetterUiRow>, String> {
-    handle
-        .read(move |reader| {
-            let rows = reader.list_selected_dead_letters(&selection, limit)?;
-            let execs: HashSet<uuid::Uuid> =
-                rows.iter().filter_map(|row| row.workflow_exec_id).collect();
-            let mut details = HashMap::new();
-            for exec in execs {
-                let fallback = rows
-                    .iter()
-                    .find(|row| row.workflow_exec_id == Some(exec))
-                    .map_or(jiff::Timestamp::UNIX_EPOCH, |row| row.failed_at);
-                let id = autumn_harvest::ExecutionId::from_uuid(exec);
-                if let Some(found) = run_details(reader, id, fallback)? {
-                    details.insert(exec, found);
-                }
+) -> SqliteResult<super::super::owned_reads::UiDeadLetters> {
+    let rows = reader.list_selected_dead_letters(selection, limit)?;
+    let execs: HashSet<uuid::Uuid> = rows.iter().filter_map(|row| row.workflow_exec_id).collect();
+    let mut details = HashMap::new();
+    for exec in execs {
+        let fallback = rows
+            .iter()
+            .find(|row| row.workflow_exec_id == Some(exec))
+            .map_or(jiff::Timestamp::UNIX_EPOCH, |row| row.failed_at);
+        let id = autumn_harvest::ExecutionId::from_uuid(exec);
+        if let Some(found) = run_details(reader, id, fallback)? {
+            details.insert(exec, found);
+        }
+    }
+    let count = reader.count_bulk_filter_matches(selection)?;
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            let (workflow_name, events) = row
+                .workflow_exec_id
+                .and_then(|exec| details.get(&exec).cloned())
+                .unwrap_or_default();
+            UiDeadLetter {
+                dead_letter: dead_letter_of(row),
+                workflow_name,
+                events,
             }
-            Ok(rows
-                .into_iter()
-                .map(|row| {
-                    let (workflow_name, events) = row
-                        .workflow_exec_id
-                        .and_then(|exec| details.get(&exec).cloned())
-                        .unwrap_or_default();
-                    DeadLetterUiRow {
-                        shard_id: shard,
-                        dead_letter: dead_letter_of(row),
-                        workflow_name,
-                        events,
-                    }
-                })
-                .collect())
         })
-        .await
-        .map_err(|error| error.to_string())
+        .collect();
+    Ok(super::super::owned_reads::UiDeadLetters {
+        rows,
+        count: u64::try_from(count).unwrap_or(0),
+    })
 }
 
 /// `GET ui/dead-letters`.
@@ -169,25 +182,34 @@ pub(super) async fn list(
     let selection = selection_of(&query.filters);
     let limit = query.fetch_limit();
     let wanted = query.filters.shard_id;
-    let observations = fanout::observe(&state, |shard, handle| {
-        let selection = selection.clone();
-        async move {
-            if wanted.is_some_and(|wanted| wanted != shard) {
-                return Ok(Vec::new());
+    // A slot of another host answers through its owner.
+    let observations = fanout::observe_read_some(&state, |shard| {
+        wanted.is_none_or(|wanted| wanted == shard).then(|| {
+            super::super::owned_reads::FileRead::UiDeadLetters {
+                selection: selection.clone(),
+                limit,
             }
-            let count_selection = selection.clone();
-            let rows = file_rows(&handle, ShardId::new(shard), selection, limit).await?;
-            let count = handle
-                .read(move |reader| reader.count_bulk_filter_matches(&count_selection))
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok::<_, String>(vec![(rows, count)])
-        }
+        })
     })
     .await
     .into_iter()
     .map(|observation| {
-        let rows = observation.rows.into_iter().next();
+        let shard = ShardId::new(observation.shard_id);
+        let rows = observation.rows.into_iter().next().map(
+            |file: super::super::owned_reads::UiDeadLetters| {
+                let rows: Vec<DeadLetterUiRow> = file
+                    .rows
+                    .into_iter()
+                    .map(|row| DeadLetterUiRow {
+                        shard_id: shard,
+                        dead_letter: row.dead_letter,
+                        workflow_name: row.workflow_name,
+                        events: row.events,
+                    })
+                    .collect();
+                (rows, file.count)
+            },
+        );
         (observation.shard_id, observation.error, rows)
     });
     let mut total = Some(0usize);
@@ -238,17 +260,11 @@ async fn summary(
 ) -> Result<Markup, AutumnError> {
     let (params, group_by) = crate::ui::dead_letter_summary_params(&query.filters, group_by)?;
     let wanted = query.filters.shard_id;
-    let observations = fanout::observe(state, |shard, handle| {
-        let read = params.clone();
-        async move {
-            if wanted.is_some_and(|wanted| wanted != shard) {
-                return Ok(Vec::new());
-            }
-            handle
-                .read(move |reader| reader.aggregate_dead_letters(&read))
-                .await
-                .map(|partial| vec![partial])
-        }
+    // A slot of another host answers through its owner.
+    let observations = fanout::observe_read_some(state, |shard| {
+        wanted
+            .is_none_or(|wanted| wanted == shard)
+            .then(|| super::super::owned_reads::FileRead::DeadLetterAggregate(params.clone()))
     })
     .await;
     let mut partials = Vec::new();

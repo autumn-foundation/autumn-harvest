@@ -103,7 +103,7 @@ impl BackfillReport {
 
 /// One row of the backfill log, in the shape of the Postgres
 /// `BackfillLogRow`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct BackfillLog {
     /// The row id.

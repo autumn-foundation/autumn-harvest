@@ -10,7 +10,7 @@ use crate::error::SqliteResult;
 use crate::visibility::{ExecutionFilter, ExecutionSummary, MAX_LIST_LIMIT};
 
 /// The question of one history size read.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BloatQuery {
     /// The other filters of the list. Its page size is the number of rows
     /// to return. Its cursor and its order are ignored.
@@ -22,7 +22,7 @@ pub struct BloatQuery {
 }
 
 /// One live run and the number of its events.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BloatRun {
     /// The run, as the list returns it.
     pub summary: ExecutionSummary,

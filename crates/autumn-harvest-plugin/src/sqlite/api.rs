@@ -1553,9 +1553,9 @@ async fn list_stalled(
         include_sleeping,
     };
     let observations = if super::fanout::expected(state).len() > 1 {
-        super::fanout::observe(state, |_shard, handle| {
-            let stalled = stalled.clone();
-            async move { handle.stalled(stalled).await }
+        // A slot of another host answers through its owner.
+        super::fanout::observe_read(state, |_| {
+            super::owned_reads::FileRead::Stalled(stalled.clone())
         })
         .await
     } else {
@@ -1605,9 +1605,9 @@ async fn list_bloat(
         min_events,
     };
     let observations = if super::fanout::expected(state).len() > 1 {
-        super::fanout::observe(state, |_shard, handle| {
-            let bloat = bloat.clone();
-            async move { handle.history_bloat(bloat).await }
+        // A slot of another host answers through its owner.
+        super::fanout::observe_read(state, |_| {
+            super::owned_reads::FileRead::Bloat(bloat.clone())
         })
         .await
     } else {
@@ -1678,12 +1678,14 @@ async fn list_files(state: &ApiState, query: ListQuery) -> Result<Response, Autu
     let positions = query.positions.clone().unwrap_or_default();
     let base = query.into_filter();
     let order = base.order;
-    let observations = super::fanout::observe(state, |shard, handle| {
+    // A slot of another host answers through its owner.
+    let pages = super::fanout::observe_read(state, |shard| {
         let mut filter = base.clone();
         filter.before = positions.get(&shard).copied();
-        async move { handle.list(filter).await.map(|page| vec![(shard, page)]) }
+        super::owned_reads::FileRead::List(filter)
     })
     .await;
+    let observations = super::fanout::map_rows(pages, |shard, page| (shard, page));
     let collected = crate::shard_fanout::collect_fanout_rows(observations);
     let (rows, next) = super::fanout::merge_pages(collected.rows, positions, size, order);
     let rows: Vec<Value> = rows.iter().map(summary_json).collect();

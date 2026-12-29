@@ -19,9 +19,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use jiff::Timestamp;
 
+use super::HarvestSqlite;
 use super::api::{ApiState, map_error};
 use super::ops::expr_of;
-use super::{HarvestSqlite, HarvestSqliteError};
 use crate::shard_fanout::FanoutRows;
 
 /// The preview and herd routes.
@@ -111,10 +111,10 @@ pub(super) async fn exclusions(
     let Some(name) = calendar.map(ToOwned::to_owned) else {
         return Ok(Vec::new());
     };
-    let detail = handle
-        .read(move |reader| reader.calendar(&name))
-        .await
-        .map_err(map_error)?;
+    let detail: Option<autumn_harvest_sqlite::CalendarDetail> =
+        super::owned_reads::read_one(handle, super::owned_reads::FileRead::Calendar { name })
+            .await
+            .map_err(map_error)?;
     Ok(detail
         .map(|detail| detail.exclusion_dates)
         .unwrap_or_default())
@@ -131,14 +131,14 @@ async fn preview(
     let from = crate::api::parse_from_param(params.from.as_deref())
         .map_err(AutumnError::bad_request_msg)?;
     let handle = state.handle()?;
-    let row = handle
-        .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
+    // The owner of a slot of another host answers each read.
+    let schedules = super::owned_reads::schedule_file(&handle)
         .await
-        .map_err(map_error)?
-        .into_iter()
-        .find(|row| handle.schedule_id(&row.workflow_name) == id)
+        .map_err(map_error)?;
+    let row = schedules
+        .find(id)
         .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {id}")))?;
-    let row = harvest_row(&row, id);
+    let row = harvest_row(row, id);
     let excluded = exclusions(&handle, crate::api::preview_calendar(&row)).await?;
     let preview = crate::api::schedule_preview_from_row(row, count, from, &excluded);
     Ok((StatusCode::OK, Json(preview)).into_response())
@@ -179,17 +179,19 @@ async fn herd(
 ) -> Result<Response, AutumnError> {
     let from = crate::api::parse_from_param(params.from.as_deref())
         .map_err(AutumnError::bad_request_msg)?;
-    let observations = super::fanout::observe(&state, |_, handle| async move {
-        let rows = handle
-            .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
-            .await?;
-        Ok::<_, HarvestSqliteError>(
-            rows.iter()
-                .map(|row| harvest_row(row, handle.schedule_id(&row.workflow_name)))
-                .collect::<Vec<_>>(),
-        )
+    // A slot of another host answers through its owner.
+    let files = super::fanout::observe_read(&state, |_| super::owned_reads::FileRead::Schedules {
+        recent_decisions: 0,
     })
     .await;
+    let observations =
+        super::fanout::flat_rows(files, |_, file: super::owned_reads::ScheduleFile| {
+            file.schedules
+                .iter()
+                .zip(&file.ids)
+                .map(|(row, id)| harvest_row(row, *id))
+                .collect::<Vec<_>>()
+        });
     let FanoutRows {
         rows,
         status,

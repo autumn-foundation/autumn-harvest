@@ -11,7 +11,7 @@ use rusqlite::{Connection, params};
 use crate::error::{SqliteError, SqliteResult};
 
 /// One run of a schedule, in the shape of the Postgres `ScheduleRunRow`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct ScheduleRun {
     /// The run.
@@ -43,7 +43,7 @@ impl ScheduleRun {
 ///
 /// It is `non_exhaustive`: build it with [`ScheduleRunFilter::new`] and the
 /// setters.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct ScheduleRunFilter {
     /// Keep these states. Empty keeps every state.
@@ -108,7 +108,7 @@ impl ScheduleRunFilter {
 }
 
 /// The count of the scheduled runs in one state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct ScheduleRunCount {
     /// The state.

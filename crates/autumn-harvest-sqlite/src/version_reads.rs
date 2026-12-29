@@ -25,7 +25,7 @@ const TERMINAL_STATES: &str =
 const VERSION_PREFIX: &str = "version:";
 
 /// The version that one `version:` marker records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MarkerVersion {
     /// A version number. Postgres reads the decimal text of the details, of
     /// at most 19 digits, up to `u32::MAX`. This read does the same.
@@ -37,7 +37,7 @@ pub enum MarkerVersion {
 }
 
 /// One `version:` marker of one run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VersionMarkerRow {
     /// The run.
     pub exec_id: String,
@@ -54,7 +54,7 @@ pub struct VersionMarkerRow {
 }
 
 /// One run, with its state and its start.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RunStartRow {
     /// The run.
     pub exec_id: String,
@@ -65,7 +65,7 @@ pub struct RunStartRow {
 }
 
 /// The open runs of one workflow type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OpenRunCount {
     /// The workflow name.
     pub workflow_name: String,
@@ -75,6 +75,18 @@ pub struct OpenRunCount {
     pub oldest_started_at: Timestamp,
     /// The first open runs, oldest first, then by id.
     pub sample_exec_ids: Vec<String>,
+}
+
+/// One running run that the replay canary can sample, with no history.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CanaryCandidate {
+    /// The run.
+    pub exec_id: autumn_harvest::ExecutionId,
+    /// The workflow name of the run.
+    pub workflow_name: String,
+    /// When the run started. A run from before the start time column reads
+    /// as the Unix epoch.
+    pub started_at: Timestamp,
 }
 
 /// One running run of the replay canary sample.
@@ -91,20 +103,20 @@ pub struct CanarySample {
     pub replay: SqliteResult<crate::ReplayInput>,
 }
 
-/// See [`SqliteReader::canary_sample`](crate::SqliteReader::canary_sample).
+/// See [`SqliteReader::canary_candidates`](crate::SqliteReader::canary_candidates).
 ///
 /// The order is that of the Postgres sample: newest first, then by id. The
 /// replay input of each run decodes with the codec function of `conn`.
 ///
 /// The read takes the running runs through the state index. The index holds
 /// `cast(state as blob)`, so the filter uses the same form.
-pub fn canary_sample(
+pub fn canary_candidates(
     conn: &Connection,
     workflow_name: Option<&str>,
     queue_name: Option<&str>,
     skipped: &[String],
     limit: usize,
-) -> SqliteResult<Vec<CanarySample>> {
+) -> SqliteResult<Vec<CanaryCandidate>> {
     let skipped = serde_json::Value::from(skipped.to_vec()).to_string();
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut statement = conn.prepare_cached(
@@ -131,14 +143,36 @@ pub fn canary_sample(
             let exec_id = exec_id
                 .parse::<autumn_harvest::ExecutionId>()
                 .map_err(|_| crate::error::SqliteError::corrupt("exec_id"))?;
-            Ok(CanarySample {
+            Ok(CanaryCandidate {
                 exec_id,
                 workflow_name,
                 started_at: autumn_harvest::time::from_microsecond_clamped(started_at),
-                replay: crate::query::ReplayInput::load_installed(conn, exec_id),
             })
         })
         .collect()
+}
+
+/// See [`SqliteReader::canary_sample`](crate::SqliteReader::canary_sample).
+///
+/// It reads the candidates of [`canary_candidates`], then the replay input
+/// of each one.
+pub fn canary_sample(
+    conn: &Connection,
+    workflow_name: Option<&str>,
+    queue_name: Option<&str>,
+    skipped: &[String],
+    limit: usize,
+) -> SqliteResult<Vec<CanarySample>> {
+    let candidates = canary_candidates(conn, workflow_name, queue_name, skipped, limit)?;
+    Ok(candidates
+        .into_iter()
+        .map(|candidate| CanarySample {
+            exec_id: candidate.exec_id,
+            workflow_name: candidate.workflow_name,
+            started_at: candidate.started_at,
+            replay: crate::query::ReplayInput::load_installed(conn, candidate.exec_id),
+        })
+        .collect())
 }
 
 /// See [`SqliteReader::version_markers`](crate::SqliteReader::version_markers).

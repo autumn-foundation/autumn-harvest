@@ -160,7 +160,7 @@ impl std::fmt::Display for NonDeterminismKind {
 // ---------------------------------------------------------------------------
 
 /// The result classification of a single replay run.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum ReplayStatus {
     /// The workflow replayed the entire recorded history without divergence.
     ReplaySucceeded,
@@ -192,7 +192,7 @@ pub enum ReplayStatus {
 ///
 /// Implements `Display` so `panic!("{report}")` produces a useful CI failure
 /// message without any additional formatting work.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReplayReport {
     /// The execution ID used for this replay.
     pub execution_id: ExecutionId,
@@ -7924,6 +7924,7 @@ impl WorkflowTestEnv {
                     activity_id,
                     error: error.clone(),
                     attempt: 1,
+                    retry_delay_ms: None,
                 });
                 history.push(WorkflowEvent::LocalActivityExhausted {
                     activity_id,

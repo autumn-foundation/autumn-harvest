@@ -551,11 +551,13 @@ async fn local_activity_with_retry_in_history_replays_final_success() {
             activity_id: id1,
             error: "transient".into(),
             attempt: 1,
+            retry_delay_ms: None,
         },
         WorkflowEvent::LocalActivityFailed {
             activity_id: id1,
             error: "still transient".into(),
             attempt: 2,
+            retry_delay_ms: None,
         },
         WorkflowEvent::LocalActivityCompleted {
             activity_id: id1,
@@ -611,6 +613,7 @@ async fn local_activity_exhausted_retries_fails_the_workflow() {
             activity_id: id,
             error: "permanent failure".into(),
             attempt: 1,
+            retry_delay_ms: None,
         },
     ];
 

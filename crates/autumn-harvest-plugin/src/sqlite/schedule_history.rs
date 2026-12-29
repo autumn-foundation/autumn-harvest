@@ -250,15 +250,11 @@ async fn schedule_decisions(
         query.limit,
     )?;
     let handle = state.handle()?;
-    let schedules = handle
-        .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
+    // The owner of a slot of another host answers the read.
+    let schedules = super::owned_reads::schedule_file(&handle)
         .await
         .map_err(map_error)?;
-    let Some(name) = schedules
-        .into_iter()
-        .map(|row| row.workflow_name)
-        .find(|name| handle.schedule_id(name) == id)
-    else {
+    let Some(name) = schedules.find(id).map(|row| row.workflow_name.clone()) else {
         return Ok(Json(Vec::new()));
     };
     read(&state, filter.schedule_name(name), limit)
@@ -308,12 +304,12 @@ pub(super) async fn runs_response(
 ) -> Result<crate::schedule_runs::ScheduleRunsResponse, AutumnError> {
     crate::api::validate_run_filters(&params)?;
     let handle = state.handle()?;
-    let row = handle
-        .read(autumn_harvest_sqlite::SqliteReader::list_schedules)
+    // The owner of a slot of another host answers each read.
+    let row = super::owned_reads::schedule_file(&handle)
         .await
         .map_err(map_error)?
-        .into_iter()
-        .find(|row| handle.schedule_id(&row.workflow_name) == id)
+        .find(id)
+        .cloned()
         .ok_or_else(|| AutumnError::not_found_msg(format!("schedule {id}")))?;
     let name = row.dag_name.clone().unwrap_or(row.workflow_name);
     // The page asks for one more row, as the Postgres fan-out does.
@@ -330,12 +326,16 @@ pub(super) async fn runs_response(
         filter = filter.cursor(key, autumn_harvest::ExecutionId::from_uuid(run));
     }
     let (since, until) = (params.since, params.until);
-    let (runs, summary) = handle
-        .read(move |reader| {
-            let runs = reader.schedule_runs(&name, &filter)?;
-            let summary = reader.schedule_run_summary(&name, since, until)?;
-            Ok((runs, summary))
-        })
+    let read = super::owned_reads::FileRead::ScheduleRuns {
+        name,
+        filter,
+        since,
+        until,
+    };
+    let (runs, summary): (
+        Vec<autumn_harvest_sqlite::ScheduleRun>,
+        Vec<autumn_harvest_sqlite::ScheduleRunCount>,
+    ) = super::owned_reads::read_one(&handle, read)
         .await
         .map_err(map_error)?;
     // The observation names the shard of the file that the read reached: a

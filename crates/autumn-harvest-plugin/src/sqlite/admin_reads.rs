@@ -45,6 +45,7 @@ use crate::overrides_api::{
     OverridesView, ScheduleOverrideEntry, activity_default_entries, run_default_entries,
 };
 use crate::preflight::{PreflightCheckResult, PreflightReport, PreflightStatus, check};
+use crate::shard_fanout::ShardObservation;
 use crate::usage::{UsageParams, UsageResponse, build_usage_response};
 
 /// The admin read routes. Each `/admin` route needs harvest admin, as on
@@ -80,16 +81,46 @@ async fn codec_rotation(State(state): State<ApiState>) -> Result<Json<Value>, Au
     let codecs = state.flags.payload_codecs();
     let active_key_id = codecs.active_key_id();
     let registered_key_ids = codecs.registered_key_ids();
-    let observations = super::fanout::observe(&state, |shard, handle| {
-        let (codecs, pinned) = (codecs.clone(), active_key_id.clone());
-        async move {
-            let progress = handle
-                .read(move |reader| reader.codec_rotation_progress_against(&codecs, &pinned))
-                .await?;
-            Ok::<_, super::HarvestSqliteError>(vec![(shard, progress)])
-        }
-    })
-    .await;
+    // A slot of another host answers through its owner, with the codecs
+    // of that host. Each host of a fleet runs the same codec config. A file
+    // on this volume reads through the read-only connection, so a file that
+    // a sibling process drives reads too.
+    let mut observations = Vec::new();
+    let mut files = super::fanout::owner_files(&state);
+    while let Some(super::fanout::ShardFile { shard_id, file }) = files.next().await {
+        let progress = match file {
+            Ok(Some(handle)) if handle.is_of_another_host() => {
+                let read = super::owned_reads::FileRead::CodecRotation {
+                    active_key_id: active_key_id.clone(),
+                };
+                super::owned_reads::read_maybe(&handle, read).await
+            }
+            Ok(Some(handle)) => {
+                let (codecs, pinned) = (codecs.clone(), active_key_id.clone());
+                handle
+                    .read(move |reader| reader.codec_rotation_progress_against(&codecs, &pinned))
+                    .await
+                    .map(Some)
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
+        observations.push(match progress {
+            Ok(progress) => ShardObservation {
+                shard_id,
+                rows: progress
+                    .map(|progress| (shard_id, progress))
+                    .into_iter()
+                    .collect(),
+                error: None,
+            },
+            Err(error) => ShardObservation {
+                shard_id,
+                rows: Vec::new(),
+                error: Some(error.to_string()),
+            },
+        });
+    }
     Ok(Json(crate::api::codec_rotation_report(
         &active_key_id,
         &registered_key_ids,
@@ -174,20 +205,14 @@ async fn collect_overrides(state: &ApiState) -> OverridesView {
         activity_default_overrides: Vec::new(),
         unavailable_shards: Vec::new(),
     };
-    let observations = super::fanout::observe(state, |shard, handle| async move {
-        let rows = handle
-            .read(autumn_harvest_sqlite::SqliteReader::schedule_overrides)
-            .await?;
-        Ok::<_, super::HarvestSqliteError>(
-            rows.into_iter()
-                .map(|row| ScheduleOverrideEntry {
-                    shard_ids: vec![shard],
-                    summary: override_summary(row),
-                })
-                .collect(),
-        )
-    })
-    .await;
+    // A slot of another host answers through its owner.
+    let rows =
+        super::fanout::observe_read(state, |_| super::owned_reads::FileRead::ScheduleOverrides)
+            .await;
+    let observations = super::fanout::map_rows(rows, |shard, row| ScheduleOverrideEntry {
+        shard_ids: vec![shard],
+        summary: override_summary(row),
+    });
     for observation in observations {
         match observation.error {
             Some(reason) => view.name_unavailable(observation.shard_id, reason),
@@ -284,14 +309,12 @@ async fn usage(
         // overflow, as on Postgres.
         row_limit: max_groups.saturating_add(1),
     };
-    let observations = super::fanout::observe(&state, |_, handle| {
-        let query = query.clone();
-        async move {
-            let rows = handle.read(move |reader| reader.usage(&query)).await?;
-            Ok::<_, super::HarvestSqliteError>(rows.into_iter().map(usage_shard_row).collect())
-        }
+    // A slot of another host answers through its owner.
+    let rows = super::fanout::observe_read(&state, |_| {
+        super::owned_reads::FileRead::Usage(query.clone())
     })
     .await;
+    let observations = super::fanout::map_rows(rows, |_, row| usage_shard_row(row));
     let response = build_usage_response(
         params.from,
         params.to,
