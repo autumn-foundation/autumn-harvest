@@ -1140,6 +1140,9 @@ cannot share the control file yet, so its boot stops too.
   routes answer `503`. It drives the file again when it gets the slot back.
   Its connector consumers do not start again until the process restarts.
 - A host that does not hold the control slot drives no control file.
+- Only the host of the control slot runs the outbox relay. An outbox start
+  to a slot of another host does not reach that slot yet: the relay backs
+  the row off and tries it again.
 
 A host that does not hold the control slot has no control Harvest. Its
 control routes answer `503`, and a fan-out over the files reports the
