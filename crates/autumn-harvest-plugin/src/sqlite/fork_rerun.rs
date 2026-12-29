@@ -211,7 +211,7 @@ async fn other_slot_holder(
     let (Some(fleet), Some(control)) = (state.fleet.get(), state.handle.get()) else {
         return OtherHolder::Free;
     };
-    super::slots::other_holder(fleet, control, exec, workflow_name, key).await
+    super::slots::other_holder(fleet, &control, exec, workflow_name, key).await
 }
 
 /// The hash slot of the key `key`, as Postgres names the hash shard of the

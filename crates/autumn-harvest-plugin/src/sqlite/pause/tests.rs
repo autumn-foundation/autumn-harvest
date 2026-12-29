@@ -73,8 +73,8 @@ fn state(dir: &tempfile::TempDir, spy: &Arc<Spy>) -> (ApiState, Driver) {
         retention,
         Arc::clone(&driver.hub),
     );
-    let handle = OnceLock::new();
-    let _ = handle.set(harvest);
+    let handle = crate::sqlite::ControlCell::default();
+    handle.set(harvest);
     let state = ApiState {
         handle: Arc::new(handle),
         fleet: Arc::new(OnceLock::new()),

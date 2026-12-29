@@ -96,7 +96,7 @@ const READY_BUDGET: Duration = Duration::from_secs(1);
 #[derive(Clone)]
 pub struct ApiState {
     /// Filled by the startup hook. A request before it gets `503`.
-    pub handle: Arc<OnceLock<HarvestSqlite>>,
+    pub handle: Arc<super::ControlCell>,
     /// Filled by the startup hook when `sqlite_per_tenant` is on.
     pub fleet: Arc<OnceLock<HarvestFleet>>,
     /// The worker registry. The startup hook fills it.
@@ -132,7 +132,7 @@ impl ApiState {
         if let Ok(handle) = TENANT.try_with(Clone::clone) {
             return Ok(handle);
         }
-        self.handle.get().cloned().ok_or_else(no_control)
+        self.handle.get().ok_or_else(no_control)
     }
 }
 

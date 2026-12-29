@@ -63,6 +63,18 @@ impl FleetWriteFence {
         }
     }
 
+    /// The fence of the shared control file. It admits a commit while this
+    /// host holds the control slot `slot` at `epoch`.
+    pub fn of_slot(ownership: Arc<FleetOwnership>, slot: u16, epoch: FencingToken) -> Self {
+        Self {
+            ownership: Some(ownership),
+            slot,
+            epoch: Some(epoch),
+            closed: CancellationToken::new(),
+            tripped: AtomicBool::new(false),
+        }
+    }
+
     /// Whether this host may commit to the file now. It never trips the
     /// fence, so a caller can ask before it starts a driver.
     pub fn holds(&self) -> bool {

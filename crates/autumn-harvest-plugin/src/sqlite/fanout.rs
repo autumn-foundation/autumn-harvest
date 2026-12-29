@@ -230,7 +230,6 @@ fn control(state: &ApiState) -> Result<Option<HarvestSqlite>, HarvestSqliteError
     state
         .handle
         .get()
-        .cloned()
         .map(Some)
         .ok_or(HarvestSqliteError::Stopped)
 }

@@ -1109,7 +1109,51 @@ retry then applies it once. A host that cannot read the control database
 fails closed, as each producer does on Postgres. See
 [Admission gates](sqlite-backend.md#admission-gates).
 
-A fork or a rerun with a caller-chosen `workflow_id` reads every other slot
+#### Shared control file
+
+`shared_control = true` in `[harvest.sqlite]`, or
+`AUTUMN_HARVEST_SQLITE__SHARED_CONTROL=true`, makes the hosts share one
+control Harvest file. `TenantReplica::share_control(true)` turns it on in
+code. It is off by default. It needs slot mode, `[database.fleet.ownership]`
+and a replica of the slot files: an enabled `[replication]` section or
+`HarvestPlugin::sqlite_tenant_replica`. Without one of them, the boot stops
+and names the missing part. A front (`harvest.worker_enabled = false`)
+cannot share the control file yet, so its boot stops too.
+
+- The host that holds the control slot drives the control file. The
+  control slot is the default slot, the first slot of the set.
+- The control file ships to the replica under `control/harvest` in the
+  replica root of the slot fleet, under the epoch of the control slot.
+  With `ship_before_ack`, a control file write answers only after the
+  replica holds it, as a slot file write does.
+- The API tokens, the write audit and the sampling policies live on the
+  shared control database, not in the control file. So a token works on
+  every host and after a takeover. Tokens and audit rows in the control
+  file of an older boot do not move: mint the tokens again.
+- A host that takes the control slot restores the control file before it
+  drives it. It restores when its own copy is missing, or when its copy
+  is from an older epoch than the replica holds. Then the runs of the
+  control file go on there. A takeover loses up to `rpo_secs` of control
+  file writes.
+- The control file opens behind the write fence of the control slot. A
+  host that lost the slot commits nothing more to it.
+- A host that loses the control slot lets the control file go. It stops
+  the driver of the file and each loop that works through it, such as the
+  outbox relay and the audit export. It ships nothing more, and its control
+  routes answer `503`. It drives the file again when it gets the slot back.
+  Its connector consumers do not start again until the process restarts.
+- A host that does not hold the control slot drives no control file.
+- Only the host of the control slot runs the outbox relay. An outbox start
+  to a slot of another host does not reach that slot yet: the relay backs
+  the row off and tries it again.
+
+A host that does not hold the control slot has no control Harvest. Its
+control routes answer `503`, and a fan-out over the files reports the
+control file as not inspected. So send control routes to the host of the
+control slot. The code schedules of a control file
+from before slot mode keep no pause state when this setting is on.
+
+
 file for a live run of that key, as Postgres reads every other shard. A slot
 file of another host cannot be read. So with ownership on, such a request
 answers `409` and names the slots that it could not check. Leave out

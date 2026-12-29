@@ -54,13 +54,15 @@ use autumn_web::db::fleet_tombstones::restore_allowed;
 use autumn_web::fleet_layout::{FleetDbKey, FleetName, replica_base};
 use autumn_web::replication::restore::{self, RestoreError, RestorePlan};
 use autumn_web::replication::{
-    ReplicaDestination, ReplicationSettings, ReplicationStatus, Replicator, segment,
+    ReplicaDestination, ReplicationSettings, ReplicationStatus, Replicator,
 };
 use autumn_web::time::ClockSource;
 use jiff::Timestamp;
 
 /// The engine name of the Harvest file under the prefix of its tenant.
 pub const REPLICA_ENGINE: &str = "harvest";
+
+mod control;
 
 /// The sync intervals without a ship after which the health of a fleet
 /// replication that the plugin builds turns down.
@@ -130,6 +132,9 @@ pub struct TenantReplica {
     /// Whether each write waits for its WAL frames to reach the replica
     /// before the call answers. See [`TenantReplica::ship_before_ack`].
     ship_before_ack: bool,
+    /// Whether the hosts share one control Harvest file. See
+    /// [`TenantReplica::share_control`].
+    shared_control: bool,
 }
 
 impl std::fmt::Debug for TenantReplica {
@@ -138,6 +143,7 @@ impl std::fmt::Debug for TenantReplica {
             .field("destination", &self.destination.describe())
             .field("root", &self.settings.root)
             .field("ship_before_ack", &self.ship_before_ack)
+            .field("shared_control", &self.shared_control)
             .finish_non_exhaustive()
     }
 }
@@ -150,6 +156,7 @@ impl TenantReplica {
             destination,
             settings,
             ship_before_ack: false,
+            shared_control: false,
         }
     }
 
@@ -175,6 +182,27 @@ impl TenantReplica {
         self.ship_before_ack
     }
 
+    /// Share one control Harvest file between the hosts of a slot fleet.
+    ///
+    /// The host that holds the control slot, the default slot, drives the
+    /// control file. The file ships to this replica under the epoch of that
+    /// slot. A new owner of the slot restores the file before it drives it.
+    /// Without it, each host drives the control file of its own volume. It
+    /// is off by default. `[harvest.sqlite] shared_control = true` turns it
+    /// on too. It needs slot mode and `[database.fleet.ownership]`.
+    #[must_use]
+    pub const fn share_control(mut self, on: bool) -> Self {
+        self.shared_control = on;
+        self
+    }
+
+    /// Whether the hosts share one control file. See
+    /// [`Self::share_control`].
+    #[must_use]
+    pub const fn shares_control(&self) -> bool {
+        self.shared_control
+    }
+
     /// The replication root that each tenant prefix hangs off.
     #[must_use]
     pub fn root(&self) -> &str {
@@ -197,6 +225,7 @@ impl TenantReplica {
             destination: Arc::clone(&self.destination),
             settings,
             ship_before_ack: self.ship_before_ack,
+            shared_control: self.shared_control,
         }
     }
 
@@ -317,6 +346,8 @@ pub struct Replicas {
     /// The targets of `HarvestFleet::restore` calls in flight. The `release`
     /// hook writes each one to disk, after the fleet drained the tenant.
     requested: Mutex<HashMap<FleetDbKey, Requested>>,
+    /// The shipper of the shared control file, on the host that drives it.
+    control: Mutex<Option<control::ControlShip>>,
     stopped: AtomicBool,
 }
 
@@ -330,6 +361,7 @@ impl Replicas {
             open: Mutex::new(HashMap::new()),
             parked: Mutex::new(HashMap::new()),
             requested: Mutex::new(HashMap::new()),
+            control: Mutex::new(None),
             stopped: AtomicBool::new(false),
         }
     }
@@ -612,15 +644,8 @@ impl Replicas {
 
     /// The newest epoch that any host recorded at the replica of `key`.
     fn newest_epoch(&self, key: &FleetDbKey) -> Result<Option<u64>, String> {
-        let root = self.replica.root_for(key);
-        let listed = self
-            .destination()
-            .list(&segment::epochs_prefix(&root))
-            .map_err(|error| format!("cannot read the Harvest replica epochs of {key}: {error}"))?;
-        Ok(listed
-            .iter()
-            .filter_map(|marker| segment::parse_epoch_marker_key(&root, marker))
-            .max())
+        self.newest_epoch_at(&self.replica.root_for(key))
+            .map_err(|error| format!("{key}: {error}"))
     }
 
     /// Build `plan` in a private file, then publish it at `path`.
@@ -756,6 +781,7 @@ impl Replicas {
         for (key, shipper) in parked {
             self.tick_parked(&key, &shipper, None);
         }
+        self.tick_control();
     }
 
     /// One tick of an open file. A host that lost the range ships nothing.

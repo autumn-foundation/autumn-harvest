@@ -109,6 +109,12 @@ impl CarriedSchedules {
             .collect()
     }
 
+    /// Load an empty set: no control file hands a schedule over, so each
+    /// slot keeps the code values. A shared control file uses it.
+    pub fn load_none(&self) {
+        self.load(Vec::new());
+    }
+
     /// Replace the loaded handoffs with `handoffs`, the complete set of the
     /// control file.
     fn load(&self, handoffs: Vec<ScheduleHandoff>) {
