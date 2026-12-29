@@ -127,6 +127,13 @@ pub struct RemoteTask {
     /// of the inline claim. A publish from an older process has none.
     #[serde(default)]
     pub required_capabilities: Option<String>,
+    /// The size in bytes past which the driver takes a successful result
+    /// out of line, so that its result cap does not apply. `Some(0)` for a
+    /// writer task that the driver stores. `None` keeps each result inline.
+    /// The serving process counts a refused result as a failure in its
+    /// outlier window with it. A publish from an older process has none.
+    #[serde(default)]
+    pub result_offload_bytes: Option<u64>,
     /// The priority, the fairness key and its weight, from the file of the
     /// task. The market claims by them. A publish from an older process has
     /// the default order.

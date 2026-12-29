@@ -1047,7 +1047,10 @@ a new cohort. The window then keeps only the tasks dispatched after the
 change, as on Postgres. The block compares the healthy `Active` rows of
 one cohort, so a process of another shape is no peer. A task counts only
 on the process that ran its body. A driver that records a remote task for
-a serving process does not count it. Each heartbeat also sets the
+a serving process does not count it. A successful result that the
+finalize refuses, such as one past its result cap, counts as a failure, as
+on Postgres. A serving process applies the same result cap, with the
+offload size that the publish carries. Each heartbeat also sets the
 `harvest_worker_outlier` gauge of the process, as on Postgres: it compares
 the process with the live rows of its cohort. A draining process, or a
 failed read of the registry, sets each dimension to `0`.

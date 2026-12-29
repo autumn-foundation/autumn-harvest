@@ -97,6 +97,7 @@ impl SqliteRuntime {
             codecs: &self.payload_codecs,
             worker_id: &self.worker_id,
             defaults: &defaults,
+            stores_results: self.payload_offloader.is_some(),
             now,
         };
         let mut published = Vec::new();
@@ -697,11 +698,28 @@ struct Publisher<'a> {
     codecs: &'a autumn_harvest::payload_codec::PayloadCodecs,
     worker_id: &'a str,
     defaults: &'a autumn_harvest::run_defaults::RunDefaultsCache,
+    /// Whether the driver has a payload store. A writer task then stores
+    /// its result out of line.
+    stores_results: bool,
     /// The clock of the publish.
     now: i64,
 }
 
 impl Publisher<'_> {
+    /// The size past which the driver takes a result out of line. The result
+    /// of a writer task that the driver stores goes out of line at any size.
+    fn offload_of(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        result_writer: bool,
+    ) -> SqliteResult<Option<u64>> {
+        if result_writer && self.stores_results {
+            Ok(Some(0))
+        } else {
+            crate::codec::offload_threshold(tx)
+        }
+    }
+
     /// Pass the steps of an inline claim on `task` of the run `exec`, and
     /// mark it remote. `None` when a step settled the task or left it
     /// `PENDING`. A task that waits for a rate token adds its activity name
@@ -780,18 +798,15 @@ impl Publisher<'_> {
         // this task, as the Postgres worker fails a claimed task. The
         // other tasks of the pass still go. The task carries the stored
         // cell, so the market never holds the decoded headers.
-        match self.codecs.decode_headers_opt(stored_headers.as_ref()) {
-            Ok(_) => {}
-            Err(error) => {
-                let failed = worker::UndecodableTask {
-                    exec_id: exec,
-                    task: &task,
-                    max_attempts,
-                    worker_id: self.worker_id,
-                };
-                failed.fail_within_tx(tx, &error, now)?;
-                return Ok(None);
-            }
+        if let Err(error) = self.codecs.decode_headers_opt(stored_headers.as_ref()) {
+            let failed = worker::UndecodableTask {
+                exec_id: exec,
+                task: &task,
+                max_attempts,
+                worker_id: self.worker_id,
+            };
+            failed.fail_within_tx(tx, &error, now)?;
+            return Ok(None);
         }
         remote_task::mark_remote(tx, &task.task_id, now)?;
         let claim_order =
@@ -819,6 +834,7 @@ impl Publisher<'_> {
             context_headers: stored_headers,
             published_at: now,
             builds: crate::build_routing::allowed_builds_of_run(tx, exec)?,
+            result_offload_bytes: self.offload_of(tx, task.result_writer)?,
             required_capabilities: task.dispatch.required_capabilities,
             claim_order,
         }))

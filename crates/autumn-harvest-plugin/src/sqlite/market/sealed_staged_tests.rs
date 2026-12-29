@@ -126,6 +126,7 @@ fn task() -> RemoteTask {
         published_at: 0,
         builds: None,
         required_capabilities: None,
+        result_offload_bytes: None,
         claim_order: autumn_harvest_sqlite::ClaimOrder::default(),
     }
 }
