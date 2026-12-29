@@ -326,6 +326,9 @@ fn commit_change(
     caller: &Caller,
     request: &RunDefaultsPatchRequest,
 ) -> Result<Option<autumn_harvest::run_defaults::RunDefaultOverride>, HarvestError> {
+    // A shared control file keeps the audit store on the control database.
+    // The change and its audit row then commit in the one turn of the store.
+    let fleet = fleet.filter(|path| !store.writes_file(path));
     let change = request.change(&caller.target_id, &caller.actor);
     if let Some(path) = fleet {
         return autumn_harvest_sqlite::run_defaults::write_in_fleet_store(
@@ -871,6 +874,9 @@ fn commit_activity_change(
     caller: &Caller,
     request: &ActivityDefaultsPatchRequest,
 ) -> Result<Option<ActivityDefaultOverride>, ChangeFailure> {
+    // A shared control file keeps the audit store on the control database.
+    // The change and its audit row then commit in the one turn of the store.
+    let fleet = fleet.filter(|path| !store.writes_file(path));
     let change = request.change(&caller.target_id, &caller.actor);
     if let Some(path) = fleet {
         return autumn_harvest_sqlite::run_defaults::write_in_fleet_store(

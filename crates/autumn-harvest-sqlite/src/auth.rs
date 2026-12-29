@@ -572,6 +572,25 @@ impl SqliteAuthStore {
         Ok(value)
     }
 
+    /// Whether the store writes the database file at `path`. A store and
+    /// a second writer of one file must share one write turn: a second
+    /// connection waits for the turn of the first and fails.
+    #[must_use]
+    pub fn writes_file(&self, path: &Path) -> bool {
+        let own = self
+            .conn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .path()
+            .filter(|own| !own.is_empty())
+            .map(std::path::PathBuf::from);
+        let Some(own) = own else {
+            return false;
+        };
+        let canonical = |file: &Path| std::fs::canonicalize(file).ok();
+        canonical(&own).is_some_and(|own| Some(own) == canonical(path))
+    }
+
     /// Claim the next audit export batch of `shard` (issue #953).
     ///
     /// One writer turn creates or heartbeats the cursor, then claims. A
@@ -943,6 +962,21 @@ fn from_micros(micros: i64) -> Timestamp {
 
 #[cfg(test)]
 mod tests {
+
+    /// A store writes its own file only. An in-memory store writes none.
+    #[test]
+    fn a_store_names_the_file_that_it_writes() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let own = dir.path().join("control.db");
+        let other = dir.path().join("other.db");
+        let store = SqliteAuthStore::open(&own).expect("a store");
+        std::fs::write(&other, b"").expect("another file");
+        assert!(store.writes_file(&own));
+        assert!(store.writes_file(&dir.path().join(".").join("control.db")));
+        assert!(!store.writes_file(&other));
+        let memory = SqliteAuthStore::open_in_memory().expect("a store");
+        assert!(!memory.writes_file(&own));
+    }
     use super::*;
     use jiff::{SignedDuration, Timestamp};
 

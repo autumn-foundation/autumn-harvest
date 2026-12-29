@@ -783,6 +783,30 @@ async fn a_token_follows_the_shared_control_file() {
         .assert_ok();
 }
 
+/// With a shared control file, the override stores and the audit store
+/// share the control database. A run-defaults change and an activity
+/// default change commit with their audit rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_control_host_changes_the_type_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), &Options::replicated("host-a").sharing_control());
+    drop(a.control().await);
+    let run = a
+        .client
+        .patch("/harvest/admin/workflow-types/takeover_flow/run-defaults")
+        .json(&json!({ "sla_secs": 60 }))
+        .send()
+        .await;
+    run.assert_ok();
+    let activity = a
+        .client
+        .patch("/harvest/admin/activity-types/takeover_step/defaults")
+        .json(&json!({ "start_to_close_ms": 60000, "reason": "slow partner" }))
+        .send()
+        .await;
+    activity.assert_ok();
+}
+
 /// With `ship_before_ack`, a write to the shared control file answers only
 /// after the replica holds it. A write that does not reach the replica
 /// gets the durability refusal.
