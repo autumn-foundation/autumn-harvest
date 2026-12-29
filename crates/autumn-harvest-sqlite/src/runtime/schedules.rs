@@ -466,6 +466,7 @@ impl SqliteRuntime {
             admission,
             frozen_keys: None,
             gated: None,
+            shed: None,
             mint: effects.mint,
             superseded: Fire::All(&effects),
             metrics: effects.metrics,

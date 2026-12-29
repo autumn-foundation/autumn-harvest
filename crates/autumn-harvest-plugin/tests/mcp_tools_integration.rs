@@ -19,6 +19,8 @@
 #![cfg(feature = "mcp")]
 #![allow(clippy::unused_async, clippy::used_underscore_binding)]
 
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 use std::time::Duration;
 
 use autumn_harvest::prelude::*;
@@ -28,9 +30,6 @@ use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::deadpool::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde_json::{Value, json};
-use testcontainers::{ContainerAsync, ImageExt};
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────
 
@@ -225,24 +224,14 @@ async fn build_app(db: &TestPg) -> TestClient {
 /// `harvest_schedules.paused_at`. `plugin_migrations` resolves such
 /// collisions in production.
 struct TestPg {
-    _container: ContainerAsync<Postgres>,
+    _container: test_postgres::TestPg,
     url: String,
     pool: Pool<AsyncPgConnection>,
 }
 
 async fn setup_db() -> TestPg {
-    let container = Postgres::default()
-        .with_init_sql(autumn_harvest::test_init_sql().into_bytes())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container.get_host().await.expect("container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("container port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+    let container = test_postgres::TestPg::migrated("mcp_tools").await;
+    let url = container.url().to_owned();
     autumn_web::migrate::run_pending(&url, autumn_web::migrate::FRAMEWORK_MIGRATIONS)
         .expect("failed to run framework migrations");
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(&url);
@@ -765,11 +754,14 @@ async fn count_listeners(db: &TestPg) -> i64 {
         n: i64,
     }
     let mut conn = db.pool.get().await.expect("pool connection");
-    diesel::sql_query("SELECT COUNT(*) AS n FROM pg_stat_activity WHERE query LIKE 'LISTEN %'")
-        .get_result::<Count>(&mut conn)
-        .await
-        .expect("count LISTEN sessions")
-        .n
+    diesel::sql_query(
+        "SELECT COUNT(*) AS n FROM pg_stat_activity \
+         WHERE datname = current_database() AND query LIKE 'LISTEN %'",
+    )
+    .get_result::<Count>(&mut conn)
+    .await
+    .expect("count LISTEN sessions")
+    .n
 }
 
 /// Counts the `UpdateAdmitted` events of one execution.

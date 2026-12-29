@@ -210,6 +210,9 @@ pub struct HarvestPlugin {
     /// The activity types that the autumn cost signal holds (autumn#1720).
     /// Set via [`Self::cost_deferrable_activities`].
     cost_deferral: crate::cost::CostDeferral,
+    /// The base wait of the concurrency raise settle passes. `None` keeps
+    /// the default. Set via [`Self::concurrency_raise_settle_delay`].
+    concurrency_raise_settle_delay: Option<std::time::Duration>,
     /// The Harvest file on the SQLite backend (issue #2467). Set via
     /// [`Self::sqlite_path`]. Operator config wins over it.
     #[cfg(feature = "sqlite")]

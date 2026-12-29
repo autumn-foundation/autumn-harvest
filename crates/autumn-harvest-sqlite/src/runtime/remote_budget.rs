@@ -82,7 +82,8 @@ impl SqliteRuntime {
     ///
     /// The market withdraws the claim first, so its late verdict finds no
     /// claim. The decision goes, and the next drive publishes a fresh one.
-    /// The cut settles as a cut verdict does. Returns `false` when the
+    /// The cut settles as a cut verdict does. Its close reads the target
+    /// types that the last verdict of the run froze. Returns `false` when the
     /// decision no longer waits or its run is no longer `RUNNING`.
     ///
     /// # Errors
@@ -98,7 +99,18 @@ impl SqliteRuntime {
         let Some(Some(budget)) = outstanding.decision.task_budget() else {
             return Ok(false);
         };
-        self.settle_remote_cut(&outstanding.decision, budget, &mut false)
+        // The stall cut has no verdict. Its close reads the target types
+        // that the last verdict of the run froze.
+        let types = self
+            .remote_decisions
+            .last_types(outstanding.decision.exec_id);
+        self.remote_decisions.frozen = Some(super::remote_decisions::typed_only(
+            &outstanding.decision,
+            types,
+        ));
+        let cut = self.settle_remote_cut(&outstanding.decision, budget, &mut false);
+        self.remote_decisions.frozen = None;
+        cut
     }
 
     /// Settle a cut of `decision` at `budget`, with the rule of an inline

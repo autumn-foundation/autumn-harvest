@@ -2580,3 +2580,53 @@ async fn nemesis_options_preflight_is_not_refused_by_the_gate() {
         assert_ne!(res.status(), StatusCode::UNAUTHORIZED, "OPTIONS {uri}");
     }
 }
+
+/// A same-origin form post with no credential.
+fn same_origin_form(uri: &str, body: &str) -> Request<Body> {
+    Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Sec-Fetch-Site", "same-origin")
+        .body(Body::from(body.to_owned()))
+        .unwrap()
+}
+
+/// The gate lift form needs an admin. The page stays open. Twin:
+/// `ui_parity::ui_gate_lift_requires_admin` on SQLite.
+#[tokio::test]
+async fn ui_gate_lift_requires_admin() {
+    let app = unauthenticated_app_with_ui();
+    let uri = format!("/ui/admin/gates/{}/lift", uuid::Uuid::new_v4());
+    let res = app
+        .clone()
+        .oneshot(same_origin_form(&uri, ""))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "POST {uri}");
+    let page = app.oneshot(get("/ui/admin/gates")).await.unwrap();
+    assert_ne!(page.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// The build routing forms need an admin. The page stays open. Twin:
+/// `ui_parity::ui_build_routing_forms_require_admin` on SQLite.
+#[tokio::test]
+async fn ui_build_routing_forms_require_admin() {
+    let app = unauthenticated_app_with_ui();
+    for (path, body) in [
+        ("set-policy", "queue_name=default&build_id=sha-v2"),
+        ("declare-compat", "build_id=sha-v2&compatible_with=sha-v1"),
+        ("revoke-compat", "build_id=sha-v2&compatible_with=sha-v1"),
+        ("retire", "build_id=sha-v1"),
+    ] {
+        let uri = format!("/ui/build-routing/{path}");
+        let res = app
+            .clone()
+            .oneshot(same_origin_form(&uri, body))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "POST {uri}");
+    }
+    let page = app.oneshot(get("/ui/build-routing")).await.unwrap();
+    assert_ne!(page.status(), StatusCode::UNAUTHORIZED);
+}

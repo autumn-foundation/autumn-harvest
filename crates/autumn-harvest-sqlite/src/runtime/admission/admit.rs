@@ -144,6 +144,7 @@ fn start_held(
                 .map(crate::runtime::WorkflowPolicy::admission),
             frozen_keys: None,
             gated: None,
+            shed: None,
             mint: effects.mint,
             superseded: Fire::All(effects),
             metrics: effects.metrics,
@@ -396,6 +397,7 @@ impl SqliteRuntime {
             start_source,
             start_source_ref,
             idempotency_key,
+            load_shed,
             priority,
             fairness_key,
         } = options;
@@ -419,6 +421,7 @@ impl SqliteRuntime {
             fields,
             crate::runtime::start::Keyed {
                 gated,
+                shed: load_shed,
                 key: idempotency_key.as_deref(),
             },
         )
@@ -622,7 +625,12 @@ impl SqliteRuntime {
         // A fresh admission meets the gate before it takes a token or holds
         // a row. A retry of a held start finds its row above. The fire
         // checks the gate again.
+        // The shedder binds here too, before the start takes a token or
+        // writes a held row, as the Postgres throttle checks it.
         self.check_gate(workflow_name, options.queue.as_deref())?;
+        if options.load_shed {
+            self.check_shed(options.queue.as_deref())?;
+        }
         if key.len() > THROTTLE_KEY_MAX_BYTES {
             return Err(key_too_long("throttle", key, THROTTLE_KEY_MAX_BYTES));
         }

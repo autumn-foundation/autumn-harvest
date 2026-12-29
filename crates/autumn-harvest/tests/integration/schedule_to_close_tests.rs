@@ -8,6 +8,7 @@
 //! - Activities without `schedule_to_close` are unaffected (no regression).
 //! - The pre-retry check short-circuits requeue when the deadline would be exceeded.
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::event::WorkflowEvent;
 use autumn_harvest::models::NewWorkflowExecution;
 use autumn_harvest::queue::{EnqueueParams, TaskType};
@@ -17,32 +18,16 @@ use autumn_harvest::timeout;
 use autumn_harvest::types::{ActivityExecId, ExecutionId};
 use autumn_harvest::{RetryPolicy, TimeoutType};
 use diesel::prelude::*;
-use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
-use diesel_async::SimpleAsyncConnection;
 use jiff::Timestamp;
 use std::time::Duration;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-async fn setup_db() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migration");
-    (conn, container)
+async fn setup_db() -> (AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("schedule_to_close").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
 async fn insert_workflow_execution(conn: &mut AsyncPgConnection) -> ExecutionId {

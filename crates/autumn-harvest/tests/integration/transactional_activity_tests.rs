@@ -5,15 +5,13 @@
 //! `ActivityCompleted` event in one Postgres transaction. On error the writes
 //! roll back and the activity fails.
 
+use crate::test_postgres::TestPg;
 use std::sync::Arc;
 use std::time::Duration;
 
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Text};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 use autumn_harvest::models::WorkflowExecution;
 use autumn_harvest::prelude::*;
@@ -24,26 +22,6 @@ use autumn_harvest::worker::{DbPool, HandlerRegistry, Worker, WorkerRuntimeConfi
 use autumn_harvest::{
     StartWorkflowParams, WorkflowIdReusePolicy, start_or_load_workflow_execution,
 };
-
-/// Holds either a live testcontainers handle (keeps the container running) or
-/// nothing when a pre-existing database is used via `TEST_DATABASE_URL`.
-#[allow(dead_code)]
-enum DbHandle {
-    Container(Box<testcontainers::ContainerAsync<Postgres>>),
-    External,
-}
-
-/// Serializes integration tests that share a `user_records` table when run
-/// against a single Postgres instance (i.e. when `TEST_DATABASE_URL` is set).
-static DB_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-// ---------------------------------------------------------------------------
-// Migration SQL (same set as integration_e2e.rs)
-// ---------------------------------------------------------------------------
-
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
-}
 
 const CREATE_USER_RECORDS: &str = "
     DROP TABLE IF EXISTS user_records;
@@ -57,31 +35,10 @@ const CREATE_USER_RECORDS: &str = "
 // Test helpers
 // ---------------------------------------------------------------------------
 
-/// Set up a test database. With `TEST_DATABASE_URL` set, apply migrations to
-/// that Postgres directly. Tests then isolate through unique IDs and a fresh
-/// `user_records` table. Otherwise spin up a throwaway testcontainers Postgres.
-async fn setup_db() -> (String, DbHandle) {
-    if let Ok(url) = std::env::var("TEST_DATABASE_URL") {
-        let mut conn = AsyncPgConnection::establish(&url)
-            .await
-            .expect("connect to TEST_DATABASE_URL");
-        conn.batch_execute(&autumn_harvest::test_init_sql())
-            .await
-            .unwrap_or(()); // ignore "already exists" errors on repeat runs
-        return (url, DbHandle::External);
-    }
-
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container.get_host().await.expect("get host");
-    let port = container.get_host_port_ipv4(5432).await.expect("get port");
-    let db_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (db_url, DbHandle::Container(Box::new(container)))
+/// A fresh migrated database for one test, and its guard.
+async fn setup_db() -> (String, TestPg) {
+    let db = TestPg::migrated("transactional_activity").await;
+    (db.url().to_owned(), db)
 }
 
 fn make_pool(db_url: &str) -> DbPool {
@@ -260,7 +217,6 @@ async fn failing_txn_workflow(ctx: &WorkflowContext, input: ()) -> Result<(), St
 /// event after a successful transactional activity.
 #[tokio::test]
 async fn transactional_activity_happy_path_atomic_commit() {
-    let _guard = DB_TEST_LOCK.lock().await;
     let (db_url, _container) = setup_db().await;
     let mut setup_conn = AsyncPgConnection::establish(&db_url)
         .await
@@ -360,7 +316,6 @@ async fn transactional_activity_happy_path_atomic_commit() {
 /// The workflow fails (no retry policy configured on the activity).
 #[tokio::test]
 async fn transactional_activity_err_rolls_back_user_writes() {
-    let _guard = DB_TEST_LOCK.lock().await;
     let (db_url, _container) = setup_db().await;
     let mut setup_conn = AsyncPgConnection::establish(&db_url)
         .await

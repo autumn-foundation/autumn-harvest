@@ -169,6 +169,7 @@ mod dag_signal_gate_tests;
 #[cfg(all(feature = "testing", feature = "unified-dag-execution"))]
 mod dag_unified_tests;
 mod dashboard_pack_docs;
+mod dead_letter_parity_tests;
 mod debounce_tests;
 #[cfg(feature = "debugger")]
 mod debugger_tests;
@@ -228,6 +229,7 @@ mod fork_start_metric_tests;
 mod fork_tests;
 mod formal_models_coverage;
 mod formal_trace_coverage;
+mod fresh_db;
 mod fuzz_nightly_wiring;
 mod gauge_election_db_tests;
 mod group_commit_db_tests;
@@ -263,6 +265,7 @@ mod llm_budget_tests;
 mod llm_ledger_tests;
 #[cfg(feature = "db")]
 mod llm_spend_tenant_window_perf;
+mod local_attempt_settle_tests;
 mod lock_order_docs;
 mod lost_claim_attempt_metrics_tests;
 mod macros_activity;
@@ -419,6 +422,7 @@ mod scanner_lease_tests;
 mod scanner_liveness_tests;
 mod scanner_tick_db_tests;
 mod schedule_decisions;
+mod schedule_fields_parity_tests;
 mod schedule_override_db_tests;
 mod schedule_override_parity_tests;
 mod schedule_override_reshard_db_tests;
@@ -459,6 +463,7 @@ mod signal_tests;
 #[cfg(feature = "db")]
 mod signal_with_start_tests;
 mod sla_breach_tests;
+mod sla_parity_tests;
 mod slo_pack_docs;
 mod slot_tuner_tests;
 #[cfg(all(feature = "db", feature = "testing"))]
@@ -482,6 +487,8 @@ mod start_source_tests;
 mod sticky_default_tests;
 mod sticky_routing_tests;
 #[cfg(feature = "db")]
+mod stored_dag_store_db_tests;
+#[cfg(feature = "db")]
 mod stream_append_count_perf;
 mod supply_chain_ci;
 #[cfg(feature = "db")]
@@ -496,6 +503,8 @@ mod tenant_propagation_tests;
 mod terminal_task_gc_tests;
 #[cfg(feature = "db")]
 mod terminal_write_ownership_tests;
+#[cfg(feature = "db")]
+mod test_postgres;
 #[cfg(feature = "db")]
 mod throttle_bucket_prelock_batch_perf;
 #[cfg(feature = "db")]

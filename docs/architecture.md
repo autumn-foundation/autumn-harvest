@@ -2035,6 +2035,11 @@ cargo test -p autumn-harvest
 # Integration tests (requires Docker for testcontainers)
 cargo test -p autumn-harvest --test integration integration_e2e::
 
+# The same tests on a Postgres server that you supply, with no Docker.
+# Each test makes its own database on that server and drops it at the end.
+HARVEST_TEST_DATABASE_URL=postgres://postgres@localhost/postgres \
+  cargo test -p autumn-harvest --test integration integration_e2e::
+
 # Replay tests
 cargo test -p autumn-harvest --test integration replay_tests::
 

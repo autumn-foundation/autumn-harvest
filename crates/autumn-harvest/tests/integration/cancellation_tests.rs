@@ -1,5 +1,6 @@
 #![cfg(feature = "db")]
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::event::WorkflowEvent;
 use autumn_harvest::models::{TaskQueueItem, WorkflowExecution};
 use autumn_harvest::queue::{EnqueueParams, TaskType};
@@ -27,59 +28,17 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
+async fn setup_test_db() -> (AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("cancellation").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
-async fn setup_test_db() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container
-        .get_host()
-        .await
-        .expect("failed to get container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get container port");
-    let database_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-
-    let conn = <AsyncPgConnection as AsyncConnection>::establish(&database_url)
-        .await
-        .expect("failed to connect to Postgres container");
-
-    (conn, container)
-}
-
-async fn setup_test_database_url() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container
-        .get_host()
-        .await
-        .expect("failed to get container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get container port");
-    let database_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-
-    (database_url, container)
+async fn setup_test_database_url() -> (String, TestPg) {
+    let db = TestPg::migrated("cancellation").await;
+    let url = db.url().to_owned();
+    (url, db)
 }
 
 fn build_test_pool(database_url: &str) -> DbPool {

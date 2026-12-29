@@ -2,7 +2,7 @@
 
 //! Real-Postgres integration tests for [`WorkflowReplayer::replay_from_db`].
 //!
-//! Each test starts a throwaway Postgres container (via testcontainers).
+//! Each test starts a throwaway Postgres database (`TestPg`).
 //! It inserts an execution row and its event history directly, then replays
 //! with `replay_from_db` and asserts the outcome.
 //!
@@ -11,6 +11,7 @@
 //!   cargo test -p autumn-harvest --features testing --test replayer_integration_tests
 //! ```
 
+use crate::test_postgres::TestPg;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -21,50 +22,23 @@ use autumn_harvest::schema::harvest_workflow_executions;
 use autumn_harvest::store;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::types::{ActivityExecId, ExecutionId, TimerId};
-use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use jiff::Timestamp;
 use serde_json::Value;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
 // Migration SQL (same set as integration_e2e.rs)
 // ---------------------------------------------------------------------------
 
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
-}
-
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-async fn setup_test_db() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container
-        .get_host()
-        .await
-        .expect("failed to get container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get container port");
-    let database_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-
-    let conn = <AsyncPgConnection as AsyncConnection>::establish(&database_url)
-        .await
-        .expect("failed to connect to Postgres container");
-
-    (conn, container)
+async fn setup_test_db() -> (AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("replayer_integration").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
 /// Insert a minimal workflow execution row so `replay_from_db` can look up the name.

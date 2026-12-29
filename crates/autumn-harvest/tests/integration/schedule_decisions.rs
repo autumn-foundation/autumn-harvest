@@ -1,19 +1,15 @@
 #![cfg(feature = "db")]
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::models::ScheduleDecision;
 use autumn_harvest::schedule_decision::record_decision_graceful;
 use autumn_harvest::schema::harvest_schedule_decisions;
 use autumn_harvest::telemetry::MetricsRecorder;
 
 use diesel::prelude::*;
-use diesel_async::AsyncConnection;
 use diesel_async::RunQueryDsl;
-use diesel_async::SimpleAsyncConnection;
 use jiff::Timestamp;
 use std::sync::{Arc, Mutex};
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 #[derive(Debug, Default, Clone)]
 struct TestMetrics {
@@ -27,24 +23,10 @@ impl MetricsRecorder for TestMetrics {
     }
 }
 
-async fn make_conn() -> (
-    diesel_async::AsyncPgConnection,
-    testcontainers::ContainerAsync<Postgres>,
-) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
-    let mut conn = diesel_async::AsyncPgConnection::establish(&url)
-        .await
-        .expect("connect");
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migration");
-    (conn, container)
+async fn make_conn() -> (diesel_async::AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("schedule_decisions").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
 #[tokio::test]

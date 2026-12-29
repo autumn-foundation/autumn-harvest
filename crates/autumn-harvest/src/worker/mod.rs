@@ -42,6 +42,7 @@ mod fleet;
 mod gauge_samplers;
 mod history_cap;
 mod keeper;
+mod kept_local;
 mod local_activity;
 mod monitoring;
 mod outcome;

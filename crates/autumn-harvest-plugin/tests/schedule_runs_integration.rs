@@ -7,7 +7,10 @@
 //! cadence summary counts only `scheduled`-origin runs. That is the "zero
 //! conflation" guarantee from the issue's success metric.
 
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 use std::collections::BTreeMap;
+use test_postgres::TestPg;
 
 use autumn_harvest::models::NewWorkflowExecution;
 use autumn_harvest::shard::ShardedDbPool;
@@ -25,66 +28,23 @@ use diesel_async::RunQueryDsl;
 use jiff::{SignedDuration, Timestamp};
 use jiff_diesel::ToDiesel;
 use serde_json::Value;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
-}
-
 type HarvestApiApp = axum::Router;
 
-async fn setup_single_shard() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+async fn setup_single_shard() -> (String, TestPg) {
+    let db = TestPg::migrated("schedule_runs_integration").await;
+    let url = db.url().to_owned();
+    (url, db)
 }
 
-async fn setup_two_shards() -> ((String, String), ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    let s0 = format!("harvest_shard_{}", Uuid::new_v4().simple());
-    let s1 = format!("harvest_shard_{}", Uuid::new_v4().simple());
-
-    let mut admin = <AsyncPgConnection as AsyncConnection>::establish(&admin_url)
-        .await
-        .expect("admin connect");
-    for db in [&s0, &s1] {
-        diesel::sql_query(format!("CREATE DATABASE {db}"))
-            .execute(&mut admin)
-            .await
-            .expect("create db");
-    }
-    let url0 = format!("postgres://postgres:postgres@{host}:{port}/{s0}");
-    let url1 = format!("postgres://postgres:postgres@{host}:{port}/{s1}");
-    for url in [&url0, &url1] {
-        let mut conn = <AsyncPgConnection as AsyncConnection>::establish(url)
-            .await
-            .expect("shard connect");
-        diesel_async::SimpleAsyncConnection::batch_execute(
-            &mut conn,
-            &autumn_harvest::test_init_sql(),
-        )
-        .await
-        .expect("migrate shard");
-    }
+async fn setup_two_shards() -> ((String, String), TestPg) {
+    let container = TestPg::empty("schedule_runs").await;
+    let url0 = container.migrated_sibling("schedule_runs_0").await;
+    let url1 = container
+        .migrated_sibling("harvest_shard_schedule_runs_1")
+        .await;
     ((url0, url1), container)
 }
 
@@ -733,28 +693,9 @@ async fn lookup_error_on_earlier_shard_still_resolves_on_later_shard() {
     // `observe_schedule_runs_shard_poolless_shard_is_unavailable_not_complete`
     // in `api/` cover those paths. `one_shard_down_is_partial_not_500` covers
     // the fan-out's query-error → `partial` path end-to-end.
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    let empty = format!("harvest_shard_{}", Uuid::new_v4().simple());
-    let healthy = format!("harvest_shard_{}", Uuid::new_v4().simple());
-
-    let mut admin = <AsyncPgConnection as AsyncConnection>::establish(&admin_url)
-        .await
-        .expect("admin connect");
-    for db in [&empty, &healthy] {
-        diesel::sql_query(format!("CREATE DATABASE {db}"))
-            .execute(&mut admin)
-            .await
-            .expect("create db");
-    }
-    let url0 = format!("postgres://postgres:postgres@{host}:{port}/{empty}");
-    let url1 = format!("postgres://postgres:postgres@{host}:{port}/{healthy}");
+    let container = TestPg::empty("schedule_runs").await;
+    let url0 = container.sibling("schedule_runs_empty").await;
+    let url1 = container.sibling("schedule_runs_healthy").await;
     // Migrate only shard 1; shard 0 stays schema-less so its lookup errors.
     {
         let mut conn = <AsyncPgConnection as AsyncConnection>::establish(&url1)

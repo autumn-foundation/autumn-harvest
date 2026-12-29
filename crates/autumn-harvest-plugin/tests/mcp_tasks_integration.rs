@@ -14,6 +14,8 @@
 #![cfg(feature = "mcp")]
 #![allow(clippy::unused_async, clippy::used_underscore_binding)]
 
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -27,9 +29,6 @@ use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::deadpool::Pool;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde_json::{Value, json};
-use testcontainers::{ContainerAsync, ImageExt};
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 const TASKS: &str = "/api/harvest/mcp/tasks";
 const RETENTION: Duration = Duration::from_hours(720);
@@ -198,24 +197,14 @@ async fn build_app(db: &TestPg) -> TestClient {
 /// A migrated Postgres 16 container for one test. See
 /// `mcp_tools_integration.rs` for why the schema comes from `test_init_sql`.
 struct TestPg {
-    _container: ContainerAsync<Postgres>,
+    _container: test_postgres::TestPg,
     url: String,
     pool: Pool<AsyncPgConnection>,
 }
 
 async fn setup_db() -> TestPg {
-    let container = Postgres::default()
-        .with_init_sql(autumn_harvest::test_init_sql().into_bytes())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container.get_host().await.expect("container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("container port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+    let container = test_postgres::TestPg::migrated("mcp_tasks").await;
+    let url = container.url().to_owned();
     autumn_web::migrate::run_pending(&url, autumn_web::migrate::FRAMEWORK_MIGRATIONS)
         .expect("failed to run framework migrations");
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(&url);

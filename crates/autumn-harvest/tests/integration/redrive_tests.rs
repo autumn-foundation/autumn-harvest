@@ -12,7 +12,7 @@
 )]
 //! DLQ redrive integration tests — issue #510.
 //!
-//! Exercises the redrive primitive end-to-end against a real Postgres container:
+//! Exercises the redrive primitive end-to-end against a real Postgres database:
 //!
 //! - AC3/AC7 — a FAILED owning execution is reactivated to RUNNING. One
 //!   `WorkflowRedriven` event is appended and no prior event is mutated. The DLQ
@@ -27,6 +27,7 @@
 //! - AC8 — the `harvest.dlq.redriven{queue, outcome}` metric is emitted.
 //! - Issue #1832 — a bulk redrive spreads `scheduled_at` across a window.
 
+use crate::test_postgres::TestPg;
 use jiff_diesel::ToDiesel;
 use std::sync::Mutex;
 
@@ -40,11 +41,6 @@ use autumn_harvest::types::{ExecutionId, ShardId, WorkflowIdReusePolicy};
 use autumn_harvest::{Priority, StartWorkflowParams, store};
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
-use diesel_async::SimpleAsyncConnection;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
 // ── Metrics recorder capturing redrive outcomes ──────────────────────────────
@@ -65,24 +61,10 @@ impl MetricsRecorder for RecordingMetrics {
 
 // ── DB setup ─────────────────────────────────────────────────────────────────
 
-async fn setup_db() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-
-    let mut conn = <AsyncPgConnection as diesel_async::AsyncConnection>::establish(&url)
-        .await
-        .expect("connect");
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migrations");
-
-    (conn, container)
+async fn setup_db() -> (AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("redrive").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
 // ── Seed helpers ─────────────────────────────────────────────────────────────

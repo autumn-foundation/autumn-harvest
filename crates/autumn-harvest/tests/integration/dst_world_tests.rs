@@ -896,7 +896,7 @@ impl World for PgWorld {
 struct Harness {
     admin_url: String,
     template: String,
-    _container: Option<testcontainers::ContainerAsync<testcontainers_modules::postgres::Postgres>>,
+    _container: Option<crate::test_postgres::TestPg>,
 }
 
 impl Harness {

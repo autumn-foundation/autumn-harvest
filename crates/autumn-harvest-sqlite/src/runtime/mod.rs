@@ -318,6 +318,9 @@ pub struct SqliteRuntime {
     /// The gate store of the fleet of this file. `None` reads the gates of
     /// this file only. See [`GateStore`](admission::gate::GateStore).
     gate_store: Option<std::sync::Arc<dyn admission::gate::GateStore>>,
+    /// The load shedder of the process. `None` sheds no start. See
+    /// [`set_load_shedder`](Self::set_load_shedder).
+    load_shedder: Option<std::sync::Arc<autumn_harvest::load_shed::LoadShedder>>,
     /// The runtime clock, in epoch milliseconds, of the last pass that
     /// recorded `harvest.admission.gates_active`. `None` before the first.
     gates_gauge_at: Option<i64>,

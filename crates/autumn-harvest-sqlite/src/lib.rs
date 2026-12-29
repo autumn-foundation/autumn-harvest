@@ -1142,6 +1142,8 @@ mod stalled;
 mod start_idempotency;
 pub mod statement_trace;
 mod store;
+#[cfg(feature = "stored-dags")]
+mod stored_dag;
 pub mod stream_chunks;
 mod summaries;
 mod swarm_board;
@@ -1259,6 +1261,8 @@ pub use crate::session::{SessionRecord, SessionState};
 pub use crate::stalled::{StalledQuery, StalledRun};
 pub use crate::statement_trace::StatementTrace;
 pub use crate::store::ActivityAttempt;
+#[cfg(feature = "stored-dags")]
+pub use crate::stored_dag::SqliteDagStore;
 pub use crate::summaries::SummaryRow;
 #[doc(hidden)]
 pub use crate::swarm_board::SqliteSwarmBoard;

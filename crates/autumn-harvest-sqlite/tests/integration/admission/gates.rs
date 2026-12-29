@@ -415,6 +415,7 @@ fn signal_with_start(workflow_id: &str) -> SignalWithStart<'_> {
         idempotency_key: None,
         tenant: None,
         queue: None,
+        load_shed: false,
     }
 }
 
@@ -430,6 +431,7 @@ fn update_with_start(workflow_id: &str) -> UpdateWithStart<'_> {
         idempotency_key: None,
         tenant: None,
         queue: None,
+        load_shed: false,
     }
 }
 

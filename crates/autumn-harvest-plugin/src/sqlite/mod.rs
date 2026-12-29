@@ -70,6 +70,7 @@ mod ledger;
 mod lineage_reads;
 mod list_filter;
 mod live_workers;
+mod load_shed;
 mod market;
 #[cfg(feature = "mcp")]
 pub(crate) mod mcp;
@@ -204,6 +205,9 @@ pub(crate) struct SqliteParts {
     /// `HarvestPlugin::cost_deferrable_activities`. The start reads the
     /// cost signal of the app state for it, as on Postgres.
     pub cost_deferral: crate::cost::CostDeferral,
+    /// `HarvestPlugin::concurrency_raise_settle_delay`. The settle passes
+    /// of a raise wait for it, as on Postgres.
+    pub concurrency_raise_settle_delay: Option<Duration>,
     /// `HarvestPlugin::agent_overlay_store`. The agent profile routes read
     /// it, as on Postgres.
     pub agent_overlay_store: Option<Arc<dyn autumn_harvest_agent::ProfileOverlayStore>>,
@@ -290,6 +294,8 @@ struct Slot {
     market: Option<Relay>,
     /// The build ramp guard, when `HarvestPlugin::ramp_guard` turns it on.
     ramp_guard: Option<Relay>,
+    /// The load shed sampler, when `HarvestPlugin::load_shed` names a queue.
+    load_shed: Option<Relay>,
     /// The broker connectors. The startup hook starts them after the
     /// driver. The shutdown hook stops them before it (issue #2471).
     #[cfg(feature = "connectors")]
@@ -372,6 +378,9 @@ struct StartParts {
     completion_callbacks: Option<Arc<autumn_harvest::completion_callback::CallbackRuntimeConfig>>,
     /// `HarvestPlugin::ramp_guard`. The default config runs no guard.
     ramp_guard: autumn_harvest::ramp_guard::RampGuardConfig,
+    /// `HarvestPlugin::load_shed`. The default config sheds no queue and
+    /// runs no sampler.
+    load_shed: autumn_harvest::load_shed::LoadShedConfig,
 }
 
 impl StartParts {
@@ -421,6 +430,7 @@ impl StartParts {
             audit_export: crate::audit_sink::runtime_config(builder.audit_export_config()),
             completion_callbacks: completion_callback_config(builder),
             ramp_guard: builder.ramp_guard_config(),
+            load_shed: builder.load_shed_config(),
         }
     }
 
@@ -547,6 +557,19 @@ fn refuse_build(
     validate_config();
 }
 
+/// Set the status thresholds and the settle delay of a raise on
+/// `api_state`, as the Postgres build does.
+fn apply_tuning(
+    api_state: &HarvestApiState,
+    status_thresholds: crate::status_summary::StatusThresholds,
+    concurrency_raise_settle_delay: Option<Duration>,
+) {
+    api_state.set_status_thresholds(status_thresholds);
+    if let Some(delay) = concurrency_raise_settle_delay {
+        api_state.set_concurrency_raise_settle_delay(delay);
+    }
+}
+
 /// Build the plugin on the SQLite backend.
 ///
 /// # Panics
@@ -577,6 +600,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         #[cfg(feature = "metrics")]
         metrics_scrape,
         cost_deferral,
+        concurrency_raise_settle_delay: settle_delay,
         agent_overlay_store,
         canary,
         status_thresholds,
@@ -601,7 +625,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
     #[cfg(not(feature = "oidc"))]
     let boundary = api_middleware.is_some();
     let api_state = sqlite_api_state(allow_unauthenticated_mutations, boundary);
-    api_state.set_status_thresholds(status_thresholds);
+    apply_tuning(&api_state, status_thresholds, settle_delay);
     api_settings(
         &api_state,
         &builder,
@@ -787,14 +811,25 @@ async fn stop_loop(task: Option<Relay>, what: &str) {
     }
 }
 
+/// Stop the ramp guard and the load shed sampler.
+///
+/// Both read the files through the drivers, so they stop before them.
+async fn stop_guards(slot: &Mutex<Slot>) {
+    stop_loop(take_loop(slot, |slot| slot.ramp_guard.take()), "ramp guard").await;
+    stop_loop(
+        take_loop(slot, |slot| slot.load_shed.take()),
+        "load shed sampler",
+    )
+    .await;
+}
+
 /// Stop the connectors and the outbox relay, then release the fleet, then
 /// stop the driver.
 ///
 /// The connectors and the relay stop first. Neither may send a start to a
 /// driver that is stopping.
 async fn stop(slot: &Mutex<Slot>) {
-    // The ramp guard clears through the drivers, so it stops before them.
-    stop_loop(take_loop(slot, |slot| slot.ramp_guard.take()), "ramp guard").await;
+    stop_guards(slot).await;
     // The market claims stop first, so no claim starts on a stopping worker.
     stop_loop(take_loop(slot, |slot| slot.market.take()), "task market").await;
     // The row goes `Stopped` first, so no reader counts a stopping worker.
@@ -1499,6 +1534,20 @@ async fn install_control_stores(
     Ok(auth_store)
 }
 
+/// The load shedder of `api_state`, configured with `config`, or `None`
+/// when `config` sheds no queue.
+///
+/// The shedder lives in the gate cache, as on Postgres. Each runtime of
+/// this process checks it, and the sampler of this process fills it.
+fn load_shedder(
+    api_state: &HarvestApiState,
+    config: &autumn_harvest::load_shed::LoadShedConfig,
+) -> Option<Arc<autumn_harvest::load_shed::LoadShedder>> {
+    let shedder = Arc::clone(api_state.gate_cache().load_shedder());
+    shedder.configure(config.clone());
+    config.is_enabled().then_some(shedder)
+}
+
 #[allow(clippy::too_many_lines)] // the boot steps run in one fixed order
 async fn start(
     state: &AppState,
@@ -1531,6 +1580,7 @@ async fn start(
     let (gate_store, fleet_gates) =
         gate_stores(state, &files, handles, (&path, Arc::clone(&parts.metrics))).await?;
     let audit = parts.audit_store();
+    let load_shedder = load_shedder(api_state, &parts.load_shed);
     // A front drives no file, so it gets no task market.
     let market_pool = state.pool().filter(|_| !front);
     let registry = Arc::new(Registry {
@@ -1564,6 +1614,7 @@ async fn start(
         metrics: parts.metrics,
         payload_ref_scope: files.fleet().map(|f| FleetRefScope::shared(&path, f)),
         gate_store,
+        load_shedder,
         fleet_gates,
         circuit_breakers: matches!(files, Files::Slots(..)).then(Arc::default),
         rate_gauges: Arc::default(),
@@ -1619,8 +1670,58 @@ async fn start(
         let _ = handles.fleet.set(spread);
     }
     let metrics = Arc::clone(&workers.registry.metrics);
-    serve_ramp_guard(slot, handles, api_state, parts.ramp_guard, metrics);
+    serve_ramp_guard(
+        slot,
+        handles,
+        api_state,
+        parts.ramp_guard,
+        Arc::clone(&metrics),
+    );
+    // A front drives no file, so no start of this process can shed. The
+    // owner of each slot samples and sheds its starts.
+    if !front {
+        serve_load_shed(slot, handles, api_state, &workers.registry, metrics);
+    }
     workers.start(state, slot, handles, api_state).await
+}
+
+/// Spawn the load shed sampler into `slot`, when the registry has a
+/// shedder.
+fn serve_load_shed(
+    slot: &Mutex<Slot>,
+    handles: &Handles,
+    api_state: &HarvestApiState,
+    registry: &Registry,
+    metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+) {
+    let Some(shedder) = registry.load_shedder.clone() else {
+        return;
+    };
+    // As on Postgres, an empty rate bucket does not hide a task of an
+    // activity with a circuit breaker.
+    let breakers = registry
+        .activities
+        .iter()
+        .filter(|activity| activity.circuit_breaker.is_some())
+        .map(|activity| activity.name.to_owned())
+        .collect();
+    let sampler = load_shed::spawn(api_state_of(handles, api_state), shedder, breakers, metrics);
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .load_shed = sampler;
+}
+
+/// The route state of `handles`, for a background loop of the plugin.
+fn api_state_of(handles: &Handles, api_state: &HarvestApiState) -> api::ApiState {
+    api::ApiState {
+        handle: Arc::clone(&handles.control),
+        fleet: Arc::clone(&handles.fleet),
+        workers: Arc::clone(&handles.workers),
+        inbox: Arc::clone(&handles.inbox),
+        gates: Arc::clone(&handles.gates),
+        serving_breakers: Arc::clone(&handles.serving_breakers),
+        flags: api_state.clone(),
+    }
 }
 
 /// Spawn the build ramp guard into `slot`, when `config` turns it on.
@@ -1631,16 +1732,7 @@ fn serve_ramp_guard(
     config: autumn_harvest::ramp_guard::RampGuardConfig,
     metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
 ) {
-    let guard_state = api::ApiState {
-        handle: Arc::clone(&handles.control),
-        fleet: Arc::clone(&handles.fleet),
-        workers: Arc::clone(&handles.workers),
-        inbox: Arc::clone(&handles.inbox),
-        gates: Arc::clone(&handles.gates),
-        serving_breakers: Arc::clone(&handles.serving_breakers),
-        flags: api_state.clone(),
-    };
-    let guard = ramp_guard::spawn(guard_state, config, metrics);
+    let guard = ramp_guard::spawn(api_state_of(handles, api_state), config, metrics);
     slot.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .ramp_guard = guard;

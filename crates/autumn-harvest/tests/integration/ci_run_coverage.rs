@@ -158,11 +158,16 @@ const SELF_EXCLUDE: &[&str] = &["ci_run_coverage", "migration_hygiene"];
 /// that consumes it covers its DB code transitively. That suite needs, and
 /// has, its own row.
 ///
-/// Deliberately narrow: the moment such a file gains a `#[tokio::test]` or a
-/// `block_on` it stops being a harness and the guard demands coverage again.
+/// A `block_on` counts only beside a `#[test]`. A fixture can call it from a
+/// `Drop` to clean up its database, and a file with no test runs nothing.
+///
+/// The rule is narrow. A `#[tokio::test]`, or a `#[test]` beside a
+/// `block_on`, makes the file a suite. Then the guard demands coverage again.
 fn is_db_harness_only(source: &str) -> bool {
     let code = strip_line_comments(source);
-    !code.contains("#[tokio::test") && !code.contains("block_on")
+    let async_test = code.contains("#[tokio::test");
+    let driven_test = code.contains("block_on") && code.contains("#[test");
+    !(async_test || driven_test)
 }
 
 // ── Allowlist: DB-gated tests without a covering manifest row ──────────────
@@ -795,6 +800,25 @@ fn db_harness_without_async_tests_is_not_treated_as_a_suite() {
         !is_db_harness_only(&block_on_suite),
         "an explicit block_on makes it a suite again"
     );
+
+    // A fixture that calls block_on in a Drop, with no test, is still a harness.
+    let drop_fixture = "pub async fn setup() { Postgres::default(); }\nimpl Drop for Db { fn drop(&mut self) { rt.block_on(async {}); } }";
+    assert!(needs_live_db(drop_fixture));
+    assert!(
+        is_db_harness_only(drop_fixture),
+        "a block_on with no test cannot run a DB test"
+    );
+}
+
+#[test]
+fn fresh_db_is_classified_as_a_harness_not_a_suite() {
+    // Its `Drop` drives a runtime to remove the database. It has no test.
+    let src = read_source(&core_integration_dir().join("fresh_db.rs"));
+    assert!(needs_live_db(&src), "it does carry live-DB machinery");
+    assert!(
+        is_db_harness_only(&src),
+        "fresh_db must declare no test of its own"
+    );
 }
 
 #[test]
@@ -946,18 +970,28 @@ fn issue_1959_suites_run_in_ci() {
                 .count(),
             "plugin:{stem} must use the multi-thread flavor for every test"
         );
+        // `TestPg::migrated` pins Postgres 16 and loads `test_init_sql()`. The
+        // checks after the loop hold the helper to both.
+        let shared_helper = code.contains("TestPg::migrated(");
         assert!(
-            !code.contains("TestDb::") && code.contains(".with_tag(\"16\")"),
+            !code.contains("TestDb::") && (shared_helper || code.contains(".with_tag(\"16\")")),
             "plugin:{stem} must pin Postgres 16, not the `TestDb` default (Postgres 11)"
         );
         assert!(
-            code.contains("test_init_sql()")
+            (shared_helper || code.contains("test_init_sql()"))
                 && !code
                     .replace("FRAMEWORK_MIGRATIONS", "")
                     .contains("MIGRATIONS"),
             "plugin:{stem} must load the Harvest schema with `test_init_sql()`"
         );
     }
+    let helper = strip_line_comments(&read_source(
+        &plugin_tests_dir().join("support").join("test_postgres.rs"),
+    ));
+    assert!(
+        helper.contains(".with_tag(\"16\")") && helper.contains("test_init_sql()"),
+        "the plugin `TestPg` helper must pin Postgres 16 and load `test_init_sql()`"
+    );
 }
 
 #[test]

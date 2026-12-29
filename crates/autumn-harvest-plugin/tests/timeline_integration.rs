@@ -14,8 +14,12 @@
 
 #![allow(clippy::too_many_lines)]
 
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
+use diesel_async::SimpleAsyncConnection;
 use jiff_diesel::ToDiesel;
 use std::sync::Arc;
+use test_postgres::TestPg;
 
 use autumn_harvest::scheduler::{DagCatalog, SchedulerMonitor};
 use autumn_harvest::schema::{harvest_events, harvest_workflow_executions};
@@ -37,10 +41,6 @@ use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
 #[path = "support/wire_contract.rs"]
@@ -261,17 +261,14 @@ const INIT_SQL: &str = concat!(
 
 type HarvestApiApp = axum::Router;
 
-async fn setup_database() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(INIT_SQL.to_string().into_bytes())
-        .with_tag("16")
-        .start()
+async fn setup_database() -> (String, TestPg) {
+    let db = TestPg::empty("timeline").await;
+    db.connect()
         .await
-        .expect("postgres container should start");
-    let host = container.get_host().await.unwrap();
-    let port = container.get_host_port_ipv4(5432).await.unwrap();
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+        .batch_execute(INIT_SQL)
+        .await
+        .expect("apply the timeline schema");
+    (db.url().to_owned(), db)
 }
 
 fn build_pool(url: &str) -> DbPool {

@@ -123,10 +123,7 @@ fn unfinished(name: &str) -> Call {
     Call::Unfinished(name.to_owned(), "update".to_owned(), 1)
 }
 
-async fn connect() -> (
-    AsyncPgConnection,
-    Option<testcontainers::ContainerAsync<testcontainers_modules::postgres::Postgres>>,
-) {
+async fn connect() -> (AsyncPgConnection, Option<crate::test_postgres::TestPg>) {
     let (url, container) = setup_test_database_url_or_env().await;
     let conn = AsyncPgConnection::establish(&url)
         .await
