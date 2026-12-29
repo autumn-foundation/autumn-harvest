@@ -329,11 +329,10 @@ mod postgres {
             let (client, connection) = crate::pg_tls::open(&self.dsn).await.map_err(|e| {
                 StepFailure::retryable("SqlConnectFailed", format!("no connection: {e}"))
             })?;
-            let driver = tokio::spawn(connection);
-            let result = self.in_transaction(&client, request).await;
-            drop(client);
-            driver.abort();
-            result
+            // The guard stops the driver on every exit, also when a timeout
+            // or a cancel drops this future before it ends.
+            let _driver = AbortOnDrop(tokio::spawn(connection));
+            self.in_transaction(&client, request).await
         }
 
         async fn in_transaction(
@@ -402,6 +401,16 @@ mod postgres {
                     SqlMode::Execute => StepFailure::permanent("SqlOutcomeUnknown", e.to_string()),
                 })?;
             Ok(output)
+        }
+    }
+
+    /// Aborts a spawned task when dropped. A dropped `JoinHandle` only
+    /// detaches its task, so a connection driver would stay alive.
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
         }
     }
 
