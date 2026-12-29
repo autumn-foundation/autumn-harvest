@@ -817,9 +817,10 @@ impl SqliteRuntime {
     ///   limit has a token again, or an operator resumed it.
     ///
     /// Each check reads one run, so a pass reads only the runs that it
-    /// drives. A task that a concurrency cap or a cost hold skips stays
-    /// ready. Its run then publishes on each pass, as an inline run
-    /// replays on each pass.
+    /// drives. A task that a concurrency cap or a cost hold skips does not
+    /// end the wait, see [`Self::has_startable_task`]. So such a run
+    /// publishes no decision on each pass. It publishes again once the cap
+    /// frees or the hold ends.
     fn parked_wait_can_end(
         &self,
         exec: ExecutionId,
@@ -828,13 +829,42 @@ impl SqliteRuntime {
     ) -> SqliteResult<bool> {
         Ok(crate::mutex::can_grant(&self.conn, exec)?
             || crate::composition::has_ended_await(&self.conn, events)?
-            || crate::queue::has_ready_task(
-                &self.conn,
-                exec,
-                now,
-                self.served_queues.as_deref(),
-                &self.worker_build,
-            )?)
+            || self.has_startable_task(exec, now)?)
+    }
+
+    /// True when `exec` has a ready task that an inline claim at `now`
+    /// does not skip.
+    ///
+    /// The read takes the ready tasks of the run in claim order, as the
+    /// claim reads them. It asks the gates of the claim with no token: a
+    /// full concurrency key and a cost hold skip a task. A Postgres task of a
+    /// full key or a held type gets no claim either, so its run waits for no
+    /// workflow task. Each other verdict is work for a drive: a take, a park
+    /// for the labels, or a rate limit wait. The read writes nothing.
+    fn has_startable_task(&self, exec: ExecutionId, now: i64) -> SqliteResult<bool> {
+        let mut after = -1;
+        while let Some((seq, task)) = crate::queue::next_ready_task(
+            &self.conn,
+            exec,
+            now,
+            after,
+            self.served_queues.as_deref(),
+            &self.worker_build,
+        )? {
+            after = seq;
+            let gates = crate::dispatch::Gates {
+                labels: self.worker_labels.as_ref(),
+                rate: None,
+                take_token: false,
+                cost_held: crate::dispatch::cost_holds(self.cost_hold.as_ref(), &task.name),
+            };
+            if crate::dispatch::gate(&self.conn, &task, &gates, now)?
+                != crate::dispatch::Verdict::Skip
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Run the cycle of `decision` with the core executor, as a serving
