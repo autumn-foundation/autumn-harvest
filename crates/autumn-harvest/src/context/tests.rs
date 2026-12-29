@@ -7484,6 +7484,7 @@ async fn execute_local_activity_returns_error_for_exhausted_retries_in_history()
             activity_id: id,
             error: "always fails".into(),
             attempt: 1,
+            retry_delay_ms: None,
         },
         // LocalActivityExhausted is the authoritative terminal marker; without
         // it the context would treat this as a crash-between-retries case.

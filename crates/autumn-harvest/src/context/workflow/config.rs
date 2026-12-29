@@ -882,6 +882,7 @@ mod activity_override_tests {
                 activity_id,
                 error: "first attempt failed".into(),
                 attempt: 1,
+                retry_delay_ms: None,
             },
         ];
         let ctx = WorkflowContext::for_replay(ExecutionId::new(), events)

@@ -318,7 +318,7 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT wf.workflow_name, COUNT(*)::bigint AS oversized_count FROM harvest_workflow_executions wf ...` | `harvest_events`: Bitmap Heap Scan on `idx_harvest_events_history_page`<br>`harvest_workflow_executions`: Bitmap Heap Scan on `idx_harvest_we_non_terminal_wf_name` |
 
-## `secs_since_last_local_failure`
+## `last_local_failure`
 
 Statements: 1. Tables with no usable index: none.
 

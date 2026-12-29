@@ -4467,12 +4467,13 @@ pub fn local_attempt_events(
         DEFAULT_RETRY_AFTER_CEILING,
     );
     let message = typed.map_or(error, |f| f.message);
-    let failed = WorkflowEvent::LocalActivityFailed {
-        activity_id,
-        error: message.clone(),
-        attempt,
-    };
     if non_retryable || attempt >= run.max_attempts() {
+        let failed = WorkflowEvent::LocalActivityFailed {
+            activity_id,
+            error: message.clone(),
+            attempt,
+            retry_delay_ms: None,
+        };
         let exhausted = WorkflowEvent::LocalActivityExhausted {
             activity_id,
             error: message,
@@ -4488,6 +4489,15 @@ pub fn local_attempt_events(
                 .and_then(|p| p.next_delay_with_seed(attempt, seed))
         })
         .unwrap_or_default();
+    // The event keeps the resolved backoff, as on Postgres. A zero backoff
+    // keeps none.
+    let failed = WorkflowEvent::LocalActivityFailed {
+        activity_id,
+        error: message,
+        attempt,
+        retry_delay_ms: (!delay.is_zero())
+            .then(|| u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
+    };
     (vec![failed], Some(delay))
 }
 

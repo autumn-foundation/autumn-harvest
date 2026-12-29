@@ -2206,6 +2206,121 @@ async fn a_resume_after_a_failed_local_attempt_keeps_its_backoff() {
     );
 }
 
+/// Fires when the first body of [`hint_pause_local`] starts.
+static HINT_PAUSE_STARTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Lets the first body of [`hint_pause_local`] end.
+static HINT_PAUSE_RELEASE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// The bodies of [`hint_pause_local`] that ran.
+static HINT_PAUSE_RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The policy backoff of [`hint_pause_wf`]. The test fails long before it.
+const HINT_PAUSE_POLICY_BACKOFF: Duration = Duration::from_mins(10);
+
+/// The `retry_after` hint of the first body of [`hint_pause_local`].
+const HINT_PAUSE_HINT: Duration = Duration::from_secs(1);
+
+/// Local activity handler whose first body waits for the test, then fails
+/// with a short `retry_after` hint. A later body succeeds at once.
+fn hint_pause_local<'a>(
+    _ctx: &'a autumn_harvest::ActivityContext,
+    _input: Value,
+) -> Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        let run = HINT_PAUSE_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if run == 1 {
+            HINT_PAUSE_STARTED.notify_one();
+            HINT_PAUSE_RELEASE.notified().await;
+            return Err(
+                autumn_harvest::failure::IntoActivityErrorString::into_error_payload(
+                    autumn_harvest::failure::ActivityFailure::retryable("Http429", "slow down")
+                        .with_retry_after(HINT_PAUSE_HINT),
+                ),
+            );
+        }
+        Ok(serde_json::json!("retried"))
+    })
+}
+
+/// Runs [`hint_pause_local`] with a long fixed policy backoff.
+fn hint_pause_wf<'a>(
+    ctx: &'a WorkflowContext,
+    _input: Value,
+) -> Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        ctx.execute_local_activity_raw(
+            "hint_pause_local",
+            Value::Null,
+            Some(
+                autumn_harvest::policy::RetryPolicy::fixed(3, HINT_PAUSE_POLICY_BACKOFF)
+                    .with_jitter(autumn_harvest::policy::JitterPolicy::None),
+            ),
+            Some(30),
+        )
+        .await
+        .map_err(|e| e.to_string())
+    })
+}
+
+/// A `retry_after` hint wins over the policy backoff after a pause too.
+///
+/// The failed attempt keeps its resolved backoff on `LocalActivityFailed`.
+/// The resumed cycle reads it, so it waits the one-second hint, not the
+/// ten-minute policy backoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_after_a_failed_local_attempt_keeps_its_retry_after_hint() {
+    let (url, _c) = setup().await;
+    let mut conn = connect(&url).await;
+    let exec_id = start(&mut conn, "hint_pause_wf", "local-pause-retry-hint").await;
+
+    let registry = Arc::new(HandlerRegistry::new(
+        vec![wf_info("hint_pause_wf", hint_pause_wf)],
+        vec![local_info("hint_pause_local", hint_pause_local)],
+    ));
+    let worker = Arc::new(make_worker(registry));
+    let pool = build_pool(&url);
+    let runner = Arc::clone(&worker);
+    let handle = tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(40), runner.run(&pool)).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(30), HINT_PAUSE_STARTED.notified())
+        .await
+        .expect("the body starts");
+    pause_workflow_execution(&mut conn, exec_id, Some("contain"), "oncall", &NoOpMetrics)
+        .await
+        .expect("pause should succeed");
+    HINT_PAUSE_RELEASE.notify_one();
+    wait_for_event(&mut conn, exec_id, |e| {
+        matches!(e, WorkflowEvent::LocalActivityFailed { .. })
+    })
+    .await;
+    wait_for_state(&mut conn, exec_id, &["PAUSED"]).await;
+
+    resume_workflow_execution(&mut conn, exec_id, "oncall", &NoOpMetrics)
+        .await
+        .expect("resume should succeed");
+    wait_for_state(&mut conn, exec_id, &["COMPLETED", "FAILED"]).await;
+    worker.shutdown();
+    let _ = handle.await;
+
+    assert_eq!(get_state(&mut conn, exec_id).await, "COMPLETED");
+    assert_eq!(HINT_PAUSE_RUNS.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let history = store::load_history(&mut conn, exec_id)
+        .await
+        .expect("history");
+    let kept: Vec<Option<u64>> = history
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            WorkflowEvent::LocalActivityFailed { retry_delay_ms, .. } => Some(*retry_delay_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kept, vec![Some(1_000)], "the event keeps the hint");
+}
+
 /// Fires when the body of [`first_in_pause_local`] starts.
 static FIRST_IN_PAUSE_STARTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
