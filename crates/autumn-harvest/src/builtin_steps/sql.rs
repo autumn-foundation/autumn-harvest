@@ -11,6 +11,9 @@
 //!   `rows_affected`.
 //! - A failure in `execute` mode after the statement went out is permanent.
 //!   The write can have happened, so a second attempt can write twice.
+//! - The step ends before the attempt deadline, less
+//!   [`DEADLINE_RESERVE`](super::DEADLINE_RESERVE). So the step, not a worker
+//!   timeout, decides whether a slow write can retry.
 //! - Parameters are JSON values. A string, a number and a boolean bind as
 //!   their text. An object or an array binds as JSON text. Null binds as
 //!   SQL `NULL`. Cast in the statement where a type matters: `$1::int`.
@@ -58,6 +61,9 @@ pub struct SqlRequest {
     pub mode: SqlMode,
     /// The most rows to return in `query` mode.
     pub max_rows: usize,
+    /// The time that the step can use. A target ends the statement before
+    /// it. `None` means no attempt deadline.
+    pub budget: Option<std::time::Duration>,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +113,7 @@ impl SqlRequest {
             params: raw.params,
             mode: raw.mode,
             max_rows,
+            budget: None,
         })
     }
 
@@ -194,7 +201,10 @@ fn handle(
 ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
     Box::pin(async move {
         let steps = super::steps(ctx).map_err(StepFailure::into_payload)?;
-        run(steps, input).await.map_err(StepFailure::into_payload)
+        let budget = super::step_budget(ctx.time_remaining()).map_err(StepFailure::into_payload)?;
+        run_within(steps, input, budget)
+            .await
+            .map_err(StepFailure::into_payload)
     })
 }
 
@@ -204,7 +214,25 @@ fn handle(
 ///
 /// The [`StepFailure`] of the check or of the target.
 pub async fn run(steps: &BuiltinSteps, input: Value) -> Result<Value, StepFailure> {
-    let request = SqlRequest::parse(input)?;
+    run_within(steps, input, None).await
+}
+
+/// Run one SQL step input against `steps` within `budget`.
+///
+/// The target ends the statement before the budget runs out. A step that
+/// runs past it anyway fails here: permanent in `execute` mode, because the
+/// write can have landed, and retryable in `query` mode.
+///
+/// # Errors
+///
+/// The [`StepFailure`] of the check, of the target or of the budget.
+pub async fn run_within(
+    steps: &BuiltinSteps,
+    input: Value,
+    budget: Option<std::time::Duration>,
+) -> Result<Value, StepFailure> {
+    let mut request = SqlRequest::parse(input)?;
+    request.budget = budget;
     let target = steps.sql_target(&request.database).ok_or_else(|| {
         StepFailure::permanent(
             "UnknownDatabase",
@@ -217,7 +245,21 @@ pub async fn run(steps: &BuiltinSteps, input: Value) -> Result<Value, StepFailur
             format!("the database `{}` does not allow writes", request.database),
         ));
     }
-    target.run(&request).await.map(SqlOutput::into_value)
+    let Some(budget) = budget else {
+        return target.run(&request).await.map(SqlOutput::into_value);
+    };
+    match tokio::time::timeout(budget, target.run(&request)).await {
+        Ok(result) => result.map(SqlOutput::into_value),
+        Err(_) => Err(match request.mode {
+            SqlMode::Query => {
+                StepFailure::retryable("SqlTimeout", "the step ran out of attempt time")
+            }
+            SqlMode::Execute => StepFailure::permanent(
+                "SqlOutcomeUnknown",
+                "the step ran out of attempt time; the write can have landed",
+            ),
+        }),
+    }
 }
 
 #[cfg(feature = "db")]
@@ -303,7 +345,9 @@ mod postgres {
                 SqlMode::Query => "BEGIN READ ONLY",
                 SqlMode::Execute => "BEGIN",
             };
-            let millis = self.timeout.as_millis();
+            let millis = super::super::bounded(self.timeout, request.budget)
+                .as_millis()
+                .max(1);
             client
                 .batch_execute(&format!("{begin}; SET LOCAL statement_timeout = {millis}"))
                 .await

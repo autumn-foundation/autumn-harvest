@@ -18,6 +18,9 @@
 //!   timeout, a 5xx, a 408 and a 429. `POST` and `PATCH` retry only when the
 //!   request did not go out, or on a 408 or a 429. Set `idempotent` to
 //!   retry them as `PUT`.
+//! - The exchange ends before the attempt deadline, less
+//!   [`DEADLINE_RESERVE`](super::DEADLINE_RESERVE). So the step, not a worker
+//!   timeout, decides whether a slow `POST` can retry.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -462,7 +465,10 @@ fn handle(
 ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
     Box::pin(async move {
         let steps = super::steps(ctx).map_err(StepFailure::into_payload)?;
-        run(steps, input).await.map_err(StepFailure::into_payload)
+        let budget = super::step_budget(ctx.time_remaining()).map_err(StepFailure::into_payload)?;
+        run_within(steps, input, budget)
+            .await
+            .map_err(StepFailure::into_payload)
     })
 }
 
@@ -472,6 +478,22 @@ fn handle(
 ///
 /// The [`StepFailure`] of the check, the transport or the status.
 pub async fn run(steps: &BuiltinSteps, input: Value) -> Result<Value, StepFailure> {
+    run_within(steps, input, None).await
+}
+
+/// Run one HTTP step input against `steps` within `budget`.
+///
+/// The exchange timeout is the shorter of the endpoint timeout and the
+/// budget. A transport that runs past it counts as a lost request.
+///
+/// # Errors
+///
+/// The [`StepFailure`] of the check, the transport or the status.
+pub async fn run_within(
+    steps: &BuiltinSteps,
+    input: Value,
+    budget: Option<Duration>,
+) -> Result<Value, StepFailure> {
     let request = HttpRequest::parse(input)?;
     let endpoint = steps.http_endpoint(&request.endpoint).ok_or_else(|| {
         StepFailure::permanent(
@@ -479,12 +501,17 @@ pub async fn run(steps: &BuiltinSteps, input: Value) -> Result<Value, StepFailur
             format!("this worker has no endpoint `{}`", request.endpoint),
         )
     })?;
-    let outbound = endpoint.outbound(&request)?;
-    let response = endpoint
-        .transport
-        .send(outbound)
+    let mut outbound = endpoint.outbound(&request)?;
+    outbound.timeout = super::bounded(outbound.timeout, budget);
+    let limit = outbound.timeout;
+    let sent = tokio::time::timeout(limit, endpoint.transport.send(outbound))
         .await
-        .map_err(|e| transport_failure(&e, request.can_resend()))?;
+        .unwrap_or_else(|_| {
+            Err(TransportError::Lost(
+                "the exchange ran out of time".to_owned(),
+            ))
+        });
+    let response = sent.map_err(|e| transport_failure(&e, request.can_resend()))?;
     finish(&request, &response)
 }
 

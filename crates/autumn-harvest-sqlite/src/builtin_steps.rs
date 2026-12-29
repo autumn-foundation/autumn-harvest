@@ -97,7 +97,8 @@ impl SqliteTarget {
             .map_err(|e| StepFailure::permanent("SqlConnectFailed", e.to_string()))?;
         conn.busy_timeout(self.busy)
             .map_err(|e| StepFailure::permanent("SqlConnectFailed", e.to_string()))?;
-        let deadline = Instant::now() + self.timeout;
+        let deadline =
+            Instant::now() + autumn_harvest::builtin_steps::bounded(self.timeout, request.budget);
         conn.progress_handler(1_000, Some(move || Instant::now() >= deadline))
             .map_err(|e| StepFailure::permanent("SqlConnectFailed", e.to_string()))?;
         let params: Vec<SqlValue> = request.params.iter().map(bind).collect();

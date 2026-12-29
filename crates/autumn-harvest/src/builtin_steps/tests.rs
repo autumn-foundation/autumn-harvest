@@ -507,3 +507,121 @@ fn a_step_failure_is_a_typed_payload() {
     assert!(parsed.non_retryable);
     assert_eq!(parsed.error_type, "UnknownDatabase");
 }
+
+#[test]
+fn the_step_budget_keeps_a_reserve_before_the_attempt_deadline() {
+    assert_eq!(super::step_budget(None).unwrap(), None);
+    assert_eq!(
+        super::step_budget(Some(Duration::from_secs(60))).unwrap(),
+        Some(Duration::from_secs(58))
+    );
+    let e = super::step_budget(Some(super::DEADLINE_RESERVE)).unwrap_err();
+    assert_eq!(e.error_type(), "StepNoTime");
+    assert!(!e.is_permanent(), "nothing went out, so it can retry");
+    assert_eq!(
+        super::bounded(Duration::from_secs(30), Some(Duration::from_secs(5))),
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        super::bounded(Duration::from_secs(30), None),
+        Duration::from_secs(30)
+    );
+}
+
+/// A transport that never answers.
+struct Silent;
+
+impl HttpTransport for Silent {
+    fn send(&self, _request: OutboundRequest) -> HttpFuture {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_post_past_the_budget_is_permanent_and_a_get_retries() {
+    let ep = HttpEndpoint::new("https://api.example", Silent)
+        .unwrap()
+        .methods(&[HttpMethod::Get, HttpMethod::Post])
+        .timeout(Duration::from_secs(600));
+    let steps = BuiltinSteps::new().http("api", ep);
+    let budget = Some(Duration::from_secs(3));
+    let e = http::run_within(
+        &steps,
+        json!({"endpoint": "api", "method": "POST", "path": "/x", "body": {}}),
+        budget,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.error_type(), "HttpOutcomeUnknown");
+    assert!(e.is_permanent());
+    let e = http::run_within(&steps, json!({"endpoint": "api", "path": "/x"}), budget)
+        .await
+        .unwrap_err();
+    assert_eq!(e.error_type(), "HttpLost");
+    assert!(!e.is_permanent());
+}
+
+#[tokio::test]
+async fn the_budget_bounds_the_transport_timeout() {
+    let fake = Arc::new(FakeHttp::default());
+    fake.replies
+        .lock()
+        .unwrap()
+        .push(Ok(response(200, &[], b"")));
+    let steps = BuiltinSteps::new().http("api", endpoint(&fake));
+    http::run_within(
+        &steps,
+        json!({"endpoint": "api", "path": "/x"}),
+        Some(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fake.seen.lock().unwrap()[0].timeout, Duration::from_secs(2));
+}
+
+/// A SQL target that never answers, and records the budget it got.
+#[derive(Default)]
+struct SlowSql {
+    budgets: Mutex<Vec<Option<Duration>>>,
+}
+
+impl SqlTarget for Arc<SlowSql> {
+    fn allows_writes(&self) -> bool {
+        true
+    }
+
+    fn run<'a>(&'a self, request: &'a SqlRequest) -> SqlFuture<'a> {
+        self.budgets.lock().unwrap().push(request.budget);
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_past_the_budget_is_permanent_and_a_query_retries() {
+    let slow = Arc::new(SlowSql::default());
+    let steps = BuiltinSteps::new().sql("w", slow.clone());
+    let budget = Some(Duration::from_secs(3));
+    let e = sql::run_within(
+        &steps,
+        json!({"database": "w", "mode": "execute", "statement": "delete from t"}),
+        budget,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.error_type(), "SqlOutcomeUnknown");
+    assert!(e.is_permanent());
+    assert_eq!(
+        *slow.budgets.lock().unwrap(),
+        [budget],
+        "the target sees the budget"
+    );
+    let e = sql::run_within(
+        &steps,
+        json!({"database": "w", "statement": "select 1"}),
+        budget,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.error_type(), "SqlTimeout");
+    assert!(!e.is_permanent());
+}

@@ -166,6 +166,42 @@ fn step_info(name: &'static str, handler: crate::info::ActivityHandlerFn) -> Act
 /// The largest step input, in bytes.
 pub const MAX_INPUT_BYTES: u64 = 256 * 1024;
 
+/// The time that a step keeps free before the attempt deadline.
+///
+/// A step must classify its own failure before the worker times out the
+/// attempt. A worker timeout can retry, and a retry of a write that already
+/// landed writes twice.
+pub const DEADLINE_RESERVE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The time that a step can use: the attempt time left, less
+/// [`DEADLINE_RESERVE`]. `None` means no attempt deadline.
+///
+/// # Errors
+///
+/// A retryable `StepNoTime` failure when less than the reserve is left. The
+/// step sends nothing in that case.
+pub fn step_budget(
+    remaining: Option<std::time::Duration>,
+) -> Result<Option<std::time::Duration>, StepFailure> {
+    match remaining {
+        None => Ok(None),
+        Some(left) if left > DEADLINE_RESERVE => Ok(left.checked_sub(DEADLINE_RESERVE)),
+        Some(_) => Err(StepFailure::retryable(
+            "StepNoTime",
+            "too little attempt time is left to start the step",
+        )),
+    }
+}
+
+/// The shorter of a configured timeout and the step budget.
+#[must_use]
+pub fn bounded(
+    timeout: std::time::Duration,
+    budget: Option<std::time::Duration>,
+) -> std::time::Duration {
+    budget.map_or(timeout, |b| timeout.min(b))
+}
+
 /// The [`BuiltinSteps`] of the worker, or a permanent failure.
 fn steps(ctx: &crate::context::ActivityContext) -> Result<&BuiltinSteps, StepFailure> {
     ctx.state::<BuiltinSteps>().ok_or_else(|| {
