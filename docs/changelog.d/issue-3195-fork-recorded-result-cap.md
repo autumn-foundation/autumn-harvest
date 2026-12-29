@@ -6,8 +6,9 @@ Part of the "Remote decisions" group of issue #3195. The issue stays open.
 process writes the effective result cap of the activity into it: the
 declared `max_result_bytes` raised to the global cap. Postgres reads the
 registry of the worker that persists the decision. SQLite writes the cap
-of the frozen task row. An abandoned dispatch and an activity that the
-scheduling process does not know write no cap.
+of the frozen task row. An abandoned dispatch, a reserved session
+activity, and an activity that the scheduling process does not know write
+no cap.
 
 A fork override output now meets, in order: the cap that the source run
 recorded on the `ActivityScheduled` of that occurrence, the registry of the
