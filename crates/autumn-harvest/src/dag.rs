@@ -75,6 +75,13 @@ impl DagCondition {
     /// The condition text, when the condition came from text. A closure has
     /// no text, so a stored DAG cannot hold it.
     #[must_use]
+    #[cfg_attr(
+        not(feature = "stored-dags"),
+        allow(
+            clippy::missing_const_for_fn,
+            reason = "the `stored-dags` arm reads an `Arc`, which is not const"
+        )
+    )]
     pub fn source(&self) -> Option<&str> {
         match &self.predicate {
             Predicate::Closure(_) => None,
