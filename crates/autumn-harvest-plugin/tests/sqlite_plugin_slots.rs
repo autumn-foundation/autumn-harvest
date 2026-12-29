@@ -115,6 +115,9 @@ mod start_batch_parity;
 #[path = "sqlite_plugin_slots/canary_parity.rs"]
 mod canary_parity;
 
+#[path = "sqlite_plugin_slots/preflight_parity.rs"]
+mod preflight_parity;
+
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
 
