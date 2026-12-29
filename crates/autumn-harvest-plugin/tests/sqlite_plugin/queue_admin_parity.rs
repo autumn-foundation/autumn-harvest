@@ -720,11 +720,36 @@ async fn the_task_priority_route_requires_admin() {
 
 /// Twin of `fairness_weights_integration::show_reports_the_claim_state_of_each_key`.
 /// The fair state of a key lives in the task market on the control database.
+///
+/// The market forgets the state of a queue with no `PENDING` row, as the
+/// Postgres claim resets an idle queue. So the test first gives the queue a
+/// backlog row that no process here claims.
 #[tokio::test(flavor = "multi_thread")]
 async fn show_reports_the_claim_state_of_each_key() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path());
     let conn = open(dir.path(), "control.db");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'harvest_fleet_tasks'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("read the schema")
+        == 0
+    {
+        assert!(Instant::now() < deadline, "the task market table");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    conn.execute(
+        "INSERT INTO harvest_fleet_tasks (target_key, task_id, attempt, reclaims, name, queue, \
+         task, state, posted_at, updated_at) \
+         VALUES ('elsewhere', 'backlog', 0, 0, 'unserved', 'email-workers', '{}', 'PENDING', \
+         ?1, ?1)",
+        [now_ms()],
+    )
+    .expect("seed a backlog row");
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS harvest_fleet_fairness (
              queue TEXT NOT NULL, fairness_key TEXT NOT NULL,
