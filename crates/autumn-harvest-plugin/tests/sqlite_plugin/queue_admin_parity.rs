@@ -720,11 +720,40 @@ async fn the_task_priority_route_requires_admin() {
 
 /// Twin of `fairness_weights_integration::show_reports_the_claim_state_of_each_key`.
 /// The fair state of a key lives in the task market on the control database.
+///
+/// The market sweep forgets the fair state of a queue with no `PENDING`
+/// row, as the Postgres idle rule does. So each queue gets a backlog row
+/// first, for a file that no driver here drives.
 #[tokio::test(flavor = "multi_thread")]
 async fn show_reports_the_claim_state_of_each_key() {
     let dir = tempfile::tempdir().unwrap();
     let client = app(dir.path());
     let conn = open(dir.path(), "control.db");
+    let has_market = |conn: &rusqlite::Connection| {
+        conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name = 'harvest_fleet_tasks'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .is_ok_and(|count| count == 1)
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !has_market(&conn) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the market makes its table"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for queue in ["email-workers", "other"] {
+        conn.execute(
+            "INSERT INTO harvest_fleet_tasks (target_key, task_id, attempt, reclaims, name, \
+             queue, task, state, kind, posted_at, updated_at) \
+             VALUES ('elsewhere', ?1, 0, 0, 'charge', ?2, '{}', 'PENDING', 'activity', ?3, ?3)",
+            rusqlite::params![format!("backlog-{queue}"), queue, now_ms()],
+        )
+        .expect("seed a backlog row");
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS harvest_fleet_fairness (
              queue TEXT NOT NULL, fairness_key TEXT NOT NULL,
