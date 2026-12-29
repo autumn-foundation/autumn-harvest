@@ -257,8 +257,8 @@ fn defect(command: &Documented) -> Option<String> {
             // The pages set `HARVEST_DATABASE_URL`, and the test does not.
             args.extend(["--database-url", "postgres://localhost/x"].map(str::to_owned));
         }
-        let argv = std::iter::once("harvest".to_owned()).chain(args);
-        let Err(error) = Cli::try_parse_from(argv) else {
+        let command_line = std::iter::once("harvest".to_owned()).chain(args);
+        let Err(error) = Cli::try_parse_from(command_line) else {
             return None;
         };
         let correct = match error.kind() {
