@@ -1,8 +1,10 @@
 use proptest::prelude::*;
+use rhai::{Dynamic, Scope};
 use serde_json::{Value, json};
 
 use super::{
-    Condition, ENGINE_VERSION, MAX_COLLECTION_ITEMS, MAX_DEPTH, MAX_SOURCE_BYTES, is_identifier,
+    Condition, ENGINE_VERSION, MAX_COLLECTION_ITEMS, MAX_DEPTH, MAX_SOURCE_BYTES, bind, engine,
+    is_identifier,
 };
 
 fn value(source: &str, names: &[&str], outputs: &[Value]) -> Result<Value, String> {
@@ -238,6 +240,32 @@ proptest! {
             let outputs = [a.clone(), b.clone()];
             prop_assert_eq!(c.evaluate_value(&outputs), c.evaluate_value(&outputs));
             prop_assert_eq!(c.evaluate(&outputs), c.evaluate(&outputs));
+        }
+    }
+
+    /// An output that the text does not name is not copied. The result is
+    /// the same as with every output bound.
+    #[test]
+    fn an_unread_output_changes_no_result(
+        a in json_value(), ab in json_value(), dashed in json_value(),
+    ) {
+        let names = ["a", "ab", "c-d"];
+        let outputs = [a, ab, dashed];
+        for source in [
+            "1 < 2", "a", "ab", "a == ab", "a.x == ()", "a.len() > 1", "ab in [a]",
+            "upstream", "upstream.a", "upstream[\"c-d\"]", "upstream.len()",
+            "upstream.ab == ab", "`${ab + \"\"}`", "\"a\" in upstream",
+            "is_def_var(\"a\")", "is_def_var(\"a\" + \"b\")", "is_def_var(\"up\" + \"stream\")",
+            "is_def_var(\"no\")", "a[0]", "if ab == () { a } else { ab }",
+        ] {
+            let c = Condition::compile(source, &names).unwrap();
+            let mut scope = Scope::new();
+            bind(&mut scope, &names, "a ab upstream", |i| outputs.get(i));
+            let all = engine()
+                .eval_ast_with_scope::<Dynamic>(&mut scope, &c.ast)
+                .map_err(|e| e.to_string())
+                .and_then(|v| rhai::serde::from_dynamic::<Value>(&v).map_err(|e| e.to_string()));
+            prop_assert_eq!(c.evaluate_value(&outputs), all, "{}", source);
         }
     }
 

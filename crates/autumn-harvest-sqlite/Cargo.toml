@@ -106,6 +106,13 @@ harness = false
 name = "dag_drive_profile"
 harness = false
 
+# A stored DAG run from its store row to its end. See
+# `benches/stored_dag_drive_profile.rs`.
+[[bench]]
+name = "stored_dag_drive_profile"
+harness = false
+required-features = ["stored-dags"]
+
 # Deterministic profiling harness for runs that wait on children and signals.
 # See `benches/composition_drive_profile.rs`.
 [[bench]]
