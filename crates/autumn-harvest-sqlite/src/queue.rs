@@ -226,8 +226,12 @@ pub fn reclaim_running_for_execution(
     Ok(n)
 }
 
+/// The `IN` term repeats the condition of `idx_harvest_tasks_live_queue`.
+/// `SQLite` uses that partial index only for a statement that does. Without
+/// it, each open reads every finished task with its input.
 const RECLAIM_ORPHANED_RUNNING_SQL: &str = "UPDATE harvest_tasks \
-     SET state = 'PENDING', reclaims = reclaims + 1 WHERE state = 'RUNNING' AND remote_at IS NULL";
+     SET state = 'PENDING', reclaims = reclaims + 1 \
+     WHERE state = 'RUNNING' AND state IN ('PENDING', 'RUNNING') AND remote_at IS NULL";
 
 /// The probe also sees a remote task, so that it reads the index alone. The
 /// `UPDATE` then skips that task. A run with a remote task waits for its
@@ -1454,10 +1458,10 @@ mod tests {
 
     use super::{
         CANCEL_ACTIVITY_TASK_SQL, DELETE_UNDELIVERED_SIGNALS_SQL, NEXT_TIMER_ARM_SEQ_SQL,
-        cancel_activity_task, claim_next_ready_task_tx, delete_undelivered_signals_for_execution,
-        due_timers, due_timers_with_deadlines, enqueue_activity, enqueue_timer,
-        reclaim_orphaned_running, reclaim_running_for_execution, requeue_task,
-        requeue_task_to_back,
+        RECLAIM_ORPHANED_RUNNING_SQL, cancel_activity_task, claim_next_ready_task_tx,
+        delete_undelivered_signals_for_execution, due_timers, due_timers_with_deadlines,
+        enqueue_activity, enqueue_timer, reclaim_orphaned_running, reclaim_running_for_execution,
+        requeue_task, requeue_task_to_back,
     };
     use crate::schema;
 
@@ -1536,6 +1540,20 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         steps.join(" | ")
+    }
+
+    // Each open runs the reclaim. A finished task keeps its input until
+    // retention removes it, so a scan makes each open read the whole history.
+    #[test]
+    fn the_reclaim_at_an_open_reads_only_the_live_tasks() {
+        let conn = open();
+
+        let plan = plan_of(&conn, RECLAIM_ORPHANED_RUNNING_SQL, []);
+
+        assert!(
+            plan.contains("USING INDEX idx_harvest_tasks_live_queue"),
+            "expected the index of the live tasks, got plan: {plan}"
+        );
     }
 
     // A run keeps its finished task rows. A claim that reads each of them, or
