@@ -340,9 +340,7 @@ async fn insert_event_rows(
     // transaction already holds the owner row (issue #2252). It also holds
     // the generation row of the pinned shard (issue #2255). When that row
     // covers this shard, the insert needs no savepoint and no second fence.
-    let covered = crate::replication::start_fence_covers(conn, exec_id.shard());
-    let pinned = crate::decision_owner::pinned_decision();
-    if !covered && (crate::replication::FenceRegistry::is_enabled() || pinned.is_some()) {
+    if append_needs_fence(conn, exec_id) {
         Box::pin(
             conn.transaction::<_, crate::error::HarvestError, _>(async |conn| {
                 crate::replication::assert_fence(conn, exec_id.shard()).await?;
@@ -355,15 +353,27 @@ async fn insert_event_rows(
     }
 }
 
+/// Whether an append for `exec_id` must fence before its insert.
+///
+/// See the comments in [`insert_event_rows`] for each case.
+fn append_needs_fence(conn: &AsyncPgConnection, exec_id: ExecutionId) -> bool {
+    !crate::replication::start_fence_covers(conn, exec_id.shard())
+        && (crate::replication::FenceRegistry::is_enabled()
+            || crate::decision_owner::pinned_decision().is_some())
+}
+
 /// Insert `rows` into `harvest_events`. Fences nothing and stages no NOTIFY.
 ///
 /// With `stamped`, the insert also returns the stamp of its transaction. The
 /// stage of its note then sends no probe (issue #2125).
+///
+/// A shared reference lets a caller send it in a pipeline.
 async fn insert_events(
-    conn: &mut AsyncPgConnection,
+    conn: &AsyncPgConnection,
     rows: &[EventInsertRow<'_>],
     stamped: bool,
 ) -> HarvestResult<(usize, Option<crate::notify::Stamp>)> {
+    let mut shared = conn;
     let _phase = crate::worker::PersistPhaseTimer::start(crate::telemetry::PersistPhase::Events);
     // A batch insert is unsafe to cache for diesel, because its text holds
     // the row count. A small batch has a bounded set of texts (issue #2651).
@@ -371,7 +381,7 @@ async fn insert_events(
     if !stamped {
         let inserted = insert
             .cache_small_batch(rows.len())
-            .execute(conn)
+            .execute(&mut shared)
             .await
             .map_err(crate::error::database_error)?;
         return Ok((inserted, None));
@@ -379,10 +389,95 @@ async fn insert_events(
     let stamps = insert
         .returning(crate::notify::stamp_returning())
         .cache_small_batch(rows.len())
-        .get_results::<crate::notify::Stamp>(conn)
+        .get_results::<crate::notify::Stamp>(&mut shared)
         .await
         .map_err(crate::error::database_error)?;
     Ok((stamps.len(), stamps.into_iter().next()))
+}
+
+/// An append that is encoded and fenced, and that is ready for a pipeline.
+///
+/// [`append_events_with_codecs`] is the same append in one call. This type
+/// splits it: [`send`](Self::send) goes in a pipeline, and
+/// [`notify`](Self::notify) follows once every reply of the pipeline is good.
+pub(crate) struct PreparedAppend<'a> {
+    exec_id: ExecutionId,
+    rows: Vec<EventInsertRow<'a>>,
+    /// The insert returns the stamp of its transaction.
+    stamped: bool,
+    last_type: &'static str,
+    evict: bool,
+}
+
+impl<'a> PreparedAppend<'a> {
+    /// Encode `events` for one insert at `start_id`.
+    ///
+    /// Returns `None` when the append does not fit in a pipeline:
+    ///
+    /// - It is empty.
+    /// - It needs a fence of its own. The fence reply must come before the
+    ///   insert. See [`insert_event_rows`].
+    ///
+    /// Call it inside the transaction that the append belongs to.
+    ///
+    /// # Errors
+    ///
+    /// Returns a codec error when a payload does not encode.
+    pub(crate) fn new(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+        events: &'a [WorkflowEvent],
+        start_id: i32,
+        codecs: &crate::payload_codec::PayloadCodecs,
+    ) -> HarvestResult<Option<Self>> {
+        let Some(last_event) = events.last() else {
+            return Ok(None);
+        };
+        if append_needs_fence(conn, exec_id) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            exec_id,
+            rows: event_rows_from(exec_id, events, start_id, codecs)?,
+            stamped: crate::notify::stamp_wanted(conn),
+            last_type: last_event.type_name(),
+            evict: crate::decision_owner::owner_wakes_enabled()
+                && events.iter().any(WorkflowEvent::evicts_owner_cache),
+        }))
+    }
+
+    /// Insert the rows. It stages no wake.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`append_events_with_codecs`].
+    pub(crate) async fn send(
+        &self,
+        shared: &AsyncPgConnection,
+    ) -> HarvestResult<(usize, Option<crate::notify::Stamp>)> {
+        insert_events(shared, &self.rows, self.stamped).await
+    }
+
+    /// Stage the wake of the append, from the reply of [`send`](Self::send).
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error when the stage call fails.
+    pub(crate) async fn notify(
+        self,
+        conn: &mut AsyncPgConnection,
+        (inserted, stamp): (usize, Option<crate::notify::Stamp>),
+    ) -> HarvestResult<()> {
+        crate::notify::notify_history_appended(
+            conn,
+            stamp,
+            self.exec_id.as_uuid(),
+            inserted,
+            self.last_type,
+            self.evict,
+        )
+        .await
+    }
 }
 
 /// Append a decision boundary when the decision grew the history (issue #1833).
@@ -1264,11 +1359,12 @@ pub(crate) async fn count_history_events(
 ///
 /// Returns [`crate::error::HarvestError::Database`] if the query fails.
 pub(crate) async fn sum_history_bytes_between(
-    conn: &mut AsyncPgConnection,
+    conn: &AsyncPgConnection,
     exec_id: ExecutionId,
     from_event_id: i32,
     to_event_id: i32,
 ) -> HarvestResult<u64> {
+    let mut shared = conn;
     crate::const_sql! {
         /// The stored bytes of the selected events. A constant fragment
         /// keeps the statement cached (issue #2651).
@@ -1284,7 +1380,7 @@ pub(crate) async fn sum_history_bytes_between(
         .filter(harvest_events::event_id.ge(from_event_id))
         .filter(harvest_events::event_id.lt(to_event_id))
         .select(crate::cached_stmt::ConstSql::<StoredBytesSum>::new())
-        .first(conn)
+        .first(&mut shared)
         .await
         .map_err(crate::error::database_error)?;
 
@@ -1881,46 +1977,93 @@ pub async fn load_history_inflated(
     })
 }
 
-/// [`load_history_inflated`] that also returns the stored history bytes
-/// (issue #1804).
+/// One stored event and its `pg_column_size(event_data)`.
+pub(crate) type SizedEventRow = (crate::models::HarvestEvent, i32);
+
+crate::const_sql! {
+    /// The stored bytes of one event. A constant fragment keeps the
+    /// statement cached (issue #2651).
+    StoredBytes: diesel::sql_types::Integer = "pg_column_size(event_data)"
+}
+
+/// Load the stored rows of a history, each with its stored bytes.
 ///
-/// The bytes are the sum of `pg_column_size(event_data)` over the loaded rows.
-/// The worker's cold path reads them here, so the byte cap needs no second
-/// scan of the history.
+/// The rows stay encoded. [`decode_sized_rows`] decodes them. The split lets
+/// the worker send this read in one pipeline with the reads that go with it.
 ///
 /// # Errors
 ///
-/// Same as [`load_history_inflated`].
+/// Returns [`crate::error::HarvestError::Database`] on query failure.
 #[cfg(feature = "db")]
-pub(crate) async fn load_history_inflated_with_bytes(
-    conn: &mut AsyncPgConnection,
+pub(crate) async fn load_sized_rows(
+    shared: &AsyncPgConnection,
     exec_id: ExecutionId,
-    codecs: &crate::payload_codec::PayloadCodecs,
-    offloader: Option<&crate::payload_store::PayloadOffloader>,
-) -> HarvestResult<(EventHistory, u64)> {
-    use crate::models::HarvestEvent;
-
-    crate::const_sql! {
-        /// The stored bytes of one event. A constant fragment keeps the
-        /// statement cached (issue #2651).
-        StoredBytes: diesel::sql_types::Integer = "pg_column_size(event_data)"
-    }
-
-    let rows: Vec<(HarvestEvent, i32)> = harvest_events::table
+) -> HarvestResult<Vec<SizedEventRow>> {
+    let mut shared = shared;
+    harvest_events::table
         .filter(harvest_events::workflow_exec_id.eq(exec_id.as_uuid()))
         .order(harvest_events::event_id.asc())
         .select((
-            HarvestEvent::as_select(),
+            crate::models::HarvestEvent::as_select(),
             crate::cached_stmt::ConstSql::<StoredBytes>::new(),
         ))
-        .load(conn)
+        .load(&mut shared)
         .await
-        .map_err(crate::error::database_error)?;
+        .map_err(crate::error::database_error)
+}
 
-    let next_event_id = rows
-        .last()
-        .map_or(0, |(row, _)| row.event_id.saturating_add(1));
+/// [`load_sized_rows`] for the events with `event_id >= from_event_id`.
+///
+/// The upper bound is there for the planner. See
+/// [`load_history_since_inflated`].
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] on query failure.
+#[cfg(feature = "db")]
+pub(crate) async fn load_sized_rows_since(
+    shared: &AsyncPgConnection,
+    exec_id: ExecutionId,
+    from_event_id: i32,
+) -> HarvestResult<Vec<SizedEventRow>> {
+    let mut shared = shared;
+    harvest_events::table
+        .filter(harvest_events::workflow_exec_id.eq(exec_id.as_uuid()))
+        .filter(harvest_events::event_id.ge(from_event_id))
+        .filter(harvest_events::event_id.le(i32::MAX))
+        .order(harvest_events::event_id.asc())
+        .select((
+            crate::models::HarvestEvent::as_select(),
+            crate::cached_stmt::ConstSql::<StoredBytes>::new(),
+        ))
+        .load(&mut shared)
+        .await
+        .map_err(crate::error::database_error)
+}
 
+/// The event id after the last of `rows`, or `from_event_id` with no row.
+pub(crate) fn next_id_after(rows: &[SizedEventRow], from_event_id: i32) -> i32 {
+    rows.last()
+        .map_or(from_event_id, |(row, _)| row.event_id.saturating_add(1))
+}
+
+/// Decode loaded rows, and sum their stored bytes (issue #1804).
+///
+/// `from_event_id` is the next event id when `rows` is empty.
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError`] on a store `get` failure, checksum
+/// mismatch, or deserialization error.
+#[cfg(feature = "db")]
+pub(crate) async fn decode_sized_rows(
+    exec_id: ExecutionId,
+    rows: Vec<SizedEventRow>,
+    from_event_id: i32,
+    codecs: &crate::payload_codec::PayloadCodecs,
+    offloader: Option<&crate::payload_store::PayloadOffloader>,
+) -> HarvestResult<(EventHistory, u64)> {
+    let next_event_id = next_id_after(&rows, from_event_id);
     let mut bytes = 0_u64;
     let mut events = Vec::with_capacity(rows.len());
     for (row, size) in rows {
@@ -1931,7 +2074,6 @@ pub(crate) async fn load_history_inflated_with_bytes(
         }
         events.push(codecs.decode_event(data)?);
     }
-
     Ok((
         EventHistory {
             exec_id,

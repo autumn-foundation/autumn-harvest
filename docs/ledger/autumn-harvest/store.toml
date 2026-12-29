@@ -164,14 +164,6 @@ kind = ["read"]
 tables = ["harvest_events"]
 measured = "unmeasured"
 
-["load_history_inflated_with_bytes"]
-driver = "per_task"
-backend = ["postgres"]
-kind = ["read"]
-tables = ["harvest_events"]
-measured = "unmeasured"
-plan = "docs/ledger/plans/autumn-harvest/store.md"
-
 ["load_history_page"]
 driver = "per_request"
 backend = ["postgres"]
@@ -272,6 +264,21 @@ kind = ["read"]
 tables = ["harvest_events"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/store.md"
+
+["load_sized_rows"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "docs/performance-decision-round-trips.md"
+plan = "docs/ledger/plans/autumn-harvest/store.md"
+
+["load_sized_rows_since"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "docs/performance-decision-round-trips.md"
 
 ["load_stream_chunks"]
 driver = "per_request"

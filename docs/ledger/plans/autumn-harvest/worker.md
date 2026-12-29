@@ -26,14 +26,6 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `UPDATE "harvest_workflow_executions" SET "nd_blocked_at" = $1, "nd_block_reason" = $2, "nd_block_...` | `harvest_workflow_executions`: Index Scan on `idx_harvest_we_canary_order`<br>`harvest_workflow_executions`: ModifyTable |
 
-## `check_paused_and_park`
-
-Statements: 1. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT "harvest_workflow_executions"."state" FROM "harvest_workflow_executions" WHERE ("harvest_w...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey` |
-
 ## `claim_failed_its_task`
 
 Statements: 1. Tables with no usable index: none.
@@ -93,14 +85,13 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT "harvest_sessions"."id", "harvest_sessions"."broken_reason" FROM "harvest_sessions" WHERE ...` | `harvest_sessions`: Bitmap Heap Scan on `harvest_sessions_pkey` |
 
-## `ingest_due_timers_and_signals`
+## `ingest_wake_reads`
 
-Statements: 2. Tables with no usable index: none.
+Statements: 1. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT "harvest_timers"."id", "harvest_timers"."workflow_exec_id", "harvest_timers"."timer_id", "...` | `harvest_timers`: Bitmap Heap Scan on `idx_harvest_timers_exec`, `idx_harvest_timers_pending` |
-| 2 | `UPDATE "harvest_timers" SET "fired" = $1 WHERE ("harvest_timers"."id" = ANY($2))` | `harvest_timers`: Bitmap Heap Scan on `harvest_timers_pkey`<br>`harvest_timers`: ModifyTable |
+| 1 | `UPDATE "harvest_timers" SET "fired" = $1 WHERE ("harvest_timers"."id" = ANY($2))` | `harvest_timers`: Bitmap Heap Scan on `harvest_timers_pkey`<br>`harvest_timers`: ModifyTable |
 
 ## `insert_awaited_child_execution`
 
@@ -126,6 +117,14 @@ Statements: 1. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", "harves...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey` |
+
+## `lock_execution_state`
+
+Statements: 1. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT "harvest_workflow_executions"."state" FROM "harvest_workflow_executions" WHERE ("harvest_w...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey` |
 
 ## `lock_workflow_execution_row_and_load_history`
 
@@ -168,6 +167,15 @@ Statements: 1. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT "harvest_workflow_executions"."shard_id" FROM "harvest_workflow_executions" WHERE ("harves...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey` |
+
+## `park_if_paused`
+
+Statements: 2. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT "harvest_workflow_executions"."state" FROM "harvest_workflow_executions" WHERE ("harvest_w...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey` |
+| 2 | `UPDATE harvest_task_queue SET worker_id = 'thief' WHERE queue_name = $1 AND state = 'RUNNING'` | `harvest_task_queue`: ModifyTable<br>`harvest_task_queue`: full scan of partial index `idx_harvest_tq_running_started` |
 
 ## `park_until`
 
@@ -249,15 +257,6 @@ Statements: 11. Tables with no usable index: none.
 | 10 | `UPDATE "harvest_signals" SET "workflow_exec_id" = $1 WHERE (("harvest_signals"."workflow_exec_id"...` | `harvest_signals`: Index Scan on `idx_harvest_signals_pending`<br>`harvest_signals`: ModifyTable |
 | 11 | `UPDATE "harvest_workflow_executions" SET "state" = $1, "output" = $2, "error" = $3, "sticky_worke...` | `harvest_workflow_executions`: Index Scan on `idx_harvest_we_canary_order`<br>`harvest_workflow_executions`: ModifyTable |
 
-## `process_workflow_task`
-
-Statements: 2. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT "harvest_workflow_executions"."state" FROM "harvest_workflow_executions" WHERE ("harvest_w...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey` |
-| 2 | `UPDATE harvest_task_queue SET worker_id = 'thief' WHERE queue_name = $1 AND state = 'RUNNING'` | `harvest_task_queue`: ModifyTable<br>`harvest_task_queue`: full scan of partial index `idx_harvest_tq_running_started` |
-
 ## `quarantine_workflow_task_timeout_outcome`
 
 Statements: 4. Tables with no usable index: none.
@@ -276,6 +275,14 @@ Statements: 1. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT "harvest_task_queue"."id" FROM "harvest_task_queue" WHERE ("harvest_task_queue"."id" = $1)...` | `harvest_task_queue`: Index Scan on `harvest_task_queue_pkey` |
+
+## `read_nd_blocked`
+
+Statements: 1. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT ("harvest_workflow_executions"."nd_blocked_at" IS NOT NULL) FROM "harvest_workflow_executi...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey` |
 
 ## `read_session_after_inserts`
 
@@ -326,6 +333,22 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT EXTRACT(EPOCH FROM clock_timestamp() - "harvest_events"."timestamp")::float8 FROM "harve...` | `harvest_events`: Bitmap Heap Scan on `idx_harvest_events_history_page` |
 
+## `send_completed_update`
+
+Statements: 1. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE "harvest_workflow_executions" SET "state" = $1, "output" = $2, "error" = $3, "sticky_worke...` | `harvest_workflow_executions`: Index Scan on `idx_harvest_we_canary_order`<br>`harvest_workflow_executions`: ModifyTable |
+
+## `send_wake_reads`
+
+Statements: 1. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT "harvest_timers"."id", "harvest_timers"."workflow_exec_id", "harvest_timers"."timer_id", "...` | `harvest_timers`: Bitmap Heap Scan on `idx_harvest_timers_exec`, `idx_harvest_timers_pending` |
+
 ## `suspended_command_event_count`
 
 Statements: 1. Tables with no usable index: none.
@@ -341,15 +364,6 @@ Statements: 1. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT "harvest_task_queue"."state", "harvest_task_queue"."schedule_to_close_at" FROM "harvest_ta...` | `harvest_task_queue`: Index Scan on `harvest_task_queue_pkey` |
-
-## `update_workflow_execution_completed`
-
-Statements: 2. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT ("harvest_workflow_executions"."nd_blocked_at" IS NOT NULL) FROM "harvest_workflow_executi...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey` |
-| 2 | `UPDATE "harvest_workflow_executions" SET "state" = $1, "output" = $2, "error" = $3, "sticky_worke...` | `harvest_workflow_executions`: Index Scan on `idx_harvest_we_canary_order`<br>`harvest_workflow_executions`: ModifyTable |
 
 ## `update_workflow_execution_failed`
 
@@ -375,4 +389,3 @@ Statements: 1. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT "harvest_workflow_executions"."workflow_name", "harvest_workflow_executions"."queue_name" ...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey` |
-

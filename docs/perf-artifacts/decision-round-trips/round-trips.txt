@@ -1,0 +1,16 @@
+== before
+| Transaction | Count | Median round trips | 90% |
+|:--|--:|--:|--:|
+| terminal decision | 74 | 16 | 16 |
+| activity completion | 217 | 9 | 9 |
+| activity start | 216 | 7 | 7 |
+| scheduling decision | 216 | 6 | 6 |
+| claim | 663 | 4 | 4 |
+== after
+| Transaction | Count | Median round trips | 90% |
+|:--|--:|--:|--:|
+| terminal decision | 77 | 3 | 3 |
+| activity completion | 220 | 3 | 3 |
+| activity start | 220 | 3 | 3 |
+| scheduling decision | 218 | 3 | 3 |
+| claim | 393 | 4 | 5 |

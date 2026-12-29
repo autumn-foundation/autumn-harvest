@@ -248,7 +248,7 @@ async fn measure(admin: &str, label: &str, pending: i64) -> (Point, String) {
                     .expect("claim")
                 && let Some(claim) = TaskClaim::of(&task)
             {
-                let _ = queue::complete_claimed_task(&mut conn, &claim, json!({}))
+                let _ = queue::complete_claimed_task(&conn, &claim, json!({}))
                     .await
                     .expect("complete");
             }

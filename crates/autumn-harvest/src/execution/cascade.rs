@@ -66,23 +66,7 @@ pub async fn apply_parent_close_cascade(
 ) -> HarvestResult<(Vec<DeferredTriggerStart>, Vec<super::DeferredCheck>)> {
     use crate::store;
 
-    // PAUSED is a non-terminal active state (issue #383). A paused child is
-    // still an active child, so the parent-close cascade must reach it too.
-    // Otherwise it could resume after the parent closed, despite a
-    // RequestCancel/Terminate policy.
-    let running_children: Vec<(Uuid, String, String, String)> = harvest_workflow_executions::table
-        .filter(harvest_workflow_executions::parent_id.eq(Some(parent_exec_id.as_uuid())))
-        .filter(harvest_workflow_executions::parent_close_policy.is_not_null())
-        .filter(harvest_workflow_executions::state.eq_any(["RUNNING", "PAUSED"]))
-        .select((
-            harvest_workflow_executions::id,
-            harvest_workflow_executions::workflow_name,
-            harvest_workflow_executions::queue_name,
-            harvest_workflow_executions::parent_close_policy.assume_not_null(),
-        ))
-        .load::<(Uuid, String, String, String)>(conn)
-        .await
-        .map_err(database_error)?;
+    let running_children = load_open_children(conn, parent_exec_id).await?;
 
     let mut deferred = Vec::new();
     let mut closed_children = Vec::new();
@@ -143,6 +127,39 @@ pub async fn apply_parent_close_cascade(
     }
 
     Ok((deferred, closed_children))
+}
+
+/// An open child: its id, workflow name, queue and parent-close policy.
+pub type OpenChild = (Uuid, String, String, String);
+
+/// The open children of `parent_exec_id` that have a parent-close policy. It
+/// takes no lock.
+///
+/// # Errors
+///
+/// Returns a database error when the query fails.
+pub async fn load_open_children(
+    shared: &AsyncPgConnection,
+    parent_exec_id: ExecutionId,
+) -> HarvestResult<Vec<OpenChild>> {
+    // PAUSED is a non-terminal active state (issue #383). A paused child is
+    // still an active child, so the parent-close cascade must reach it too.
+    // Otherwise it could resume after the parent closed, despite a
+    // RequestCancel/Terminate policy.
+    let mut shared = shared;
+    harvest_workflow_executions::table
+        .filter(harvest_workflow_executions::parent_id.eq(Some(parent_exec_id.as_uuid())))
+        .filter(harvest_workflow_executions::parent_close_policy.is_not_null())
+        .filter(harvest_workflow_executions::state.eq_any(["RUNNING", "PAUSED"]))
+        .select((
+            harvest_workflow_executions::id,
+            harvest_workflow_executions::workflow_name,
+            harvest_workflow_executions::queue_name,
+            harvest_workflow_executions::parent_close_policy.assume_not_null(),
+        ))
+        .load::<OpenChild>(&mut shared)
+        .await
+        .map_err(database_error)
 }
 
 async fn cascade_cancel_detached_child(

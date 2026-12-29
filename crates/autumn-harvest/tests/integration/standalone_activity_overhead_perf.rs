@@ -751,7 +751,7 @@ async fn measure_bare_arm(admin_url: &str, jobs: usize, stats: Stats) -> Measure
             .expect("a bare task is pending");
         let output = job_body(item.input.clone());
         let claim = TaskClaim::new(item.id, BARE_WORKER, item.attempt);
-        let write = queue::complete_claimed_task(&mut conn, &claim, output)
+        let write = queue::complete_claimed_task(&conn, &claim, output)
             .await
             .expect("complete the bare task");
         assert_eq!(

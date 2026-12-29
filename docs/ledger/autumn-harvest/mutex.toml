@@ -54,6 +54,13 @@ tables = ["harvest_mutex_locks", "harvest_mutex_waiters"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/mutex.md"
 
+["db_ops::load_terminal_keys"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_mutex_locks", "harvest_mutex_waiters"]
+measured = "docs/performance-decision-round-trips.md"
+
 ["db_ops::reclaim_expired_leases_and_wake"]
 driver = "per_tick"
 backend = ["postgres"]
@@ -85,13 +92,6 @@ kind = ["write"]
 tables = ["harvest_mutex_locks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/mutex.md"
-
-["db_ops::sweep_terminal_holder_and_wake"]
-driver = "per_task"
-backend = ["postgres"]
-kind = ["read"]
-tables = ["harvest_mutex_locks", "harvest_mutex_waiters"]
-measured = "docs/performance-mutex-waiter-holder-scan.md"
 
 ["db_ops::table_present"]
 driver = "setup"

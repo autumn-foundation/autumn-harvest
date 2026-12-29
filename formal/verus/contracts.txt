@@ -1236,6 +1236,25 @@ pub proof fn theorem_no_call_drops_a_version(n: Name, ops: Seq < Op >) requires 
 pub proof fn theorem_one_of_two_compare_and_swaps_wins(n: Name, first: u64, second: u64) requires inv(n), n.stored.contains(first), n.stored.contains(second), n.active != Some(first), ensures ({ let expected = match n.active { None => Expected::Empty, Some(h) => Expected::Hash(h), }; let after = activate(n, first, expected); &&& after.active == Some(first) &&& after.epoch == n.epoch + 1 &&& activate(after, second, expected) == after }),
 pub proof fn theorem_a_rollback_is_logged(n: Name, previous: u64) requires inv(n), n.stored.contains(previous), n.active.is_some(), n.active != Some(previous), ensures activate(n, previous, Expected::Hash(n.active.unwrap())).active == Some(previous), activate(n, previous, Expected::Hash(n.active.unwrap())).moves.last() == (Move { from: n.active, to: previous, }), activate(n, previous, Expected::Hash(n.active.unwrap())).moves.drop_last() == n.moves,
 
+## formal/verus/src/tx_pipeline.rs
+pub enum Reply { Good, ServerFault, ClientFault, }
+pub struct Session { pub open: bool, pub aborted: bool, pub staged: int, pub durable: int, }
+pub open spec fn fresh() -> Session { Session { open: false, aborted: false, staged: 0, durable: 0 } }
+pub open spec fn begin(s: Session, reply: Reply) -> Session { if reply is Good { Session { open: true, aborted: false, staged: 0,..s } } else { s } }
+pub open spec fn read(s: Session, reply: Reply) -> Session { if reply is ServerFault && s.open { Session { aborted: true,..s } } else { s } }
+pub open spec fn write(s: Session, reply: Reply) -> Session { if reply is ClientFault { s } else if reply is ServerFault { if s.open { Session { aborted: true,..s } } else { s } } else if ! s.open { Session { durable: s.durable + 1,..s } } else if s.aborted { s } else { Session { staged: s.staged + 1,..s } } }
+pub open spec fn commit(s: Session) -> Session { if s.open &&! s.aborted { Session { open: false, aborted: false, staged: 0, durable: s.durable + s.staged } } else { rollback(s) } }
+pub open spec fn rollback(s: Session) -> Session { Session { open: false, aborted: false, staged: 0,..s } }
+pub open spec fn reads(s: Session, replies: Seq < Reply >) -> Session decreases replies.len(), { if replies.len() == 0 { s } else { read(reads(s, replies.drop_last()), replies.last()) } }
+pub open spec fn writes(s: Session, replies: Seq < Reply >) -> Session decreases replies.len(), { if replies.len() == 0 { s } else { write(writes(s, replies.drop_last()), replies.last()) } }
+pub open spec fn all_good(replies: Seq < Reply >) -> bool decreases replies.len(), { replies.len() == 0 || (all_good(replies.drop_last()) && replies.last() is Good) }
+pub open spec fn run(begin_reply: Reply, first: Seq < Reply >, applies: bool, then: Seq < Reply >, held: bool,) -> Session { let opened = reads(begin(fresh(), begin_reply), first); if ! (begin_reply is Good) ||! all_good(first) ||! applies { rollback(opened) } else { let written = writes(opened, then); if all_good(then) && held { commit(written) } else { rollback(written) } } }
+proof fn lemma_reads_keep_the_rows(s: Session, replies: Seq < Reply >) ensures reads(s, replies).durable == s.durable, reads(s, replies).staged == s.staged, reads(s, replies).open == s.open, all_good(replies) ==> reads(s, replies).aborted == s.aborted, decreases replies.len(),
+proof fn lemma_writes_in_a_transaction_only_stage(s: Session, replies: Seq < Reply >) requires s.open, ensures writes(s, replies).open, writes(s, replies).durable == s.durable, all_good(replies) &&! s.aborted ==>! writes(s, replies).aborted, all_good(replies) &&! s.aborted ==> writes(s, replies).staged == s.staged + replies.len(), decreases replies.len(),
+pub proof fn theorem_the_transaction_is_atomic(begin_reply: Reply, first: Seq < Reply >, applies: bool, then: Seq < Reply >, held: bool,) ensures ({ let good = begin_reply is Good && all_good(first) && applies && all_good(then) && held; let end = run(begin_reply, first, applies, then, held); &&& good ==> end.durable == then.len() &&&! good ==> end.durable == 0 &&&! end.open }),
+pub proof fn theorem_a_write_with_begin_can_escape() ensures rollback(write(begin(fresh(), Reply::ServerFault), Reply::Good)).durable == 1,
+pub proof fn theorem_a_commit_with_the_writes_can_keep_a_part() ensures ({ let opened = begin(fresh(), Reply::Good); commit(write(write(opened, Reply::Good), Reply::ClientFault)).durable == 1 }),
+
 ## formal/verus/src/wasm_sandbox.rs
 pub const KERNEL_MAX_HOST_CALLS: u64 = 256;
 pub const KERNEL_MAX_NAME_BYTES: u64 = 128;
