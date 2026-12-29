@@ -623,3 +623,166 @@ fn a_connector_store_keeps_no_connection() {
     assert_eq!(store.active("c").unwrap().unwrap().hash, dag.hash());
     assert!(format!("{store:?}").contains("SqliteDagStore"));
 }
+
+// ── Built-in steps (issue #3246) ────────────────────────────────────────────
+
+/// An HTTP transport that records each request and answers 200 with JSON.
+#[derive(Default, Clone)]
+struct RecordingTransport {
+    seen: Arc<std::sync::Mutex<Vec<autumn_harvest::builtin_steps::OutboundRequest>>>,
+}
+
+impl autumn_harvest::builtin_steps::HttpTransport for RecordingTransport {
+    fn send(
+        &self,
+        request: autumn_harvest::builtin_steps::OutboundRequest,
+    ) -> autumn_harvest::builtin_steps::http::HttpFuture {
+        self.seen.lock().unwrap().push(request);
+        Box::pin(async {
+            Ok(autumn_harvest::builtin_steps::HttpResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: br#"{"accepted":true}"#.to_vec(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_stored_dag_sweeps_with_built_in_steps_on_sqlite() {
+    use autumn_harvest::builtin_steps::{self, BuiltinSteps, HttpEndpoint, HttpMethod};
+    use autumn_harvest_sqlite::builtin_steps::SqliteTarget;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("shop.db");
+    let seed = rusqlite::Connection::open(&file).unwrap();
+    seed.execute_batch(
+        "CREATE TABLE carts (id INTEGER PRIMARY KEY, age_days INTEGER NOT NULL, tag BLOB);
+         INSERT INTO carts VALUES (1, 40, x'0aff'), (2, 3, NULL), (3, 90, NULL);",
+    )
+    .unwrap();
+    drop(seed);
+
+    let transport = RecordingTransport::default();
+    let steps = BuiltinSteps::new()
+        .sql("shop", SqliteTarget::new(&file).allow_writes())
+        .http(
+            "hooks",
+            HttpEndpoint::new("https://hooks.example/api", transport.clone())
+                .unwrap()
+                .methods(&[HttpMethod::Post]),
+        );
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&workflow_info());
+    for info in builtin_steps::activities() {
+        rt.register_activity(&info);
+    }
+    let mut state: std::collections::HashMap<
+        std::any::TypeId,
+        Box<dyn std::any::Any + Send + Sync>,
+    > = std::collections::HashMap::new();
+    state.insert(std::any::TypeId::of::<BuiltinSteps>(), Box::new(steps));
+    rt.set_shared_state(Arc::new(state));
+
+    let document = json!({
+        "harvest_dag": 1,
+        "name": "sweep",
+        "tasks": [
+            {"id": "stale", "activity": "harvest_sql",
+             "with": {"database": "shop",
+                      "statement": "SELECT id, tag FROM carts WHERE age_days > ?1 ORDER BY id",
+                      "params": ["{{ input.days }}"]}},
+            {"id": "purge", "activity": "harvest_sql", "upstream": ["stale"],
+             "when": "stale.row_count > 0",
+             "with": {"database": "shop", "mode": "execute",
+                      "statement": "DELETE FROM carts WHERE age_days > ?1",
+                      "params": ["{{ input.days }}"]}},
+            {"id": "notify", "activity": "harvest_http",
+             "with": {"endpoint": "hooks", "method": "POST", "path": "/sweeps",
+                      "body": {"purged": "{{ purge.rows_affected }}", "ids": "{{ stale.rows }}"}}}
+        ]
+    });
+    let catalog = ActivityCatalog::from_activity_infos(&builtin_steps::activities());
+    let dag = check_document(&document.to_string(), &catalog).unwrap();
+    let exec = start(&mut rt, &dag, json!({"days": 30}));
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(&state, RunState::Completed(_)), "{state:?}");
+
+    let outs = outputs(&rt, exec);
+    assert_eq!(
+        outs[0],
+        json!({"row_count": 2, "truncated": false,
+               "rows": [{"id": 1, "tag": "\\x0aff"}, {"id": 3, "tag": null}]})
+    );
+    assert_eq!(outs[1], json!({"rows_affected": 2}));
+    assert_eq!(outs[2]["body"], json!({"accepted": true}));
+    let sent = transport.seen.lock().unwrap()[0].clone();
+    assert_eq!(sent.url.as_str(), "https://hooks.example/api/sweeps");
+    let body: Value = serde_json::from_slice(sent.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        json!({"purged": 2, "ids": [{"id": 1, "tag": "\\x0aff"}, {"id": 3, "tag": null}]})
+    );
+
+    let left: i64 = rusqlite::Connection::open(&file)
+        .unwrap()
+        .query_row("SELECT count(*) FROM carts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 1);
+    assert_replays(rt.load_history(exec).unwrap()).await;
+}
+
+#[tokio::test]
+async fn the_sqlite_target_refuses_writes_in_query_mode() {
+    use autumn_harvest::builtin_steps::{BuiltinSteps, sql};
+    use autumn_harvest_sqlite::builtin_steps::SqliteTarget;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ro.db");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1), (2), (3);")
+        .unwrap();
+    let steps = BuiltinSteps::new().sql("ro", SqliteTarget::new(&file).allow_writes());
+
+    let e = sql::run(
+        &steps,
+        json!({"database": "ro", "statement": "DELETE FROM t RETURNING id"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.error_type(), "SqlReadOnly");
+    let out = sql::run(
+        &steps,
+        json!({"database": "ro", "statement": "SELECT id, 1.5 AS r FROM t", "max_rows": 2}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        out,
+        json!({"row_count": 2, "truncated": true, "rows": [{"id": 1, "r": 1.5}, {"id": 2, "r": 1.5}]})
+    );
+    let e = sql::run(&steps, json!({"database": "ro", "statement": "SELEC 1"}))
+        .await
+        .unwrap_err();
+    assert_eq!(e.error_type(), "SqlRefused");
+
+    let steps = BuiltinSteps::new().sql("ro", SqliteTarget::new(&file));
+    let e = sql::run(
+        &steps,
+        json!({"database": "ro", "mode": "execute", "statement": "DELETE FROM t"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.error_type(), "WritesNotAllowed");
+
+    let steps = BuiltinSteps::new().sql("gone", SqliteTarget::new(dir.path().join("missing.db")));
+    let e = sql::run(&steps, json!({"database": "gone", "statement": "SELECT 1"}))
+        .await
+        .unwrap_err();
+    assert_eq!(e.error_type(), "SqlConnectFailed");
+    assert!(
+        !dir.path().join("missing.db").exists(),
+        "the step never creates a file"
+    );
+}
