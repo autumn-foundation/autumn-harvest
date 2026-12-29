@@ -49,17 +49,25 @@
 mod check;
 mod compile;
 mod document;
+mod source;
 pub mod store;
 mod workflow;
 
 #[cfg(test)]
 mod tests;
 
+pub use crate::workflow_table::{stored_dag_name, stored_dag_workflow_type};
 pub use check::{ActivityCatalog, CheckedDag, check_document, default_linter};
 pub use document::{
     DEFAULT_BACKOFF, DEFAULT_MAX_INTERVAL, DocDuration, MAX_DOCUMENT_BYTES, MAX_NAME_BYTES,
     MAX_TASKS, SCHEMA_VERSION, StoredDagDocument, StoredGate, StoredGateTimeout, StoredInput,
     StoredJitter, StoredRetry, StoredTask, StoredTriggerRule, hash_text,
+};
+#[cfg(feature = "db")]
+pub use source::PgDagSource;
+pub use source::{
+    ActiveDagSource, ActiveFuture, RESOLVE_ACTIVITY, ResolveRequest, StoredDagSource, resolve,
+    resolve_activity_info,
 };
 pub use workflow::{STORED_DAG_WORKFLOW, StoredDagPin, StoredDagStart, workflow_info};
 
@@ -186,5 +194,15 @@ pub enum StoredDagError {
         expected: String,
         /// The hash of the document.
         actual: String,
+    },
+    /// A run of `harvest_stored_dag@<name>` holds a document with another name.
+    #[error(
+        "the workflow type names the stored DAG `{workflow}`, but the document is `{document}`"
+    )]
+    NameMismatch {
+        /// The name in the workflow type.
+        workflow: String,
+        /// The name in the document.
+        document: String,
     },
 }

@@ -382,7 +382,7 @@ impl SqliteRuntime {
         };
         Ok(Self {
             conn,
-            workflows: HashMap::new(),
+            workflows: autumn_harvest::workflow_table::WorkflowTable::new(),
             workflow_policies: super::WorkflowPolicies::default(),
             activities: HashMap::new(),
             update_handlers: HashMap::new(),
@@ -404,7 +404,7 @@ impl SqliteRuntime {
             drive_blocked: HashSet::new(),
             query_timeout: DEFAULT_QUERY_TIMEOUT,
             shared_state: empty_shared_state(),
-            workflow_infos: HashMap::new(),
+            workflow_infos: autumn_harvest::workflow_table::WorkflowTable::new(),
             signal_handlers: HashMap::new(),
             schedules_enabled: true,
             dags: BTreeMap::new(),

@@ -415,3 +415,17 @@ fn apply_schema(conn: &mut Connection) -> SqliteResult<()> {
 fn from_millis(ms: i64) -> Timestamp {
     autumn_harvest::time::from_millisecond_clamped(ms)
 }
+
+/// The store as the source of runs by name.
+///
+/// Put `StoredDagSource::new(store)` in `set_shared_state`, and register
+/// `stored_dag::resolve_activity_info()`. A schedule of
+/// `harvest_stored_dag@<name>` then runs the active version of `<name>`.
+///
+/// The read is one short `SELECT` on the calling thread.
+impl autumn_harvest::stored_dag::ActiveDagSource for SqliteDagStore {
+    fn active<'a>(&'a self, name: &'a str) -> autumn_harvest::stored_dag::ActiveFuture<'a> {
+        let row = Self::active(self, name).map_err(|e| e.to_string());
+        Box::pin(std::future::ready(row))
+    }
+}

@@ -155,7 +155,7 @@ use crate::worker::ClaimSync;
 /// `docs/sqlite-backend.md` gives the stack need.
 pub struct SqliteRuntime {
     conn: Connection,
-    workflows: HashMap<String, WorkflowHandlerFn>,
+    workflows: autumn_harvest::workflow_table::WorkflowTable<WorkflowHandlerFn>,
     /// The `execution_timeout` and retry policy of each workflow (issue
     /// #2029). A start freezes them on the run row. The run-default
     /// overrides of an operator apply to each read.
@@ -224,7 +224,7 @@ pub struct SqliteRuntime {
     shared_state: SharedState,
     /// The registered workflow definitions, for their `input_schema`
     /// (issue #2467).
-    workflow_infos: HashMap<String, WorkflowInfo>,
+    workflow_infos: autumn_harvest::workflow_table::WorkflowTable<WorkflowInfo>,
     /// The declarative `#[signal]` handlers that carry an `arg_schema`, by
     /// `(workflow, signal)` (issue #2467).
     signal_handlers: HashMap<(String, String), SignalHandlerInfo>,

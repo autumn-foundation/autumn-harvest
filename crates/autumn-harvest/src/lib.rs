@@ -769,6 +769,8 @@ pub mod worker_outlier;
 pub mod workers;
 /// The operator override of a workflow retry policy (issue #2409).
 pub mod workflow_retry;
+/// The workflow table, and the workflow types of stored DAG names.
+pub mod workflow_table;
 /// The workflow task timeout rules that both backends share (issue #494).
 pub mod workflow_task_timeout;
 /// The write ledger record and its OCSF shape (issue #3071).

@@ -305,7 +305,7 @@ impl SqliteRuntime {
     /// Check the input override and the override outputs of `request`, in
     /// the Postgres order.
     fn check_overrides(
-        workflow_infos: &HashMap<String, WorkflowInfo>,
+        workflow_infos: &autumn_harvest::workflow_table::WorkflowTable<WorkflowInfo>,
         activities: &HashMap<String, ActivitySpec>,
         offloader: Option<&autumn_harvest::payload_store::PayloadOffloader>,
         workflow_name: &str,
@@ -327,7 +327,7 @@ impl SqliteRuntime {
     /// published input schema and the input byte cap, with the Postgres
     /// texts.
     fn check_input_override(
-        workflow_infos: &HashMap<String, WorkflowInfo>,
+        workflow_infos: &autumn_harvest::workflow_table::WorkflowTable<WorkflowInfo>,
         workflow_name: &str,
         admission: &AdmissionPolicy,
         input: &Value,

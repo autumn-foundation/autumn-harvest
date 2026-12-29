@@ -786,3 +786,167 @@ async fn the_sqlite_target_refuses_writes_in_query_mode() {
         "the step never creates a file"
     );
 }
+
+// ── Runs by name ────────────────────────────────────────────────────────────
+
+const MONDAY: i64 = 1_772_409_600_000;
+const NINE: i64 = 9 * 3_600_000;
+const DAY: i64 = 86_400_000;
+
+/// A runtime on `file` that runs stored DAGs by name from `store`.
+fn by_name_runtime(
+    file: &std::path::Path,
+    store: SqliteDagStore,
+    clock: Arc<std::sync::atomic::AtomicI64>,
+) -> SqliteRuntime {
+    use autumn_harvest::stored_dag::{StoredDagSource, resolve_activity_info};
+    let mut rt = SqliteRuntime::open(file).unwrap();
+    rt.set_clock(move || {
+        jiff::Timestamp::from_millisecond(clock.load(std::sync::atomic::Ordering::SeqCst)).unwrap()
+    });
+    rt.register_workflow(&workflow_info());
+    rt.register_activity(&resolve_activity_info());
+    for info in activity_infos() {
+        rt.register_activity(&info);
+    }
+    let mut state: std::collections::HashMap<
+        std::any::TypeId,
+        Box<dyn std::any::Any + Send + Sync>,
+    > = std::collections::HashMap::new();
+    state.insert(
+        std::any::TypeId::of::<StoredDagSource>(),
+        Box::new(StoredDagSource::new(store)),
+    );
+    rt.set_shared_state(Arc::new(state));
+    rt
+}
+
+fn runs_of(rt: &SqliteRuntime, workflow_type: &str) -> Vec<ExecutionId> {
+    let mut runs: Vec<_> = rt
+        .list_executions(
+            &autumn_harvest_sqlite::ExecutionFilter::new().workflow_name(workflow_type),
+        )
+        .unwrap()
+        .executions
+        .into_iter()
+        .map(|run| run.execution_id().unwrap())
+        .collect();
+    runs.sort_by_key(ToString::to_string);
+    runs
+}
+
+// A schedule of `harvest_stored_dag@nightly` fires the active version of
+// `nightly`. An activation between two fires changes the next run only, with
+// no restart, and each run replays from its own history.
+#[tokio::test]
+async fn a_schedule_runs_the_active_version_of_a_stored_dag_name() {
+    use autumn_harvest::policy::{Schedule, WorkflowSchedule};
+    use autumn_harvest::stored_dag::stored_dag_workflow_type;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("harvest.db");
+    let store = SqliteDagStore::open(&file).unwrap();
+    let v1 = checked(&one_node("nightly", "sd_v1"));
+    let v2 = checked(&one_node("nightly", "sd_v2"));
+    store.publish(&v1, "ops").unwrap();
+    store.publish(&v2, "ops").unwrap();
+    store
+        .activate("nightly", v1.hash(), Expected::Empty, "ops")
+        .unwrap();
+    let clock = Arc::new(AtomicI64::new(MONDAY));
+    let mut rt = by_name_runtime(&file, SqliteDagStore::open(&file).unwrap(), clock.clone());
+
+    let ty = stored_dag_workflow_type("nightly");
+    rt.upsert_schedule(
+        &WorkflowSchedule::new(ty.clone(), Schedule::Cron("0 9 * * *".to_string()))
+            .with_input(json!({"day": 1}))
+            .with_jitter(std::time::Duration::ZERO),
+    )
+    .unwrap();
+
+    clock.store(MONDAY + NINE, Ordering::SeqCst);
+    rt.run_until_idle().await.unwrap();
+    let first = runs_of(&rt, &ty);
+    assert_eq!(first.len(), 1, "the first fire starts one run");
+    assert_eq!(outputs(&rt, first[0]).last(), Some(&json!("v1")));
+
+    store
+        .activate("nightly", v2.hash(), Expected::Hash(v1.hash()), "ops")
+        .unwrap();
+    clock.store(MONDAY + DAY + NINE, Ordering::SeqCst);
+    rt.run_until_idle().await.unwrap();
+    let runs = runs_of(&rt, &ty);
+    assert_eq!(runs.len(), 2, "the second fire starts one more run");
+    let second = runs.into_iter().find(|run| *run != first[0]).unwrap();
+    assert_eq!(outputs(&rt, second).last(), Some(&json!("v2")));
+    assert_eq!(outputs(&rt, first[0]).last(), Some(&json!("v1")));
+
+    for run in [first[0], second] {
+        let info = workflow_info();
+        let report = WorkflowReplayer::new()
+            .register_fn(&ty, info.handler)
+            .replay_from_events(rt.load_history(run).unwrap())
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "a run by name replays from its history:\n{report}"
+        );
+    }
+}
+
+// A name with no active version fails its run before any task.
+#[tokio::test]
+async fn a_run_by_name_fails_without_an_active_version() {
+    use autumn_harvest::stored_dag::stored_dag_workflow_type;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("harvest.db");
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(MONDAY));
+    let mut rt = by_name_runtime(&file, SqliteDagStore::open(&file).unwrap(), clock);
+    let exec = rt
+        .start_workflow(&stored_dag_workflow_type("ghost"), json!({}))
+        .unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    let RunState::Failed(error) = &state else {
+        panic!("a run with no active version fails: {state:?}");
+    };
+    assert!(error.contains("no active version"), "{error}");
+    assert!(outputs(&rt, exec).is_empty(), "no task runs");
+}
+
+// A pinned start of `harvest_stored_dag@<name>` must pin a document named
+// `<name>`, so the runs of a name are only its own.
+#[tokio::test]
+async fn a_pinned_start_of_a_named_type_must_match_the_name() {
+    use autumn_harvest::stored_dag::stored_dag_workflow_type;
+
+    let mut rt = runtime();
+    let other = checked(&one_node("other", "sd_v1"));
+    let start = StoredDagStart::new(other.document().clone(), json!({})).unwrap();
+    let exec = rt
+        .start_workflow(
+            &stored_dag_workflow_type("nightly"),
+            start.to_value().unwrap(),
+        )
+        .unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    let RunState::Failed(error) = &state else {
+        panic!("a mismatched pin fails: {state:?}");
+    };
+    assert!(
+        error.contains("`nightly`") && error.contains("`other`"),
+        "{error}"
+    );
+
+    let same = checked(&one_node("nightly", "sd_v1"));
+    let start = StoredDagStart::new(same.document().clone(), json!({})).unwrap();
+    let exec = rt
+        .start_workflow(
+            &stored_dag_workflow_type("nightly"),
+            start.to_value().unwrap(),
+        )
+        .unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(&state, RunState::Completed(_)), "{state:?}");
+}

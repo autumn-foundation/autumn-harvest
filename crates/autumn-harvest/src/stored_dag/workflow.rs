@@ -13,7 +13,7 @@ use super::StoredDagError;
 use super::document::StoredDagDocument;
 
 /// The workflow name of every stored DAG run.
-pub const STORED_DAG_WORKFLOW: &str = "harvest_stored_dag";
+pub use crate::workflow_table::STORED_DAG_WORKFLOW;
 
 /// The start input of a stored DAG run.
 ///
@@ -114,9 +114,66 @@ fn handle(
     input: Value,
 ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
     Box::pin(async move {
+        let input = match crate::workflow_table::stored_dag_name(ctx.workflow_type()) {
+            Some(name) if !is_pinned(&input) => resolve_by_name(ctx, name, input).await?,
+            name => {
+                check_name(name, &input).map_err(|e| e.to_string())?;
+                input
+            }
+        };
         let (levels, tasks, input) = load(input).map_err(|e| e.to_string())?;
         crate::dag::run_unified_dag(ctx, input, levels, tasks).await
     })
+}
+
+/// Whether a start input carries its own document.
+fn is_pinned(input: &Value) -> bool {
+    input.get("harvest_stored_dag").is_some()
+}
+
+/// Read the active version of `name` and pin it to the DAG input `input`.
+///
+/// The read is an activity on the queue of the run, so history records the
+/// version. A replay gets the recorded output and reads no store.
+async fn resolve_by_name(ctx: &WorkflowContext, name: &str, input: Value) -> Result<Value, String> {
+    let request = serde_json::json!({ "name": name });
+    let output = ctx
+        .execute_activity_raw(super::RESOLVE_ACTIVITY, request, ctx.queue_name())
+        .await
+        .map_err(|e| e.to_string())?;
+    let pin = super::source::pin_from_output(output).map_err(|e| e.to_string())?;
+    if pin.document.name != name {
+        return Err(StoredDagError::NameMismatch {
+            workflow: name.to_owned(),
+            document: pin.document.name,
+        }
+        .to_string());
+    }
+    serde_json::to_value(StoredDagStart {
+        harvest_stored_dag: pin,
+        input,
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// A pinned start of the type `harvest_stored_dag@<name>` must pin a
+/// document named `<name>`. So the run list of a name holds only its runs.
+fn check_name(name: Option<&str>, input: &Value) -> Result<(), StoredDagError> {
+    let Some(name) = name else {
+        return Ok(());
+    };
+    let document = input
+        .get("harvest_stored_dag")
+        .and_then(|pin| pin.get("document"))
+        .and_then(|doc| doc.get("name"))
+        .and_then(Value::as_str);
+    match document {
+        Some(document) if document != name => Err(StoredDagError::NameMismatch {
+            workflow: name.to_owned(),
+            document: document.to_owned(),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Read, check and build the pinned document of a start input.

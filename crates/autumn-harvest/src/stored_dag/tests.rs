@@ -875,3 +875,73 @@ fn a_null_with_template_is_kept() {
     assert_eq!(reread.tasks[0].with, Some(Value::Null));
     assert_eq!(doc(&one(&json!({"activity": "a"}))).tasks[0].with, None);
 }
+
+// ── Runs by name ────────────────────────────────────────────────────────────
+
+/// A source with fixed answers.
+struct FixedSource(Result<Option<store::StoredDagRow>, String>);
+
+impl ActiveDagSource for FixedSource {
+    fn active<'a>(&'a self, _name: &'a str) -> ActiveFuture<'a> {
+        Box::pin(std::future::ready(self.0.clone()))
+    }
+}
+
+fn row_of(value: &Value) -> store::StoredDagRow {
+    let canonical = doc(value).canonical_json().unwrap();
+    store::StoredDagRow {
+        name: value["name"].as_str().unwrap().into(),
+        hash: hash_text(&canonical),
+        schema_version: 1,
+        document: canonical,
+        published_by: "ops".into(),
+        published_at: jiff::Timestamp::UNIX_EPOCH,
+    }
+}
+
+fn failure(payload: &str) -> crate::failure::ActivityFailure {
+    crate::failure::parse_typed_payload(payload).unwrap()
+}
+
+#[tokio::test]
+async fn resolve_returns_the_pin_of_the_active_version() {
+    let value = json!({"harvest_dag": 1, "name": "nightly", "tasks": [{"activity": "a"}]});
+    let row = row_of(&value);
+    let source = StoredDagSource::new(FixedSource(Ok(Some(row.clone()))));
+    let out = resolve(&source, json!({"name": "nightly"})).await.unwrap();
+    let pin: StoredDagPin = serde_json::from_value(out).unwrap();
+    assert_eq!(pin.hash, row.hash);
+    assert_eq!(pin.document, doc(&value));
+}
+
+#[tokio::test]
+async fn resolve_classifies_its_failures() {
+    let none = StoredDagSource::new(FixedSource(Ok(None)));
+    let err = failure(&resolve(&none, json!({"name": "ghost"})).await.unwrap_err());
+    assert!(
+        err.non_retryable && err.error_type == "NoActiveVersion",
+        "{err:?}"
+    );
+
+    let down = StoredDagSource::new(FixedSource(Err("connection refused".into())));
+    let err = failure(&resolve(&down, json!({"name": "x"})).await.unwrap_err());
+    assert!(
+        !err.non_retryable && err.error_type == "StoredDagReadFailed",
+        "{err:?}"
+    );
+
+    let err = failure(&resolve(&none, json!({"nam": "x"})).await.unwrap_err());
+    assert!(
+        err.non_retryable && err.error_type == "BadResolveInput",
+        "{err:?}"
+    );
+
+    let mut damaged = row_of(&json!({"harvest_dag": 1, "name": "d", "tasks": [{"activity": "a"}]}));
+    damaged.hash = "0".repeat(64);
+    let bad = StoredDagSource::new(FixedSource(Ok(Some(damaged))));
+    let err = failure(&resolve(&bad, json!({"name": "d"})).await.unwrap_err());
+    assert!(
+        err.non_retryable && err.error_type == "DamagedVersion",
+        "{err:?}"
+    );
+}

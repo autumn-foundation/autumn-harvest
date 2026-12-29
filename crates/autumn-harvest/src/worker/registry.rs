@@ -72,7 +72,7 @@ fn session_internal_activity_info(name: &'static str) -> ActivityInfo {
 /// `activities![]` macros, then shared via `Arc` across all poll iterations.
 pub struct HandlerRegistry {
     /// Workflow handlers indexed by name.
-    pub workflows: HashMap<String, WorkflowInfo>,
+    pub workflows: crate::workflow_table::WorkflowTable<WorkflowInfo>,
     /// Activity handlers indexed by name.
     pub activities: HashMap<String, ActivityInfo>,
     /// Declarative query handlers (issue #346), indexed by `(workflow, name)`.
@@ -410,7 +410,7 @@ impl HandlerRegistry {
                 .with_metrics(Arc::clone(&telemetry.metrics)),
         );
         Self {
-            workflows,
+            workflows: workflows.into(),
             activities,
             query_handlers: Vec::new(),
             update_handlers: Vec::new(),

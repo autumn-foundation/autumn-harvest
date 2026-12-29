@@ -25,7 +25,7 @@
 //! signal, cancel and await events of a mixed batch first. Replay accepts
 //! both orders, because it drains external events wherever they sit.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use autumn_harvest::types::{
     ExternalAwaitId, ExternalCancelId, ExternalSignalId, ExternalTarget, ParentClosePolicy, ShardId,
@@ -54,7 +54,7 @@ const CHILD_TIMEOUT_TIMER_PREFIX: &str = "__child_timeout:";
 /// What a child start reads from the runtime's registry (issue #2026).
 pub struct Registry<'a> {
     /// The registered workflow handlers. A child's type must be one of them.
-    pub workflows: &'a HashMap<String, WorkflowHandlerFn>,
+    pub workflows: &'a autumn_harvest::workflow_table::WorkflowTable<WorkflowHandlerFn>,
     /// The timeout and the retry policy of each type (issue #2029).
     pub policies: &'a WorkflowPolicies,
     /// The fleet ceilings of the run timeouts. The chain ceiling caps the

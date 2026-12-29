@@ -113,7 +113,7 @@ impl TerminalEffects<'_> {
     /// and the cancelled cycle at once.
     pub fn registry<'a>(
         &'a self,
-        workflows: &'a HashMap<String, WorkflowHandlerFn>,
+        workflows: &'a autumn_harvest::workflow_table::WorkflowTable<WorkflowHandlerFn>,
     ) -> Registry<'a> {
         Registry {
             workflows,

@@ -216,6 +216,71 @@ records it, so the history pins the definition:
 - A worker reads no store to run or to replay.
 - A changed document with an old hash fails the run before any task.
 
+## Runs by name and schedules
+
+A run can name a stored DAG instead of pinning a document. Start the
+workflow type `harvest_stored_dag@<name>` with only the DAG input. The run
+reads the active version of `<name>` first, through the activity
+`harvest_stored_dag_resolve`. `ActivityCompleted` records the document, so
+the run keeps that version and a replay reads no store.
+
+So a schedule needs no document:
+
+```rust,ignore
+use autumn_harvest::policy::{Schedule, WorkflowSchedule};
+use autumn_harvest::stored_dag::stored_dag_workflow_type;
+
+let schedule = WorkflowSchedule::new(
+    stored_dag_workflow_type("sweep"),
+    Schedule::Cron("0 3 * * *".to_string()),
+)
+.with_input(json!({"days": 30}));
+```
+
+Each fire runs the version that is active at that time. An activation
+changes the next fire, with no restart and no schedule change. The REST
+route `POST /admin/schedules/workflow` takes the same workflow type.
+
+- Each name is its own workflow type. So it has its own schedule row, its own
+  run list, and its own limits and overrides.
+- One registered handler, `harvest_stored_dag`, serves every
+  `harvest_stored_dag@<name>` type. A new name needs no registration.
+- A name with no active version fails its run before any task.
+- A pinned start of `harvest_stored_dag@<name>` must pin a document named
+  `<name>`.
+- The read and the tasks run on the queue of the run, unless the document
+  sets `default_queue`.
+
+Register the resolve activity, and put a `StoredDagSource` in the shared
+state of the worker:
+
+```rust,no_run
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use autumn_harvest::stored_dag::{
+    PgDagSource, StoredDagSource, resolve_activity_info, workflow_info,
+};
+
+# fn wire(pool: autumn_harvest::worker::DbPool) {
+let mut state: HashMap<TypeId, Box<dyn Any + Send + Sync>> = HashMap::new();
+state.insert(
+    TypeId::of::<StoredDagSource>(),
+    Box::new(StoredDagSource::new(PgDagSource::new(pool))),
+);
+let _registry = autumn_harvest::worker::HandlerRegistry::with_state(
+    vec![workflow_info()],
+    vec![resolve_activity_info()],
+    Arc::new(state),
+);
+# }
+```
+
+On `SQLite`, the source is the store: `StoredDagSource::new(store)` for a
+`SqliteDagStore`. Put it in `set_shared_state`, and register
+`resolve_activity_info()` with `register_activity`.
+
 ## Built-in steps
 
 Two generic activities let a document do I/O with no new compiled code.
@@ -326,7 +391,6 @@ Write the condition with `.when("<expression>")` on the builder instead.
 ## What is not here yet
 
 - Functions or loops in a template. A template only reads values.
-- A schedule for a stored DAG name.
 - REST routes, a CLI and a UI for the store.
 - Signed documents and the retirement of old versions.
 - WASM activities and WASM workflows.
