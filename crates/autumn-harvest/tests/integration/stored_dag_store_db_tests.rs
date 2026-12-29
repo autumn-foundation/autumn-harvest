@@ -663,6 +663,14 @@ async fn the_sql_step_query_mode_is_read_only_on_postgres() {
         "rows": [{"n": 1, "s": "x1", "z": null}, {"n": 2, "s": "x2", "z": null}]})
     );
 
+    let out = sql::run(
+        &steps,
+        json!({"database": "main", "statement": "SELECT 1 AS n -- a trailing comment"}),
+    )
+    .await
+    .expect("a trailing line comment still closes the CTE");
+    assert_eq!(out["rows"], json!([{"n": 1}]));
+
     let e = sql::run(&steps, json!({"database": "main", "statement": "SELEC 1"}))
         .await
         .expect_err("syntax error");

@@ -359,9 +359,10 @@ mod postgres {
             let output = match request.mode {
                 SqlMode::Query => {
                     // The CTE turns each row into JSON text, so each column
-                    // type reads the same way.
+                    // type reads the same way. The newline ends a trailing
+                    // line comment in the statement.
                     let sql = format!(
-                        "WITH harvest_step AS ({}) SELECT row_to_json(harvest_step)::text \
+                        "WITH harvest_step AS ({}\n) SELECT row_to_json(harvest_step)::text \
                          FROM harvest_step LIMIT {}",
                         request.statement,
                         request.max_rows + 1
