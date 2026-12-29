@@ -868,6 +868,7 @@ async fn a_local_activity_frozen_before_the_change_keeps_its_frozen_values() {
                 activity_id,
                 error: "the first call fails".to_string(),
                 attempt: 1,
+                retry_delay_ms: None,
             },
         ],
         i32::try_from(started).expect("fits"),

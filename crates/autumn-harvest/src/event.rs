@@ -483,6 +483,16 @@ pub enum WorkflowEvent {
         error: String,
         /// How many attempts have been made so far (1-based).
         attempt: u32,
+        /// The backoff before the next attempt, in milliseconds.
+        ///
+        /// It is the resolved delay: a `retry_after` hint of the failure
+        /// wins over the retry policy. A cycle that a pause or a crash ends
+        /// in this backoff reads it, and waits only the rest of it. `None`
+        /// on a terminal attempt, on an attempt with no backoff, and in a
+        /// history written before this field. A resume then uses the policy
+        /// delay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_delay_ms: Option<u64>,
     },
 
     // ── External activity completion (issue #92) ──────────────────────
@@ -1849,11 +1859,55 @@ mod tests {
     }
 
     #[test]
+    fn local_activity_failed_from_an_old_history_has_no_retry_delay()
+    -> Result<(), serde_json::Error> {
+        let id = ActivityExecId::new();
+        let old = serde_json::json!({
+            "type": "LocalActivityFailed",
+            "data": {"activity_id": id, "error": "boom", "attempt": 2},
+        });
+        let event: WorkflowEvent = serde_json::from_value(old)?;
+        assert!(matches!(
+            &event,
+            WorkflowEvent::LocalActivityFailed {
+                activity_id,
+                attempt: 2,
+                retry_delay_ms: None,
+                ..
+            } if *activity_id == id
+        ));
+        // `None` writes no key, so a new history reads as before.
+        let json = serde_json::to_value(&event)?;
+        assert!(json["data"].get("retry_delay_ms").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn local_activity_failed_keeps_its_retry_delay() -> Result<(), serde_json::Error> {
+        let event = WorkflowEvent::LocalActivityFailed {
+            activity_id: ActivityExecId::new(),
+            error: "boom".into(),
+            attempt: 1,
+            retry_delay_ms: Some(1_500),
+        };
+        let back: WorkflowEvent = serde_json::from_str(&serde_json::to_string(&event)?)?;
+        assert!(matches!(
+            back,
+            WorkflowEvent::LocalActivityFailed {
+                retry_delay_ms: Some(1_500),
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn local_activity_failed_round_trips() -> Result<(), serde_json::Error> {
         let event = WorkflowEvent::LocalActivityFailed {
             activity_id: ActivityExecId::new(),
             error: "db connection refused".into(),
             attempt: 3,
+            retry_delay_ms: None,
         };
         let json = serde_json::to_string(&event)?;
         let back: WorkflowEvent = serde_json::from_str(&json)?;
@@ -2008,6 +2062,7 @@ mod tests {
                 activity_id: ActivityExecId::new(),
                 error: "transient".into(),
                 attempt: 1,
+                retry_delay_ms: None,
             },
             WorkflowEvent::LocalActivityExhausted {
                 activity_id: ActivityExecId::new(),

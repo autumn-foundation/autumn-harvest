@@ -10,7 +10,7 @@ use super::history_cap::HistoryCapBreach;
 use super::kept_local::KeptLocalAttempt;
 use super::registry::HandlerRegistry;
 use super::retry_timing::{
-    local_policy_delay, local_retry_delay, owed_local_backoff, secs_since_last_local_failure,
+    delay_millis, last_local_failure, local_policy_delay, local_retry_delay, owed_local_backoff,
 };
 use super::side_effects::emit_update_result_metrics;
 use super::strikes::handler_panic_activity_envelope;
@@ -819,15 +819,23 @@ pub(super) async fn run_local_activity_inline(
     // A pause or a crash can end a cycle between a failed attempt and its
     // backoff. The resumed cycle then waits the rest of that backoff, from
     // the stored time of the failure. A backoff that passed costs nothing.
+    // The event keeps the resolved delay. An event from before that field
+    // has none, so the policy delay stands in for it.
     if start_attempt > 1 {
-        let policy_delay = local_policy_delay(
-            run.retry_policy.as_ref(),
-            exec_id,
-            run.activity_id,
-            start_attempt - 1,
-        );
-        let elapsed = secs_since_last_local_failure(conn, exec_id).await?;
-        if let Some(wait) = policy_delay.and_then(|delay| owed_local_backoff(delay, elapsed)) {
+        let last = last_local_failure(conn, exec_id).await?;
+        let delay = last
+            .as_ref()
+            .and_then(|failure| failure.retry_delay)
+            .or_else(|| {
+                local_policy_delay(
+                    run.retry_policy.as_ref(),
+                    exec_id,
+                    run.activity_id,
+                    start_attempt - 1,
+                )
+            });
+        let elapsed = last.map(|failure| failure.elapsed_secs);
+        if let Some(wait) = delay.and_then(|delay| owed_local_backoff(delay, elapsed)) {
             tokio::time::sleep(wait).await;
             if owning_execution_is_paused(conn, exec_id).await? {
                 return Ok(LocalActivityInlineOutcome::Paused(all_new_events));
@@ -1048,10 +1056,27 @@ pub(super) async fn run_local_activity_inline(
                 let stored_error = typed
                     .as_ref()
                     .map_or_else(|| error.clone(), |f| f.message.clone());
+                // Issue #744 (PR #1140): honor an ActivityFailure::retry_after
+                // hint for local activities too, clamped to the configured
+                // ceiling. The backoff of the registered RetryPolicy alone would
+                // silently ignore a downstream-supplied delay hint. The event
+                // keeps the resolved delay, so a resumed cycle waits the same.
+                let retry_delay = if terminal_attempt {
+                    None
+                } else {
+                    let policy_delay = local_policy_delay(
+                        run.retry_policy.as_ref(),
+                        exec_id,
+                        run.activity_id,
+                        attempt,
+                    );
+                    local_retry_delay(policy_delay, typed.as_ref(), registry.retry_after_ceiling)
+                };
                 let failed_event = WorkflowEvent::LocalActivityFailed {
                     activity_id: run.activity_id,
                     error: stored_error.clone(),
                     attempt,
+                    retry_delay_ms: retry_delay.filter(|d| !d.is_zero()).map(delay_millis),
                 };
 
                 if terminal_attempt {
@@ -1160,19 +1185,7 @@ pub(super) async fn run_local_activity_inline(
                     return Ok(LocalActivityInlineOutcome::Paused(all_new_events));
                 }
 
-                // Issue #744 (PR #1140): honor an ActivityFailure::retry_after
-                // hint for local activities too, clamped to the configured
-                // ceiling. The backoff of the registered RetryPolicy alone would
-                // silently ignore a downstream-supplied delay hint.
-                let policy_delay = local_policy_delay(
-                    run.retry_policy.as_ref(),
-                    exec_id,
-                    run.activity_id,
-                    attempt,
-                );
-                if let Some(delay) =
-                    local_retry_delay(policy_delay, typed.as_ref(), registry.retry_after_ceiling)
-                {
+                if let Some(delay) = retry_delay {
                     tokio::time::sleep(delay).await;
                 }
                 // A pause can also land in the backoff. No marker then comes

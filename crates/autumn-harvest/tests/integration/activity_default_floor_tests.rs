@@ -485,6 +485,7 @@ async fn seed_local_activity_in_progress(
                 activity_id,
                 error: "attempt 1 failed (pre-crash)".to_string(),
                 attempt: 1,
+                retry_delay_ms: None,
             },
         ],
         0,
