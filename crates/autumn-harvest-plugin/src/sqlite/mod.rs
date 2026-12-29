@@ -1251,17 +1251,17 @@ fn control_store_path(
     if !shared {
         return Ok(path.to_path_buf());
     }
-    state
-        .config()
-        .database
-        .url
-        .as_deref()
-        .and_then(sqlite_file_of)
-        .ok_or_else(|| {
-            AutumnError::service_unavailable_msg(
-                "harvest.sqlite.shared_control needs a file-backed SQLite database.url",
-            )
-        })
+    shared_store_file(&state.config().database).ok_or_else(|| {
+        AutumnError::service_unavailable_msg(
+            "harvest.sqlite.shared_control needs a file-backed SQLite database.url",
+        )
+    })
+}
+
+/// The file of the control database that the app writes, or `None` when it
+/// is not a SQLite file. `primary_url` comes before `url`.
+fn shared_store_file(database: &autumn_web::config::DatabaseConfig) -> Option<PathBuf> {
+    database.effective_primary_url().and_then(sqlite_file_of)
 }
 
 /// The file a SQLite URL names, or `None` for an in-memory database.
@@ -3950,6 +3950,34 @@ mod tests {
         assert!(extract(state.clone()).await.is_ok());
         cell.clear();
         assert!(extract(state).await.is_err());
+    }
+
+    /// The shared control stores open the control database that the app
+    /// writes: `primary_url` first, then `url`.
+    #[test]
+    fn the_shared_control_stores_follow_the_primary_url() {
+        let config =
+            |url: Option<&str>, primary: Option<&str>| autumn_web::config::DatabaseConfig {
+                url: url.map(str::to_owned),
+                primary_url: primary.map(str::to_owned),
+                ..Default::default()
+            };
+        assert_eq!(
+            shared_store_file(&config(None, Some("sqlite:///srv/control.db"))),
+            Some(PathBuf::from("/srv/control.db"))
+        );
+        assert_eq!(
+            shared_store_file(&config(
+                Some("sqlite:///srv/other.db"),
+                Some("sqlite:///srv/control.db")
+            )),
+            Some(PathBuf::from("/srv/control.db"))
+        );
+        assert_eq!(
+            shared_store_file(&config(Some("sqlite:///srv/control.db"), None)),
+            Some(PathBuf::from("/srv/control.db"))
+        );
+        assert_eq!(shared_store_file(&config(None, None)), None);
     }
 
     /// An archiver that accepts each document.
