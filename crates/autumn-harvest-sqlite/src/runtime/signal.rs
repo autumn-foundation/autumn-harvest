@@ -258,6 +258,7 @@ impl SqliteRuntime {
             idempotency_key,
             tenant,
             queue,
+            load_shed,
         } = request;
         // The depth cap binds an attach too. Each check below recurses over a
         // payload, or drops it by recursion on a refusal.
@@ -325,7 +326,10 @@ impl SqliteRuntime {
                     .as_ref()
                     .map(crate::runtime::WorkflowPolicy::admission),
                 frozen_keys: None,
+                // The gate ran before the attach decision. Only a created
+                // run meets the shedder, as on Postgres.
                 gated: None,
+                shed: self.load_shedder.as_deref().filter(|_| load_shed),
                 mint: effects.mint,
                 superseded: Fire::All(&effects),
                 metrics: effects.metrics,

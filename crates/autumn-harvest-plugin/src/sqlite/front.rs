@@ -218,6 +218,10 @@ pub struct WireStartOptions {
     /// the keyless start that the older build ran.
     #[serde(default)]
     idempotency_key: Option<String>,
+    /// A row of an older build has no flag. It reads as `false`, which
+    /// sheds no start, as the older build did.
+    #[serde(default)]
+    load_shed: bool,
     /// A row of an older build has no priority. It reads as `None`, the
     /// default priority that the older build ran.
     #[serde(default)]
@@ -242,6 +246,7 @@ impl From<StartOptions> for WireStartOptions {
             start_source,
             start_source_ref,
             idempotency_key,
+            load_shed,
             priority,
             fairness_key,
         } = options;
@@ -257,6 +262,7 @@ impl From<StartOptions> for WireStartOptions {
             start_source,
             start_source_ref,
             idempotency_key,
+            load_shed,
             priority,
             fairness_key,
         }
@@ -277,6 +283,7 @@ impl From<WireStartOptions> for StartOptions {
             start_source,
             start_source_ref,
             idempotency_key,
+            load_shed,
             priority,
             fairness_key,
         } = wire;
@@ -292,6 +299,7 @@ impl From<WireStartOptions> for StartOptions {
             start_source,
             start_source_ref,
             idempotency_key,
+            load_shed,
             priority,
             fairness_key,
         }
@@ -631,6 +639,8 @@ front_writes! {
     ReadRampSteps(super::ramp_guard::ReadRampSteps),
     /// A fleet read of one file, for a slot of another host.
     ReadFile(super::owned_reads::ReadFile),
+    /// The load shed sampler read of the oldest-pending ages, for each file.
+    ReadOldestPendingAges(super::load_shed::ReadOldestPendingAges),
     /// `POST /admin/build-routing/compat`, for each file.
     DeclareBuildCompat(forwarded::DeclareBuildCompat),
     /// `DELETE /admin/build-routing/compat/{build_id}/{compat_with}`, for
@@ -1488,6 +1498,11 @@ enum Refusal {
         limit: u64,
         current: u64,
     },
+    LoadShed {
+        queue: String,
+        oldest_pending_age_secs: u64,
+        retry_after_secs: u64,
+    },
     UpdateRejected {
         execution_id: ExecutionId,
         name: String,
@@ -1613,6 +1628,15 @@ impl Refusal {
                 limit: *limit,
                 current: *current,
             },
+            SqliteError::LoadShed {
+                queue,
+                oldest_pending_age_secs,
+                retry_after_secs,
+            } => Self::LoadShed {
+                queue: queue.clone(),
+                oldest_pending_age_secs: *oldest_pending_age_secs,
+                retry_after_secs: *retry_after_secs,
+            },
             SqliteError::UpdateRejected {
                 execution_id,
                 name,
@@ -1716,6 +1740,15 @@ impl Refusal {
                 resource,
                 limit,
                 current,
+            },
+            Self::LoadShed {
+                queue,
+                oldest_pending_age_secs,
+                retry_after_secs,
+            } => SqliteError::LoadShed {
+                queue,
+                oldest_pending_age_secs,
+                retry_after_secs,
             },
             Self::UpdateRejected {
                 execution_id,
@@ -2609,6 +2642,11 @@ mod tests {
                 limit: 1,
                 current: 1,
             }),
+            sqlite(SqliteError::LoadShed {
+                queue: "payments".to_owned(),
+                oldest_pending_age_secs: 90,
+                retry_after_secs: 7,
+            }),
             sqlite(SqliteError::UpdateRejected {
                 execution_id: exec,
                 name: "rename".to_owned(),
@@ -2921,6 +2959,7 @@ mod tests {
             .start_source(autumn_harvest::StartSource::Api)
             .start_source_ref("ref-1")
             .idempotency_key("key-1")
+            .shed_on_load()
             .priority(autumn_harvest::types::Priority::High)
             .fairness_key("acme");
         let op = FrontOp::Start {
@@ -2945,6 +2984,7 @@ mod tests {
             start_source,
             start_source_ref,
             idempotency_key,
+            load_shed,
             priority,
             fairness_key,
         } = options.into();
@@ -2959,6 +2999,7 @@ mod tests {
         assert_eq!(start_source, sent.start_source);
         assert_eq!(start_source_ref, sent.start_source_ref);
         assert_eq!(idempotency_key, sent.idempotency_key);
+        assert_eq!(load_shed, sent.load_shed);
         assert_eq!(priority, sent.priority);
         assert_eq!(fairness_key, sent.fairness_key);
     }
@@ -3084,6 +3125,7 @@ mod tests {
                 queue: None,
                 start_source: Some(autumn_harvest::StartSource::Webhook),
                 start_source_ref: Some("delivery-7".to_owned()),
+                load_shed: false,
             })
             .await
             .expect("the front signal-with-start");
@@ -3127,6 +3169,7 @@ mod tests {
                 update_id: autumn_harvest::UpdateId::new(),
                 idempotency_key: None,
                 queue: None,
+                load_shed: false,
             })
             .await
             .expect_err("a paused run refuses the update");
@@ -3199,6 +3242,7 @@ mod tests {
             update_id: autumn_harvest::UpdateId::new(),
             idempotency_key: None,
             queue: None,
+            load_shed: false,
         });
         let mut row = serde_json::to_value(&op).unwrap();
         assert_eq!(FrontOp::erase_json(&mut row), 2, "{row}");

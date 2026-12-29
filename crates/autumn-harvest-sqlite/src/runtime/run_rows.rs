@@ -382,6 +382,7 @@ pub(super) fn start_retry(
             admission: None,
             frozen_keys: None,
             gated: None,
+            shed: None,
             mint,
             superseded: super::completion::Fire::Off,
             metrics,

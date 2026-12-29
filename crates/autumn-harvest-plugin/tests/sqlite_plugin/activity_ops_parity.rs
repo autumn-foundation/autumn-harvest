@@ -34,7 +34,7 @@ async fn ops_hung(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
 static FLAKY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// Fails on its first call, then backs off for a minute.
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn ops_flaky(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     if FLAKY_CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
         return Err("transient".to_owned());

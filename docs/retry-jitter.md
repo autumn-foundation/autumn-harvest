@@ -79,14 +79,11 @@ panic together.
 
 ## SQLite
 
-The retry jitter of a dispatched activity is a gap of the SQLite backend.
-A `RetryPolicy` with `JitterPolicy::Full`, `Equal` or `Decorrelated` waits
-the base delay of the policy there. Postgres applies the seeded jitter. A
-local activity and a workflow retry take the seeded jitter on both
-backends. Several plugin processes can share the tasks of one SQLite
-queue, so many failed tasks can retry at one time. Issue #3195 ports the
-jitter. See
-[the SQLite gaps](sqlite-backend.md#12-gaps-and-follow-ups).
+A dispatched activity, a local activity and a workflow retry take the
+seeded jitter on both backends. The seed of a dispatched activity comes
+from the run id and the activity id, as on Postgres. So two runs that fail
+at one time retry at different times, and a retry of one activity waits
+the same delay on both backends.
 
 ## Cron schedule fire jitter
 

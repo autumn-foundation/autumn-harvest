@@ -1134,9 +1134,12 @@ refused. The plugin ramp guard judges the merged counts of each file with
 slot of another host answers the guard through its owner. See
 [Build ramp guard](operations/build-ramp-guard.md#sqlite).
 
-Load shedding is a gap on this backend (#3195). The `load_shed` option
-stores its config and sheds no start. See
-[§12](#12-gaps-and-follow-ups) and
+Load shedding runs on this backend. `SqliteReader::oldest_pending_ages`
+reads the backlog age of each queue of one file. The plugin sampler reads
+each file, and each runtime checks the process shedder in the start
+transaction of an API create. A start asks for the check with
+`StartOptions::shed_on_load`, or with the `load_shed` field of a
+with-start call. See
 [Automatic load shedding](operations/load-shedding.md#sqlite).
 
 The insert of a run stores its build in `assigned_build_id`. A fresh start,
@@ -1839,8 +1842,13 @@ the Postgres cancel route does. A start that replaces a live prior records
 the `cancelled` terminal of the prior. None of them records a duration or
 a history size. The Postgres routes, the history ceiling scan and the
 Postgres start record none either. A session acquire with an input that
-is not a session id fails the run. Neither backend records a
-terminal status for that failure. Each start path counts: a start, a
+is not a session id fails the run. Both backends record the `failed`
+terminal for it, with no duration, and report its unfinished update
+handlers. A parent-close cascade records the terminal of each detached
+child that it closes: `cancelled` for `RequestCancel` and `terminated` for
+`Terminate`. The Postgres cascade records the same, on one shard and
+across shards. It reports the unfinished update handlers of the child
+too. Each start path counts: a start, a
 delayed start, a signal-with-start, an update-with-start, a child, a successor, a
 fork, a reset, a rerun, a schedule run and a DAG run. Each start writes a
 marker on the run row, and the first drive clears it before the body runs.

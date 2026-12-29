@@ -255,13 +255,34 @@ impl SqliteRuntime {
     ///
     /// A pending cancel ends a run that no drive can advance. The failed
     /// cycle records no terminal, so the seal records it here. The Postgres
-    /// cancel route records the same terminal and no duration. The watch of
+    /// cancel route records the same terminal and no duration. An acquire
+    /// input that is not a session id fails the run. The Postgres worker
+    /// records the `failed` terminal for it, and no duration. The watch of
     /// the cycle reports the unfinished update handlers of the run, so this
     /// call reports none.
     pub(super) fn record_seal_after_error(&self, exec: ExecutionId, status: WorkflowStatus) {
         if let Some((workflow_name, queue)) = self.record_seal_start(exec) {
             emit_workflow_terminal(self.metrics.as_ref(), &workflow_name, &queue, status);
         }
+    }
+
+    /// Record the terminal counter of a detached child that a parent-close
+    /// cascade closed, and report its unfinished update handlers.
+    ///
+    /// Postgres records both after the commit of the cascade. A child that no
+    /// cycle drove records its start first, as [`Self::record_call_seal`]
+    /// does.
+    pub(super) fn record_cascade_closed(
+        &self,
+        exec: ExecutionId,
+        workflow_name: &str,
+        queue: &str,
+        status: WorkflowStatus,
+    ) {
+        if let Err(error) = self.record_first_cycle(exec, workflow_name, true) {
+            tracing::warn!(%exec, %error, "the start marker of a cascaded child could not be cleared");
+        }
+        self.record_closed(exec, workflow_name, queue, status);
     }
 
     /// Clear the start marker of a sealed run, and record its start if no

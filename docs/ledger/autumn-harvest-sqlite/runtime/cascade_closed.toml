@@ -1,0 +1,22 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/runtime/cascade_closed.rs`. See `docs/ledger/README.md`.
+
+["drain"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_cascade_closed"]
+measured = "unmeasured"
+
+["installed"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_cascade_closed", "sqlite_temp_master"]
+measured = "unmeasured"
+
+["record"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_cascade_closed", "harvest_executions"]
+measured = "unmeasured"

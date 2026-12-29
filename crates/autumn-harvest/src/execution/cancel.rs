@@ -36,7 +36,7 @@ use crate::types::ExecutionId;
 pub(super) async fn inline_cancel(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
-    deferred_checks: &mut Vec<(ExecutionId, String)>,
+    deferred_checks: &mut Vec<crate::execution::DeferredCheck>,
     // Issue #1243: `WorkflowCancelled.reason` is a plain string, never a
     // payload-bearing field. Every write still takes the configured registry
     // uniformly. No call site needs a payload/no-payload judgement call.
@@ -99,7 +99,7 @@ pub(super) async fn inline_cancel(
         String::new()
     };
     if !workflow_name.is_empty() {
-        deferred_checks.push((exec_id, workflow_name));
+        deferred_checks.push(super::DeferredCheck::new(exec_id, workflow_name));
     }
     deferred_checks.extend(closed_children);
 
@@ -230,7 +230,7 @@ pub async fn cancel_workflow_execution_collect(
 pub type CancelCollected = (
     CancelledWorkflowExecution,
     Vec<DeferredTriggerStart>,
-    Vec<(ExecutionId, String)>,
+    Vec<crate::execution::DeferredCheck>,
     Option<(String, String)>,
 );
 
@@ -544,7 +544,10 @@ async fn cancel_workflow_execution_collect_mode(
 
     let mut deferred_checks = Vec::new();
     let cancel_metrics = if cancel_result.newly_cancelled {
-        deferred_checks.push((exec_id, cancel_result.workflow_name.clone()));
+        deferred_checks.push(super::DeferredCheck::new(
+            exec_id,
+            cancel_result.workflow_name.clone(),
+        ));
         Some((
             cancel_result.workflow_name.clone(),
             cancel_result.queue_name.clone(),

@@ -227,6 +227,7 @@ pub(super) async fn process_activity_task(
                 worker_id,
                 exec_id,
                 session_slots_in_use,
+                registry.telemetry().metrics.as_ref(),
                 registry.payload_codecs(),
             )
             .await,

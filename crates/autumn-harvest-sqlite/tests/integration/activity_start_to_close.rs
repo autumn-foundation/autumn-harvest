@@ -291,3 +291,166 @@ async fn raw_path_honors_registered_default_start_to_close() {
         "an over-budget raw-path body must NOT record ActivityCompleted (RED pre-fix):\n{history:?}"
     );
 }
+
+// ── A start-to-close overrun retries per the retry policy (ADR 0005) ─────────────
+//
+// The bug (#3195): this backend sealed the first overrun with a terminal
+// `ActivityTimedOut { StartToClose }`. Postgres retries a start-to-close
+// timeout per the retry policy. So a body that hung once and then ran fast
+// failed here and completed on Postgres.
+
+#[activity(start_to_close = "30s", retry = autumn_harvest::policy::RetryPolicy::fixed(3, Duration::ZERO))]
+async fn hangs_once(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[workflow]
+async fn hangs_once_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
+    match ctx
+        .execute_activity_with_opts::<_, i64>(
+            &hangs_once_info(),
+            n,
+            None,
+            None,
+            Some(Duration::from_millis(20)),
+        )
+        .await
+    {
+        Ok(v) => Ok(format!("ran {v}")),
+        Err(HarvestError::Timeout { timeout_type, .. }) => Ok(format!("timed out {timeout_type}")),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+/// A body that sleeps 60 ms on each call below `slow_calls`, then returns at
+/// once. It counts its calls in `calls`.
+fn slow_then_fast(
+    calls: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    slow_calls: usize,
+) -> ActivitySpec {
+    let calls = std::sync::Arc::clone(calls);
+    ActivitySpec::new(3, move |input: serde_json::Value| {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < slow_calls {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        Ok(json!(input.as_i64().unwrap_or_default()))
+    })
+}
+
+/// The attempt audit rows of `exec` for `name`: (attempt, error).
+fn attempt_rows(rt: &SqliteRuntime, exec: ExecutionId, name: &str) -> Vec<(u32, Option<String>)> {
+    rt.activity_attempts(exec, name)
+        .unwrap()
+        .into_iter()
+        .map(|a| (a.attempt, a.result.err()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_start_to_close_overrun_retries_and_the_next_attempt_completes() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&hangs_once_wf_info());
+    rt.register_activity_raw("hangs_once", slow_then_fast(&calls, 1));
+    let exec = rt.start_workflow("hangs_once_wf", json!(4)).unwrap();
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == "ran 4"),
+        "the overrun retries, and the fast second attempt completes; got {state:?}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let history = rt.load_history(exec).unwrap();
+    assert!(
+        !history
+            .iter()
+            .any(|e| matches!(e, WorkflowEvent::ActivityTimedOut { .. })),
+        "a retried overrun appends no event:\n{history:?}"
+    );
+    assert_eq!(
+        attempt_rows(&rt, exec, "hangs_once"),
+        [
+            (1, Some("timeout: StartToClose for hangs_once".to_owned())),
+            (2, None)
+        ],
+        "the overrun is a failed attempt with the Postgres error text"
+    );
+    let report = WorkflowReplayer::new()
+        .register_fn("hangs_once_wf", hangs_once_wf_info().handler)
+        .replay_from_events(history)
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn the_last_start_to_close_overrun_is_terminal() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&hangs_once_wf_info());
+    rt.register_activity_raw("hangs_once", slow_then_fast(&calls, usize::MAX));
+    let exec = rt.start_workflow("hangs_once_wf", json!(4)).unwrap();
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == "timed out StartToClose"),
+        "the third overrun uses the last attempt; got {state:?}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    let timed_out = rt
+        .load_history(exec)
+        .unwrap()
+        .into_iter()
+        .filter(|e| matches!(e, WorkflowEvent::ActivityTimedOut { .. }))
+        .count();
+    assert_eq!(timed_out, 1, "only the last attempt appends the timeout");
+}
+
+// A `non_retryable_errors` entry with the full timeout text keeps the overrun
+// terminal, as ADR 0005 says.
+#[activity(
+    start_to_close = "30s",
+    retry = autumn_harvest::policy::RetryPolicy {
+        non_retryable_errors: vec!["timeout: StartToClose for hangs_fatal".to_owned()],
+        ..autumn_harvest::policy::RetryPolicy::fixed(3, Duration::ZERO)
+    }
+)]
+async fn hangs_fatal(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[workflow]
+async fn hangs_fatal_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
+    match ctx
+        .execute_activity_with_opts::<_, i64>(
+            &hangs_fatal_info(),
+            n,
+            None,
+            None,
+            Some(Duration::from_millis(20)),
+        )
+        .await
+    {
+        Ok(v) => Ok(format!("ran {v}")),
+        Err(HarvestError::Timeout { .. }) => Ok("timed out".to_owned()),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+#[tokio::test]
+async fn a_non_retryable_timeout_text_keeps_the_overrun_terminal() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&hangs_fatal_wf_info());
+    rt.register_activity_raw("hangs_fatal", slow_then_fast(&calls, 1));
+    let exec = rt.start_workflow("hangs_fatal_wf", json!(4)).unwrap();
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref v) if v == "timed out"),
+        "{state:?}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

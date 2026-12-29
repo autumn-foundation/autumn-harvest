@@ -27,11 +27,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use autumn_harvest::admission_gate::{
     AdmissionGate, AdmissionGateId, GateScope, MAX_ACTIVE_GATES, ProducerContractEntry,
     StartProducer, check_admission, reason_label, sentinel_gate_id,
 };
+use autumn_harvest::load_shed::LoadShedder;
 use autumn_harvest::shard::ShardRouter;
 use autumn_harvest::telemetry::MetricsRecorder;
 use jiff::Timestamp;
@@ -585,6 +587,32 @@ pub(in crate::runtime) fn check(
     })
 }
 
+/// Refuse a fresh start on `queue` that `shedder` sheds now.
+///
+/// A caller runs it after the admission gates, so a start that both refuse
+/// gets the gate error, as on Postgres. Only a caller that can act on
+/// `Retry-After` passes a shedder. A refusal counts one
+/// `harvest.load_shed.rejected` on `metrics`. `None` sheds nothing.
+///
+/// # Errors
+///
+/// [`SqliteError::LoadShed`] with the decision of the shedder.
+pub(in crate::runtime) fn shed(
+    shedder: Option<&LoadShedder>,
+    metrics: &dyn MetricsRecorder,
+    queue: &str,
+) -> SqliteResult<()> {
+    let Some(decision) = shedder.and_then(|shedder| shedder.check(queue, Instant::now())) else {
+        return Ok(());
+    };
+    metrics.record_load_shed_rejected(&decision.queue);
+    Err(SqliteError::LoadShed {
+        queue: decision.queue,
+        oldest_pending_age_secs: decision.oldest_pending_age_secs,
+        retry_after_secs: decision.retry_after_secs,
+    })
+}
+
 /// How often a pass records `harvest.admission.gates_active`, in
 /// milliseconds of the runtime clock. The Postgres gate refresh runs once a
 /// second.
@@ -653,6 +681,30 @@ impl SqliteRuntime {
     ) -> SqliteResult<()> {
         let owner = self.gate_owner(workflow_name);
         check_in!(self, &self.conn, workflow_name, run_queue(queue), owner)
+    }
+
+    /// [`shed`] a fresh start on the task queue `queue` with the shedder and
+    /// the recorder of this runtime. A run with no queue runs on `default`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`shed`].
+    pub(in crate::runtime) fn check_shed(&self, queue: Option<&str>) -> SqliteResult<()> {
+        shed(
+            self.load_shedder.as_deref(),
+            &*self.metrics,
+            run_queue(queue),
+        )
+    }
+
+    /// Set the load shedder of the process. `None` sheds no start.
+    ///
+    /// A fresh start of a caller that can act on `Retry-After` meets it
+    /// after the admission gates. The plugin shares one shedder over each
+    /// file of the process, and its sampler feeds it. See
+    /// `docs/operations/load-shedding.md`.
+    pub fn set_load_shedder(&mut self, shedder: Option<std::sync::Arc<LoadShedder>>) {
+        self.load_shedder = shedder;
     }
 
     /// Set the gate store of the fleet of this file. `None` removes it.

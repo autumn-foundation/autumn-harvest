@@ -123,6 +123,7 @@ impl Launcher<'_> {
             admission: self.admission,
             frozen_keys: None,
             gated: None,
+            shed: None,
             mint: self.effects.mint,
             superseded: Fire::All(&self.effects),
             metrics: self.effects.metrics,

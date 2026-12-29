@@ -190,14 +190,8 @@ pub async fn trigger_unified_dag(
     for start in deferred_starts {
         start.spawn();
     }
-    for (check_id, check_name) in deferred_checks {
-        let _ = crate::execution::check_and_report_unfinished_handlers(
-            &mut db,
-            check_id,
-            &check_name,
-            None,
-        )
-        .await;
+    for check in deferred_checks {
+        let _ = check.report(&mut db, None).await;
     }
     Ok(started)
 }

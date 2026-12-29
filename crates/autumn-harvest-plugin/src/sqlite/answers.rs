@@ -456,6 +456,7 @@ async fn compensation(
         queue: None,
         start_source: None,
         start_source_ref: None,
+        load_shed: false,
     };
     let (response, error) = signal_with_start_outcome(&handle, request).await;
     audit_delivery(&state, &audit, error.as_deref()).await;

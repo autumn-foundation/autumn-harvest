@@ -15,3 +15,11 @@ kind = ["read"]
 tables = ["harvest_timers"]
 measured = "docs/performance-mixed-suspension-timer-batch.md"
 plan = "docs/ledger/plans/autumn-harvest/worker.md"
+
+["secs_since_last_local_failure"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/worker.md"

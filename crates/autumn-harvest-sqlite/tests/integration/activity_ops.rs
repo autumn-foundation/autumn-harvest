@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use autumn_harvest::policy::RetryPolicy;
+use autumn_harvest::policy::{JitterPolicy, RetryPolicy};
 use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{ActivitySpec, SqliteError, SqliteRuntime};
 use serde_json::json;
@@ -27,7 +27,7 @@ use super::dispatch_support::{
 // ── Fixtures ─────────────────────────────────────────────────────────────────
 
 /// A 60 s fixed backoff, so a failed attempt waits a minute.
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)).with_jitter(JitterPolicy::None))]
 async fn flaky(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }

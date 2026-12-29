@@ -354,6 +354,7 @@ async fn an_entity_agent_runs_through_signal_with_start() {
             queue: None,
             start_source: None,
             start_source_ref: None,
+            load_shed: false,
         })
         .await
         .unwrap();

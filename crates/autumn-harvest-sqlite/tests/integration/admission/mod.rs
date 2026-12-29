@@ -12,6 +12,7 @@ mod debounce;
 mod gates;
 mod gates_active;
 mod llm_budget;
+mod load_shed;
 mod max_input;
 mod quota;
 mod status;
