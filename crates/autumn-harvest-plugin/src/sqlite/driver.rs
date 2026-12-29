@@ -298,6 +298,23 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// The queues that a driver of this process claims and decides in its
+    /// own file. `None` means each queue.
+    ///
+    /// In slot mode, they are the queues of the task market. A single file
+    /// keeps the queues of a driver with no market: with no queue list,
+    /// its driver serves each queue, as before the market. With a list,
+    /// the market takes the tasks of each other queue.
+    pub(crate) fn driver_queues(&self) -> Option<Vec<String>> {
+        match self.relay.as_ref() {
+            Some(relay) if relay.routes() => relay
+                .market()
+                .map(|market| market.served().to_vec())
+                .or_else(|| self.served_queues.clone()),
+            _ => self.served_queues.clone(),
+        }
+    }
+
     /// A registry with no definition, for a test.
     #[cfg(test)]
     pub fn empty() -> Self {
@@ -1282,11 +1299,7 @@ impl Driver {
         // With a task market, the driver claims and decides only the served
         // queues. The market takes each other task and decision.
         let market = registry.relay.as_ref().and_then(|relay| relay.market());
-        runtime.set_served_queues(
-            market
-                .map(|market| market.served().to_vec())
-                .or_else(|| registry.served_queues.clone()),
-        );
+        runtime.set_served_queues(registry.driver_queues());
         runtime.set_decision_market(market.is_some());
         // The first market sync adopts the claimed decisions of the file.
         // Until then a keyed run of this driver waits. So does an inline
@@ -1655,8 +1668,10 @@ fn after_pass(runtime: &mut SqliteRuntime, hub: &StreamHub, relay: Option<&Relay
         return true;
     }
     if let Some((relay, own)) = relay {
-        relay.pass(runtime, own);
-        relay.children(runtime, own);
+        if relay.routes() {
+            relay.pass(runtime, own);
+            relay.children(runtime, own);
+        }
         if let Some(market) = relay.market() {
             market.pass(runtime, own);
         }

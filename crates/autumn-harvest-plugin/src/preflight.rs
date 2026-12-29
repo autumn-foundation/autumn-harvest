@@ -33,7 +33,7 @@ pub enum PreflightStatus {
 }
 
 impl PreflightStatus {
-    const fn rank(self) -> u8 {
+    pub(crate) const fn rank(self) -> u8 {
         match self {
             Self::Pass => 0,
             Self::Warn => 1,

@@ -38,8 +38,8 @@ use axum::middleware;
 use axum::routing::get;
 use serde_json::{Value, json};
 
-use super::HarvestSqlite;
 use super::api::ApiState;
+use super::{HarvestSqlite, HarvestSqliteError};
 use crate::api::{EffectiveConfigResponse, HarvestApiState};
 use crate::overrides_api::{
     OverridesView, ScheduleOverrideEntry, activity_default_entries, run_default_entries,
@@ -339,6 +339,7 @@ fn usage_shard_row(row: UsageRow) -> UsageShardRow {
 async fn preflight(State(state): State<ApiState>) -> Result<Json<PreflightReport>, AutumnError> {
     let handle = state.handle()?;
     // The checks read the file of the request, as the shard of that file.
+    // In slot mode the control route reads each slot file too.
     let shard = super::fanout::shard_of(&state, &handle);
     let api_reachability = api_reachability(&handle);
     let catalog_consistency = catalog_consistency(&handle);
@@ -346,44 +347,39 @@ async fn preflight(State(state): State<ApiState>) -> Result<Json<PreflightReport
         crate::preflight::retention_visibility_of(Some(&handle.retention().status().config));
     let admin_auth_boundary = crate::preflight::check_admin_auth_boundary(&state.flags);
     let file_checks = tokio::time::timeout(crate::preflight::DB_CHECK_BUDGET, async {
-        let driver = driver_facts(&handle).await;
-        (
-            migrations(&handle, shard).await,
-            driver_checks(&state, &handle, shard, &driver).await,
-            schedule_resolvability(&handle, shard, &driver).await,
-            dlq_read_access(&handle, shard).await,
-            driver,
-        )
+        let own = checks_of_file(&state, &handle, shard).await;
+        let (others, skipped) = checks_of_slot_files(&state, shard).await;
+        (own, others, skipped)
     })
     .await;
     let mut checks = vec![api_reachability];
-    let (dlq, history_policy) =
-        if let Ok((migrations, (shards, writer_lock), schedules, dead_letters, driver)) =
-            file_checks
-        {
-            checks.extend([
-                migrations,
-                shards,
-                writer_lock,
-                catalog_consistency,
-                schedules,
-            ]);
-            (
-                Some(dead_letters),
-                driver.ok().flatten().map(|facts| facts.history_policy),
-            )
-        } else {
-            checks.push(check(
-                "file_checks",
-                PreflightStatus::Fail,
-                "the checks that read the Harvest file did not finish in the budget",
-                Some("Check the disk of the Harvest file and the driver task of the plugin."),
-                Vec::new(),
-                json!({ "budget_secs": crate::preflight::DB_CHECK_BUDGET.as_secs() }),
-            ));
-            checks.push(catalog_consistency);
-            (None, None)
-        };
+    let (dlq, history_policy) = if let Ok((own, others, skipped)) = file_checks {
+        let history_policy = own
+            .driver
+            .as_ref()
+            .ok()
+            .and_then(|facts| facts.as_ref().map(|facts| facts.history_policy));
+        let merged = MergedChecks::of(own, others, &skipped);
+        checks.extend([
+            merged.migrations,
+            merged.shards,
+            merged.writer_lock,
+            catalog_consistency,
+            merged.schedules,
+        ]);
+        (Some(merged.dead_letters), history_policy)
+    } else {
+        checks.push(check(
+            "file_checks",
+            PreflightStatus::Fail,
+            "the checks that read the Harvest file did not finish in the budget",
+            Some("Check the disk of the Harvest file and the driver task of the plugin."),
+            Vec::new(),
+            json!({ "budget_secs": crate::preflight::DB_CHECK_BUDGET.as_secs() }),
+        ));
+        checks.push(catalog_consistency);
+        (None, None)
+    };
     checks.push(worker_coverage(&state, &handle, shard).await);
     checks.extend(dlq);
     checks.push(retention_visibility);
@@ -391,6 +387,179 @@ async fn preflight(State(state): State<ApiState>) -> Result<Json<PreflightReport
     checks.push(history_ceiling(&state, &handle, history_policy));
     checks.push(crate::preflight::check_scanner_liveness());
     Ok(Json(crate::preflight::report_of(checks)))
+}
+
+/// The checks that read one Harvest file, and the facts of its driver.
+struct FileChecks {
+    migrations: PreflightCheckResult,
+    shards: PreflightCheckResult,
+    writer_lock: PreflightCheckResult,
+    schedules: PreflightCheckResult,
+    dead_letters: PreflightCheckResult,
+    driver: Result<Option<DriverFacts>, String>,
+}
+
+/// Run the file checks on the file of `handle`, as the shard `shard`.
+async fn checks_of_file(state: &ApiState, handle: &HarvestSqlite, shard: i32) -> FileChecks {
+    let driver = driver_facts(handle).await;
+    let (shards, writer_lock) = driver_checks(state, handle, shard, &driver).await;
+    FileChecks {
+        migrations: migrations(handle, shard).await,
+        shards,
+        writer_lock,
+        schedules: schedule_resolvability(handle, shard, &driver).await,
+        dead_letters: dlq_read_access(handle, shard).await,
+        driver,
+    }
+}
+
+/// Run the file checks on each slot file of a slot fleet, other than the
+/// file of `own`. Outside slot mode, and on a slot route, there is none.
+///
+/// A slot with no file holds no row, so it has no check. A slot of another
+/// host is skipped: its owner runs its checks. The skip names the slot. A
+/// file that does not open is skipped with its error.
+async fn checks_of_slot_files(
+    state: &ApiState,
+    own: i32,
+) -> (Vec<FileChecks>, Vec<(i32, HarvestSqliteError)>) {
+    let mut checked = Vec::new();
+    let mut skipped = Vec::new();
+    if !super::fanout::slot_mode(state) || super::api::request_file().is_some() {
+        return (checked, skipped);
+    }
+    let mut files = super::fanout::files(state, false);
+    while let Some(super::fanout::ShardFile { shard_id, file }) = files.next().await {
+        if shard_id == own {
+            continue;
+        }
+        match file {
+            Ok(Some(handle)) => checked.push(checks_of_file(state, &handle, shard_id).await),
+            Ok(None) => {}
+            Err(error) => skipped.push((shard_id, error)),
+        }
+    }
+    (checked, skipped)
+}
+
+/// One check of each name over the files of a preflight.
+struct MergedChecks {
+    migrations: PreflightCheckResult,
+    shards: PreflightCheckResult,
+    writer_lock: PreflightCheckResult,
+    schedules: PreflightCheckResult,
+    dead_letters: PreflightCheckResult,
+}
+
+impl MergedChecks {
+    /// Merge the checks of `own` and of `others`, and add each skipped slot
+    /// to the shard check.
+    ///
+    /// A slot of another host is a warning: its owner runs its checks. Any
+    /// other skip fails the shard check, as an unreachable Postgres shard
+    /// does.
+    fn of(own: FileChecks, others: Vec<FileChecks>, skipped: &[(i32, HarvestSqliteError)]) -> Self {
+        let mut files = vec![own];
+        files.extend(others);
+        let mut shards = Vec::new();
+        let mut migrations = Vec::new();
+        let mut writer_lock = Vec::new();
+        let mut schedules = Vec::new();
+        let mut dead_letters = Vec::new();
+        for file in files {
+            migrations.push(file.migrations);
+            shards.push(file.shards);
+            writer_lock.push(file.writer_lock);
+            schedules.push(file.schedules);
+            dead_letters.push(file.dead_letters);
+        }
+        shards.extend(
+            skipped
+                .iter()
+                .map(|(shard, error)| skipped_shard(*shard, error)),
+        );
+        Self {
+            migrations: merge_checks(migrations),
+            shards: merge_checks(shards),
+            writer_lock: merge_checks(writer_lock),
+            schedules: merge_checks(schedules),
+            dead_letters: merge_checks(dead_letters),
+        }
+    }
+}
+
+/// The shard check of a slot file that the preflight did not read.
+fn skipped_shard(shard: i32, error: &HarvestSqliteError) -> PreflightCheckResult {
+    let elsewhere = matches!(
+        error,
+        HarvestSqliteError::Fleet(autumn_web::db::fleet::FleetError::NotOwner { .. })
+    );
+    let (status, summary, remediation, row) = if elsewhere {
+        (
+            PreflightStatus::Warn,
+            "another host owns one or more slot files; the preflight of that host checks them",
+            "Run the preflight on the host that owns each slot.",
+            "skipped",
+        )
+    } else {
+        (
+            PreflightStatus::Fail,
+            "one or more configured shards are not readable and writable by the Harvest role",
+            "Check the path, the disk and the permissions of the Harvest file.",
+            "fail",
+        )
+    };
+    check(
+        "shard_availability",
+        status,
+        summary,
+        Some(remediation),
+        vec![shard],
+        json!({ "shards": [{
+            "shard_id": shard,
+            "status": row,
+            "readable": false,
+            "writable": false,
+            "error": error.to_string(),
+        }] }),
+    )
+}
+
+/// One check from the checks of one name, one for each file.
+///
+/// The status is the worst status. The summary, the remediation and the
+/// details come from the first check with that status. The affected shards
+/// join. When each check has a `shards` detail, the details hold every row.
+/// `checks` is never empty: each preflight reads the file of the request.
+fn merge_checks(mut checks: Vec<PreflightCheckResult>) -> PreflightCheckResult {
+    let worst = checks
+        .iter()
+        .enumerate()
+        .max_by_key(|(index, check)| (check.status.rank(), std::cmp::Reverse(*index)))
+        .map_or(0, |(index, _)| index);
+    let rows: Option<Vec<Value>> = checks
+        .iter()
+        .map(|check| {
+            check
+                .details
+                .get("shards")
+                .and_then(Value::as_array)
+                .cloned()
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|rows| rows.into_iter().flatten().collect());
+    let mut affected: Vec<i32> = checks
+        .iter()
+        .flat_map(|check| check.affected_shards.iter().copied())
+        .collect();
+    affected.sort_unstable();
+    affected.dedup();
+    let mut merged = checks.swap_remove(worst);
+    merged.affected_shards = affected;
+    if let (Some(rows), Some(details)) = (rows, merged.details.as_object_mut()) {
+        details.insert("shards".to_owned(), Value::Array(rows));
+    }
+    merged
 }
 
 /// What the driver of the file reports to the preflight.

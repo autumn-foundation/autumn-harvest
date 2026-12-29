@@ -34,7 +34,7 @@ pub use crate::dags::{
     dag_binds_one_upstream, dag_compensation, dag_condition, dag_gate_times_out_and_continues,
     dag_gate_times_out_and_fails, dag_map_collects_a_failure, dag_map_fail_fast_fails,
     dag_maps_and_fails_fast, dag_merges_upstreams, dag_signal_gate, dag_task_options,
-    dag_task_times_out, dag_trigger_rules,
+    dag_task_times_out, dag_templates_an_input, dag_trigger_rules,
 };
 
 fn err(e: impl std::fmt::Display) -> String {

@@ -630,7 +630,7 @@ directory `app.harvest-slots`.
   schema violations and quota fields included. A refusal that the driver
   renders keeps its problem code, its problem type and its field errors.
   So a quota refusal of a fork or a rerun has the same body on each
-  process. The audit row keeps the summary of the driver. A front needs a control database. See
+  process. The audit row keeps the summary of the driver. A front needs a control database. A single file with no `database.url` gets a control file beside the Harvest file. See
   [Front processes](sqlite-backend.md#front-processes-issue-2948).
 - **A front reads what the driver process stores.** These routes read the
   file through the reader of the front, so they answer as on the driver
@@ -962,9 +962,11 @@ Each file is one shard, and each row names the shard of its file:
   the same submission sends it again. A retry with another submission
   names the stored job and changes no file, as on Postgres. A status
   filter of the job list applies to the merged status of each job.
-- **Some routes stay on one file.** The canary probes and the preflight
-  checks read and write the file of the request. Each names the shard of
-  that file. Issue #2949 tracks the rest of the fan-out.
+- **The preflight reads each slot file.** `GET {api}/admin/preflight`
+  runs its file checks on the control file and on each slot file of this
+  host. A check names each slot file that fails it. A slot of another host
+  is a `warn` in `shard_availability`, because the preflight of its owner
+  checks it. A slot with no file holds no row, so it has no check.
 - **One process keeps one set of circuit breakers.** A Postgres worker
   process keeps one breaker registry for all of its shards. In slot mode
   the control file and each slot file of one process share one registry.
@@ -1792,7 +1794,7 @@ status codes. Both backends give the verdict with `finish` of
   registered requirements. Its first claim freezes them, as on Postgres.
 - A run has no workflow task row. A run that a drive has work for reports a
   `PENDING` workflow task, so it is not `no_pending_work`.
-- In a slot fleet, a task or a decision that waits in the task market is
+- In a slot fleet or a single file, a task or a decision that waits in the task market is
   `PENDING`. Its worker is a live registry row that lists its queue,
   registers its type and has the labels that it requires. With no such row
   the report is `activity_no_worker` or `workflow_no_worker`, with the
@@ -1925,6 +1927,9 @@ steps. Each body names the shard of each file that it reads.
   mount. A front runs no probe, because it writes through the driver of
   its sibling. A front does not know the scheduler state of that driver,
   so the schedule check fails only on a local driver with no scheduler.
+  In slot mode the file checks run on each slot file of the host too, as
+  a Postgres preflight runs them on each shard. Each merged check takes
+  the worst status and names each failed shard.
 
 ### Synthetic liveness canary
 
@@ -2247,8 +2252,8 @@ reads merge the files and name the diverged queues and pairs.
   waiter. That covers a mutex release for the first waiter of the key, the
   close of an awaited run, and a task that the driver can claim again after
   a backoff, a rate limit refill or an operator resume. A task that a
-  concurrency cap or a cost hold skips stays ready, so its run publishes on
-  each pass. A settle that rolls back, such as a child over its quota,
+  concurrency cap or a cost hold skips does not end the wait, so its run
+  publishes again only when the gate lets a task go. A settle that rolls back, such as a child over its quota,
   parks nothing, so the run tries again after its backoff.
 - A run has one decision at a time. Input that arrives while it is out
   waits for its verdict. A verdict whose local activity ran settles with
@@ -3584,7 +3589,7 @@ no-op would let an app believe a protection or a feature is on.
 | `harvest.sqlite.path`, `sqlite_per_tenant()` or `sqlite_slots` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_slots` together with `sqlite_per_tenant()` | both modes write slot keys to one wake table. See [Slot mode](#slot-mode) |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |
-| `harvest.worker_enabled = false` with no control database (no `database.url`) | [#3195](https://github.com/autumn-foundation/autumn-harvest/issues/3195): the boot fails with an error that names `database.url`. A front sends each write through the inbox of the control database, so it cannot run without one. Postgres has no such refusal. A role that turns off `harvest.worker`, `web` included, does not stop the driver ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)): only `harvest.worker_enabled = false` makes a front |
+| `harvest.worker_enabled = false` with per-tenant files and no control database (no `database.url`) | [#3195](https://github.com/autumn-foundation/autumn-harvest/issues/3195): the boot fails with an error that names `database.url`. A front sends each write through the inbox of the control database, so it cannot run without one. Postgres has no such refusal. A single file with no `database.url` keeps its inbox in a control file beside the Harvest file, so its front boots. A role that turns off `harvest.worker`, `web` included, does not stop the driver ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)): only `harvest.worker_enabled = false` makes a front |
 
 The `sqlite::parity` unit tests fail while the build refuses an option that
 `OPTION_GAPS` does not list with its issue. They cover the options of the

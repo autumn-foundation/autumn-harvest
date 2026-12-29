@@ -144,7 +144,25 @@ fn identifiers() {
     assert!(!is_identifier("2x"));
     assert!(!is_identifier("a-b"));
     assert!(!is_identifier("in"));
+    assert!(!is_identifier("is"));
+    assert!(!is_identifier("yield"));
     assert!(!is_identifier("upstream"));
+}
+
+/// The engine takes each name that `is_identifier` accepts. The test tries
+/// every short lowercase name, because `RESERVED` is a copy of the engine
+/// list and once missed `is`.
+#[test]
+fn a_condition_can_use_each_short_identifier() {
+    let letters = || (b'a'..=b'z').map(char::from);
+    let pairs = letters().flat_map(|a| letters().map(move |b| format!("{a}{b}")));
+    let refused: Vec<String> = letters()
+        .map(String::from)
+        .chain(pairs)
+        .filter(|name| is_identifier(name))
+        .filter(|name| Condition::compile(&format!("{name} != ()"), &[name.as_str()]).is_err())
+        .collect();
+    assert!(refused.is_empty(), "the engine refuses {refused:?}");
 }
 
 /// The `=` pin in `Cargo.toml` and the lock file name the release that

@@ -1127,3 +1127,283 @@ async fn an_expired_remote_claim_records_nothing_on_a_later_settle() {
     assert_eq!(spies.driver.of("attempt").len(), 1);
     assert_eq!(spies.driver.of("failed").len(), 1);
 }
+
+// ── Attempt metrics of a reclaimed claim ─────────────────────────────────────
+
+/// The detail of one attempt that a driver records, with no build.
+fn driver_attempt() -> String {
+    format!(
+        "{:?}@{}/remote",
+        ActivityStatus::Failed,
+        autumn_harvest::telemetry::BUILD_ID_LABEL_NONE
+    )
+}
+
+/// A started claim whose claimant died sends no result. The reclaim records
+/// one timed-out attempt on the driver, with the heartbeat timeout that the
+/// Postgres enforcer fires on such a task. The late result of the claim
+/// records nothing more. Twin of
+/// `activity_timeout_retry_tests::timeout_duration_counts_from_the_handler_start`,
+/// whose enforcer records one failed attempt for a handler that never
+/// answers.
+#[tokio::test]
+async fn a_reclaimed_started_claim_records_one_timed_out_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (_exec, task) = admitted(&mut rt, "paused_beat").await;
+
+    clock.advance(300);
+    assert!(rt.return_remote_task(&task.key()).unwrap());
+    assert_eq!(spies.driver.of("attempt"), [driver_attempt()]);
+    let failed = timed_out_failure(TimeoutType::Heartbeat);
+    assert_eq!(spies.driver.of("failed"), std::slice::from_ref(&failed));
+
+    let late = result_of(&task, Ok(json!(1)), 300);
+    settled_twice(&mut rt, &late).await;
+    assert!(!rt.return_remote_task(&task.key()).unwrap());
+    assert_eq!(spies.driver.of("attempt"), [driver_attempt()], "once");
+    assert_eq!(spies.driver.of("failed"), [failed]);
+}
+
+/// With no heartbeat timeout, the reclaim of a started claim records the
+/// start-to-close timeout that the Postgres enforcer fires.
+#[tokio::test]
+async fn a_reclaimed_claim_with_a_start_to_close_records_that_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (_exec, task) = admitted(&mut rt, "paused_attempt").await;
+
+    assert!(rt.return_remote_task(&task.key()).unwrap());
+    assert_eq!(spies.driver.of("attempt"), [driver_attempt()]);
+    assert_eq!(
+        spies.driver.of("failed"),
+        [timed_out_failure(TimeoutType::StartToClose)]
+    );
+}
+
+/// A reclaim records nothing for a claim that the Postgres enforcer never
+/// times out, or for a claim whose body never started. A Postgres orphan
+/// reclaim records nothing either. Twin of
+/// `poison_pill_tests::orphan_under_threshold_is_requeued`.
+#[tokio::test]
+async fn a_reclaim_with_no_attempt_timeout_or_no_start_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (_exec, task) = admitted(&mut rt, "paused_close").await;
+    assert!(rt.return_remote_task(&task.key()).unwrap());
+
+    let exec = rt
+        .start_workflow("paused_flow", json!("paused_beat"))
+        .unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let unstarted = rt
+        .publish_remote_tasks(16)
+        .unwrap()
+        .into_iter()
+        .find(|task| task.name == "paused_beat")
+        .expect("the beat task is published");
+    assert!(rt.return_remote_task(&unstarted.key()).unwrap());
+
+    assert_eq!(spies.driver.of("attempt"), [] as [String; 0]);
+    assert_eq!(spies.driver.of("failed"), [] as [String; 0]);
+}
+
+// ── The race of a market expiry and a serving process ──────────────────────
+
+/// Serve `task` with the handler of `info`, the breakers `breakers` and the
+/// recorder `metrics`, and run `settle` on the held records of the body.
+async fn served_held(
+    task: &RemoteTask,
+    info: &ActivityInfo,
+    breakers: &CircuitBreakerRegistry,
+    metrics: &Arc<dyn MetricsRecorder>,
+    settle: impl FnOnce(autumn_harvest_sqlite::RemoteRecords<'_>, &Arc<dyn MetricsRecorder>),
+) -> RemoteResult {
+    let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
+    let state = autumn_harvest::context::empty_shared_state();
+    let admission = autumn_harvest_sqlite::RemoteAdmission {
+        started_at: 0,
+        llm_budget: None,
+    };
+    let serve = autumn_harvest_sqlite::RemoteServe {
+        codecs: &codecs,
+        handler: &info.handler,
+        state: &state,
+        worker_id: "worker-a",
+        breakers,
+        admission: &admission,
+        metrics,
+        worker_build: SERVING_BUILD,
+        write_ledger: None,
+        progress: None,
+        max_result_bytes: None,
+        task_outcomes: None,
+    };
+    let (result, records) =
+        autumn_harvest_sqlite::run_remote_task_held(task, &serve, &mut |_| {}).await;
+    settle(records.expect("a body that ran holds its records"), metrics);
+    result
+}
+
+/// The copy of `task` that a serving process reads as an overrun of a
+/// 1 ms attempt budget, inside its total deadline. The body of
+/// `paused_counted` takes 5 ms.
+fn overrun_copy(task: &RemoteTask) -> RemoteTask {
+    RemoteTask {
+        start_to_close_ms: Some(1),
+        schedule_to_close_at: None,
+        ..task.clone()
+    }
+}
+
+/// The held records of a body record nothing and count no breaker failure
+/// until the commit. A discard records nothing. This is the serving side
+/// of the expiry race. The market commits only when the post took the
+/// result, or when no expiry took the claim. Twin of the Postgres
+/// `settle_attempt`, whose worker records nothing for a claim that a
+/// timeout took
+/// (`activity_timeout_retry_tests::a_failed_write_on_a_held_claim_leaves_the_count_to_the_enforcer`).
+#[tokio::test]
+async fn the_held_records_of_a_body_record_only_at_a_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock) = clocked(&dir);
+    let (_exec, task) = admitted(&mut rt, "paused_counted").await;
+    let shared = rt.circuit_breakers();
+    let spy = Arc::new(Spy::default());
+    let metrics = Arc::clone(&spy) as Arc<dyn MetricsRecorder>;
+    let copy = overrun_copy(&task);
+    let info = paused_counted_info();
+
+    served_held(&copy, &info, &shared, &metrics, |records, _| {
+        assert_eq!(spy.of("attempt"), [] as [String; 0], "nothing before");
+        assert_eq!(driver_breaker(&rt, &task.name).rolling_failure_count, 0);
+        records.discard();
+    })
+    .await;
+    assert_eq!(
+        spy.of("attempt"),
+        [] as [String; 0],
+        "a discard records nothing"
+    );
+    assert_eq!(driver_breaker(&rt, &task.name).rolling_failure_count, 0);
+
+    served_held(&copy, &info, &shared, &metrics, |records, _| {
+        records.commit();
+    })
+    .await;
+    assert_eq!(spy.of("attempt"), [served_attempt(ActivityStatus::Failed)]);
+    assert_eq!(
+        spy.of("failed"),
+        [timed_out_failure_of(
+            "paused_counted",
+            TimeoutType::StartToClose
+        )]
+    );
+    assert_eq!(
+        driver_breaker(&rt, &task.name).rolling_failure_count,
+        1,
+        "a commit counts the overrun once"
+    );
+}
+
+/// A market expiry takes a started claim while its body overruns. The
+/// driver records one timed-out attempt and counts one breaker failure. The
+/// serving process then finds the claim expired and discards its records.
+/// So a shared registry counts one failure, and the attempt records once.
+/// Twin of
+/// `activity_timeout_retry_tests::late_result_of_a_timed_out_attempt_leaves_the_breaker_alone`.
+#[tokio::test]
+async fn an_expiry_that_wins_the_race_counts_the_attempt_and_the_breaker_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (exec, task) = admitted(&mut rt, "paused_counted").await;
+    let shared = rt.circuit_breakers();
+    let server = Arc::clone(&spies.server) as Arc<dyn MetricsRecorder>;
+
+    clock.advance(1_500);
+    assert!(rt.remote_task_expires(&task.key(), true).unwrap());
+    let result = served_held(
+        &overrun_copy(&task),
+        &paused_counted_info(),
+        &shared,
+        &server,
+        |records, _| {
+            assert!(rt.expire_remote_task(&task.key(), true).unwrap());
+            records.discard();
+        },
+    )
+    .await;
+    assert!(!rt.apply_remote_result(&result).await.unwrap());
+    assert_eq!(outcomes(&rt, exec), (vec![TimeoutType::ScheduleToClose], 0));
+    assert_eq!(spies.server.of("attempt"), [] as [String; 0]);
+    assert_eq!(
+        spies.driver.of("attempt").len(),
+        1,
+        "the attempt records once"
+    );
+    assert_eq!(
+        driver_breaker(&rt, &task.name).rolling_failure_count,
+        1,
+        "the shared breaker counts once"
+    );
+}
+
+/// The expiry check writes nothing. It answers `false` before the deadline
+/// and for a paused run, so the market keeps such a claim with its
+/// claimant.
+#[tokio::test]
+async fn the_expiry_check_writes_nothing_and_keeps_a_paused_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let (exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    assert!(!rt.remote_task_expires(&task.key(), true).unwrap());
+    clock.advance(1_500);
+    assert!(rt.remote_task_expires(&task.key(), true).unwrap());
+    assert!(rt.remote_task_expires(&task.key(), true).unwrap());
+    assert_eq!(
+        outcomes(&rt, exec),
+        (vec![], 0),
+        "the check times out nothing"
+    );
+    pause(&mut rt, exec);
+    assert!(!rt.remote_task_expires(&task.key(), true).unwrap());
+}
+
+/// A live claimant that gives back its claim at a stop records the metrics
+/// of a body that ended itself. So the driver records no attempt for the
+/// give back, as a Postgres drain release counts no timeout.
+#[tokio::test]
+async fn a_stopped_give_back_records_no_attempt_on_the_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spies = Recorders::install(&mut rt);
+    let (_exec, task) = admitted(&mut rt, "paused_beat").await;
+
+    clock.advance(300);
+    assert!(rt.return_stopped_remote_task(&task.key()).unwrap());
+    assert!(
+        !rt.return_stopped_remote_task(&task.key()).unwrap(),
+        "fenced"
+    );
+    assert_eq!(spies.driver.of("attempt"), [] as [String; 0]);
+    let again = rt.publish_remote_tasks(16).unwrap();
+    assert_eq!(again.len(), 1, "a sibling can claim the task");
+    assert_eq!(again[0].reclaims, task.reclaims + 1);
+}
+
+/// The detail of one `harvest.activity.failed` call of `name` for
+/// `timeout_type`.
+fn timed_out_failure_of(name: &str, timeout_type: TimeoutType) -> String {
+    let error = HarvestError::Timeout {
+        timeout_type,
+        task_name: name.to_owned(),
+    }
+    .to_string();
+    let (error_type, non_retryable, _) = autumn_harvest::failure::parse_error_payload(&error);
+    format!("{error_type}/{non_retryable}")
+}

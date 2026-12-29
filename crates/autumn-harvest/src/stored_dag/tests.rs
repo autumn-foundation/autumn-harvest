@@ -656,3 +656,222 @@ proptest! {
         }
     }
 }
+
+fn two_proxy_calls() -> Value {
+    json!({
+        "harvest_dag": 1,
+        "name": "sweep",
+        "tasks": [
+            {"id": "list_stale", "activity": "proxy"},
+            {"id": "close_stale", "activity": "proxy", "input_from": "list_stale",
+             "when": "list_stale.len() > 0"},
+            {"activity": "report", "input_from": ["list_stale", "close_stale"]}
+        ]
+    })
+}
+
+#[test]
+fn node_ids_let_one_activity_run_in_many_nodes() {
+    let def = compile(&two_proxy_calls()).unwrap();
+    let tasks = def.tasks();
+    assert_eq!(tasks[0].activity_name, "proxy@list_stale");
+    assert_eq!(tasks[1].activity_name, "proxy@close_stale");
+    assert_eq!(tasks[0].node_name(), "list_stale");
+    assert_eq!(tasks[2].node_name(), "report");
+    assert_eq!(tasks[1].input_from, Some(DagInputBinding::Single(0)));
+    assert_eq!(
+        tasks[1].condition.as_ref().and_then(|c| c.source()),
+        Some("list_stale.len() > 0")
+    );
+    let Some(DagInputBinding::Merged(sources)) = &tasks[2].input_from else {
+        panic!("expected a merged binding");
+    };
+    let keys: Vec<&str> = sources.iter().map(|s| s.key.as_str()).collect();
+    assert_eq!(keys, ["list_stale", "close_stale"]);
+}
+
+#[test]
+fn node_ids_round_trip_through_an_export() {
+    let original = doc(&two_proxy_calls());
+    let def = original.compile().unwrap();
+    let exported = StoredDagDocument::from_definition("sweep", None, &def).unwrap();
+    assert_eq!(exported.tasks[0].id.as_deref(), Some("list_stale"));
+    assert_eq!(exported.tasks[0].activity.as_deref(), Some("proxy"));
+    assert_eq!(exported.tasks[2].id, None);
+    assert_eq!(shape(&exported.compile().unwrap()), shape(&def));
+}
+
+#[test]
+fn a_document_without_ids_keeps_its_canonical_form() {
+    let document = doc(&full_document());
+    assert!(document.tasks.iter().all(|t| t.id.is_none()));
+    assert!(!document.canonical_json().unwrap().contains("\"id\""));
+}
+
+#[test]
+fn bad_node_ids_are_refused() {
+    let with = |task: Value| refused(&one(&task));
+    assert!(matches!(
+        with(json!({"id": "a@b", "activity": "proxy"})),
+        StoredDagError::InvalidName {
+            kind: "node id",
+            ..
+        }
+    ));
+    assert!(matches!(
+        with(json!({"activity": "pro@xy"})),
+        StoredDagError::InvalidName {
+            kind: "activity",
+            ..
+        }
+    ));
+    assert!(matches!(
+        with(json!({"id": "", "activity": "proxy"})),
+        StoredDagError::InvalidName { .. }
+    ));
+    assert!(matches!(
+        with(json!({"id": "x", "signal_gate": {"signal": "go"}})),
+        StoredDagError::GateField { field: "id", .. }
+    ));
+    let duplicate = json!({
+        "harvest_dag": 1,
+        "name": "d",
+        "tasks": [
+            {"id": "same", "activity": "a"},
+            {"id": "same", "activity": "b"}
+        ]
+    });
+    assert!(matches!(
+        refused(&duplicate),
+        StoredDagError::DuplicateNode { .. }
+    ));
+}
+
+#[test]
+fn the_upload_check_reads_the_activity_of_a_node_with_an_id() {
+    let text = two_proxy_calls().to_string();
+    let catalog = ActivityCatalog::from_names(["proxy", "report"]);
+    assert!(check_document(&text, &catalog).is_ok());
+    let missing = ActivityCatalog::from_names(["report"]);
+    assert!(matches!(
+        check_document(&text, &missing),
+        Err(StoredDagError::UnknownActivity { activity, .. }) if activity == "proxy"
+    ));
+}
+
+fn templated() -> Value {
+    json!({
+        "harvest_dag": 1,
+        "name": "sweep",
+        "tasks": [
+            {"id": "list_stale", "activity": "proxy",
+             "with": {"method": "GET", "path": "/issues", "query": {"older_than": "{{ input.days }}d"}}},
+            {"id": "close_stale", "activity": "proxy",
+             "when": "list_stale.ids.len() > 0",
+             "with": {"method": "POST", "path": "/issues/close", "body": {"ids": "{{ list_stale.ids }}"}}}
+        ]
+    })
+}
+
+#[test]
+fn a_with_template_adds_its_nodes_as_upstreams() {
+    let def = compile(&templated()).unwrap();
+    let tasks = def.tasks();
+    assert!(
+        matches!(&tasks[0].input_from, Some(DagInputBinding::Template(t)) if t.sources.is_empty())
+    );
+    assert_eq!(tasks[1].upstreams, [0]);
+    let Some(DagInputBinding::Template(template)) = &tasks[1].input_from else {
+        panic!("expected a template");
+    };
+    assert_eq!(template.sources, [("list_stale".to_owned(), 0)]);
+    assert_eq!(
+        template.render(&json!({}), &[json!({"ids": [4, 5]}), Value::Null]),
+        json!({"method": "POST", "path": "/issues/close", "body": {"ids": [4, 5]}})
+    );
+    let Some(DagInputBinding::Template(first)) = &tasks[0].input_from else {
+        panic!("expected a template");
+    };
+    assert_eq!(
+        first.render(&json!({"days": 30}), &[]),
+        json!({"method": "GET", "path": "/issues", "query": {"older_than": "30d"}})
+    );
+}
+
+#[test]
+fn a_with_template_round_trips_through_an_export() {
+    let def = compile(&templated()).unwrap();
+    let exported = StoredDagDocument::from_definition("sweep", None, &def).unwrap();
+    assert_eq!(exported.tasks[1].with, doc(&templated()).tasks[1].with);
+    assert_eq!(exported.tasks[1].input_from, None);
+    assert_eq!(shape(&exported.compile().unwrap()), shape(&def));
+}
+
+#[test]
+fn bad_with_templates_are_refused() {
+    let build = |e: StoredDagError| match e {
+        StoredDagError::Build(DagBuildError::InvalidInputTemplate { message, .. }) => message,
+        other => panic!("unexpected {other:?}"),
+    };
+    let msg = build(refused(&one(
+        &json!({"activity": "a", "with": "{{ input.x"}),
+    )));
+    assert!(msg.contains("`{{`"), "{msg}");
+    assert!(matches!(
+        refused(&one(&json!({"activity": "a", "with": "{{ ghost.x }}"}))),
+        StoredDagError::UnknownNode { .. }
+    ));
+    let both = json!({
+        "harvest_dag": 1,
+        "name": "x",
+        "tasks": [
+            {"activity": "a"},
+            {"activity": "b", "input_from": "a", "with": {"k": 1}}
+        ]
+    });
+    assert!(build(refused(&both)).contains("whole input"));
+    assert!(matches!(
+        refused(&one(&json!({"signal_gate": {"signal": "go"}, "with": {}}))),
+        StoredDagError::GateField { field: "with", .. }
+    ));
+}
+
+#[test]
+fn the_builder_refuses_a_template_that_names_a_node_that_is_not_an_upstream() {
+    let mut dag = DagBuilder::new();
+    let _a = dag.activity_named("a");
+    let _b = dag.activity_named("b").with_input(json!("{{ a }}"));
+    assert!(matches!(
+        dag.build(),
+        Err(DagBuildError::InvalidInputTemplate { message, .. }) if message.contains("not an upstream")
+    ));
+}
+
+/// An `id` equal to the activity name still dispatches `<activity>@<id>`, so
+/// an export keeps it.
+#[test]
+fn an_id_equal_to_the_activity_name_survives_an_export() {
+    let def = compile(&one(&json!({"id": "proxy", "activity": "proxy"}))).unwrap();
+    assert_eq!(def.tasks()[0].activity_name, "proxy@proxy");
+    let exported = StoredDagDocument::from_definition("x", None, &def).unwrap();
+    assert_eq!(exported.tasks[0].id.as_deref(), Some("proxy"));
+    assert_eq!(shape(&exported.compile().unwrap()), shape(&def));
+}
+
+/// An explicit `"with": null` is a template that gives a `null` input. An
+/// absent `with` is no template.
+#[test]
+fn a_null_with_template_is_kept() {
+    let document = doc(&one(&json!({"activity": "a", "with": null})));
+    assert_eq!(document.tasks[0].with, Some(Value::Null));
+    assert!(document.canonical_json().unwrap().contains("\"with\":null"));
+    let def = document.compile().unwrap();
+    let Some(DagInputBinding::Template(template)) = &def.tasks()[0].input_from else {
+        panic!("expected a template");
+    };
+    assert_eq!(template.render(&json!({"x": 1}), &[]), Value::Null);
+    let exported = StoredDagDocument::from_definition("x", None, &def).unwrap();
+    let reread = doc(&serde_json::to_value(&exported).unwrap());
+    assert_eq!(reread.tasks[0].with, Some(Value::Null));
+    assert_eq!(doc(&one(&json!({"activity": "a"}))).tasks[0].with, None);
+}

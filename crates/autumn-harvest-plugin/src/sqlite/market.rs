@@ -29,8 +29,18 @@
 //!   one more reclaim and the last heartbeat of the dead claimant. The next
 //!   publish then upserts the row as `PENDING`. The upsert keeps the crash
 //!   strikes of the same attempt.
-//! - The driver fails a `QUARANTINED` task as a poison pill, with a dead
-//!   letter.
+//! - The driver fails the run of a `QUARANTINED` task as a poison pill, with
+//!   a dead letter.
+//! - A claim that goes back writes the reason in `return_reason`. A claim
+//!   with no body run writes `released` or `late`. A give back at a stop
+//!   writes `stopped`.
+//! - The market expiry of a claimed task takes the row with a fenced write
+//!   and the reason `expired`. The post of the claimant is fenced the same
+//!   way, so one of them wins. A claimant whose post finds `expired`
+//!   records no attempt and counts no breaker outcome. The driver of the
+//!   expiry records them.
+//!   With `released`, the driver keeps the start deadline of the task. With
+//!   `late`, it drops it, so the publish times the task out.
 //! - A remote task with no row after the grace returns to `PENDING` too. A
 //!   crash between the publish and the upsert leaves such a task.
 //! - The file admits a start before its row takes the admission. A put
@@ -170,6 +180,7 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     fairness_key  TEXT,
     weight        DOUBLE PRECISION,
     revision      BIGINT,
+    return_reason TEXT,
     PRIMARY KEY (target_key, task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks_state
@@ -189,7 +200,7 @@ const HAS_COLUMN_SQL: &str = "SELECT COUNT(*) AS n FROM pragma_table_info('harve
      WHERE name = ?";
 
 /// The columns that a later build added, with the DDL of each add.
-const ADDED_COLUMNS: [(&str, &str); 10] = [
+const ADDED_COLUMNS: [(&str, &str); 11] = [
     (
         "builds",
         "ALTER TABLE harvest_fleet_tasks ADD COLUMN builds TEXT",
@@ -230,6 +241,10 @@ const ADDED_COLUMNS: [(&str, &str); 10] = [
         "revision",
         "ALTER TABLE harvest_fleet_tasks ADD COLUMN revision BIGINT",
     ),
+    (
+        "return_reason",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN return_reason TEXT",
+    ),
 ];
 
 /// The index of the erasure delete. It names `exec_id`, so it follows the
@@ -253,7 +268,7 @@ const PUBLISH_SQL: &str = "INSERT INTO harvest_fleet_tasks \
       builds = excluded.builds, exec_id = excluded.exec_id, requires = excluded.requires, \
       claimant = NULL, claimed_at = NULL, claimant_build = NULL, admission = excluded.admission, \
       revision = excluded.revision, \
-      heartbeat = NULL, result = NULL, error = NULL, progress = NULL, \
+      heartbeat = NULL, result = NULL, error = NULL, progress = NULL, return_reason = NULL, \
       priority = excluded.priority, fairness_key = excluded.fairness_key, \
       weight = excluded.weight, \
       posted_at = excluded.posted_at, updated_at = excluded.updated_at";
@@ -261,12 +276,12 @@ const PUBLISH_SQL: &str = "INSERT INTO harvest_fleet_tasks \
 /// The rows of one file.
 const ROWS_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, state, claimant, \
      claimed_at, crash_strikes, heartbeat, result, error, updated_at, builds, claimant_build, \
-     admission, progress, priority FROM harvest_fleet_tasks WHERE target_key = ?";
+     admission, progress, priority, return_reason FROM harvest_fleet_tasks WHERE target_key = ?";
 
 /// The claimed rows, for the sweep.
 const RUNNING_SQL: &str = "SELECT target_key, task_id, attempt, reclaims, kind, state, claimant, \
      claimed_at, crash_strikes, heartbeat, result, error, updated_at, builds, claimant_build, \
-     admission, progress, priority FROM harvest_fleet_tasks WHERE state = 'RUNNING'";
+     admission, progress, priority, return_reason FROM harvest_fleet_tasks WHERE state = 'RUNNING'";
 
 /// The decision rows of one file that a driver can adopt: pending, claimed
 /// or posted. A claim can take a pending row at any time.
@@ -290,6 +305,10 @@ const DECISION_ADMITTED: &str = "true";
 /// The fence of a claim: file, task, attempt, reclaims, claimant, `RUNNING`.
 const FENCE: &str = "target_key = ? AND task_id = ? AND attempt = ? AND reclaims = ? \
      AND claimant = ? AND state = 'RUNNING'";
+
+/// The claim fields of the row of one task: `target_key`, then `task_id`.
+const CLAIM_OF_SQL: &str = "SELECT attempt, reclaims, claimant, state, return_reason \
+     FROM harvest_fleet_tasks WHERE target_key = ? AND task_id = ?";
 
 /// The most tasks that one pass of a driver publishes.
 const PUBLISH_BATCH: usize = 64;
@@ -386,6 +405,33 @@ const RETURNED_KEEP: Duration = Duration::from_secs(600);
 /// The shortest grace before a remote task with no row returns.
 const MIN_GRACE: Duration = Duration::from_secs(10);
 
+/// What a driver records for a lost remote claim, see
+/// [`Market::driver_counts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriverRecord {
+    /// Nothing. The claimant records the attempt and its breaker outcome.
+    Nothing,
+    /// The attempt metric, at a reclaim. A reclaim reports nothing to a
+    /// breaker, so the claimant reports the timeout there.
+    Attempt,
+    /// The attempt metric and the breaker outcome, at a market expiry.
+    AttemptAndBreaker,
+}
+
+/// Whether the body of a remote claim owns its attempt metric and its
+/// breaker outcome, after the post answered `posted`.
+///
+/// - A post that took the result owns the attempt.
+/// - A give back at a stop that the row took owns it too. The driver
+///   returns a `stopped` row and records nothing. It can publish the task
+///   again before the body settles, with more reclaims. A read of the row
+///   then looks like a sweep, so the body must not read it.
+///
+/// Any other loss reads the row, see [`Market::driver_counts`].
+const fn body_owns(posted: Option<bool>, given_back: bool) -> bool {
+    matches!(posted, Some(true)) || given_back
+}
+
 /// One row of the market.
 #[derive(Debug, Clone, diesel::QueryableByName)]
 struct Row {
@@ -432,6 +478,44 @@ struct Row {
     /// The claim priority of the row.
     #[diesel(sql_type = BigInt)]
     priority: i64,
+    /// Why a `RETURNED` row went back, see [`ReturnReason`]. `None` on a
+    /// row that the sweep returned, or on a row of an older build.
+    #[diesel(sql_type = Nullable<Text>)]
+    return_reason: Option<String>,
+}
+
+/// Why a claim went back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReturnReason {
+    /// The claimant read a deadline of the task as passed. Its clock or a
+    /// moved deadline can be wrong, so the driver judges the deadlines
+    /// again, and an admitted task keeps no start deadline.
+    Late,
+    /// The claimant stopped, drained or could not run the task. The task
+    /// keeps its start deadline, as a Postgres `release_unstarted_claim`
+    /// keeps it.
+    Released,
+    /// The claimant stopped or drained after its admission. Its body ran or
+    /// started, and the claimant records the metrics of a body that ended.
+    /// So the driver records no attempt for it.
+    Stopped,
+    /// The market expiry took the claim past its total deadline. The driver
+    /// records the timed-out attempt and counts its breaker. A claimant
+    /// whose late post finds this reason records nothing, as a Postgres
+    /// worker records nothing for a claim that a timeout took.
+    Expired,
+}
+
+impl ReturnReason {
+    /// The stored form of this reason.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Late => "late",
+            Self::Released => "released",
+            Self::Stopped => "stopped",
+            Self::Expired => "expired",
+        }
+    }
 }
 
 impl Row {
@@ -497,6 +581,21 @@ struct Candidate {
     lag: f64,
     #[diesel(sql_type = BigInt)]
     posted_at: i64,
+}
+
+/// The claim fields of a row, as [`CLAIM_OF_SQL`] reads them.
+#[derive(diesel::QueryableByName)]
+struct ClaimOfRow {
+    #[diesel(sql_type = BigInt)]
+    attempt: i64,
+    #[diesel(sql_type = BigInt)]
+    reclaims: i64,
+    #[diesel(sql_type = Nullable<Text>)]
+    claimant: Option<String>,
+    #[diesel(sql_type = Text)]
+    state: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    return_reason: Option<String>,
 }
 
 /// The claim order of the last candidate of a page. The next page starts
@@ -1481,6 +1580,18 @@ impl Market {
             return Ok(());
         }
         let key = row.key();
+        if claimed {
+            let asked = key.clone();
+            let expires = ask_on(own, move |runtime| {
+                runtime.remote_task_expires(&asked, true)
+            })
+            .await;
+            if expires != Some(true) || !self.take_for_expiry(row).await? {
+                return Ok(());
+            }
+            run_on(own, move |runtime| expire_taken(runtime, &key)).await;
+            return Ok(());
+        }
         run_on(own, move |runtime| {
             runtime.expire_remote_task(&key, claimed)
         })
@@ -1510,20 +1621,42 @@ impl Market {
             }
             // A returned row with no admission ran no body. Its claimant gave
             // it back before an admission or at a stop, and its token goes
-            // back. A row that keeps its admission can have run a body.
+            // back. A row that keeps its admission can have run a body. A
+            // release at a stop keeps the start deadline of the task. A late
+            // claim, or a claim of an older build, does not.
             "RETURNED" if row.admission.is_none() => {
-                run_on(own, move |runtime| runtime.return_unrun_remote_task(&key)).await;
+                if row.return_reason.as_deref() == Some(ReturnReason::Released.as_str()) {
+                    run_on(own, move |runtime| {
+                        runtime.release_unstarted_remote_task(&key)
+                    })
+                    .await;
+                } else {
+                    run_on(own, move |runtime| runtime.return_unrun_remote_task(&key)).await;
+                }
             }
+            // The market expiry took this claim. The expiry normally ran
+            // already, and the fence then stops each write here.
+            "RETURNED" if row.return_reason.as_deref() == Some(ReturnReason::Expired.as_str()) => {
+                run_on(own, move |runtime| expire_taken(runtime, &key)).await;
+            }
+            // A live claimant gave the claim back at a stop. It records the
+            // metrics of a body that ended. A sweep return has no reason:
+            // its claimant died, so the driver records the attempt.
             "RETURNED" => {
                 let heartbeat = row
                     .heartbeat
                     .as_deref()
                     .and_then(|text| serde_json::from_str::<Value>(text).ok());
+                let stopped = row.return_reason.as_deref() == Some(ReturnReason::Stopped.as_str());
                 run_on(own, move |runtime| {
                     if let Some(details) = &heartbeat {
                         runtime.record_remote_heartbeat(&key, details)?;
                     }
-                    runtime.return_remote_task(&key)
+                    if stopped {
+                        runtime.return_stopped_remote_task(&key)
+                    } else {
+                        runtime.return_remote_task(&key)
+                    }
                 })
                 .await;
             }
@@ -2144,7 +2277,7 @@ impl Market {
         heartbeat: Option<String>,
     ) -> Result<bool, String> {
         let sql = format!(
-            "UPDATE harvest_fleet_tasks SET state = 'RETURNED', \
+            "UPDATE harvest_fleet_tasks SET state = 'RETURNED', return_reason = 'stopped', \
              heartbeat = COALESCE(?, heartbeat), updated_at = ? WHERE {FENCE}"
         );
         let query = diesel::sql_query(sql)
@@ -2159,6 +2292,86 @@ impl Market {
         Ok(changed > 0)
     }
 
+    /// Take the claimed activity `row` from its claimant for the market
+    /// expiry. The row goes `RETURNED` with the reason `expired`. Returns
+    /// `false` when the claim moved: a post, a give back or a sweep came
+    /// first.
+    ///
+    /// This write and the post of the claimant are fenced on the same row.
+    /// So exactly one of them wins. The winner records the attempt metric
+    /// and counts the breaker, see [`ReturnReason::Expired`].
+    async fn take_for_expiry(&self, row: &Row) -> Result<bool, String> {
+        let claimant = row.claimant.clone().unwrap_or_default();
+        let fence = ClaimFence {
+            target_key: &row.target_key,
+            key: row.key(),
+            claimant: &claimant,
+        };
+        let sql = format!(
+            "UPDATE harvest_fleet_tasks SET state = 'RETURNED', return_reason = 'expired', \
+             updated_at = ? WHERE {FENCE}"
+        );
+        let query = diesel::sql_query(sql)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<BigInt, _>(now_ms());
+        let mut conn = self.conn().await?;
+        let changed = fenced(query, &fence)
+            .execute(&mut conn)
+            .await
+            .map_err(|error| format!("task market expiry: {error}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Whether a driver records the attempt of the lost claim `claim`, read
+    /// after a failed post.
+    ///
+    /// - The market expiry took the claim: the row holds the claim,
+    ///   `RETURNED` with the reason `expired`. The expiry recorded the
+    ///   attempt.
+    /// - A sweep returned the claim: the row holds the claim, `RETURNED`
+    ///   with no reason, or the row holds the same attempt with more
+    ///   reclaims. The reclaim records the attempt when the task has a
+    ///   heartbeat or a start-to-close timeout, as the Postgres timeout
+    ///   enforcer does.
+    ///
+    /// Any other loss leaves the attempt to the claimant. A returned row
+    /// keeps its reason for [`RETURNED_KEEP`], or until a new publish.
+    async fn driver_counts(&self, claim: &Claim) -> Result<DriverRecord, String> {
+        let fence = claim.fence();
+        let mut conn = self.conn().await?;
+        let rows: Vec<ClaimOfRow> = diesel::sql_query(CLAIM_OF_SQL)
+            .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(fence.target_key.to_owned())
+            .bind::<Text, _>(fence.key.task_id.clone())
+            .load(&mut conn)
+            .await
+            .map_err(|error| format!("task market read: {error}"))?;
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(DriverRecord::Nothing);
+        };
+        let reclaim = if autumn_harvest_sqlite::reclaim_records_attempt(&claim.task) {
+            DriverRecord::Attempt
+        } else {
+            DriverRecord::Nothing
+        };
+        if row.attempt != i64::from(fence.key.attempt) {
+            return Ok(DriverRecord::Nothing);
+        }
+        if row.reclaims > i64::from(fence.key.reclaims) {
+            return Ok(reclaim);
+        }
+        let same = row.reclaims == i64::from(fence.key.reclaims)
+            && row.claimant.as_deref() == Some(fence.claimant)
+            && row.state == "RETURNED";
+        Ok(match (same, row.return_reason.as_deref()) {
+            (true, Some(reason)) if reason == ReturnReason::Expired.as_str() => {
+                DriverRecord::AttemptAndBreaker
+            }
+            (true, None) => reclaim,
+            (true, Some(_)) | (false, _) => DriverRecord::Nothing,
+        })
+    }
+
     /// Give back the claim `fence`, under which no body ran, with no crash
     /// strike. The row goes `RETURNED` with no admission. The driver then
     /// puts the task back to `PENDING` and gives back the rate token of an
@@ -2167,14 +2380,20 @@ impl Market {
     ///
     /// The write clears the admission in the same statement. The driver can
     /// write an admission between the last read of the claimant and this
-    /// write, and that admission then goes back too.
-    async fn give_back_unrun(&self, fence: &ClaimFence<'_>) -> Result<bool, String> {
+    /// write, and that admission then goes back too. The row keeps the reason,
+    /// so the driver knows whether the task keeps its start deadline.
+    async fn give_back_unrun(
+        &self,
+        fence: &ClaimFence<'_>,
+        reason: ReturnReason,
+    ) -> Result<bool, String> {
         let sql = format!(
             "UPDATE harvest_fleet_tasks SET state = 'RETURNED', admission = NULL, \
-             updated_at = ? WHERE {FENCE}"
+             return_reason = ?, updated_at = ? WHERE {FENCE}"
         );
         let query = diesel::sql_query(sql)
             .into_boxed::<autumn_web::db::RuntimeBackend>()
+            .bind::<Text, _>(reason.as_str())
             .bind::<BigInt, _>(now_ms());
         let mut conn = self.conn().await?;
         let changed = fenced(query, fence)
@@ -2388,6 +2607,18 @@ fn orphan_claim(row: &Row, claimant: String) -> OrphanClaim {
 }
 
 /// Bind `fence` after the other binds of `query`.
+/// Time out the remote task of `key`, whose claim the market expiry took.
+///
+/// The claimant can no longer post, so a claim that does not time out goes
+/// back with one more reclaim. A pause or a resume between the check and
+/// this call can stop the timeout.
+fn expire_taken(
+    runtime: &mut SqliteRuntime,
+    key: &RemoteKey,
+) -> autumn_harvest_sqlite::SqliteResult<bool> {
+    Ok(runtime.expire_remote_task(key, true)? || runtime.return_remote_task(key)?)
+}
+
 fn fenced<'a>(
     query: diesel::query_builder::BoxedSqlQuery<
         'a,
@@ -2539,6 +2770,24 @@ async fn flush_progress(
         Ok(_) => relay.sent(&batch),
         Err(error) => {
             tracing::warn!(%error, "harvest-sqlite task market progress write failed");
+        }
+    }
+}
+
+/// Whether `claim` is still current on `market`. A failed read answers
+/// `true`, so a slow control database never stops a live body.
+///
+/// An expiry, a cancel, a reset, a sweep or an erasure can take the claim
+/// while its body runs. The body then has no use, and the serving loop runs
+/// one claim at a time. So each flush of a body reads the fence. A lost
+/// claim stops the body, as a Postgres worker cancels a body whose claim it
+/// lost.
+async fn claim_alive(market: &Market, claim: &Claim) -> bool {
+    match market.admission_of(claim).await {
+        Ok(current) => current.is_some(),
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite task market read failed");
+            true
         }
     }
 }
@@ -2713,7 +2962,9 @@ impl Serving {
                             decision = %claim.decision.decision_id,
                             "a remote verdict lost its claim and changes nothing"
                         ),
-                        None => self.give_back(&claim.fence(), None, stop).await,
+                        None => {
+                            self.give_back(&claim.fence(), None, stop).await;
+                        }
                     }
                     continue;
                 }
@@ -2901,7 +3152,8 @@ impl Serving {
     async fn run_claim(&self, claim: Claim, stop: &CancellationToken) {
         let _held = InFlight::hold(&self.market.in_flight);
         let Some(handler) = self.handlers.get(&claim.task.name).copied() else {
-            self.give_back_unrun(&claim.fence(), stop).await;
+            self.give_back_unrun(&claim.fence(), ReturnReason::Released, stop)
+                .await;
             return;
         };
         if let Some(bound) = autumn_harvest_sqlite::remote_task_bound(&claim.task, now_ms()) {
@@ -2910,7 +3162,8 @@ impl Serving {
                 %bound,
                 "a remote task passed its deadline before its claim and runs no body"
             );
-            self.give_back_unrun(&claim.fence(), stop).await;
+            self.give_back_unrun(&claim.fence(), ReturnReason::Late, stop)
+                .await;
             return;
         }
         let Some(admission) = self.admission(&claim, stop).await else {
@@ -2922,7 +3175,8 @@ impl Serving {
                 %bound,
                 "a remote task passed its total deadline in its admission wait and runs no body"
             );
-            self.give_back_unrun(&claim.fence(), stop).await;
+            self.give_back_unrun(&claim.fence(), ReturnReason::Late, stop)
+                .await;
             return;
         }
         let claim = Arc::new(claim);
@@ -2991,7 +3245,8 @@ impl Serving {
             Ok(admission) => Some(admission),
             Err(error) => {
                 tracing::warn!(%error, "harvest-sqlite task market admission is damaged");
-                self.give_back_unrun(&claim.fence(), stop).await;
+                self.give_back_unrun(&claim.fence(), ReturnReason::Released, stop)
+                    .await;
                 None
             }
         }
@@ -3017,7 +3272,8 @@ impl Serving {
                         if !self.stopping(stop) {
                             return Some(admission);
                         }
-                        self.give_back_unrun(&claim.fence(), stop).await;
+                        self.give_back_unrun(&claim.fence(), ReturnReason::Released, stop)
+                            .await;
                         return None;
                     }
                     Ok(Some(None)) => {}
@@ -3080,7 +3336,7 @@ impl Serving {
             max_result_bytes: self.result_caps.get(&claim.task.name).copied(),
         };
         // The body goes on the heap, so the serving loop keeps a small future.
-        let run = Box::pin(autumn_harvest_sqlite::run_remote_task(
+        let run = Box::pin(autumn_harvest_sqlite::run_remote_task_held(
             &claim.task,
             &serve,
             &mut beat,
@@ -3103,25 +3359,26 @@ impl Serving {
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
                 let Some(details) = details else {
-                    return true;
+                    return claim_alive(&market, &claim).await;
                 };
                 match market.heartbeat(&claim, &details, &codecs).await {
-                    Ok(_) => {
+                    Ok(current) => {
                         // A newer beat of the body waits for the next flush.
                         let _written = latest
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .take_if(|held| *held == details);
+                        current
                     }
                     Err(error) => {
                         tracing::warn!(%error, "harvest-sqlite task market heartbeat failed");
+                        true
                     }
                 }
-                true
             }
         })
         .await;
-        let Some(result) = flushing.out else {
+        let Some((result, records)) = flushing.out else {
             let details = latest.lock().unwrap_or_else(PoisonError::into_inner).take();
             let sealed = details
                 .and_then(|details| remote_wire::seal_heartbeat(&self.codecs, &details).ok())
@@ -3140,13 +3397,53 @@ impl Serving {
         let posted = self
             .post_until_settled(stop, || self.market.post(claim, &result, &self.codecs))
             .await;
-        match posted {
-            Some(true) => {}
-            Some(false) => tracing::debug!(
-                task_id = %claim.task.task_id,
-                "a remote result lost its claim and changes nothing"
-            ),
+        let given_back = match posted {
+            Some(true) => false,
+            Some(false) => {
+                tracing::debug!(
+                    task_id = %claim.task.task_id,
+                    "a remote result lost its claim and changes nothing"
+                );
+                false
+            }
             None => self.give_back(&claim.fence(), None, stop).await,
+        };
+        if let Some(records) = records {
+            self.settle_records(claim, body_owns(posted, given_back), records)
+                .await;
+        }
+    }
+
+    /// Commit the `records` of the body of `claim`, unless a driver records
+    /// the attempt, see [`Market::driver_counts`]. A market expiry recorded
+    /// the timed-out attempt and counted its breaker, as the Postgres
+    /// timeout enforcer does. A reclaim recorded only the attempt, so the
+    /// body reports the timeout to its breaker.
+    ///
+    /// When the body `owns` the attempt, it commits with no read, see
+    /// [`body_owns`]. A failed read counts as no driver record, as the
+    /// Postgres worker counts a failed read of its timeout record.
+    async fn settle_records(
+        &self,
+        claim: &Claim,
+        owns: bool,
+        records: autumn_harvest_sqlite::RemoteRecords<'_>,
+    ) {
+        let driver = if owns {
+            DriverRecord::Nothing
+        } else {
+            self.market
+                .driver_counts(claim)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "harvest-sqlite cannot read a lost task market claim");
+                    DriverRecord::Nothing
+                })
+        };
+        match driver {
+            DriverRecord::Nothing => records.commit(),
+            DriverRecord::Attempt => records.hand_over_attempt(),
+            DriverRecord::AttemptAndBreaker => records.discard(),
         }
     }
 
@@ -3186,27 +3483,35 @@ impl Serving {
     /// Give back the claim `fence` with no crash strike, with the sealed
     /// `heartbeat`. A failed write runs again, as a failed post does. At a
     /// stop or a drain deadline, a failed write leaves the claim to the
-    /// sweep, which returns it once this worker stops.
+    /// sweep, which returns it once this worker stops. Returns `true` when
+    /// the row took the give back.
     async fn give_back(
         &self,
         fence: &ClaimFence<'_>,
         heartbeat: Option<String>,
         stop: &CancellationToken,
-    ) {
+    ) -> bool {
         let given = self
             .post_until_settled(stop, || self.market.give_back(fence, heartbeat.clone()))
             .await;
         if given.is_none() {
             tracing::warn!("harvest-sqlite cannot give back a task market claim");
         }
+        given == Some(true)
     }
 
     /// Give back the claim `fence`, under which no body ran, with no crash
-    /// strike. The driver then gives back the rate token of its admission.
-    /// A failed write runs again, as in [`Self::give_back`].
-    async fn give_back_unrun(&self, fence: &ClaimFence<'_>, stop: &CancellationToken) {
+    /// strike and the `reason`. The driver then gives back the rate
+    /// token of its admission. A failed write runs again, as in
+    /// [`Self::give_back`].
+    async fn give_back_unrun(
+        &self,
+        fence: &ClaimFence<'_>,
+        reason: ReturnReason,
+        stop: &CancellationToken,
+    ) {
         let given = self
-            .post_until_settled(stop, || self.market.give_back_unrun(fence))
+            .post_until_settled(stop, || self.market.give_back_unrun(fence, reason))
             .await;
         if given.is_none() {
             tracing::warn!("harvest-sqlite cannot give back a task market claim");
@@ -3241,9 +3546,7 @@ impl Serving {
                 return;
             }
         };
-        let Some(fleet) = self.fleet.get() else {
-            return;
-        };
+        let fleet = self.fleet.get();
         for name in keys {
             // A settled row with no live remote work is an orphan. Only a
             // marked pass syncs a driver that lists no remote work, and the
@@ -3260,6 +3563,10 @@ impl Serving {
                 poke(&own);
                 continue;
             }
+            // A single file has no fleet. Its driver is in `drivers`.
+            let Some(fleet) = fleet else {
+                continue;
+            };
             let files = fleet.database_fleet();
             let Ok(key) = files.key_for_name(&name) else {
                 continue;
@@ -3392,6 +3699,34 @@ mod tests {
         let admission = r#"{"started_at":0,"llm_budget":null}"#.to_owned();
         assert!(market.record_admission(&row, admission).await.unwrap());
         claim
+    }
+
+    /// The driver publishes a `stopped` row again, with more reclaims. A
+    /// read of the old claim then looks like a sweep of a timed task. So
+    /// the body of a taken give back must not read the row, see
+    /// [`body_owns`].
+    #[tokio::test]
+    async fn a_republished_stopped_claim_reads_like_a_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = market(dir.path(), 3);
+        market.ready().await.unwrap();
+        let timed = RemoteTask {
+            heartbeat_timeout_ms: Some(1_000),
+            ..task()
+        };
+        market.publish("slot-0", &timed).await.unwrap();
+        let claim = claim_admitted(&market, "live").await;
+        assert!(market.give_back(&claim.fence(), None).await.unwrap());
+        let again = RemoteTask {
+            reclaims: timed.reclaims + 1,
+            ..timed
+        };
+        market.publish("slot-0", &again).await.unwrap();
+        assert_eq!(
+            market.driver_counts(&claim).await.unwrap(),
+            DriverRecord::Attempt
+        );
+        assert!(body_owns(None, true));
     }
 
     /// A dead claim that waits for its admission ran no body. The sweep

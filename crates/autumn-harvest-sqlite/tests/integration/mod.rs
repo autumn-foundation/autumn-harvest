@@ -38,6 +38,7 @@ mod control_metrics;
 mod cost_hold;
 mod cross_backend;
 mod cross_slot_outbox;
+mod cycle_registry;
 mod dag_workflows;
 mod dead_letters;
 mod diagnose;

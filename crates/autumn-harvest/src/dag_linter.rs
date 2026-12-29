@@ -102,14 +102,14 @@ impl DagRule for MissingRetryPolicyRule {
         for task in dag.tasks() {
             let has_retry = task.retry_policy.is_some()
                 || activities
-                    .get(&task.activity_name)
+                    .get(crate::dag::base_activity_name(&task.activity_name))
                     .is_some_and(|info| info.default_retry_policy.is_some());
             if !has_retry {
                 warnings.push(DagWarning {
                     rule_name: self.name().to_string(),
                     message: format!(
                         "Task '{}' has no retry policy configured. Transient failures will cause the workflow to fail immediately.",
-                        task.activity_name
+                        task.node_name()
                     ),
                 });
             }
@@ -154,14 +154,14 @@ impl DagRule for MissingTimeoutRule {
         for task in dag.tasks() {
             let has_timeout = task.start_to_close.is_some()
                 || activities
-                    .get(&task.activity_name)
+                    .get(crate::dag::base_activity_name(&task.activity_name))
                     .is_some_and(|info| info.default_start_to_close.is_some());
             if !has_timeout {
                 warnings.push(DagWarning {
                     rule_name: self.name().to_string(),
                     message: format!(
                         "Task '{}' has no start_to_close timeout configured. If the activity hangs, only the worker default activity start_to_close stops it.",
-                        task.activity_name
+                        task.node_name()
                     ),
                 });
             }
