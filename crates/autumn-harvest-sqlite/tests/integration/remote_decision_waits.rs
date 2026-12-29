@@ -79,7 +79,7 @@ async fn awaits_target(ctx: &WorkflowContext, target: ExecutionId) -> Result<Val
 
 /// Fails its first attempt. A retry comes after a backoff of 30 s. The
 /// activity runs on the `default` queue, so the driver runs it.
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(30)))]
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(30)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn flaky(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     if ctx.attempt() == 1 {
         return Err("the first attempt fails".to_owned());

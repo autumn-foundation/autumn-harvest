@@ -284,7 +284,10 @@ async fn an_agent_whose_pass_still_runs_gets_no_second_pass() {
     say(&mut rt, &d2, "two").await;
 
     let exec = sqlite::consolidate(&mut rt, &d1).unwrap();
-    let state = rt.run_until_blocked(exec).await.unwrap();
+    // A fixed clock keeps the pass in its backoff. The backoff has jitter
+    // and can be a few milliseconds, which a wall-clock drive can pass.
+    let now = autumn_harvest::jiff::Timestamp::now();
+    let state = rt.run_until_blocked_as_of(exec, now).await.unwrap();
     assert!(
         matches!(state, RunState::WaitingTimer | RunState::InProgress),
         "the pass of d1 still runs: {state:?}"

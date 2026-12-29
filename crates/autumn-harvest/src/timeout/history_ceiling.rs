@@ -129,7 +129,7 @@ pub async fn enforce_workflow_history_ceiling_with_codecs(
             crate::dispatch::buffered_settled_in_background(Box::pin(conn.transaction::<(
                 bool,
                 Vec<crate::completion_trigger::DeferredTriggerStart>,
-                Vec<(ExecutionId, String)>,
+                Vec<crate::execution::DeferredCheck>,
                 Vec<crate::execution::StartCancelledRun>,
             ), HarvestError, _>(async |conn| {
                 let fail_event = fail_event.clone();

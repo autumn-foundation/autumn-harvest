@@ -247,6 +247,10 @@ pub struct Registry {
     /// store. It is `fleet_gates` with a control database, else the gates
     /// of the control file.
     pub gate_store: Option<Arc<dyn autumn_harvest_sqlite::GateStore>>,
+    /// The load shedder of this process. Each runtime checks it at each
+    /// fresh start of an API route, as the Postgres start routes check the
+    /// shedder of their gate cache. `None` sheds no start.
+    pub load_shedder: Option<Arc<autumn_harvest::load_shed::LoadShedder>>,
     /// The gates of a fleet app on its control database, which every host
     /// shares. The control runtime reads them too, and moves the gates of
     /// its own file to them at its open. `None` without a fleet or without
@@ -331,6 +335,7 @@ impl Registry {
             history_archiver: None,
             payload_ref_scope: None,
             gate_store: None,
+            load_shedder: None,
             fleet_gates: None,
             circuit_breakers: None,
             rate_gauges: Arc::default(),
@@ -926,6 +931,11 @@ pub struct SignalWithStartParams {
     /// The start source reference of a new run. `None` records the
     /// idempotency key, else the workflow id, as on Postgres.
     pub start_source_ref: Option<String>,
+    /// Whether load shedding can refuse the run that the call would
+    /// create. Only the HTTP route sets it, as on Postgres. A row of an
+    /// older front has no field, and reads as `false`.
+    #[serde(default)]
+    pub load_shed: bool,
 }
 
 /// An owned update-with-start request. See [`UpdateWithStart`].
@@ -952,6 +962,11 @@ pub struct UpdateWithStartParams {
     pub idempotency_key: Option<String>,
     /// The task queue of a new run. `None` runs on `default`.
     pub queue: Option<String>,
+    /// Whether load shedding can refuse the run that the call would
+    /// create. Only the HTTP route sets it, as on Postgres. A row of an
+    /// older front has no field, and reads as `false`.
+    #[serde(default)]
+    pub load_shed: bool,
 }
 
 /// The most continue-as-new hops that a `/result` walk follows, as on
@@ -1245,6 +1260,7 @@ impl Driver {
         // The recorder goes in before the first drive, so that no start
         // goes to the default recorder.
         runtime.set_metrics(Arc::clone(&registry.metrics));
+        runtime.set_load_shedder(registry.load_shedder.clone());
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             register(&mut runtime, registry);
         }))
@@ -1924,6 +1940,7 @@ async fn handle(runtime: &mut SqliteRuntime, command: Command) {
                     idempotency_key: request.idempotency_key.as_deref(),
                     tenant: None,
                     queue: request.queue.as_deref(),
+                    load_shed: request.load_shed,
                 })
                 .await;
             let _ = reply.send(outcome);
@@ -2136,6 +2153,7 @@ fn signal_with_start(
             idempotency_key: request.idempotency_key.as_deref(),
             tenant: None,
             queue: request.queue.as_deref(),
+            load_shed: request.load_shed,
         },
         request
             .start_source

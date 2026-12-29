@@ -9,8 +9,9 @@ a caller can tell overload from an operator halt.
 Load shedding is opt-in per queue. A deployment with no policy runs no
 sampler and no extra SQL.
 
-Load shedding runs on Postgres only. On SQLite it is a gap (#3195): the
-option sheds no start. See [SQLite](#sqlite).
+Load shedding runs on Postgres and on SQLite. The two backends share the
+policy, the state machine, the `429` body and the audit rows. See
+[SQLite](#sqlite) for the parts that differ.
 
 Shedding acts at admission. Inside the queue, the claim order also favors
 running workflows over new starts. See [`claim-order.md`](claim-order.md).
@@ -189,9 +190,41 @@ warning and writes no row.
 
 ## SQLite
 
-Load shedding does nothing on the SQLite backend yet. This is a gap.
-`HarvestPlugin::load_shed` and `HarvestBuilder::load_shed` store the
-config, but no sampler reads the backlog of a SQLite queue, and no start
-answers `429`. A SQLite app accepts each start that the manual gate admits.
-An app that needs load shedding runs on Postgres. Issue #3195 ports the
-sampler. See [the SQLite gaps](../sqlite-backend.md#12-gaps-and-follow-ups).
+`HarvestPlugin::load_shed` turns load shedding on for a SQLite app too. The
+policy, the thresholds, the hysteresis, the stale bound and the timeouts
+are the same. The `429` body, the `Retry-After` header, the metrics and the
+audit rows are the same.
+
+**Signal.** `SqliteReader::oldest_pending_ages` reads one Harvest file. It
+counts the tasks that a process may take now: `PENDING` rows and market
+rows that wait for a claim. It applies the claim gates of the file: due,
+inside the close deadline, not paused, run not paused, concurrency key
+below its cap and a rate bucket with a token. An activity with a circuit
+breaker skips the rate gate, as on Postgres. The age runs from the later of
+the due time and the schedule time of the task.
+
+**Sampler.** The plugin runs one sampler in each process that drives a
+file. Each sample reads every Harvest file: the control file, each slot
+file, and with per-tenant Harvest each tenant file that the process drives.
+It keeps the maximum age of each queue. A tenant file that closes during a
+sample drops out of that sample. A closed tenant file is not read until a
+start or a wake opens it again. In a slot
+fleet with many hosts, the owner of a slot of another host answers its
+read. So each process sees the backlog of the whole app, as each Postgres
+replica reads every shard pool. A file that cannot be read fails the
+sample, and no state changes. A front process drives no file, so it runs
+no sampler. The owner of the slot sheds the starts that the front sends.
+
+**Audit rows.** The sampler writes the `load_shed.trip` and
+`load_shed.clear` rows to the audit store of the control file, with the
+Postgres actor, route and summary.
+
+**Start paths.** The same routes shed as on Postgres: the start route
+(plain, keyed and throttled), `signal-with-start` and `update-with-start`
+when they create a run, `batch_start`, re-run and fork. The check runs in
+the start transaction, after the manual gates. So a start that a gate
+blocks still gets `503`. An atomic batch of shed items gets `429` with
+`Retry-After`. An atomic batch where a gate also blocks an item gets the
+gate conflict, with each refused item named, as on Postgres. Starts from inside the engine never shed: schedules,
+completion triggers, webhook and connector triggers, agent tools and
+the fire of a held start.

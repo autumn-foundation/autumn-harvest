@@ -265,6 +265,7 @@ mod llm_budget_tests;
 mod llm_ledger_tests;
 #[cfg(feature = "db")]
 mod llm_spend_tenant_window_perf;
+mod local_attempt_settle_tests;
 mod lock_order_docs;
 mod lost_claim_attempt_metrics_tests;
 mod macros_activity;
@@ -486,6 +487,8 @@ mod start_source_tests;
 mod sticky_default_tests;
 mod sticky_routing_tests;
 #[cfg(feature = "db")]
+mod stored_dag_store_db_tests;
+#[cfg(feature = "db")]
 mod stream_append_count_perf;
 mod supply_chain_ci;
 #[cfg(feature = "db")]
@@ -500,6 +503,8 @@ mod tenant_propagation_tests;
 mod terminal_task_gc_tests;
 #[cfg(feature = "db")]
 mod terminal_write_ownership_tests;
+#[cfg(feature = "db")]
+mod test_postgres;
 #[cfg(feature = "db")]
 mod throttle_bucket_prelock_batch_perf;
 #[cfg(feature = "db")]

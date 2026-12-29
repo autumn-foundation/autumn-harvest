@@ -139,6 +139,7 @@ fn main() {
             idempotency_key: None,
             tenant: None,
             queue: None,
+            load_shed: false,
         })
         .expect("signal_with_start");
         let exec = live_run(&rt);

@@ -157,6 +157,7 @@ fn typed_update_with_start_options_default_is_safe() {
 
 #[cfg(feature = "db")]
 mod db_tests {
+    use crate::test_postgres::TestPg;
     use autumn_harvest::execution::{
         StartWorkflowParams, UpdateWithStartParams, start_or_load_workflow_execution,
         update_with_start_workflow_execution,
@@ -164,32 +165,11 @@ mod db_tests {
     use autumn_harvest::replay::{HistoryMatch, HistoryMatcher};
     use autumn_harvest::store;
     use autumn_harvest::types::{ExecutionId, Priority, UpdateId, WorkflowIdReusePolicy};
-    use testcontainers::ImageExt;
-    use testcontainers_modules::postgres::Postgres;
-    use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
-    fn init_sql() -> Vec<u8> {
-        autumn_harvest::test_init_sql().as_bytes().to_vec()
-    }
-
-    async fn setup_test_db() -> (
-        diesel_async::AsyncPgConnection,
-        testcontainers::ContainerAsync<Postgres>,
-    ) {
-        let container = Postgres::default()
-            .with_init_sql(init_sql())
-            .with_tag("16")
-            .start()
-            .await
-            .expect("postgres container should start");
-        let host = container.get_host().await.unwrap();
-        let port = container.get_host_port_ipv4(5432).await.unwrap();
-        let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-        let conn =
-            <diesel_async::AsyncPgConnection as diesel_async::AsyncConnection>::establish(&url)
-                .await
-                .expect("connect");
-        (conn, container)
+    async fn setup_test_db() -> (diesel_async::AsyncPgConnection, TestPg) {
+        let db = TestPg::migrated("updt_with_start").await;
+        let conn = db.connect().await;
+        (conn, db)
     }
 
     fn make_params<'a>(

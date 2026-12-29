@@ -598,6 +598,26 @@ pub enum SqliteError {
         reason: String,
     },
 
+    /// Load shedding refused a start that would create a run, because its
+    /// queue has an old backlog.
+    ///
+    /// The text is the text of the Postgres `HarvestError::LoadShed`. Only a
+    /// caller that can act on `Retry-After` gets it, such as the start
+    /// route. The refused start writes no run, event or task row. See
+    /// `docs/operations/load-shedding.md`.
+    #[error(
+        "load shed on queue '{queue}': oldest pending task is {oldest_pending_age_secs}s old; \
+         retry after {retry_after_secs}s"
+    )]
+    LoadShed {
+        /// The shed queue.
+        queue: String,
+        /// The last sampled age of the oldest claimable task, in seconds.
+        oldest_pending_age_secs: u64,
+        /// The delay the caller waits before a retry, in seconds.
+        retry_after_secs: u64,
+    },
+
     /// A gate that cannot be created, such as one with an empty reason.
     #[error("{0}")]
     InvalidGate(String),

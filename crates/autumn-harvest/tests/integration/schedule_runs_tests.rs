@@ -15,6 +15,7 @@
 //! - `schedule_run_state_summary` counts only `scheduled`-origin runs. So a
 //!   backfill or manual fire never inflates the cadence failure ratio.
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::execution::{
     ORIGIN_BACKFILL, ORIGIN_MANUAL_TRIGGER, ORIGIN_SCHEDULED, ScheduleRunQuery, list_schedule_runs,
     schedule_run_state_summary,
@@ -28,31 +29,15 @@ use jiff::{SignedDuration, Timestamp};
 use jiff_diesel::ToDiesel;
 
 use diesel::prelude::*;
-use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
-use diesel_async::SimpleAsyncConnection;
 use serde_json::json;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
-async fn setup_db() -> (AsyncPgConnection, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("postgres start");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
-    conn.batch_execute(&autumn_harvest::test_init_sql())
-        .await
-        .expect("migrate");
-    (conn, container)
+async fn setup_db() -> (AsyncPgConnection, TestPg) {
+    let db = TestPg::migrated("schedule_runs").await;
+    let conn = db.connect().await;
+    (conn, db)
 }
 
 /// Start one run attributed to `schedule_id` with the given origin/slot, then

@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use autumn_harvest::failure::{ActivityFailure, IntoActivityErrorString};
-use autumn_harvest::policy::RetryPolicy;
+use autumn_harvest::policy::{JitterPolicy, RetryPolicy};
 use autumn_harvest::prelude::*;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_sqlite::{ActivitySpec, RunState, SqliteRuntime};
@@ -172,8 +172,9 @@ async fn terminal_activity_failure_decodes_typed_envelope_and_replays() {
 // ── Whole retry policy (a): the backoff DELAYS a retry ────────────────────────
 
 // The fixed 60s policy on `_info()` makes `execute_activity` resolve
-// `retry_policy_override = Some(RetryPolicy::fixed(3, 60s))`.
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+// `retry_policy_override = Some(RetryPolicy::fixed(3, 60s))`. It has no
+// jitter, so the tests can name the exact `run_at`.
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)).with_jitter(JitterPolicy::None))]
 async fn flaky(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
@@ -337,11 +338,124 @@ async fn retry_policy_backoff_anchors_to_failure_time() {
     );
 }
 
+// ── Retry jitter: a dispatched retry takes the Postgres seeded jitter ─────────
+
+// The default policy jitter is `Full`. The jitter must spread the retry
+// inside `[0, 60s]` with the seed of the Postgres worker.
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+async fn jittered(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+#[workflow]
+async fn jittered_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity(&jittered_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The `activity_id` of the single `PENDING` task for `exec`.
+fn pending_task_activity_id(path: &std::path::Path, exec: ExecutionId) -> uuid::Uuid {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    let id: String = raw
+        .query_row(
+            "SELECT activity_id FROM harvest_tasks WHERE exec_id = ?1 AND state = 'PENDING'",
+            [exec.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    id.parse().unwrap()
+}
+
+// The bug (#3195): the requeue used `compute_retry_delay`, which drops the
+// jitter. So the retry waited the full base delay, and many failed tasks
+// retried at one time. Postgres jitters with `retry_stream_seed`.
+#[tokio::test]
+async fn a_dispatched_retry_takes_the_postgres_seeded_jitter() {
+    let (_dir, path) = temp_db();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let body_calls = calls.clone();
+
+    let mut rt = SqliteRuntime::open(&path).unwrap();
+    rt.register_workflow(&jittered_wf_info());
+    rt.register_activity_with_body(&jittered_info(), move |input: serde_json::Value| {
+        if body_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err("transient".to_string())
+        } else {
+            Ok(input)
+        }
+    });
+
+    let t0 = fixed_now();
+    let exec = rt.start_workflow("jittered_wf", json!(5)).unwrap();
+    let state = rt.run_until_blocked_as_of(exec, t0).await.unwrap();
+    assert!(
+        matches!(state, RunState::WaitingTimer | RunState::Completed(_)),
+        "the retry backs off or runs at once on a zero jitter; got {state:?}"
+    );
+
+    let policy = RetryPolicy::fixed(3, Duration::from_secs(60));
+    assert_eq!(policy.jitter, JitterPolicy::Full);
+    if let Some(run_at) = pending_task_run_at(&path, exec) {
+        let activity_id = pending_task_activity_id(&path, exec);
+        let seed = autumn_harvest::policy::retry_stream_seed_from_ids(
+            Some(exec.as_uuid()),
+            Some(activity_id),
+        );
+        let delay = autumn_harvest::policy::compute_retry_delay_with_seed(&policy, 1, seed);
+        let expected = t0.as_millisecond() + i64::try_from(delay.as_millis()).unwrap();
+        assert_eq!(
+            run_at, expected,
+            "the retry must wait the seeded Postgres jitter, not the base 60s"
+        );
+        assert!(
+            run_at < t0.as_millisecond() + 60_000,
+            "Full jitter is below the base"
+        );
+    }
+
+    let done = rt
+        .run_until_blocked_as_of(exec, t0 + jiff::SignedDuration::from_secs(61))
+        .await
+        .unwrap();
+    assert!(
+        matches!(done, RunState::Completed(ref v) if v.as_i64() == Some(5)),
+        "the retry runs inside the base delay; got {done:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+// The seed differs per activity, so two runs that fail together retry apart.
+#[tokio::test]
+async fn two_runs_that_fail_together_retry_at_different_times() {
+    let (_dir, path) = temp_db();
+    let mut rt = SqliteRuntime::open(&path).unwrap();
+    rt.register_workflow(&jittered_wf_info());
+    rt.register_activity_with_body(&jittered_info(), |_input: serde_json::Value| {
+        Err("down".to_string())
+    });
+    let t0 = fixed_now();
+    let mut run_ats = Vec::new();
+    for n in 0..4 {
+        let exec = rt.start_workflow("jittered_wf", json!(n)).unwrap();
+        rt.run_until_blocked_as_of(exec, t0).await.unwrap();
+        if let Some(run_at) = pending_task_run_at(&path, exec) {
+            run_ats.push(run_at);
+        }
+    }
+    run_ats.sort_unstable();
+    run_ats.dedup();
+    assert!(
+        run_ats.len() >= 2,
+        "the jitter must spread the retries of four runs; got {run_ats:?}"
+    );
+}
+
 // ── Whole retry policy (b): a non-retryable failure is NOT retried ────────────
 
 // An exponential(3) policy would retry, but a typed
 // `ActivityFailure { non_retryable: true }` is terminal on the first attempt.
-#[activity(retry = RetryPolicy::exponential(3, Duration::from_millis(1)))]
+#[activity(retry = RetryPolicy::exponential(3, Duration::from_millis(1)).with_jitter(autumn_harvest::policy::JitterPolicy::None))]
 async fn nonret_typed(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
@@ -468,9 +582,10 @@ async fn policy_non_retryable_error_class_is_not_retried() {
 // same at CLAIM time from the `ActivitySpec`, as for `schedule_to_close` and
 // `start_to_close`.
 
-// A fixed 60s policy on `_info()`. The RAW path below carries no override, so
-// the backoff comes from the claim-time fallback to the registered spec.
-#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)))]
+// A fixed 60s policy with no jitter on `_info()`. The RAW path below carries
+// no override, so the backoff comes from the claim-time fallback to the
+// registered spec.
+#[activity(retry = RetryPolicy::fixed(3, Duration::from_secs(60)).with_jitter(JitterPolicy::None))]
 async fn raw_backoff_act(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }

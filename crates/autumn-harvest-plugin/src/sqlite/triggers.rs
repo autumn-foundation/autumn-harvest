@@ -153,6 +153,7 @@ pub async fn signal_with_start(
         queue: queue.map(str::to_owned),
         start_source: Some(provenance.source),
         start_source_ref: provenance.source_ref,
+        load_shed: false,
     };
     let audit = trigger.audit(&handle);
     signal_with_start_reply(&handle, request, &audit).await

@@ -62,6 +62,7 @@ fn stage(rt: &mut SqliteRuntime, message: EntityMessage<String>) {
         idempotency_key: None,
         tenant: None,
         queue: None,
+        load_shed: false,
     })
     .unwrap();
 }

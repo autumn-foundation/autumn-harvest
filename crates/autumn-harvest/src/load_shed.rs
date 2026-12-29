@@ -458,22 +458,10 @@ pub async fn sample_once(
         return false;
     };
 
-    let now = Instant::now();
-    let transitions: Vec<(&String, ShedTransition, f64)> = queues
-        .iter()
-        .filter_map(|queue| {
-            let age_secs = ages.get(queue).copied().unwrap_or(0.0);
-            shedder
-                .observe(queue, age_secs, now)
-                .map(|transition| (queue, transition, age_secs))
-        })
-        .collect();
-    record_active(shedder, &queues, metrics, now);
-    let writes = transitions
-        .into_iter()
-        .map(|(queue, transition, age_secs)| {
-            record_transition(audit_pool, queue, transition, age_secs)
-        });
+    let transitions = apply_sample(shedder, &queues, &ages, metrics, Instant::now());
+    let writes = transitions.iter().map(|(queue, transition, age_secs)| {
+        record_transition(audit_pool, queue, *transition, *age_secs)
+    });
     if tokio::time::timeout(config.audit_timeout(), futures::future::join_all(writes))
         .await
         .is_err()
@@ -529,9 +517,39 @@ async fn read_pool_ages(
     }
 }
 
+/// Apply one complete sample to `shedder` at `now`.
+///
+/// `ages` holds the maximum oldest-pending age per queue over every shard or
+/// file. A configured queue with no entry has age 0. Every queue changes at
+/// once, and the active gauge is written after that.
+///
+/// Returns each transition, with its queue and its age. Both backends call
+/// this function, so they apply a sample by the same rule.
+pub fn apply_sample<S: std::hash::BuildHasher>(
+    shedder: &LoadShedder,
+    queues: &[String],
+    ages: &HashMap<String, f64, S>,
+    metrics: Option<&dyn crate::telemetry::MetricsRecorder>,
+    now: Instant,
+) -> Vec<(String, ShedTransition, f64)> {
+    let transitions = queues
+        .iter()
+        .filter_map(|queue| {
+            let age_secs = ages.get(queue).copied().unwrap_or(0.0);
+            shedder
+                .observe(queue, age_secs, now)
+                .map(|transition| (queue.clone(), transition, age_secs))
+        })
+        .collect();
+    record_active(shedder, queues, metrics, now);
+    transitions
+}
+
 /// Write the active gauge for every configured queue.
-#[cfg(feature = "db")]
-fn record_active(
+///
+/// A sampler calls this function after a failed read too. The gauge then
+/// shows 0 once a stale state fails open.
+pub fn record_active(
     shedder: &LoadShedder,
     queues: &[String],
     metrics: Option<&dyn crate::telemetry::MetricsRecorder>,
@@ -555,18 +573,9 @@ async fn record_transition(
     transition: ShedTransition,
     age_secs: f64,
 ) {
-    let age = whole_secs(age_secs);
-    let operation = match transition {
-        ShedTransition::Tripped => {
-            tracing::warn!(queue, oldest_pending_age_secs = age, "load shed tripped");
-            crate::audit::OP_LOAD_SHED_TRIP
-        }
-        ShedTransition::Cleared => {
-            tracing::info!(queue, oldest_pending_age_secs = age, "load shed cleared");
-            crate::audit::OP_LOAD_SHED_CLEAR
-        }
-    };
-    let summary = format!("oldest pending age {age}s");
+    log_transition(queue, transition, age_secs);
+    let operation = audit_operation(transition);
+    let summary = audit_summary(age_secs);
     let record = crate::models::NewAuditRecord {
         actor: AUDIT_ACTOR,
         operation,
@@ -593,13 +602,40 @@ async fn record_transition(
     }
 }
 
-/// The audit actor of a trip or clear row.
+/// Log one transition: a warning for a trip, an info line for a clear.
+pub fn log_transition(queue: &str, transition: ShedTransition, age_secs: f64) {
+    let age = whole_secs(age_secs);
+    match transition {
+        ShedTransition::Tripped => {
+            tracing::warn!(queue, oldest_pending_age_secs = age, "load shed tripped");
+        }
+        ShedTransition::Cleared => {
+            tracing::info!(queue, oldest_pending_age_secs = age, "load shed cleared");
+        }
+    }
+}
+
+/// The audit operation of a trip or clear row.
 #[cfg(feature = "db")]
-const AUDIT_ACTOR: &str = "system";
+#[must_use]
+pub const fn audit_operation(transition: ShedTransition) -> &'static str {
+    match transition {
+        ShedTransition::Tripped => crate::audit::OP_LOAD_SHED_TRIP,
+        ShedTransition::Cleared => crate::audit::OP_LOAD_SHED_CLEAR,
+    }
+}
+
+/// The `error_summary` of a trip or clear row.
+#[must_use]
+pub fn audit_summary(age_secs: f64) -> String {
+    format!("oldest pending age {}s", whole_secs(age_secs))
+}
+
+/// The audit actor of a trip or clear row.
+pub const AUDIT_ACTOR: &str = "system";
 
 /// The audit route of a trip or clear row.
-#[cfg(feature = "db")]
-const AUDIT_ROUTE: &str = "background.load_shed_sampler";
+pub const AUDIT_ROUTE: &str = "background.load_shed_sampler";
 
 /// `age_secs` as whole seconds, rounded down. Negative and NaN become 0.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

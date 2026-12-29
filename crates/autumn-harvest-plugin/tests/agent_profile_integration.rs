@@ -6,8 +6,11 @@
 //! middleware gives each request the role that the test names. The audit
 //! rows land in a Postgres container.
 
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 use std::collections::HashMap;
 use std::sync::Arc;
+use test_postgres::TestPg;
 
 use autumn_harvest::RetentionConfig;
 use autumn_harvest::audit_export::{claim_shard, ensure_cursor_row, serialize_batch};
@@ -35,10 +38,6 @@ use axum::middleware::Next;
 use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use serde_json::{Value, json};
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
 const KIND: &str = "support";
@@ -68,22 +67,12 @@ struct Fixture {
     app: axum::Router,
     store: Arc<InMemoryOverlayStore>,
     url: String,
-    _container: ContainerAsync<Postgres>,
+    _container: TestPg,
 }
 
-async fn database() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(autumn_harvest::test_init_sql().into_bytes())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    (
-        format!("postgres://postgres:postgres@{host}:{port}/postgres"),
-        container,
-    )
+async fn database() -> (String, TestPg) {
+    let db = TestPg::migrated("agent_profile").await;
+    (db.url().to_owned(), db)
 }
 
 fn pool(url: &str) -> DbPool {

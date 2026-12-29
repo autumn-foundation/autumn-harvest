@@ -1,6 +1,9 @@
+#[path = "support/test_postgres.rs"]
+mod test_postgres;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
+use test_postgres::TestPg;
 
 use autumn_harvest::info::{ActivityInfo, WorkflowInfo};
 use autumn_harvest::policy::{Schedule, WorkflowSchedule};
@@ -23,10 +26,6 @@ use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use serde_json::{Value, json};
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
 
 #[path = "support/wire_contract.rs"]
@@ -46,36 +45,29 @@ fn build_test_pool(database_url: &str) -> DbPool {
         .expect("failed to build test pool")
 }
 
-async fn setup_database_url_with_migrations() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container
-        .get_host()
-        .await
-        .expect("failed to get container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get container port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+async fn setup_database_url_with_migrations() -> (String, TestPg) {
+    let container = TestPg::empty("preflight").await;
+    let url = container.url().to_owned();
     autumn_web::migrate::run_pending(&url, autumn_harvest::MIGRATIONS)
-        .expect("failed to run Harvest migrations");
+        .expect("run the Harvest migrations");
     (url, container)
 }
 
 fn database_url_with_credentials(database_url: &str, user: &str, password: &str) -> String {
-    database_url.replacen(
-        "postgres://postgres:postgres@",
-        &format!("postgres://{user}:{password}@"),
-        1,
-    )
+    // Replace the user info of the URL. The URL can come from a container
+    // (`postgres:postgres@`) or from `HARVEST_TEST_DATABASE_URL`, which can
+    // have other credentials or none.
+    let (scheme, rest) = database_url
+        .split_once("://")
+        .expect("a test database URL has a scheme");
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let host_start = rest[..authority_end].rfind('@').map_or(0, |at| at + 1);
+    format!("{scheme}://{user}:{password}@{}", &rest[host_start..])
 }
 
-async fn create_read_only_harvest_role(database_url: &str) -> String {
+async fn create_read_only_harvest_role(database_url: &str, db: &TestPg) -> String {
     let role = format!("harvest_ro_{}", uuid::Uuid::new_v4().simple());
+    db.drop_role_after(&role);
     let mut conn = <AsyncPgConnection as AsyncConnection>::establish(database_url)
         .await
         .expect("failed to connect as migration owner");
@@ -99,8 +91,9 @@ async fn create_read_only_harvest_role(database_url: &str) -> String {
     database_url_with_credentials(database_url, &role, READ_ONLY_TEST_PASSWORD)
 }
 
-async fn create_harvest_role_without_table_select(database_url: &str) -> String {
+async fn create_harvest_role_without_table_select(database_url: &str, db: &TestPg) -> String {
     let role = format!("harvest_no_select_{}", uuid::Uuid::new_v4().simple());
+    db.drop_role_after(&role);
     let mut conn = <AsyncPgConnection as AsyncConnection>::establish(database_url)
         .await
         .expect("failed to connect as migration owner");
@@ -130,8 +123,9 @@ async fn create_harvest_role_without_table_select(database_url: &str) -> String 
     database_url_with_credentials(database_url, &role, WRITE_NO_SELECT_TEST_PASSWORD)
 }
 
-async fn create_harvest_role_without_sequence_usage(database_url: &str) -> String {
+async fn create_harvest_role_without_sequence_usage(database_url: &str, db: &TestPg) -> String {
     let role = format!("harvest_no_seq_{}", uuid::Uuid::new_v4().simple());
+    db.drop_role_after(&role);
     let mut conn = <AsyncPgConnection as AsyncConnection>::establish(database_url)
         .await
         .expect("failed to connect as migration owner");
@@ -155,42 +149,14 @@ async fn create_harvest_role_without_sequence_usage(database_url: &str) -> Strin
     database_url_with_credentials(database_url, &role, WRITE_NO_SEQUENCE_TEST_PASSWORD)
 }
 
-async fn setup_two_shards_with_migrations() -> ((String, String), ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container
-        .get_host()
-        .await
-        .expect("failed to get container host");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("failed to get container port");
-    let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    let shard0_db = format!("harvest_preflight_shard0_{}", uuid::Uuid::new_v4().simple());
-    let shard1_db = format!("harvest_preflight_shard1_{}", uuid::Uuid::new_v4().simple());
-
-    let mut admin_conn = <AsyncPgConnection as AsyncConnection>::establish(&admin_url)
-        .await
-        .expect("failed to connect to admin database");
-    diesel::sql_query(format!("CREATE DATABASE {shard0_db}"))
-        .execute(&mut admin_conn)
-        .await
-        .expect("failed to create shard 0 database");
-    diesel::sql_query(format!("CREATE DATABASE {shard1_db}"))
-        .execute(&mut admin_conn)
-        .await
-        .expect("failed to create shard 1 database");
-
-    let shard0_url = format!("postgres://postgres:postgres@{host}:{port}/{shard0_db}");
-    let shard1_url = format!("postgres://postgres:postgres@{host}:{port}/{shard1_db}");
+async fn setup_two_shards_with_migrations() -> ((String, String), TestPg) {
+    let container = TestPg::empty("preflight").await;
+    let shard0_url = container.sibling("preflight_0").await;
+    let shard1_url = container.sibling("preflight_1").await;
     autumn_web::migrate::run_pending(&shard0_url, autumn_harvest::MIGRATIONS)
-        .expect("failed to migrate shard 0");
+        .expect("run the Harvest migrations");
     autumn_web::migrate::run_pending(&shard1_url, autumn_harvest::MIGRATIONS)
-        .expect("failed to migrate shard 1");
+        .expect("run the Harvest migrations");
     ((shard0_url, shard1_url), container)
 }
 
@@ -524,7 +490,7 @@ async fn unreachable_shard_is_reported_without_hiding_healthy_shard() {
 
 #[tokio::test]
 async fn shard_availability_fails_when_role_lacks_harvest_table_write_privileges() {
-    let (database_url, _container) = setup_database_url_with_migrations().await;
+    let (database_url, db) = setup_database_url_with_migrations().await;
     let admin_pool = build_test_pool(&database_url);
     register_active_worker(
         &admin_pool,
@@ -533,7 +499,7 @@ async fn shard_availability_fails_when_role_lacks_harvest_table_write_privileges
         &[0],
     )
     .await;
-    let read_only_url = create_read_only_harvest_role(&database_url).await;
+    let read_only_url = create_read_only_harvest_role(&database_url, &db).await;
     let state = api_state(
         HarvestDbPool::from(build_test_pool(&read_only_url)),
         runtime_for(
@@ -569,7 +535,7 @@ async fn shard_availability_fails_when_role_lacks_harvest_table_write_privileges
 
 #[tokio::test]
 async fn shard_availability_fails_when_role_lacks_harvest_table_select_privileges() {
-    let (database_url, _container) = setup_database_url_with_migrations().await;
+    let (database_url, db) = setup_database_url_with_migrations().await;
     let admin_pool = build_test_pool(&database_url);
     register_active_worker(
         &admin_pool,
@@ -578,7 +544,7 @@ async fn shard_availability_fails_when_role_lacks_harvest_table_select_privilege
         &[0],
     )
     .await;
-    let no_select_url = create_harvest_role_without_table_select(&database_url).await;
+    let no_select_url = create_harvest_role_without_table_select(&database_url, &db).await;
     let state = api_state(
         HarvestDbPool::from(build_test_pool(&no_select_url)),
         runtime_for(
@@ -622,7 +588,7 @@ async fn shard_availability_fails_when_role_lacks_harvest_table_select_privilege
 
 #[tokio::test]
 async fn shard_availability_fails_when_role_lacks_harvest_sequence_usage() {
-    let (database_url, _container) = setup_database_url_with_migrations().await;
+    let (database_url, db) = setup_database_url_with_migrations().await;
     let admin_pool = build_test_pool(&database_url);
     register_active_worker(
         &admin_pool,
@@ -631,7 +597,7 @@ async fn shard_availability_fails_when_role_lacks_harvest_sequence_usage() {
         &[0],
     )
     .await;
-    let no_sequence_url = create_harvest_role_without_sequence_usage(&database_url).await;
+    let no_sequence_url = create_harvest_role_without_sequence_usage(&database_url, &db).await;
     let state = api_state(
         HarvestDbPool::from(build_test_pool(&no_sequence_url)),
         runtime_for(

@@ -122,7 +122,7 @@ impl StartMatrix {
         fresh: FreshRun<'_>,
     ) -> SqliteResult<StartOutcome> {
         // An attach returns before this point, so only a new run meets the
-        // gate. A replace meets it after the seal of its prior. The caller
+        // gate and the shedder. A replace meets it after the seal of its prior. The caller
         // then drops the transaction, so the prior stays live. The gate
         // matches the queue that the run stores.
         if let Some(gates) = fresh.gated {
@@ -133,6 +133,7 @@ impl StartMatrix {
             };
             super::admission::gate::check(conn, gates, fresh.metrics, run)?;
         }
+        super::admission::gate::shed(fresh.shed, fresh.metrics, fresh.config.queue())?;
         if self != Self::Plain {
             let cap = fresh.admission.map_or_else(
                 || AdmissionPolicy::default().input_cap(),
@@ -187,6 +188,10 @@ pub(super) struct FreshRun<'a> {
     /// producer that checks the gate itself, or that relays a start
     /// admitted before, sets `None`.
     pub(super) gated: Option<super::admission::gate::GateSource<'a>>,
+    /// The load shedder that the new run meets after the gates. Only a
+    /// caller that can act on `Retry-After` sets it, as the Postgres
+    /// `GateMode::Check` callers do. `None` sheds nothing.
+    pub(super) shed: Option<&'a autumn_harvest::load_shed::LoadShedder>,
     /// How the start mints the exec id, and the workflow id of a start with
     /// no business id.
     pub(super) mint: IdMint<'a>,

@@ -720,6 +720,110 @@ async fn a_stranded_activity_claim_is_released() {
     assert_eq!(task_state(&mut conn, task_id).await, "PENDING");
 }
 
+/// The seconds from now to the `scheduled_at` of `task_id`, by the database
+/// clock.
+async fn scheduled_in_secs(conn: &mut AsyncPgConnection, task_id: Uuid) -> f64 {
+    #[derive(diesel::QueryableByName)]
+    struct Wait {
+        #[diesel(sql_type = diesel::sql_types::Double)]
+        secs: f64,
+    }
+    diesel::sql_query(
+        "SELECT EXTRACT(EPOCH FROM (scheduled_at - clock_timestamp()))::float8 AS secs \
+         FROM harvest_task_queue WHERE id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(task_id)
+    .get_result::<Wait>(conn)
+    .await
+    .expect("read scheduled_at")
+    .secs
+}
+
+/// A claimed workflow task row of a fresh queue, with the claim `attempt`.
+async fn claimed_workflow_task(conn: &mut AsyncPgConnection, attempt: i32) -> Uuid {
+    let queue_name = format!("q-wfe-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let task_id = autumn_harvest::queue::enqueue(
+        conn,
+        &autumn_harvest::queue::EnqueueParams::new(
+            &queue_name,
+            autumn_harvest::queue::TaskType::Workflow,
+            serde_json::json!({}),
+        ),
+    )
+    .await
+    .expect("enqueue");
+    register_live_worker(conn, "w-1").await;
+    diesel::sql_query(
+        "UPDATE harvest_task_queue SET state = 'RUNNING', worker_id = 'w-1', attempt = $2, \
+         scheduled_at = clock_timestamp() - INTERVAL '1 minute' WHERE id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(task_id)
+    .bind::<diesel::sql_types::Integer, _>(attempt)
+    .execute(conn)
+    .await
+    .expect("model the claim");
+    task_id
+}
+
+/// A workflow task whose dispatch returned an error waits a bounded,
+/// jittered backoff before its next claim. Before the fix, the reset put it
+/// back at once, so a repeated error retried at poll cadence. The SQLite
+/// driver waits one tick.
+#[tokio::test]
+async fn a_workflow_task_error_reset_waits_a_jittered_backoff() {
+    let (url, _container) = setup_db().await;
+    let mut conn = connect(&url).await;
+    let pool = engine_pool(
+        url,
+        1,
+        DbRole::Hot,
+        &timeouts(5_000, SessionTimeouts::for_role(DbRole::Hot)),
+    )
+    .expect("engine pool");
+
+    // The third claim waits in [200 ms, 400 ms].
+    let third = claimed_workflow_task(&mut conn, 3).await;
+    autumn_harvest::worker::reset_failed_workflow_task(&pool, third, "w-1", 0, 3).await;
+    assert_eq!(task_state(&mut conn, third).await, "PENDING");
+    let wait = scheduled_in_secs(&mut conn, third).await;
+    assert!(
+        (0.05..=0.4).contains(&wait),
+        "the third error waits 200-400 ms from the reset, got {wait}s"
+    );
+
+    // A long streak of errors waits at most the 5 s cap.
+    let late = claimed_workflow_task(&mut conn, 40).await;
+    autumn_harvest::worker::reset_failed_workflow_task(&pool, late, "w-1", 0, 40).await;
+    let wait = scheduled_in_secs(&mut conn, late).await;
+    assert!(
+        (2.0..=5.0).contains(&wait),
+        "a long streak waits 2.5-5 s, never more, got {wait}s"
+    );
+}
+
+/// A timeout reset keeps `scheduled_at`, so the row keeps its place in the
+/// queue. Only the error reset waits.
+#[tokio::test]
+async fn a_workflow_task_timeout_reset_keeps_its_scheduled_at() {
+    let (url, _container) = setup_db().await;
+    let mut conn = connect(&url).await;
+    let pool = engine_pool(
+        url,
+        1,
+        DbRole::Hot,
+        &timeouts(5_000, SessionTimeouts::for_role(DbRole::Hot)),
+    )
+    .expect("engine pool");
+    let task_id = claimed_workflow_task(&mut conn, 3).await;
+    autumn_harvest::worker::reset_timed_out_workflow_task(&pool, task_id, "w-1", 0, 3).await;
+    assert_eq!(task_state(&mut conn, task_id).await, "PENDING");
+    let wait = scheduled_in_secs(&mut conn, task_id).await;
+    assert!(
+        wait < -30.0,
+        "the timeout reset keeps the old scheduled_at, got {wait}s"
+    );
+}
+
 /// The claim release must ride out the same `lock_timeout` that stopped the
 /// result write. Another session holds the row lock for 700 ms, and the pool
 /// gives up on a lock after 150 ms.
@@ -3192,5 +3296,71 @@ async fn a_recently_used_connection_is_handed_out_without_a_ping() {
         backend_pid(&mut conn).await,
         old_pid,
         "the pool hands out the same connection"
+    );
+}
+
+#[derive(Default)]
+struct RunEnds(Mutex<Vec<String>>);
+
+impl MetricsRecorder for RunEnds {
+    fn record_workflow_terminal(
+        &self,
+        workflow_name: &str,
+        queue: &str,
+        outcome: autumn_harvest::telemetry::WorkflowStatus,
+    ) {
+        self.0
+            .lock()
+            .expect("lock")
+            .push(format!("terminal {workflow_name} {queue} {outcome:?}"));
+    }
+}
+
+/// An acquire input that is not a session id fails the task and the run.
+/// The worker then records the `failed` terminal of the run once, with the
+/// queue of the run, as each other failed run records it.
+#[tokio::test]
+async fn a_session_acquire_input_that_is_not_a_session_id_records_the_failed_terminal() {
+    use autumn_harvest::sessions::new_session_slot_registry;
+
+    let (url, _container) = setup_db().await;
+    let mut conn = connect(&url).await;
+    let (exec_id, _activity_id, task) = seed_claimed_activity(&mut conn, "q-bad").await;
+    let pool = engine_pool(
+        url,
+        2,
+        DbRole::Hot,
+        &timeouts(5_000, SessionTimeouts::for_role(DbRole::Hot)),
+    )
+    .expect("engine pool");
+    let spy = RunEnds::default();
+
+    let result = autumn_harvest::worker::handle_session_acquire_recorded_for_test(
+        &pool,
+        &task,
+        ("w-1", exec_id),
+        4,
+        &new_session_slot_registry(),
+        &spy,
+    )
+    .await;
+
+    assert!(
+        matches!(result, Err(autumn_harvest::HarvestError::Config(_))),
+        "{result:?}"
+    );
+    let queue: String = {
+        use autumn_harvest::schema::harvest_workflow_executions::dsl;
+        use diesel::QueryDsl;
+        dsl::harvest_workflow_executions
+            .find(exec_id.as_uuid())
+            .select(dsl::queue_name)
+            .first(&mut conn)
+            .await
+            .expect("read the queue")
+    };
+    assert_eq!(
+        spy.0.lock().expect("lock").clone(),
+        vec![format!("terminal wf {queue} Failed")]
     );
 }

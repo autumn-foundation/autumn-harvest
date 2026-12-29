@@ -700,8 +700,8 @@ fn repo_doc(path: &str) -> String {
 }
 
 // A foreign event no longer discards a verdict that ran a local body. Each
-// SQLite page says so, and states the Postgres re-drive that runs a body
-// again.
+// SQLite page says so, and states that Postgres appends the attempt after
+// the foreign events too.
 #[test]
 fn the_docs_state_that_a_foreign_event_keeps_the_attempts() {
     for path in ["docs/sqlite-plugin.md", "docs/sqlite-backend.md"] {
@@ -710,10 +710,11 @@ fn the_docs_state_that_a_foreign_event_keeps_the_attempts() {
             !doc.contains("Only a tail that moved for another reason discards it."),
             "{path} still says that a moved tail discards the verdict"
         );
-        for needle in [
-            "So no foreign event runs",
-            "the re-drive runs the body again",
-        ] {
+        assert!(
+            !doc.contains("the re-drive runs the body again"),
+            "{path} still states the Postgres re-drive gap"
+        );
+        for needle in ["So no foreign event runs", "after the foreign events"] {
             assert!(doc.contains(needle), "{path} does not say: {needle}");
         }
     }

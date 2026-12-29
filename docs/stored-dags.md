@@ -1,0 +1,180 @@
+# Stored DAGs
+
+A stored DAG is a DAG in a JSON document. A worker runs it without a new
+build. The activities stay compiled Rust. The document only wires them:
+the order, the inputs, the conditions, the retries and the gates.
+
+A stored DAG and a `#[dag]` function run on the same engine code,
+`autumn_harvest::dag::run_unified_dag`. So every DAG feature works in both,
+and a run of each replays the same way.
+
+Design record: [`docs/design/DESIGN-3202.md`](design/DESIGN-3202.md).
+
+## Turn it on
+
+Stored DAGs need the `stored-dags` feature of `autumn-harvest`. For the
+`SQLite` store, also turn on `stored-dags` in `autumn-harvest-sqlite`.
+
+```toml
+autumn-harvest = { version = "0.12", features = ["stored-dags"] }
+autumn-harvest-sqlite = { version = "0.12", features = ["stored-dags"] }
+```
+
+The feature links Rhai. Rhai adds `Add` impls for `String`, so
+`s + &other` with `other: String` stops compiling in your crate. Write
+`s + other.as_str()` there. Without the feature, a `when` text on the
+builder fails the build with `DagBuildError::InvalidCondition`.
+
+## A document
+
+```json
+{
+  "harvest_dag": 1,
+  "name": "orders_nightly",
+  "default_queue": "etl",
+  "tasks": [
+    {"activity": "fetch_orders", "retry": {"max_attempts": 5, "initial_interval": "2s"}, "timeout": "30s"},
+    {"activity": "big_batch_alert", "upstream": ["fetch_orders"], "when": "fetch_orders.items.len() > 1000"},
+    {"activity": "order_ids", "input_from": "fetch_orders"},
+    {"activity": "enrich_order", "map_over": "order_ids", "map_failure": "collect_all"},
+    {"activity": "load_orders", "input_from": "enrich_order", "compensate": "unload_orders"},
+    {"signal_gate": {"signal": "approved", "timeout": "4h", "on_timeout": "continue"}, "upstream": ["load_orders"]},
+    {"activity": "publish_report", "input_from": {"rows": "load_orders", "by": "approved"}}
+  ]
+}
+```
+
+### Top-level fields
+
+| Field | Meaning |
+|---|---|
+| `harvest_dag` | The schema version. It must be `1`. |
+| `name` | The DAG name. The store keys versions by it. |
+| `default_queue` | The queue of each activity node that names no queue. Optional. |
+| `tasks` | The nodes, from 1 to 1000. |
+
+### Node fields
+
+Each node is an activity node (`activity`), a mapped node (`activity` and
+`map_over`) or a gate (`signal_gate`). The node name is the activity name,
+or the signal name for a gate. Node names are unique in a document.
+
+| Field | Meaning |
+|---|---|
+| `activity` | A registered activity name. |
+| `map_over` | The node whose output array this node maps over. The activity runs once for each item. |
+| `signal_gate` | `{"signal": "<name>", "timeout": "<duration>", "on_timeout": "fail" \| "continue"}`. The node waits for the signal. |
+| `upstream` | The nodes that must end before this node starts. |
+| `trigger_rule` | `all_success` (default), `all_done`, `one_success`, `one_failed`, `all_failed` or `manual`. |
+| `when` | A condition over the upstream outputs. See [Conditions](#conditions). A false condition skips the node. |
+| `input_from` | `"a"` gives the raw output of `a`. `["a", "b"]` gives `{"a": .., "b": ..}`. `{"x": "a"}` gives `{"x": ..}`. Without it, the activity gets the DAG input. Each named node is also an upstream. |
+| `retry` | `{"max_attempts", "initial_interval", "backoff_coefficient", "max_interval", "non_retryable_errors", "jitter"}`. `jitter` is `none`, `full` (default), `equal` or `decorrelated`. |
+| `timeout` | The start-to-close timeout of one attempt. |
+| `queue` | The queue of this activity. |
+| `map_failure` | `fail_fast` (default) or `collect_all`. Only on a mapped node. |
+| `compensate` | The activity that undoes this node when the DAG fails. |
+
+A duration is a whole number and one unit: `ms`, `s`, `m`, `h` or `d`,
+for example `"250ms"` or `"4h"`. An unknown field refuses the document.
+
+A gate takes only `upstream`, `trigger_rule` and `when`.
+
+## Conditions
+
+`when` takes one [Rhai](https://rhai.rs) expression. Harvest pins Rhai to
+one exact release (`dag_expr::ENGINE_VERSION`) and locks the engine, so a
+recorded decision replays the same way.
+
+- A name is the output of an upstream node. `fetch_orders.items[0].id`
+  reads into it. A name that is not an upstream refuses the document. The
+  map `upstream` holds every upstream output by name, also for a name that
+  is not a Rhai identifier: `upstream["fetch-orders"]`.
+- JSON maps to Rhai values: an object is a map, an array is an array,
+  `null` is `()`, an integer is an `i64` and a decimal is an `f64`.
+- Only an expression compiles. `if a { b } else { c }` is an expression and
+  works. A `let`, a loop, a function definition or an `import` refuses the
+  document.
+- The engine has the core, string, array and map functions, such as
+  `x.len()`, `s.contains(t)`, `s.starts_with(t)` and `"key" in map`. It has
+  no clock, no math library, no `eval`, no `print` output, no I/O and no
+  float `**`.
+- An error, a passed cap or a result that is not a bool makes the condition
+  false. A missing map field reads as `()`, so test it first with
+  `"field" in fetch_orders`.
+- Limits: 4096 bytes of text, a depth of 32, and 100,000 operations for each
+  evaluation. A new string has at most 64 KiB, and a new array or map has at
+  most 10,000 items.
+- A new Rhai release that changes a meaning needs a new `harvest_dag`
+  schema version. A test checks the pin.
+
+## The upload check
+
+`stored_dag::check_document(text, &catalog)` runs every check before a
+store accepts a document:
+
+1. It parses the document and refuses unknown fields.
+2. It runs every check of `DagBuilder::build`: cycles, unknown references,
+   bad conditions and compensator collisions.
+3. It refuses an activity or a compensator that is not in the catalog.
+   `ActivityCatalog::from_activity_infos` builds the catalog from the
+   activities of a worker.
+4. It runs the DAG linter. The warnings are in `CheckedDag::warnings`.
+
+A store takes only a `CheckedDag`. So each stored version passed the check.
+
+## The store
+
+A stored version is immutable, and its key is the SHA-256 hash of its
+canonical JSON. Each name has one active pointer. An activation is a
+compare-and-swap on the pointer, and each move adds one row to the
+activation log. A rollback is one more activation.
+
+| Postgres (`stored_dag::store`) | `SQLite` (`SqliteDagStore`) |
+|---|---|
+| `publish_dag_definition` | `publish` |
+| `activate_dag_definition` | `activate` |
+| `active_dag_definition` | `active` |
+| `active_dag_definitions` | `active_all` |
+| `get_dag_definition` | `get` |
+| `list_dag_definitions` | `list` |
+| `dag_definition_activations` | `activations` |
+
+`Expected::Any`, `Expected::Empty` and `Expected::Hash(h)` say what the
+pointer must be before the move. Of two activations that expect the same
+pointer, only one moves it. A Verus proof,
+[`formal/verus/src/stored_dag.rs`](../formal/verus/src/stored_dag.rs),
+checks the kernel.
+
+## A run
+
+Register `stored_dag::workflow_info()` once on each worker, with the
+activities that the documents use. Then start the workflow
+`harvest_stored_dag` with a `StoredDagStart`:
+
+```rust,ignore
+let row = store.active("orders_nightly")?.expect("an active version");
+let input = row.start_input(json!({"day": "2026-12-27"}))?;
+let exec = rt.start_workflow(STORED_DAG_WORKFLOW, input)?;
+```
+
+The start input holds the whole document and its hash. `WorkflowStarted`
+records it, so the history pins the definition:
+
+- A run keeps its version after a new activation. Only new starts change.
+- A worker reads no store to run or to replay.
+- A changed document with an old hash fails the run before any task.
+
+## From a `#[dag]`
+
+`StoredDagDocument::from_dag_info(&info)` exports a compiled DAG. The
+export refuses a `.condition(..)` closure, because a closure has no text.
+Write the condition with `.when("<expression>")` on the builder instead.
+`.when` takes the same language as a stored document.
+
+## What is not here yet
+
+- Templates in a document. A stored DAG has no `with:` parameters.
+- A schedule for a stored DAG name.
+- REST routes, a CLI and a UI for the store.
+- Signed documents and the retirement of old versions.
+- WASM activities and WASM workflows.

@@ -1,0 +1,584 @@
+//! Issue #3202: stored DAG definitions run on the `SQLite` backend.
+//!
+//! Each run test checks a JSON document and starts the stored DAG workflow
+//! with the pinned start input. It drives the run to an end. Then it replays
+//! the history on the core `WorkflowReplayer`. The store tests cover publish,
+//! activation, the log and the guards of `SqliteDagStore`.
+
+// A `#[workflow]` or `#[activity]` must be `async`, even with no `.await`.
+#![allow(clippy::unused_async)]
+
+use std::sync::Arc;
+
+use autumn_harvest::event::WorkflowEvent;
+use autumn_harvest::prelude::*;
+use autumn_harvest::stored_dag::store::{ActivateOutcome, Expected, PublishOutcome};
+use autumn_harvest::stored_dag::{
+    ActivityCatalog, CheckedDag, STORED_DAG_WORKFLOW, StoredDagDocument, StoredDagError,
+    StoredDagStart, check_document, workflow_info,
+};
+use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+use autumn_harvest_sqlite::{ExecutionId, RunState, SqliteDagStore, SqliteRuntime};
+use serde_json::{Value, json};
+
+// ── Activities ──────────────────────────────────────────────────────────────
+
+#[activity]
+async fn sd_fetch(_ctx: &ActivityContext) -> Result<Value, String> {
+    Ok(json!({ "items": [1, 2, 3] }))
+}
+
+#[activity]
+async fn sd_items(_ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    Ok(input["items"].clone())
+}
+
+#[activity(retry = RetryPolicy::fixed(1, std::time::Duration::ZERO))]
+async fn sd_double(_ctx: &ActivityContext, item: i64) -> Result<i64, String> {
+    if item == 2 {
+        return Err("two is refused".to_string());
+    }
+    Ok(item * 2)
+}
+
+#[activity]
+async fn sd_collect(_ctx: &ActivityContext, items: Vec<Value>) -> Result<i64, String> {
+    Ok(items
+        .iter()
+        .filter(|item| item["status"] == "succeeded")
+        .filter_map(|item| item["value"].as_i64())
+        .sum())
+}
+
+#[activity]
+async fn sd_big(_ctx: &ActivityContext) -> Result<Value, String> {
+    Ok(json!("big"))
+}
+
+#[activity]
+async fn sd_small(_ctx: &ActivityContext) -> Result<Value, String> {
+    Ok(json!("small"))
+}
+
+#[activity]
+async fn sd_echo(_ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    Ok(json!({ "echo": input }))
+}
+
+#[activity]
+async fn sd_reserve(_ctx: &ActivityContext) -> Result<Value, String> {
+    Ok(json!("reserved"))
+}
+
+#[activity]
+async fn sd_release(_ctx: &ActivityContext, envelope: Value) -> Result<Value, String> {
+    Ok(json!({ "released": envelope["output"] }))
+}
+
+#[activity(retry = RetryPolicy::fixed(1, std::time::Duration::ZERO))]
+async fn sd_boom(_ctx: &ActivityContext) -> Result<Value, String> {
+    Err("boom".to_string())
+}
+
+#[activity]
+async fn sd_v1(_ctx: &ActivityContext) -> Result<Value, String> {
+    Ok(json!("v1"))
+}
+
+#[activity]
+async fn sd_v2(_ctx: &ActivityContext) -> Result<Value, String> {
+    Ok(json!("v2"))
+}
+
+#[activity]
+async fn sd_extract(_ctx: &ActivityContext) -> Result<Value, String> {
+    Ok(json!([1, 2, 3]))
+}
+
+#[activity]
+async fn sd_sum(_ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    Ok(json!(
+        input
+            .as_array()
+            .ok_or("expected an array")?
+            .iter()
+            .filter_map(Value::as_i64)
+            .sum::<i64>()
+    ))
+}
+
+/// `extract → sum`, as a compiled DAG, to compare with its stored twin.
+#[dag]
+fn sd_compiled_etl(dag: &mut DagBuilder) {
+    let extract = dag.activity(sd_extract);
+    let _sum = dag
+        .activity(sd_sum)
+        .input_from(&extract)
+        .when("sd_extract.len() == 3");
+}
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+fn activity_infos() -> Vec<ActivityInfo> {
+    vec![
+        sd_fetch_info(),
+        sd_items_info(),
+        sd_double_info(),
+        sd_collect_info(),
+        sd_big_info(),
+        sd_small_info(),
+        sd_echo_info(),
+        sd_reserve_info(),
+        sd_release_info(),
+        sd_boom_info(),
+        sd_v1_info(),
+        sd_v2_info(),
+        sd_extract_info(),
+        sd_sum_info(),
+    ]
+}
+
+/// A runtime with the stored DAG workflow and every test activity.
+fn runtime() -> SqliteRuntime {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&workflow_info());
+    for info in activity_infos() {
+        rt.register_activity(&info);
+    }
+    rt
+}
+
+fn catalog() -> ActivityCatalog {
+    ActivityCatalog::from_activity_infos(&activity_infos())
+}
+
+fn checked(document: &Value) -> CheckedDag {
+    check_document(&document.to_string(), &catalog()).unwrap()
+}
+
+/// Start a run of `checked` with `input`.
+fn start(rt: &mut SqliteRuntime, checked: &CheckedDag, input: Value) -> ExecutionId {
+    let start = StoredDagStart::new(checked.document().clone(), input).unwrap();
+    rt.start_workflow(STORED_DAG_WORKFLOW, start.to_value().unwrap())
+        .unwrap()
+}
+
+/// Assert that `history` replays on the core with the stored DAG workflow.
+async fn assert_replays(history: Vec<WorkflowEvent>) {
+    let info = workflow_info();
+    let report = WorkflowReplayer::new()
+        .register_fn(info.name, info.handler)
+        .replay_from_events(history)
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "the stored DAG history must replay on the core:\n{report}"
+    );
+}
+
+fn outputs(rt: &SqliteRuntime, exec: ExecutionId) -> Vec<Value> {
+    rt.load_history(exec)
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::ActivityCompleted { output, .. } => Some(output),
+            _ => None,
+        })
+        .collect()
+}
+
+fn markers(rt: &SqliteRuntime, exec: ExecutionId) -> Vec<String> {
+    rt.load_history(exec)
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::MarkerRecorded { name, .. } => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The variant name of each event, for a shape comparison.
+fn kinds(history: &[WorkflowEvent]) -> Vec<String> {
+    history
+        .iter()
+        .map(|event| {
+            let text = format!("{event:?}");
+            text.split([' ', '{', '('])
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+fn one_node(name: &str, activity: &str) -> Value {
+    json!({ "harvest_dag": 1, "name": name, "tasks": [{ "activity": activity }] })
+}
+
+// ── Runs ────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_stored_dag_branches_maps_and_waits_for_a_signal() {
+    let mut rt = runtime();
+    let dag = checked(&json!({
+        "harvest_dag": 1,
+        "name": "pipeline",
+        "tasks": [
+            {"activity": "sd_fetch"},
+            {"activity": "sd_big", "upstream": ["sd_fetch"], "when": "sd_fetch.items.len() > 2"},
+            {"activity": "sd_small", "upstream": ["sd_fetch"], "when": "sd_fetch.items.len() <= 2"},
+            {"activity": "sd_items", "input_from": "sd_fetch"},
+            {"activity": "sd_double", "map_over": "sd_items", "map_failure": "collect_all"},
+            {"activity": "sd_collect", "input_from": "sd_double"},
+            {"signal_gate": {"signal": "approve"}, "upstream": ["sd_collect"]},
+            {"activity": "sd_echo", "input_from": {"sum": "sd_collect", "by": "approve"}}
+        ]
+    }));
+    let exec = start(&mut rt, &dag, json!({}));
+
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(&state, RunState::WaitingSignal(name) if name == "approve"),
+        "{state:?}"
+    );
+    rt.send_signal(exec, "approve", json!("ops")).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(&state, RunState::Completed(_)), "{state:?}");
+
+    let outs = outputs(&rt, exec);
+    assert!(outs.contains(&json!("big")), "{outs:?}");
+    assert!(!outs.contains(&json!("small")), "{outs:?}");
+    // 1 and 3 double; 2 fails; collect-all sums 2 + 6.
+    assert!(outs.contains(&json!(8)), "{outs:?}");
+    assert_eq!(
+        outs.last(),
+        Some(&json!({ "echo": { "sum": 8, "by": "ops" } }))
+    );
+    assert!(
+        markers(&rt, exec)
+            .iter()
+            .any(|m| m.starts_with("dag_skip:")),
+        "{:?}",
+        markers(&rt, exec)
+    );
+    assert_replays(rt.load_history(exec).unwrap()).await;
+}
+
+#[tokio::test]
+async fn a_failed_stored_dag_runs_its_compensations() {
+    let mut rt = runtime();
+    let dag = checked(&json!({
+        "harvest_dag": 1,
+        "name": "saga",
+        "tasks": [
+            {"activity": "sd_reserve", "compensate": "sd_release"},
+            {"activity": "sd_boom", "upstream": ["sd_reserve"]}
+        ]
+    }));
+    let exec = start(&mut rt, &dag, Value::Null);
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Failed(_)), "{state:?}");
+    assert_eq!(
+        outputs(&rt, exec),
+        [json!("reserved"), json!({ "released": "reserved" })]
+    );
+    assert_replays(rt.load_history(exec).unwrap()).await;
+}
+
+#[tokio::test]
+async fn a_stored_twin_of_a_compiled_dag_records_the_same_history_shape() {
+    let mut rt = runtime();
+    let info = __autumn_dag_info_sd_compiled_etl();
+    rt.register_dag(&info);
+    let compiled = rt.trigger_dag("sd_compiled_etl", None).unwrap();
+    rt.run_until_blocked(compiled).await.unwrap();
+
+    let document = StoredDagDocument::from_dag_info(&info).unwrap();
+    let dag = check_document(&document.canonical_json().unwrap(), &catalog()).unwrap();
+    let stored = start(&mut rt, &dag, Value::Null);
+    rt.run_until_blocked(stored).await.unwrap();
+
+    let a = rt.load_history(compiled).unwrap();
+    let b = rt.load_history(stored).unwrap();
+    assert_eq!(kinds(&a), kinds(&b));
+    assert_eq!(outputs(&rt, compiled), outputs(&rt, stored));
+    assert_eq!(outputs(&rt, stored), [json!([1, 2, 3]), json!(6)]);
+    assert_replays(b).await;
+}
+
+#[tokio::test]
+async fn a_run_keeps_its_version_after_a_new_activation() {
+    let mut rt = runtime();
+    let store = SqliteDagStore::open_in_memory().unwrap();
+    let v1 = checked(&json!({
+        "harvest_dag": 1, "name": "pinned",
+        "tasks": [{"signal_gate": {"signal": "go"}}, {"activity": "sd_v1", "upstream": ["go"]}]
+    }));
+    let v2 = checked(&json!({
+        "harvest_dag": 1, "name": "pinned",
+        "tasks": [{"signal_gate": {"signal": "go"}}, {"activity": "sd_v2", "upstream": ["go"]}]
+    }));
+    store.publish(&v1, "ops").unwrap();
+    store.publish(&v2, "ops").unwrap();
+    store
+        .activate("pinned", v1.hash(), Expected::Empty, "ops")
+        .unwrap();
+
+    let row = store.active("pinned").unwrap().unwrap();
+    let first = rt
+        .start_workflow(STORED_DAG_WORKFLOW, row.start_input(json!({})).unwrap())
+        .unwrap();
+    rt.run_until_blocked(first).await.unwrap();
+
+    let moved = store
+        .activate("pinned", v2.hash(), Expected::Hash(v1.hash()), "ops")
+        .unwrap();
+    assert!(
+        matches!(moved, ActivateOutcome::Activated { from: Some(h), epoch: 2 } if h == v1.hash())
+    );
+    let row = store.active("pinned").unwrap().unwrap();
+    let second = rt
+        .start_workflow(STORED_DAG_WORKFLOW, row.start_input(json!({})).unwrap())
+        .unwrap();
+
+    for exec in [first, second] {
+        rt.send_signal(exec, "go", Value::Null).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    }
+    assert_eq!(outputs(&rt, first), [json!("v1")]);
+    assert_eq!(outputs(&rt, second), [json!("v2")]);
+    assert_replays(rt.load_history(first).unwrap()).await;
+    assert_replays(rt.load_history(second).unwrap()).await;
+}
+
+#[tokio::test]
+async fn a_tampered_start_input_fails_the_run() {
+    let mut rt = runtime();
+    let dag = checked(&one_node("t", "sd_v1"));
+    let mut input = StoredDagStart::new(dag.document().clone(), Value::Null)
+        .unwrap()
+        .to_value()
+        .unwrap();
+    input["harvest_stored_dag"]["document"]["tasks"][0]["activity"] = json!("sd_v2");
+    let exec = rt.start_workflow(STORED_DAG_WORKFLOW, input).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(&state, RunState::Failed(reason) if format!("{reason:?}").contains("hash")),
+        "{state:?}"
+    );
+    assert_eq!(outputs(&rt, exec), Vec::<Value>::new());
+}
+
+#[test]
+fn the_upload_refuses_an_activity_that_no_worker_serves() {
+    let err =
+        check_document(&one_node("u", "nobody_serves_this").to_string(), &catalog()).unwrap_err();
+    assert!(
+        matches!(&err, StoredDagError::UnknownActivity { activity, .. } if activity == "nobody_serves_this"),
+        "{err}"
+    );
+}
+
+// ── Store ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn publish_is_idempotent_by_hash() {
+    let store = SqliteDagStore::open_in_memory().unwrap();
+    let dag = checked(&one_node("p", "sd_v1"));
+    assert_eq!(
+        store.publish(&dag, "alice").unwrap(),
+        PublishOutcome::Stored
+    );
+    assert_eq!(
+        store.publish(&dag, "bob").unwrap(),
+        PublishOutcome::AlreadyStored
+    );
+    let rows = store.list("p").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].published_by, "alice", "the first publisher stays");
+    assert_eq!(rows[0].hash, dag.hash());
+    assert_eq!(rows[0].document, dag.canonical_json());
+    assert_eq!(rows[0].schema_version, 1);
+    assert_eq!(rows[0].parse_document().unwrap(), *dag.document());
+    assert_eq!(store.get("p", dag.hash()).unwrap(), Some(rows[0].clone()));
+    assert_eq!(store.get("p", &"0".repeat(64)).unwrap(), None);
+    assert!(store.active("p").unwrap().is_none());
+}
+
+#[test]
+fn activation_is_a_compare_and_swap_with_a_log() {
+    let store = SqliteDagStore::open_in_memory().unwrap();
+    let a = checked(&one_node("cas", "sd_v1"));
+    let b = checked(&one_node("cas", "sd_v2"));
+    store.publish(&a, "ops").unwrap();
+    store.publish(&b, "ops").unwrap();
+
+    let unknown = "f".repeat(64);
+    assert_eq!(
+        store
+            .activate("cas", &unknown, Expected::Any, "ops")
+            .unwrap(),
+        ActivateOutcome::UnknownVersion
+    );
+    assert_eq!(
+        store
+            .activate("cas", a.hash(), Expected::Hash(b.hash()), "ops")
+            .unwrap(),
+        ActivateOutcome::Conflict { actual: None }
+    );
+    assert_eq!(
+        store
+            .activate("cas", a.hash(), Expected::Empty, "alice")
+            .unwrap(),
+        ActivateOutcome::Activated {
+            from: None,
+            epoch: 1
+        }
+    );
+    assert_eq!(
+        store
+            .activate("cas", a.hash(), Expected::Any, "alice")
+            .unwrap(),
+        ActivateOutcome::Unchanged
+    );
+    assert_eq!(
+        store
+            .activate("cas", b.hash(), Expected::Empty, "bob")
+            .unwrap(),
+        ActivateOutcome::Conflict {
+            actual: Some(a.hash().to_owned())
+        }
+    );
+    assert_eq!(
+        store
+            .activate("cas", b.hash(), Expected::Hash(a.hash()), "bob")
+            .unwrap(),
+        ActivateOutcome::Activated {
+            from: Some(a.hash().to_owned()),
+            epoch: 2
+        }
+    );
+    // A rollback is one more move.
+    assert_eq!(
+        store
+            .activate("cas", a.hash(), Expected::Any, "carol")
+            .unwrap(),
+        ActivateOutcome::Activated {
+            from: Some(b.hash().to_owned()),
+            epoch: 3
+        }
+    );
+    assert_eq!(store.active("cas").unwrap().unwrap().hash, a.hash());
+
+    let log = store.activations("cas").unwrap();
+    let moves: Vec<(Option<&str>, &str, &str)> = log
+        .iter()
+        .map(|r| (r.from_hash.as_deref(), r.to_hash.as_str(), r.actor.as_str()))
+        .collect();
+    assert_eq!(
+        moves,
+        [
+            (None, a.hash(), "alice"),
+            (Some(a.hash()), b.hash(), "bob"),
+            (Some(b.hash()), a.hash(), "carol"),
+        ]
+    );
+    assert!(log.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert!(log.iter().all(|r| r.name == "cas"));
+}
+
+#[test]
+fn a_version_of_another_name_is_unknown() {
+    let store = SqliteDagStore::open_in_memory().unwrap();
+    let a = checked(&one_node("first", "sd_v1"));
+    store.publish(&a, "ops").unwrap();
+    assert_eq!(
+        store
+            .activate("second", a.hash(), Expected::Any, "ops")
+            .unwrap(),
+        ActivateOutcome::UnknownVersion
+    );
+}
+
+#[test]
+fn active_all_lists_one_row_per_name() {
+    let store = SqliteDagStore::open_in_memory().unwrap();
+    for name in ["zeta", "alpha"] {
+        let dag = checked(&one_node(name, "sd_v1"));
+        store.publish(&dag, "ops").unwrap();
+        store
+            .activate(name, dag.hash(), Expected::Any, "ops")
+            .unwrap();
+    }
+    let names: Vec<String> = store
+        .active_all()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(names, ["alpha", "zeta"]);
+}
+
+#[test]
+fn the_guards_refuse_a_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dags.sqlite");
+    let store = SqliteDagStore::open(&path).unwrap();
+    let dag = checked(&one_node("g", "sd_v1"));
+    store.publish(&dag, "ops").unwrap();
+    store
+        .activate("g", dag.hash(), Expected::Any, "ops")
+        .unwrap();
+    drop(store);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    let update = conn.execute("UPDATE harvest_dag_definitions SET document = 'x'", []);
+    assert!(update.is_err(), "a version never changes");
+    let replace = conn.execute(
+        "INSERT OR REPLACE INTO harvest_dag_definitions
+             (name, hash, schema_version, document, published_by, published_at_ms)
+         SELECT name, hash, schema_version, 'x', published_by, published_at_ms
+         FROM harvest_dag_definitions",
+        [],
+    );
+    assert!(replace.is_err(), "a version cannot be replaced");
+    let log = conn.execute(
+        "UPDATE harvest_dag_definition_activations SET actor = 'x'",
+        [],
+    );
+    assert!(log.is_err(), "a log row never changes");
+    let bad_hash = conn.execute(
+        "INSERT INTO harvest_dag_definitions
+             (name, hash, schema_version, document, published_by, published_at_ms)
+         VALUES ('g', 'NOT-A-HASH', 1, '{}', 'ops', 0)",
+        [],
+    );
+    assert!(bad_hash.is_err(), "a hash is 64 lowercase hex digits");
+    let dangling = conn.execute(
+        "UPDATE harvest_dag_definition_heads SET active_hash = ?1",
+        [&"e".repeat(64)],
+    );
+    assert!(dangling.is_err(), "the pointer stays on a stored version");
+
+    // The file keeps the store across opens.
+    let store = SqliteDagStore::open(&path).unwrap();
+    assert_eq!(store.active("g").unwrap().unwrap().hash, dag.hash());
+}
+
+#[test]
+fn a_connector_store_keeps_no_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dags.sqlite");
+    let store = SqliteDagStore::with_connector(Arc::new(move || rusqlite::Connection::open(&path)))
+        .unwrap();
+    let dag = checked(&one_node("c", "sd_v1"));
+    store.publish(&dag, "ops").unwrap();
+    store
+        .activate("c", dag.hash(), Expected::Any, "ops")
+        .unwrap();
+    assert_eq!(store.active("c").unwrap().unwrap().hash, dag.hash());
+    assert!(format!("{store:?}").contains("SqliteDagStore"));
+}

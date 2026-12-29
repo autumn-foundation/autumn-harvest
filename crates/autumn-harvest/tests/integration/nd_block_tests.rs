@@ -17,6 +17,7 @@
 //! divergent v2 schedules an activity instead, so replay of the recorded
 //! `TimerStarted` diverges deterministically.
 
+use crate::test_postgres::TestPg;
 use autumn_harvest::schema::harvest_workflow_executions_ext;
 use autumn_harvest::time::sql::SqlTimestamp;
 use jiff_diesel::ToDiesel;
@@ -43,10 +44,6 @@ use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use serde_json::Value;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
 // The migration bundle is the paved-path helper `test_init_sql()`. build.rs
 // regenerates it from the whole `migrations/` directory, so it cannot drift.
@@ -212,7 +209,7 @@ fn parent_handler(
 
 /// Env-redirectable setup (issue #684): run against an already-migrated
 /// `HARVEST_TEST_DATABASE_URL` when set (no Docker), otherwise testcontainers.
-async fn setup_env_or_container() -> (String, Option<ContainerAsync<Postgres>>) {
+async fn setup_env_or_container() -> (String, Option<TestPg>) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
@@ -223,21 +220,13 @@ async fn setup_env_or_container() -> (String, Option<ContainerAsync<Postgres>>) 
     (url, Some(c))
 }
 
-async fn setup() -> (String, ContainerAsync<Postgres>) {
+async fn setup() -> (String, TestPg) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
-
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+    let db = TestPg::migrated("nd_block").await;
+    let url = db.url().to_owned();
+    (url, db)
 }
 
 async fn connect(url: &str) -> AsyncPgConnection {

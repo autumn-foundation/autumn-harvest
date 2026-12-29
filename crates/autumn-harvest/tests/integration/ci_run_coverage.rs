@@ -970,18 +970,28 @@ fn issue_1959_suites_run_in_ci() {
                 .count(),
             "plugin:{stem} must use the multi-thread flavor for every test"
         );
+        // `TestPg::migrated` pins Postgres 16 and loads `test_init_sql()`. The
+        // checks after the loop hold the helper to both.
+        let shared_helper = code.contains("TestPg::migrated(");
         assert!(
-            !code.contains("TestDb::") && code.contains(".with_tag(\"16\")"),
+            !code.contains("TestDb::") && (shared_helper || code.contains(".with_tag(\"16\")")),
             "plugin:{stem} must pin Postgres 16, not the `TestDb` default (Postgres 11)"
         );
         assert!(
-            code.contains("test_init_sql()")
+            (shared_helper || code.contains("test_init_sql()"))
                 && !code
                     .replace("FRAMEWORK_MIGRATIONS", "")
                     .contains("MIGRATIONS"),
             "plugin:{stem} must load the Harvest schema with `test_init_sql()`"
         );
     }
+    let helper = strip_line_comments(&read_source(
+        &plugin_tests_dir().join("support").join("test_postgres.rs"),
+    ));
+    assert!(
+        helper.contains(".with_tag(\"16\")") && helper.contains("test_init_sql()"),
+        "the plugin `TestPg` helper must pin Postgres 16 and load `test_init_sql()`"
+    );
 }
 
 #[test]

@@ -30,10 +30,7 @@ const FLOOD: usize = 200;
 /// The stated bound: claims that B may wait per other active key.
 const CLAIMS_PER_OTHER_KEY: usize = 1;
 
-async fn connect() -> (
-    AsyncPgConnection,
-    Option<testcontainers::ContainerAsync<testcontainers_modules::postgres::Postgres>>,
-) {
+async fn connect() -> (AsyncPgConnection, Option<crate::test_postgres::TestPg>) {
     let (url, container) = setup_test_database_url_or_env().await;
     let conn = AsyncPgConnection::establish(&url)
         .await

@@ -4,7 +4,7 @@
 //!
 //! A workflow with two activities, one signal, one timer and one child
 //! workflow runs to completion. All 8 named span kinds must be emitted.
-//! Uses a real Postgres container via testcontainers so that
+//! Uses a real Postgres database (`TestPg`) so that
 //! the worker-side spans (activity.schedule, signal.deliver, timer.fire,
 //! `child_workflow.start`) are also exercised.
 //!
@@ -13,6 +13,7 @@
 //! same thread.  This lets `tracing::subscriber::with_default` propagate the
 //! test subscriber to every spawned task without a global subscriber install.
 
+use crate::test_postgres::TestPg;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -30,10 +31,6 @@ use diesel::QueryDsl;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use serde_json::Value;
-use testcontainers::ContainerAsync;
-use testcontainers::ImageExt;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
@@ -41,10 +38,6 @@ use tracing_subscriber::layer::SubscriberExt;
 // -------------------------------------------------------------------------
 // Schema migrations
 // -------------------------------------------------------------------------
-
-fn init_sql() -> Vec<u8> {
-    autumn_harvest::test_init_sql().as_bytes().to_vec()
-}
 
 // -------------------------------------------------------------------------
 // Span-capturing tracing layer
@@ -83,18 +76,10 @@ fn install_span_capture() -> (Arc<Mutex<Vec<String>>>, DefaultGuard) {
 // DB helpers
 // -------------------------------------------------------------------------
 
-async fn setup_test_db() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .with_init_sql(init_sql())
-        .with_tag("16")
-        .start()
-        .await
-        .expect("failed to start Postgres container");
-
-    let host = container.get_host().await.expect("host");
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    (url, container)
+async fn setup_test_db() -> (String, TestPg) {
+    let db = TestPg::migrated("telemetry_span").await;
+    let url = db.url().to_owned();
+    (url, db)
 }
 
 fn build_pool(database_url: &str) -> DbPool {

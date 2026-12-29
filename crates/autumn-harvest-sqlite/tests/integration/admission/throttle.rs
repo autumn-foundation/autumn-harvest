@@ -296,6 +296,7 @@ async fn a_fire_that_finds_its_run_refunds_the_token() {
         idempotency_key: None,
         tenant: None,
         queue: None,
+        load_shed: false,
     })
     .unwrap();
     clock.set(1_000);

@@ -1487,6 +1487,86 @@ mod tests {
         assert!(check_override_outputs(&offloading, &with(json!("X".repeat(64)))).is_ok());
     }
 
+    /// A registration of `name` whose result cap is `max_result_bytes`.
+    fn capped_activity(
+        name: &'static str,
+        max_result_bytes: Option<u64>,
+    ) -> crate::info::ActivityInfo {
+        fn handler<'a>(
+            _ctx: &'a crate::context::ActivityContext,
+            input: Value,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>>
+        {
+            Box::pin(async move { Ok(input) })
+        }
+        crate::info::ActivityInfo {
+            name,
+            module: "fork",
+            default_retry_policy: None,
+            default_start_to_close: None,
+            default_heartbeat_timeout: None,
+            default_schedule_to_start: None,
+            default_schedule_to_close: None,
+            default_queue: None,
+            max_concurrent: None,
+            concurrency_key: None,
+            rate_limit_rps: None,
+            rate_limit_burst: None,
+            rate_limit_key: None,
+            rate_limit_key_expr: None,
+            circuit_breaker: None,
+            is_local: false,
+            max_input_bytes: None,
+            max_result_bytes,
+            requires: None,
+            handler,
+            input_schema: None,
+            output_schema: None,
+        }
+    }
+
+    /// The `max_result_bytes` of an activity raises the cap of its override
+    /// output, as it raises the cap of a real result. An activity that this
+    /// process does not register gets the default cap, also when another
+    /// build declares a larger one. The SQLite twin is
+    /// `fork::an_override_output_passes_the_declared_result_cap`.
+    #[test]
+    fn an_override_output_passes_the_declared_result_cap() {
+        let mut registry = HandlerRegistry::new(
+            vec![],
+            vec![
+                capped_activity("charge", Some(64)),
+                capped_activity("refund", None),
+            ],
+        );
+        registry.max_activity_result_bytes = 16;
+        let with = |activity_name: &str, output: Value| {
+            vec![ForkActivityOverride {
+                activity_name: activity_name.to_string(),
+                occurrence: 1,
+                output,
+            }]
+        };
+        // 42 bytes: over the default cap, under the declared cap.
+        let mid = json!("X".repeat(40));
+        assert!(check_override_outputs(&registry, &with("charge", mid.clone())).is_ok());
+        let Err(WorkflowForkError::InvalidOverride { message }) =
+            check_override_outputs(&registry, &with("charge", json!("X".repeat(80))))
+        else {
+            panic!("an output over the declared cap is refused");
+        };
+        assert!(message.contains("over the cap of 64"), "{message}");
+        // No declared cap, and no registration: the default cap applies.
+        for name in ["refund", "unregistered"] {
+            let Err(WorkflowForkError::InvalidOverride { message }) =
+                check_override_outputs(&registry, &with(name, mid.clone()))
+            else {
+                panic!("{name}: an output over the default cap is refused");
+            };
+            assert!(message.contains("over the cap of 16"), "{name}: {message}");
+        }
+    }
+
     /// A payload store that the cap check never calls.
     struct NoStore;
 

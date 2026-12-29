@@ -254,7 +254,7 @@ pub async fn rerun_workflow_execution_with_codecs(
         Box::pin(conn.transaction::<(
             RerunOutcome,
             Vec<DeferredTriggerStart>,
-            Vec<(ExecutionId, String)>,
+            Vec<crate::execution::DeferredCheck>,
             Vec<StartCancelledRun>,
         ), HarvestError, _>(async |conn| {
             let request = request;

@@ -83,6 +83,7 @@ fn request(
         idempotency_key: None,
         tenant: None,
         queue: None,
+        load_shed: false,
     }
 }
 

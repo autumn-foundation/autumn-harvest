@@ -2076,9 +2076,10 @@ that replaces its live prior are such calls too. Each one also reports the
 unfinished update handlers of the run, as on Postgres. A pending cancel
 that ends a run that no drive can advance records the `cancelled`
 terminal, as the Postgres cancel route does. A parent-close cascade
-reports none for the children that it closes. Postgres reports them. A
-session acquire with an input that is not a session id fails the run, and
-neither backend records its terminal status.
+records the terminal of each child that it closes, and reports the
+unfinished update handlers of the child, as the Postgres cross-shard
+cascade does. A session acquire with an input that is not a session id
+fails the run. It records the `failed` terminal, as on Postgres.
 
 The engine recorder also gets `harvest.admission.gates_active`. A create
 and a lift on `/admin/gates` record it, as the Postgres routes do. The gate
@@ -2255,8 +2256,8 @@ reads merge the files and name the diverged queues and pairs.
   settles after an event of another writer: an update and its result, a
   remote activity result, an operator activity failure, a child result or
   an outbox outcome. So no foreign event runs the body twice. Postgres
-  re-drives a task when a foreign append takes the event id of a local
-  attempt, and the re-drive runs the body again. That is a Postgres gap.
+  appends a local attempt after the foreign events that took its event
+  id, so the body runs once there too.
 - A verdict row goes once its decision no longer waits. A settle of a
   verdict whose local body ran keeps the decision when it fails, and the
   row stays `DONE`. The next sync gives the same verdict again, so the
@@ -2274,9 +2275,11 @@ reads merge the files and name the diverged queues and pairs.
   claim runs the body, and the posted verdict settles. A tail that only
   foreign appends moved since the publish does not stop the adoption. A run with more than one
   row adopts the last one that its driver published, and the older rows
-  go. A row of a closed run goes. Postgres differs: a failed commit of a
-  workflow task completion leaves the task to its lease, and the next
-  claim runs the local body again.
+  go. A row of a closed run goes. Postgres retries a failed commit
+  of a local result in place. A worker keeps a result that outlasts those
+  retries for 10 minutes, and its next claim of the task commits that
+  result and runs no body. A claim of another worker process, or a claim
+  after a restart, runs the body again. That is a Postgres gap.
 - The claim of a decision of a run with a concurrency key waits for the
   driver of its file. The driver admits it while the key has a free slot,
   as a Postgres claim counts the claimed workflow tasks of the key. At a
@@ -3601,21 +3604,18 @@ this backend does not have: `worker(..)` other than
 `max_workflow_pause_duration`, the durable-route limits, the status
 thresholds and `harvest.outbox.claim_ttl_ms`.
 
-`load_shed` does nothing on SQLite yet. This is a gap, not a design
-choice: the plugin accepts the option, but no sampler reads the backlog of
-a queue, so no start answers `429` for load. An app that needs load
-shedding runs on Postgres. Issue #3195 ports the sampler. See
+`load_shed` works on SQLite. The plugin samples the backlog of each
+Harvest file, and a shed API start answers the Postgres `429` with
+`Retry-After`. See
 [Automatic load shedding](operations/load-shedding.md#sqlite).
 
-A dispatched activity retries with no jitter on SQLite. A `RetryPolicy`
-with a `JitterPolicy` waits the base delay of the policy, and Postgres
-applies the seeded jitter. Issue #3195 ports it too. See
+A dispatched activity retries with the seeded jitter of Postgres. The
+seed comes from the run id and the activity id, so a retry of one
+activity waits the same delay on both backends. See
 [Retry jitter](retry-jitter.md#sqlite).
 
-A start-to-close timeout of an activity is terminal on SQLite. Postgres
-retries it per the retry policy. This backend seals the activity with
-`ActivityTimedOut { StartToClose }` and makes no retry. Issue #3195 ports
-the retry.
+A start-to-close timeout of an activity retries per the retry policy, as
+on Postgres. The last attempt records `ActivityTimedOut { StartToClose }`.
 
 `ramp_guard` runs on SQLite. The guard reads and clears each Harvest file,
 and writes its audit row to the control store. A slot of another host

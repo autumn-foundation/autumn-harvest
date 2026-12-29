@@ -14,6 +14,7 @@ mod callback_delivery;
 mod callbacks;
 mod cancel;
 mod cancel_seal;
+mod cascade_closed;
 mod checks;
 mod codec_rotation;
 mod commands;
@@ -98,6 +99,7 @@ pub use admission::{admit_child, llm_budget, refuse_child_quota_key};
 pub use batch_reset::{BATCH_RESET_MAX_COHORT, BatchResetReport, BatchResetRequest};
 pub use batch_start::{BatchStartReport, BatchStartRequest};
 pub use callback_delivery::{COMPLETION_DELIVERY_BATCH, DeliveryClaim, DeliveryReport};
+pub use cascade_closed::record as record_cascade_closed;
 pub use completion::TerminalEffects;
 pub use completion::{Fire, fire_closed};
 pub use erase::{ChildElsewhere, EraseElsewhere, TriggerTargetElsewhere};
@@ -316,6 +318,9 @@ pub struct SqliteRuntime {
     /// The gate store of the fleet of this file. `None` reads the gates of
     /// this file only. See [`GateStore`](admission::gate::GateStore).
     gate_store: Option<std::sync::Arc<dyn admission::gate::GateStore>>,
+    /// The load shedder of the process. `None` sheds no start. See
+    /// [`set_load_shedder`](Self::set_load_shedder).
+    load_shedder: Option<std::sync::Arc<autumn_harvest::load_shed::LoadShedder>>,
     /// The runtime clock, in epoch milliseconds, of the last pass that
     /// recorded `harvest.admission.gates_active`. `None` before the first.
     gates_gauge_at: Option<i64>,

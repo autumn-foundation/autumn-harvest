@@ -286,7 +286,7 @@ Statements: 2. Tables with no usable index: none.
 | 1 | `INSERT INTO "harvest_sessions" ("id", "workflow_exec_id", "host_worker_id", "queue_name", "expire...` | `harvest_sessions`: ModifyTable |
 | 2 | `SELECT "harvest_sessions"."host_worker_id", "harvest_sessions"."state" FROM "harvest_sessions" WH...` | `harvest_sessions`: Index Scan on `harvest_sessions_pkey` |
 
-## `reset_timed_out_workflow_task`
+## `reset_claim`
 
 Statements: 1. Tables with no usable index: none.
 
@@ -317,6 +317,14 @@ Statements: 1. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT wf.workflow_name, COUNT(*)::bigint AS oversized_count FROM harvest_workflow_executions wf ...` | `harvest_events`: Bitmap Heap Scan on `idx_harvest_events_history_page`<br>`harvest_workflow_executions`: Bitmap Heap Scan on `idx_harvest_we_non_terminal_wf_name` |
+
+## `secs_since_last_local_failure`
+
+Statements: 1. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT EXTRACT(EPOCH FROM clock_timestamp() - "harvest_events"."timestamp")::float8 FROM "harve...` | `harvest_events`: Bitmap Heap Scan on `idx_harvest_events_history_page` |
 
 ## `suspended_command_event_count`
 

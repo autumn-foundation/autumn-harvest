@@ -123,10 +123,7 @@ fn unfinished(name: &str) -> Call {
     Call::Unfinished(name.to_owned(), "update".to_owned(), 1)
 }
 
-async fn connect() -> (
-    AsyncPgConnection,
-    Option<testcontainers::ContainerAsync<testcontainers_modules::postgres::Postgres>>,
-) {
+async fn connect() -> (AsyncPgConnection, Option<crate::test_postgres::TestPg>) {
     let (url, container) = setup_test_database_url_or_env().await;
     let conn = AsyncPgConnection::establish(&url)
         .await
@@ -509,5 +506,139 @@ async fn timeout_scan_reports_the_unfinished_update_handlers() {
             terminal(&workflow, WorkflowStatus::TimedOut),
             unfinished(&workflow),
         ]
+    );
+}
+
+/// A RUNNING detached child of `parent` with an unfinished update, and its
+/// workflow type.
+async fn detached_child(
+    conn: &mut AsyncPgConnection,
+    parent: ExecutionId,
+    policy: &str,
+) -> (ExecutionId, String) {
+    let (child, workflow) = running_row_with_unfinished_update(conn).await;
+    diesel::update(harvest_workflow_executions::table.find(child.as_uuid()))
+        .set((
+            harvest_workflow_executions::parent_id.eq(Some(parent.as_uuid())),
+            harvest_workflow_executions::parent_close_policy.eq(Some(policy)),
+        ))
+        .execute(conn)
+        .await
+        .expect("make the row a detached child");
+    (child, workflow)
+}
+
+/// The calls for a detached child with `policy` when its parent closes.
+async fn cascade_calls(policy: &str) -> (String, String, Vec<Call>) {
+    let (mut conn, _container) = connect().await;
+    let (parent, _) = running_row_with_unfinished_update(&mut conn).await;
+    let (child, workflow) = detached_child(&mut conn, parent, policy).await;
+    let spy = Spy::default();
+
+    cancel_workflow_execution(&mut conn, parent, "stop", &spy)
+        .await
+        .expect("cancel the parent");
+
+    (
+        state_of(&mut conn, child).await,
+        workflow.clone(),
+        spy.calls_for(&workflow),
+    )
+}
+
+/// Twin of the `SQLite`
+/// `a_request_cancel_cascade_records_the_cancelled_terminal_of_its_child`.
+#[tokio::test]
+async fn a_request_cancel_cascade_records_the_cancelled_terminal_of_its_child() {
+    let (state, workflow, calls) = cascade_calls("request_cancel").await;
+
+    assert_eq!(state, "CANCELLED");
+    assert_eq!(
+        calls,
+        vec![
+            terminal(&workflow, WorkflowStatus::Cancelled),
+            unfinished(&workflow),
+        ]
+    );
+}
+
+/// Twin of the `SQLite`
+/// `a_terminate_cascade_records_the_terminated_terminal_of_its_child`.
+///
+/// The local cascade stores the child as FAILED. The counter says
+/// `Terminated`, as the cross-shard cascade and `SQLite` record it.
+#[tokio::test]
+async fn a_terminate_cascade_records_the_terminated_terminal_of_its_child() {
+    let (state, workflow, calls) = cascade_calls("terminate").await;
+
+    assert_eq!(state, "FAILED");
+    assert_eq!(
+        calls,
+        vec![
+            terminal(&workflow, WorkflowStatus::Terminated),
+            unfinished(&workflow),
+        ]
+    );
+}
+
+/// The spy behind a shared handle, for a registry that owns its recorder.
+struct SharedSpy(Arc<Spy>);
+
+impl MetricsRecorder for SharedSpy {
+    fn record_workflow_terminal(&self, workflow_name: &str, queue: &str, outcome: WorkflowStatus) {
+        self.0
+            .record_workflow_terminal(workflow_name, queue, outcome);
+    }
+}
+
+/// A race loser cancel closes an awaited child. The cascade of that cancel
+/// closes the detached grandchild, and records its terminal too.
+#[tokio::test]
+async fn a_race_loser_cancel_records_the_terminal_of_a_cascaded_grandchild() {
+    let (mut conn, _container) = connect().await;
+    let (parent, _) = running_row_with_unfinished_update(&mut conn).await;
+    let (child, _) = running_row_with_unfinished_update(&mut conn).await;
+    diesel::update(harvest_workflow_executions::table.find(child.as_uuid()))
+        .set(harvest_workflow_executions::parent_id.eq(Some(parent.as_uuid())))
+        .execute(&mut conn)
+        .await
+        .expect("make the row an awaited child");
+    let (grandchild, workflow) = detached_child(&mut conn, child, "terminate").await;
+    let spy = Arc::new(Spy::default());
+    let telemetry = Arc::new(
+        autumn_harvest::telemetry::TelemetryConfig::builder()
+            .metrics(Arc::new(SharedSpy(Arc::clone(&spy))) as Arc<dyn MetricsRecorder>)
+            .build(),
+    );
+    let registry = HandlerRegistry::with_state_and_telemetry(
+        vec![],
+        vec![],
+        autumn_harvest::context::empty_shared_state(),
+        telemetry,
+    );
+    let mut next_event_id = store::load_history_undecoded(&mut conn, parent)
+        .await
+        .expect("load the parent history")
+        .next_event_id;
+
+    autumn_harvest::worker::apply_race_loser_cancellations(
+        &mut conn,
+        parent,
+        &[autumn_harvest::WorkflowCommand::CancelRaceLosers {
+            reason: autumn_harvest::context::LoserCancelReason::RaceLoser,
+            activities: vec![],
+            children: vec![child],
+            timers: vec![],
+        }],
+        &mut next_event_id,
+        &registry,
+    )
+    .await
+    .expect("cancel the losing child");
+
+    assert_eq!(state_of(&mut conn, grandchild).await, "FAILED");
+    assert_eq!(
+        spy.calls_for(&workflow),
+        vec![terminal(&workflow, WorkflowStatus::Terminated)]
     );
 }

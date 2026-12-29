@@ -80,10 +80,11 @@ pub struct ClaimedTask {
     /// `#[activity(start_to_close = "…")]` or `execute_activity_with_opts`. `None`
     /// means no budget. The worker enforces it as a **post-execution outcome**. A
     /// single-writer runtime cannot cancel a synchronous body mid-flight. A body
-    /// whose wall-clock runtime exceeds the budget records a terminal
-    /// `ActivityTimedOut { StartToClose }` instead of `ActivityCompleted`. That
-    /// event is byte-equivalent to the one the Postgres timeout scanner
-    /// (`enforce_activity_timeout`) records.
+    /// whose wall-clock runtime exceeds the budget fails its attempt. The
+    /// attempt retries per the retry policy, as on Postgres (ADR 0005). The
+    /// last attempt records `ActivityTimedOut { StartToClose }` instead of
+    /// `ActivityCompleted`. That event is byte-equivalent to the one the
+    /// Postgres timeout scanner (`enforce_activity_timeout`) records.
     pub start_to_close_ms: Option<i64>,
     /// The ABSOLUTE epoch-millisecond at which the `ScheduleActivity` command was
     /// first persisted (its initial `run_at`). A retry requeue never changes it.

@@ -139,9 +139,9 @@ including an error.
   its decision. So the process that dispatches the calls stops them. It
   drops the attempt's late outcome, so no breaker counts the attempt twice.
   A shared breaker would count once for the fleet. It is out of scope.
-- The SQLite backend keeps terminal timeouts. It seals a start-to-close
-  timeout and makes no retry. This is a parity gap, not a scope. Issue
-  #3195 ports the retry. Its breakers count a start-to-close overrun as a
+- The SQLite backend retries a start-to-close and a heartbeat timeout by
+  the retry policy too. The last attempt records `ActivityTimedOut` with
+  its own timeout type. Its breakers count a start-to-close overrun as a
   retryable failure, as this decision does.
 
 ## Alternatives rejected
