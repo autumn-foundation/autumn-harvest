@@ -7,8 +7,8 @@ use crate::failure::{ActivityFailure, IntoActivityErrorString};
 /// The failure of a built-in step: a typed [`ActivityFailure`].
 ///
 /// A permanent failure skips the remaining attempts. The step marks a failure
-/// permanent when a new attempt cannot help (a bad input or a refused
-/// statement), or when the first attempt can already have had its effect.
+/// permanent when a new attempt cannot help, for example a bad input. It also
+/// marks it permanent when the first attempt can already have had its effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepFailure(ActivityFailure);
 

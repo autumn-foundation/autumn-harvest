@@ -1,8 +1,10 @@
 # Stored DAGs
 
 A stored DAG is a DAG in a JSON document. A worker runs it without a new
-build. The activities stay compiled Rust. The document only wires them:
-the order, the inputs, the conditions, the retries and the gates.
+build. The document wires activities: the order, the inputs, the
+conditions, the retries and the gates. An activity is compiled Rust, or one
+of the [built-in steps](#built-in-steps) that run SQL and HTTP with no new
+code.
 
 A stored DAG and a `#[dag]` function run on the same engine code,
 `autumn_harvest::dag::run_unified_dag`. So every DAG feature works in both,
@@ -214,6 +216,106 @@ records it, so the history pins the definition:
 - A worker reads no store to run or to replay.
 - A changed document with an old hash fails the run before any task.
 
+## Built-in steps
+
+Two generic activities let a document do I/O with no new compiled code.
+Turn on `builtin-steps` (or `builtin-http`, which adds the plain HTTP
+client) in `autumn-harvest`, and `builtin-steps` in `autumn-harvest-sqlite`
+for the `SQLite` target.
+
+| Activity | Does |
+|---|---|
+| `harvest_sql` | Runs one statement on a database that the worker names. |
+| `harvest_http` | Sends one request to an endpoint that the worker names. |
+
+The worker owns each connection string, base URL and credential. A
+document names a database or an endpoint, and it gives the rest in `with:`.
+So a person who can publish a document cannot reach a new host or read a
+secret.
+
+```rust,no_run
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use autumn_harvest::builtin_steps::{self, BuiltinSteps, PostgresTarget};
+
+let steps = BuiltinSteps::new()
+    .sql("warehouse", PostgresTarget::new("postgres://reader@db/warehouse"));
+let mut state: HashMap<TypeId, Box<dyn Any + Send + Sync>> = HashMap::new();
+state.insert(TypeId::of::<BuiltinSteps>(), Box::new(steps));
+let _registry = autumn_harvest::worker::HandlerRegistry::with_state(
+    vec![autumn_harvest::stored_dag::workflow_info()],
+    builtin_steps::activities(),
+    Arc::new(state),
+);
+```
+
+On `SQLite`, register `builtin_steps::activities()` with
+`register_activity`, and put the same state in `set_shared_state`. A
+`SQLite` file target is `autumn_harvest_sqlite::builtin_steps::SqliteTarget`.
+
+A sweep that reads stale rows, deletes them and reports them:
+
+```json
+{
+  "harvest_dag": 1,
+  "name": "cart_sweep",
+  "tasks": [
+    {"id": "stale", "activity": "harvest_sql",
+     "with": {"database": "shop",
+              "statement": "SELECT id FROM carts WHERE age_days > $1::int",
+              "params": ["{{ input.days }}"]}},
+    {"id": "purge", "activity": "harvest_sql", "upstream": ["stale"],
+     "when": "stale.row_count > 0",
+     "with": {"database": "shop", "mode": "execute",
+              "statement": "DELETE FROM carts WHERE age_days > $1::int",
+              "params": ["{{ input.days }}"]}},
+    {"id": "notify", "activity": "harvest_http",
+     "with": {"endpoint": "hooks", "method": "POST", "path": "/sweeps",
+              "body": {"purged": "{{ purge.rows_affected }}"}}}
+  ]
+}
+```
+
+### `harvest_sql`
+
+| Field | Meaning |
+|---|---|
+| `database` | The database name in `BuiltinSteps`. |
+| `statement` | One statement. Postgres takes `$1`, `SQLite` takes `?1`. |
+| `params` | JSON values. Postgres binds each as text, so cast in the statement (`$1::int`). `SQLite` binds numbers and booleans by type. |
+| `mode` | `query` (the default) or `execute`. |
+| `max_rows` | The most rows of a query, 1 to 10000. The default is 1000. |
+
+`query` mode runs read-only and returns
+`{"row_count", "truncated", "rows"}`. Each row is a JSON object. `execute`
+mode runs only on a target with `allow_writes()`, and returns
+`{"rows_affected"}`. A failure after an `execute` statement went out does
+not retry, because the write can have happened.
+
+### `harvest_http`
+
+| Field | Meaning |
+|---|---|
+| `endpoint` | The endpoint name in `BuiltinSteps`. |
+| `method` | `GET` (the default), `HEAD`, `POST`, `PUT`, `PATCH` or `DELETE`. The endpoint lists the methods it allows. |
+| `path` | A path below the base URL. It starts with `/`, and it has no `..`, `?` or `#`. |
+| `query` | Query pairs. A null value is left out. |
+| `headers` | Extra headers. A step cannot set `authorization`, `cookie`, `host`, a `proxy-` header, a framing header, or a header that the endpoint sets. |
+| `body` | A JSON body. `GET` and `HEAD` have none. |
+| `ok_status` | Statuses that also count as success, for example `[404]`. |
+| `idempotent` | Lets a `POST` or `PATCH` retry like a `PUT`. |
+
+The output is `{"status", "headers", "body"}`. A JSON body stays JSON.
+`set-cookie` is left out. The transport follows no redirect. `GET`, `HEAD`,
+`PUT` and `DELETE` retry on a lost connection, a timeout and a 5xx. `POST`
+and `PATCH` retry only when the request did not go out, or on a 408 or a
+429. A `Retry-After` in seconds sets the wait.
+
+An endpoint takes any `HttpTransport`. `ReqwestTransport` is the plain
+client. A gateway, for example a San Mateo proxy, can be a transport.
+
 ## From a `#[dag]`
 
 `StoredDagDocument::from_dag_info(&info)` exports a compiled DAG. The
@@ -228,3 +330,4 @@ Write the condition with `.when("<expression>")` on the builder instead.
 - REST routes, a CLI and a UI for the store.
 - Signed documents and the retirement of old versions.
 - WASM activities and WASM workflows.
+- A San Mateo transport for `harvest_http`.
