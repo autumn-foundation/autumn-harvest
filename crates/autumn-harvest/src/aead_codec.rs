@@ -1169,6 +1169,7 @@ mod tests {
                     activity_id: ActivityExecId::new(),
                     error: msg(),
                     attempt: 1,
+                    retry_delay_ms: None,
                 },
                 false,
             ),

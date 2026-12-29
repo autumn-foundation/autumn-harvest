@@ -1618,6 +1618,7 @@ pub(crate) mod tests {
                 activity_id,
                 error: "transient".into(),
                 attempt: 1,
+                retry_delay_ms: None,
             },
         ];
 
@@ -1655,6 +1656,7 @@ pub(crate) mod tests {
                 activity_id,
                 error: "always fails".into(),
                 attempt: 1,
+                retry_delay_ms: None,
             },
             WorkflowEvent::LocalActivityExhausted {
                 activity_id,

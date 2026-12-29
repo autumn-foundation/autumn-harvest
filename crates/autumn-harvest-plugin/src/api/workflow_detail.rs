@@ -172,6 +172,7 @@ pub fn latest_failures_by_activity(
             activity_id,
             error,
             attempt,
+            retry_delay_ms: _,
         } = event
         else {
             continue;

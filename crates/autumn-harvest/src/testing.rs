@@ -7924,6 +7924,7 @@ impl WorkflowTestEnv {
                     activity_id,
                     error: error.clone(),
                     attempt: 1,
+                    retry_delay_ms: None,
                 });
                 history.push(WorkflowEvent::LocalActivityExhausted {
                     activity_id,

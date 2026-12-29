@@ -203,32 +203,58 @@ pub(super) async fn db_clock_now(conn: &mut AsyncPgConnection) -> HarvestResult<
         .map_err(crate::error::database_error)
 }
 
-/// The seconds since the last `LocalActivityFailed` of `exec_id`, by the
-/// database clock. `None` when the history holds none.
+/// The last `LocalActivityFailed` of a run, as a resumed cycle reads it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct LastLocalFailure {
+    /// Seconds since the failure, by the database clock.
+    pub(super) elapsed_secs: f64,
+    /// The resolved backoff that the event keeps. `None` for an event
+    /// written before the field, or for an attempt with no backoff.
+    pub(super) retry_delay: Option<Duration>,
+}
+
+/// Reads the last `LocalActivityFailed` of `exec_id`: the time since it,
+/// by the database clock, and the backoff that it keeps.
 ///
-/// A local activity runs alone in its cycle. So the last failure of the
-/// history is the last failure of the local activity that resumes.
+/// One indexed read of the newest such event. `None` when the run has none.
 ///
 /// # Errors
 ///
-/// Returns a database error when the query fails.
-pub(super) async fn secs_since_last_local_failure(
+/// Returns a database error when the read fails.
+pub(super) async fn last_local_failure(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
-) -> HarvestResult<Option<f64>> {
+) -> HarvestResult<Option<LastLocalFailure>> {
     use crate::schema::harvest_events;
     use diesel::OptionalExtension;
-    harvest_events::table
+    let row: Option<(f64, Option<i64>)> = harvest_events::table
         .filter(harvest_events::workflow_exec_id.eq(exec_id.as_uuid()))
         .filter(harvest_events::event_type.eq("LocalActivityFailed"))
         .order(harvest_events::event_id.desc())
-        .select(diesel::dsl::sql::<diesel::sql_types::Double>(
-            "EXTRACT(EPOCH FROM clock_timestamp() - \"harvest_events\".\"timestamp\")::float8",
+        .select((
+            diesel::dsl::sql::<diesel::sql_types::Double>(
+                "EXTRACT(EPOCH FROM clock_timestamp() - \"harvest_events\".\"timestamp\")::float8",
+            ),
+            diesel::dsl::sql::<diesel::sql_types::Nullable<diesel::sql_types::BigInt>>(
+                "(\"harvest_events\".\"event_data\" -> 'data' ->> 'retry_delay_ms')::bigint",
+            ),
         ))
-        .first::<f64>(conn)
+        .first(conn)
         .await
         .optional()
-        .map_err(crate::error::database_error)
+        .map_err(crate::error::database_error)?;
+    Ok(row.map(|(elapsed_secs, millis)| LastLocalFailure {
+        elapsed_secs,
+        retry_delay: millis
+            .and_then(|ms| u64::try_from(ms).ok())
+            .map(Duration::from_millis),
+    }))
+}
+
+/// A backoff in whole milliseconds, as `LocalActivityFailed` keeps it.
+/// Saturates at `u64::MAX`.
+pub(super) fn delay_millis(delay: Duration) -> u64 {
+    u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The part of the backoff of a failed local attempt that is still due.
