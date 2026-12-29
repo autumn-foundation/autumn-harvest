@@ -1322,6 +1322,11 @@ impl ControlCell {
     }
 }
 
+/// The control cell of a host that shares the control file, as an app
+/// state extension. The `HarvestSqlite` extractor reads it first, so a
+/// demoted host never gives the handle of its stopped driver.
+pub(crate) struct SharedControl(pub(crate) Arc<ControlCell>);
+
 /// The handles that the startup hook fills and the API reads.
 #[derive(Clone, Default)]
 struct Handles {
@@ -1761,6 +1766,9 @@ async fn start(
         api_state,
     )
     .await?;
+    if shared {
+        state.insert_extension(SharedControl(Arc::clone(&handles.control)));
+    }
     let boot = ControlBoot {
         state: state.clone(),
         slot: Arc::clone(slot),
@@ -3920,6 +3928,28 @@ mod tests {
         api.install_sqlite_handle(second);
         let read = api.sqlite_handle().expect("on").expect("a handle");
         assert_eq!(read.path(), dir.path().join("second.harvest.db"));
+    }
+
+    /// The `HarvestSqlite` extractor of a host that shares the control file
+    /// reads the control cell. After a demotion it refuses, and it does not
+    /// give the stopped driver's handle.
+    #[tokio::test]
+    async fn the_extractor_follows_the_shared_control_cell() {
+        use autumn_web::reexports::axum::{self, extract::FromRequestParts};
+        let dir = tempfile::tempdir().expect("a directory");
+        let (first, _first) = control_handle(&dir.path().join("first.harvest.db"));
+        let state = AppState::for_test();
+        let cell = Arc::new(ControlCell::default());
+        state.insert_extension(SharedControl(Arc::clone(&cell)));
+        state.insert_extension(first.clone());
+        cell.set(first);
+        let extract = |state: AppState| async move {
+            let (mut parts, ()) = axum::http::Request::new(()).into_parts();
+            HarvestSqlite::from_request_parts(&mut parts, &state).await
+        };
+        assert!(extract(state.clone()).await.is_ok());
+        cell.clear();
+        assert!(extract(state).await.is_err());
     }
 
     /// An archiver that accepts each document.
