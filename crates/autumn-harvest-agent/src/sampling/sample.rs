@@ -37,7 +37,9 @@ use super::admit::{
     Admission, Ask, CascadeStep, Refusal, SampleStep, admit, admit_single, admit_tiers, beam_draws,
     beam_slots, cascade_step, sample_step,
 };
-use super::draws::{draw_task, mode_of, profile_task, read_policy, read_profile_versioned};
+use super::draws::{
+    OverlayPin, draw_task, mode_of, profile_task, read_policy, read_profile_versioned,
+};
 use super::policy::{SamplingPolicy, ScorerRef, Strategy};
 use super::vote::{
     AnswerKey, Tally, VoteCount, VoteKeyReply, VoteKeyRequest, agent_vote_key_info, fit_key,
@@ -349,6 +351,10 @@ pub struct SampleInput {
     /// reads. `None` keeps the bytes of a caller with no opt-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reversibility: Option<RevMode>,
+    /// The overlay to apply in place of the active one (issue #3099).
+    /// `None` applies the active version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<OverlayPin>,
 }
 
 impl SampleInput {
@@ -373,6 +379,7 @@ impl SampleInput {
             read_only: false,
             allowed_effects: None,
             reversibility: None,
+            overlay: None,
         }
     }
 
@@ -393,6 +400,7 @@ impl SampleInput {
             read_only: false,
             allowed_effects: None,
             reversibility: None,
+            overlay: None,
         }
     }
 
@@ -416,6 +424,22 @@ impl SampleInput {
     #[must_use]
     pub fn expected(mut self, expected: impl Into<String>) -> Self {
         self.expected = Some(expected.into());
+        self
+    }
+
+    /// Apply the stored overlay `version` in place of the active one (issue
+    /// #3099). The version need not be active. It applies under the ceilings
+    /// of the refine policy of the kind.
+    #[must_use]
+    pub const fn overlay(mut self, version: OverlayVersion) -> Self {
+        self.overlay = Some(OverlayPin::Version(version));
+        self
+    }
+
+    /// Apply no overlay, also when a version is active (issue #3099).
+    #[must_use]
+    pub const fn bare_profile(mut self) -> Self {
+        self.overlay = Some(OverlayPin::Bare);
         self
     }
 }
@@ -614,6 +638,11 @@ pub struct SampleReport {
 /// started before the check reads no marker, so its replay skips the check.
 const SAMPLE_MANDATE_PATCH: &str = "agent_sample_mandate";
 
+/// The patch marker of the kind that each draw of [`agent_sample`] names
+/// (issue #3099). A run that started before it recorded draws with no kind,
+/// and a strict replay compares each child input.
+const DRAW_KIND_PATCH: &str = "agent_sample_draw_kind";
+
 /// Why the sample core did not give a report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SampleFailure {
@@ -650,10 +679,16 @@ pub async fn agent_sample(
     if !valid_name(&input.kind) {
         return Err(Refusal::InvalidKind.error_text());
     }
-    let Some((profile, overlay_version)) = read_profile_versioned(ctx, &input.kind).await? else {
+    let Some((profile, overlay_version)) =
+        read_profile_versioned(ctx, &input.kind, input.overlay).await?
+    else {
         return Err(Refusal::UnknownKind.error_text());
     };
     let mut task = profile_task(&profile, &input.input);
+    // A refine run takes only source runs that name its kind.
+    if ctx.patched(DRAW_KIND_PATCH) {
+        task.kind = Some(input.kind.clone());
+    }
     task.max_total_tokens = tree_budget(task.max_total_tokens, input.max_total_tokens);
     task.flow_labels.extend(input.flow_labels);
     // A draw never runs a wider effect than its caller.

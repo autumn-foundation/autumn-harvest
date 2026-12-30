@@ -27,8 +27,9 @@ use autumn_harvest_agent::sampling::{
     SweepItem, SweepItemStatus, SweepItemStore, SweepItems, SweepReport, SweepStop,
 };
 use autumn_harvest_agent::{
-    AgentError, AgentHarness, AgentModel, AgentProfile, ChatRequest, ChatResponse, ContentPart,
-    ExactMatch, FiniteF64, MeshBudget, MeshSpend, Spend, TokenUsage, sqlite,
+    AgentError, AgentHarness, AgentModel, AgentProfile, ChatRequest, ChatResponse, ChatRole,
+    ContentPart, ExactMatch, FiniteF64, InMemoryOverlayStore, MeshBudget, MeshSpend,
+    OverlayVersion, ProfileOverlay, ProfileOverlayStore, Provenance, Spend, TokenUsage, sqlite,
 };
 use autumn_harvest_sqlite::{RunState, SqliteRuntime};
 use common::{MemStore, TryFnModel, answer, runtime};
@@ -49,6 +50,7 @@ fn item_of(request: &ChatRequest) -> String {
     request
         .messages
         .iter()
+        .filter(|message| message.role == ChatRole::User)
         .flat_map(|message| message.content.iter())
         .find_map(|part| match part {
             ContentPart::Text(text) => Some(text.clone()),
@@ -85,6 +87,76 @@ fn three_of_five() -> Arc<TryFnModel> {
         };
         answer(text, 5)
     })
+}
+
+/// The system text of `request`.
+fn system_of(request: &ChatRequest) -> String {
+    request
+        .messages
+        .iter()
+        .filter(|message| message.role == ChatRole::System)
+        .flat_map(|message| message.content.iter())
+        .find_map(|part| match part {
+            ContentPart::Text(text) => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// The system text of the overlay under which [`by_prompt`] is always right.
+const GOOD: &str = "Check your sum.";
+
+/// The system text of an overlay that changes no answer.
+const POOR: &str = "Answer fast.";
+
+/// A model that is right on each question under [`GOOD`]. Under any other
+/// prompt it is right on the first one only.
+fn by_prompt() -> Arc<TryFnModel> {
+    TryFnModel::new(|request: &ChatRequest| {
+        let question = item_of(request);
+        let good = system_of(request).contains(GOOD);
+        let right = QUESTIONS.iter().find(|(input, _)| *input == question);
+        let text = match right {
+            Some((input, expected)) if good || *input == "1 + 1" => expected,
+            _ => "wrong",
+        };
+        answer(text, 5)
+    })
+}
+
+fn overlay(system: &str) -> ProfileOverlay {
+    ProfileOverlay {
+        system: Some(system.to_owned()),
+        ..ProfileOverlay::default()
+    }
+}
+
+/// A harness on `model` with an overlay store that holds [`POOR`] as version
+/// 1 and [`GOOD`] as version 2. No version is active.
+async fn with_two_versions(
+    model: Arc<dyn AgentModel>,
+) -> (
+    AgentHarness,
+    Arc<InMemoryOverlayStore>,
+    OverlayVersion,
+    OverlayVersion,
+) {
+    let base = harness(model);
+    let store = Arc::new(InMemoryOverlayStore::new(Arc::new(base.clone())));
+    let ops = || Provenance::operator("ops");
+    let poor = store.put(KIND, &overlay(POOR), ops()).await.unwrap();
+    let good = store.put(KIND, &overlay(GOOD), ops()).await.unwrap();
+    let harness = base.overlay_store(Arc::clone(&store) as Arc<dyn ProfileOverlayStore>);
+    (harness, store, poor, good)
+}
+
+fn five_item_sweep() -> SweepInput {
+    SweepInput::new(
+        KIND,
+        SweepItems::inline(five_items()),
+        SampleStrategy::single(),
+        exact(),
+    )
 }
 
 fn exact() -> ScorerRef {
@@ -823,4 +895,106 @@ async fn a_failed_child_spends_its_whole_share_of_the_budget() {
         0,
         "no item runs past the charged share"
     );
+}
+
+// ── the overlay pin (issue #3099) ───────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_sweeps_of_one_item_set_report_two_pinned_versions() {
+    let (_dir, db) = fresh_db();
+    let model = by_prompt();
+    let (harness, store, poor, good) = with_two_versions(model.clone()).await;
+    let mut rt = runtime(&db, harness);
+    let first = sweep_report(drive(&mut rt, &five_item_sweep().overlay(poor)).await);
+    let second = sweep_report(drive(&mut rt, &five_item_sweep().overlay(good)).await);
+
+    for (report, version, accepted) in [(&first, poor, 1), (&second, good, 5)] {
+        assert_eq!(report.overlay_version, Some(version));
+        assert!(
+            report
+                .rows
+                .iter()
+                .all(|row| row.overlay_version == Some(version)),
+            "{report:?}"
+        );
+        assert_eq!(report.totals.accepted, accepted, "version {version:?}");
+        assert_eq!(report.stopped, SweepStop::Completed);
+    }
+    let prompts: Vec<String> = model.requests().iter().map(system_of).collect();
+    assert!(prompts[..5].iter().all(|prompt| prompt.contains(POOR)));
+    assert!(prompts[5..].iter().all(|prompt| prompt.contains(GOOD)));
+    assert!(
+        store.active(KIND).await.unwrap().is_none(),
+        "a pinned sweep activates nothing"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_sweep_ignores_the_active_version() {
+    let (_dir, db) = fresh_db();
+    let model = by_prompt();
+    let (harness, store, _, good) = with_two_versions(model.clone()).await;
+    store
+        .activate(KIND, good, None, Provenance::operator("ops"))
+        .await
+        .unwrap();
+    let mut rt = runtime(&db, harness);
+    let active = sweep_report(drive(&mut rt, &five_item_sweep()).await);
+    let bare = sweep_report(drive(&mut rt, &five_item_sweep().bare_profile()).await);
+    assert_eq!(
+        active.overlay_version,
+        Some(good),
+        "no pin reads the pointer"
+    );
+    assert_eq!(active.totals.accepted, 5);
+    assert_eq!(bare.overlay_version, None);
+    assert!(bare.rows.iter().all(|row| row.overlay_version.is_none()));
+    assert_eq!(bare.totals.accepted, 1);
+    assert_eq!(bare.stopped, SweepStop::Completed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_sweep_outlives_an_activation() {
+    let (_dir, db) = fresh_db();
+    let (harness, store, poor, good) = with_two_versions(by_prompt()).await;
+    let mut rt = runtime(&db, harness);
+    let exec = sqlite::start_sweep(&mut rt, &five_item_sweep().overlay(poor)).unwrap();
+    store
+        .activate(KIND, good, None, Provenance::operator("ops"))
+        .await
+        .unwrap();
+    let report = sweep_report(rt.run_until_blocked(exec).await.unwrap());
+    assert_eq!(report.overlay_version, Some(poor));
+    assert_eq!(report.stopped, SweepStop::Completed);
+    assert_eq!(report.totals.accepted, 1);
+
+    let history = rt.load_history(exec).unwrap();
+    let replay = autumn_harvest::testing::WorkflowReplayer::new()
+        .register(vec![autumn_harvest_agent::sampling::agent_sweep_info()])
+        .with_execution_id(exec)
+        .replay_from_events(history)
+        .await;
+    assert!(
+        matches!(
+            replay.status,
+            autumn_harvest::testing::ReplayStatus::ReplaySucceeded
+        ),
+        "{replay}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_with_no_stored_version_fails_before_any_model_call() {
+    let missing = OverlayVersion::new(9).unwrap();
+    let model = by_prompt();
+    let (stored, _, _, _) = with_two_versions(model.clone()).await;
+    for (harness, want) in [(stored, "9"), (harness(model.clone()), "no_overlay_store")] {
+        let (_dir, db) = fresh_db();
+        let mut rt = runtime(&db, harness);
+        match drive(&mut rt, &five_item_sweep().overlay(missing)).await {
+            RunState::Failed(error) => assert!(error.contains(want), "{error}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+    assert_eq!(model.requests().len(), 0);
 }

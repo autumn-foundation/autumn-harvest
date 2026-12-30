@@ -32,6 +32,7 @@ mod worker_queues;
 mod agent_vote;
 mod agent_stores;
 mod refine_rule;
+mod refine_holdout;
 mod notify_settle;
 mod claim_recheck;
 mod claim_window;

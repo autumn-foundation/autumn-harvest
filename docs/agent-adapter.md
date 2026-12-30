@@ -3363,6 +3363,7 @@ harvest agents profile policy support reset
 | `auto_adopted` | The candidate went live without a person. |
 | `awaiting_approval` | The candidate waits, with the reason. |
 | `unchanged` | The candidate changes no part. |
+| `held_back` | The held-out check did not keep the candidate (section 22). |
 | `timed_out` | The adoption gate waited for `approval_timeout`. It will use `RefinePolicy::gate_state`. |
 
 - **Probes.** `eval::live_probe` takes the set of `probe_effects` (issue
@@ -3924,6 +3925,7 @@ On Postgres, install `postgres::Sources::new(pg)` and start the workflow
 | `mode` | `parallel` or `sequential`. | |
 | `seed` | The seed of the opaque ids and of each stage. | Any `u64` |
 | `budget` | A `MeshBudget` cap on the spend of the run. The run compares its own spend with the caps. The period does not apply. | Optional |
+| `holdout` | Items and a scorer that check the chosen overlay. See [Check on held-out items](#check-on-held-out-items-issue-3099). | Optional |
 
 - **Start.** `agent_refine_start` checks each source before any model
   call. A bad source fails the run with a named error:
@@ -3940,7 +3942,8 @@ On Postgres, install `postgres::Sources::new(pg)` and start the workflow
   `RefineSourceOtherKind`, and so does each run recorded before this
   release. A durable `agent` run has no replay probe yet, so it gets
   `RefineSourceNotReplayable` before the end and kind checks, of any kind
-  and in any state.
+  and in any state. Use a sweep to get sources for such a kind. See
+  [Sources of a durable agent kind](#sources-of-a-durable-agent-kind).
 - **Parallel.** For each source, k INV and k DOM stages start from one
   base. Each candidate gets one probe. k compositions read the shared
   probes. Each candidate composition gets one probe. One selection
@@ -4000,7 +4003,83 @@ It holds no id of the refine run and no time, so one seed and one script
 give byte-identical reports. A run that chose an overlay goes on to the
 adoption gate of section 23. `RefineInput::dry_run` ends the run after the
 loop with the status `chosen`. A dry run stores no version and opens no
-gate.
+gate. A dry run with a held-out set stores the chosen overlay as an
+inactive version, because the check pins one.
+
+### Check on held-out items (issue #3099)
+
+The loop picks an overlay from probes of the source runs. A gain there can
+vanish on other inputs. A held-out set measures the chosen overlay on items
+that the loop never reads.
+
+```rust
+use autumn_harvest_agent::ExactMatch;
+use autumn_harvest_agent::refine::RefineInput;
+use autumn_harvest_agent::sampling::{ScorerRef, SweepItem, SweepItems};
+
+fn with_holdout(input: RefineInput) -> RefineInput {
+    let items = vec![
+        SweepItem::new("What is 2 + 2?").expected("4"),
+        SweepItem::new("What is 3 + 3?").expected("6"),
+    ];
+    let scorer = ScorerRef::deterministic(ExactMatch::ID).expect("a valid id");
+    input.holdout(SweepItems::inline(items), scorer)
+}
+```
+
+When the loop chose an overlay, the run scores two versions with child
+sweeps (section 27). The base is the version that was active at refine
+start, or the bare profile. The candidate is the chosen overlay, stored as
+the inactive version `refine:<run>`.
+
+| `holdout.verdict` | When | Result |
+|---|---|---|
+| `improved` | The candidate has a higher mean score. | The run goes on to the gate. |
+| `shorter` | The scores are equal, and the candidate has a shorter prompt. | The run goes on to the gate. |
+| `not_improved` | Any other two scores. | `held_back` |
+| `incomplete` | A sweep has no fair score, for example after a provider outage. `reason` says why. | `held_back` |
+| `budget_exhausted` | The run spent its budget first. | `budget_exhausted` |
+
+- **Report.** `RefineReport::holdout` holds both scores, both token and
+  cost sums, the stored version and both prompt sizes. It holds no item and
+  no answer. A run that ends as `held_back` keeps its overlay in `chosen`,
+  opens no gate and moves no pointer. An operator can still activate the
+  stored version.
+- **Prompt size.** The size is the bytes of the system text, the tool
+  guidance and the skills. It breaks a tie only. A shorter prompt never
+  makes up for a lower score.
+- **Items.** No proposer, composer or selector request holds an item. Do
+  not put the input of a source run in the set. Each item runs one draw.
+  Name an item more than once to average the noise of the model.
+- **Scorer.** The sampling policy of the kind must allow the scorer
+  (section 19). The start step checks the policy, the scorer and a stored
+  list before any model call. A refusal fails the run as
+  `RefineHoldoutRefused`.
+- **Safety.** A held-out draw runs only the tool effects in
+  `probe_effects`, as a live re-probe does.
+- **Budget.** The sweeps spend the budget of the run. Give it room for two
+  draws of each item. With a token cap, each sweep runs one item at a time.
+  A cost cap is checked between the steps only. When a sweep child fails in
+  the engine, only the cost ledger keeps its spend.
+- **Rollout.** An older worker refuses an input with `holdout`. Start such
+  a run only after every worker runs this release.
+
+`formal/verus/src/refine_holdout.rs` proves that a kept overlay never
+lowers the score. The design is in
+[`DESIGN-3099.md`](design/DESIGN-3099.md).
+
+### Sources of a durable agent kind
+
+A durable agent runs many ops in one history, and a probe replays one
+task. So its run is no source. Run a sweep over tasks of the kind, and
+pass the draws of the sweep as `source_runs`. Each draw is an `agent_loop`
+run that names the kind. It is a grandchild of the sweep: the sweep starts
+one `agent_sample` run for each item, and that run starts the draws.
+
+A draw runs the profile of the kind. It has no memory, no workspace and no
+transcript of a durable agent. So a refine from draws tunes the prompt for
+single tasks. The draws of a sweep that ran on an older release name no
+kind, and get `RefineSourceOtherKind`.
 
 ## 23. The adoption gate
 
@@ -4014,7 +4093,8 @@ as `OverlayStoreMissing`. A dry run needs no store.
    `superseded`. A candidate whose changed parts the policy lists goes
    live as `auto:<run>`, under the daily cap.
    The step puts any other candidate as an inactive version
-   `refine:<run>`. It also reads the head of the activation log.
+   `refine:<run>`. After a held-out check, it uses the version that the
+   check stored. It also reads the head of the activation log.
 2. The run drops each decision that arrived before this point. Then it
    sets `refine_status = waiting_approval`.
 3. The run waits on the signal `refine_approval:<run>` until
@@ -4042,7 +4122,7 @@ as `OverlayStoreMissing`. A dry run needs no store.
   dropped decision.
 - **Attributes.** The run sets `refine_kind` and `refine_status` at each
   end: `adopted`, `rejected`, `timed_out`, `superseded`, `auto_adopted`,
-  `unchanged`, `budget_exhausted` or `chosen`. A run that fails in the gate
+  `unchanged`, `held_back`, `budget_exhausted` or `chosen`. A run that fails in the gate
   gets `failed`.
 - **Actor.** The move records the actor `refine:<run>`. History holds the
   signal of the person.
@@ -4159,6 +4239,9 @@ never reads a waiting candidate.
    selector or the fallback rule picks one. In sequential mode, each
    composition is the base of the next step. Neither mode takes a
    composition that failed its live re-probe.
+   With a held-out set, the run then scores the chosen overlay and its base
+   on other items. It holds back an overlay with no gain
+   ([held-out items](#check-on-held-out-items-issue-3099)).
 4. **Adopt.** The chosen overlay goes to the adoption gate
    ([section 23](#23-the-adoption-gate)).
 5. **Learn.** With a memory store, each adoption adds one lesson to the
@@ -4335,7 +4418,8 @@ Before the first model call, the sweep checks these, in order:
 2. The list has at least one item (`no_items`), at most `MAX_SWEEP_ITEMS`
    (`too_many_items`), and no inline item over `MAX_SWEEP_ITEM_BYTES`
    (`item_too_large`).
-3. The kind has a profile (`unknown_kind`).
+3. The kind has a profile (`unknown_kind`). A pinned overlay version needs
+   an overlay store (`no_overlay_store`) that holds it.
 4. The policy cap covers the item concurrency
    (`too_many_concurrent_draws`).
 5. The policy admits the strategy, the draws and the scorer of one item,
@@ -4377,11 +4461,38 @@ that did not start is `not_run` too. `stopped` is then `budget_exceeded`.
 
 Each child reads the profile and the policy of the kind again, as every
 `agent_sample` run does. A run never carries a policy, so a sweep cannot
-pin one. Each row holds the policy `revision` and the `overlay_version`
+pin a policy. It can pin an overlay version (see below). Each row holds the policy `revision` and the `overlay_version`
 that its child read. When a child reads another revision or another
 overlay version than the sweep, the sweep stops after that wave with
 `config_changed`. So an operator change applies at once, and one report
 never mixes two configurations without saying so.
+
+### Pin an overlay version (issue #3099)
+
+A sweep applies the active overlay of its kind. To measure a candidate
+before it goes live, name its stored version:
+
+```rust
+use autumn_harvest_agent::OverlayVersion;
+use autumn_harvest_agent::sampling::SweepInput;
+
+fn compare(sweep: &SweepInput, version: OverlayVersion) -> [SweepInput; 2] {
+    [sweep.clone().bare_profile(), sweep.clone().overlay(version)]
+}
+```
+
+- `overlay(version)` applies that version, active or not. `bare_profile()`
+  applies none. With neither, each child reads the active version.
+- The report and each row hold the pinned version in `overlay_version`.
+- The pin names a version and never overlay text. A version is immutable,
+  so each run traces to one overlay.
+- The ceilings of the refine policy still apply. A version above them fails
+  the sweep.
+- An activation during the sweep does not change or stop a pinned sweep. A
+  sampling policy change still stops it.
+- `SampleInput` has the same two methods.
+- An older worker refuses an input with a pin. Pin a version only after
+  every worker runs this release.
 
 ### Items by reference
 
@@ -4438,6 +4549,8 @@ let input = SweepInput::new("researcher", items, SampleStrategy::single(), score
 - `draws`, `usage` and `cost_usd_micros`: the spend of the item tree,
   judge calls included;
 - `revision` and `overlay_version`: the configuration of the child;
+- `faulted`: whether a draw or its score failed. The verdict then says
+  nothing about the answer;
 - `error`: the error of a child that failed in the engine. The sweep goes
   on after a failed child.
 

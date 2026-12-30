@@ -3,7 +3,8 @@
 //! When `agent_refine` chooses an overlay, the gate decides whether it
 //! goes live. The design is in `docs/design/DESIGN-2381.md`.
 //!
-//! 1. [`agent_refine_adopt`] calls [`adopt_over`] over the version that was
+//! 1. [`agent_refine_adopt`] calls
+//!    [`adopt_over`](super::adopt::adopt_over) over the version that was
 //!    active at refine start. A moved pointer ends the run as superseded.
 //!    A candidate that the policy
 //!    allows goes live as `auto:<run>`. The step puts any other candidate
@@ -34,7 +35,7 @@ use autumn_harvest::time::Timestamp;
 use autumn_harvest::types::ExecutionId;
 use serde::{Deserialize, Serialize};
 
-use super::adopt::{Adoption, RefineStatus, WaitReason, adopt_over};
+use super::adopt::{Adoption, RefineStatus, WaitReason, adopt_trial};
 #[cfg(feature = "eval")]
 use super::policy::GateState;
 use super::policy::RefinePolicy;
@@ -283,12 +284,16 @@ pub struct AdoptRequest {
     pub expected: Option<OverlayVersion>,
     /// The policy that the run read.
     pub policy: RefinePolicy,
+    /// The version that the held-out check stored for the chosen overlay
+    /// (issue #3099). `None` for a run with no check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial: Option<OverlayVersion>,
 }
 
 /// The output of [`agent_refine_adopt`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateOpen {
-    /// The result of [`adopt_over`].
+    /// The result of [`adopt_over`](super::adopt::adopt_over).
     pub adoption: Adoption,
     /// The sequence number of the last move of the pointer after the step,
     /// or `None` for no move. A decision moves nothing when the log moved
@@ -356,7 +361,7 @@ pub enum DecideOutcome {
 
 /// The error payload of a store error. A backend error and a lost race on
 /// the policy are retryable.
-fn store_failure(err: &OverlayStoreError) -> String {
+pub(crate) fn store_failure(err: &OverlayStoreError) -> String {
     match err {
         OverlayStoreError::Backend { .. } | OverlayStoreError::PolicyConflict { .. } => {
             err.to_string()
@@ -367,7 +372,7 @@ fn store_failure(err: &OverlayStoreError) -> String {
 }
 
 /// The error payload of a worker with no overlay store.
-fn no_store() -> String {
+pub(crate) fn no_store() -> String {
     ActivityFailure::non_retryable(
         "OverlayStoreMissing",
         "no overlay store is installed: pass one to AgentHarness::overlay_store",
@@ -391,7 +396,7 @@ pub(crate) async fn head_of(
         .map_err(|err| store_failure(&err))
 }
 
-/// Run [`adopt_over`] for the chosen overlay of a refine run, over the
+/// Run [`adopt_over`](super::adopt::adopt_over) for the chosen overlay of a refine run, over the
 /// version that was active at refine start. Then read the head of the
 /// activation log.
 ///
@@ -405,13 +410,14 @@ pub(crate) async fn run_adopt(
     request: AdoptRequest,
 ) -> Result<GateOpen, String> {
     let store = harness.overlays().ok_or_else(no_store)?;
-    let adoption = adopt_over(
+    let adoption = adopt_trial(
         store.as_ref(),
         &request.kind,
         &request.candidate,
         request.run,
         request.expected,
         &request.policy,
+        request.trial,
     )
     .await
     .map_err(|err| match err {
@@ -645,6 +651,8 @@ pub(crate) struct Gate<'a> {
     pub policy: &'a RefinePolicy,
     /// The resolved ceilings of the run.
     pub ceilings: &'a Ceilings,
+    /// The version that the held-out check stored for the chosen overlay.
+    pub trial: Option<OverlayVersion>,
 }
 
 #[cfg(feature = "eval")]
@@ -675,6 +683,7 @@ impl Gate<'_> {
             run,
             expected: self.expected,
             policy: self.policy.clone(),
+            trial: self.trial,
         };
         let open: GateOpen = self
             .ctx

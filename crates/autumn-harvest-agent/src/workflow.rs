@@ -6734,6 +6734,7 @@ pub fn activities() -> Vec<ActivityInfo> {
         crate::refine::agent_refine_select_info(),
         crate::refine::agent_refine_adopt_info(),
         crate::refine::agent_refine_decide_info(),
+        crate::refine::agent_refine_trial_info(),
     ]);
     list
 }

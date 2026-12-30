@@ -168,6 +168,14 @@ name = "refine_gate"
 required-features = ["eval", "sqlite"]
 
 [[test]]
+name = "refine_holdout"
+required-features = ["eval", "sqlite"]
+
+[[test]]
+name = "refine_holdout_postgres"
+required-features = ["eval", "postgres"]
+
+[[test]]
 name = "refine_lessons"
 required-features = ["eval", "sqlite"]
 
