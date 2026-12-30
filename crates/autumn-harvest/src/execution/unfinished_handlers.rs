@@ -13,7 +13,7 @@ pub async fn check_and_report_unfinished_handlers(
     workflow_name: &str,
     metrics: Option<&(dyn crate::telemetry::MetricsRecorder + Send + Sync)>,
 ) -> HarvestResult<()> {
-    // Undecoded: this reads `next_event_id` only (see the loader's docs).
+    // Counting unfinished updates needs only event variants and update IDs, not payloads.
     let history = store::load_history_undecoded(conn, exec_id).await?;
     crate::telemetry::report_unfinished_update_handlers(
         metrics,

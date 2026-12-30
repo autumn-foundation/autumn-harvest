@@ -226,7 +226,8 @@ pub fn report_unfinished_update_handlers<M: MetricsRecorder + ?Sized>(
     workflow_name: &str,
     events: Vec<WorkflowEvent>,
 ) -> usize {
-    let count = HistoryMatcher::new(events).unfinished_update_handler_count_at_end();
+    let count = HistoryMatcher::active_update_handlers(&events).len();
+    drop(events);
     if count > 0 {
         tracing::warn!(
             workflow_name = workflow_name,
@@ -243,4 +244,36 @@ pub fn report_unfinished_update_handlers<M: MetricsRecorder + ?Sized>(
         }
     }
     count
+}
+
+#[test]
+fn reports_only_updates_still_pending_at_history_end() {
+    let admit = |update_id| WorkflowEvent::UpdateAdmitted {
+        update_id,
+        name: "edit".into(),
+        input: serde_json::Value::Null,
+        timestamp: Default::default(),
+    };
+    let completed = UpdateId::new();
+    let failed = UpdateId::new();
+    let events = vec![
+        admit(completed),
+        admit(UpdateId::new()),
+        admit(failed),
+        WorkflowEvent::UpdateCompleted {
+            update_id: completed,
+            output: serde_json::Value::Null,
+        },
+        WorkflowEvent::UpdateFailed {
+            update_id: failed,
+            error: "rejected".into(),
+        },
+    ];
+    let count = report_unfinished_update_handlers::<dyn MetricsRecorder>(
+        None,
+        ExecutionId::new(),
+        "document",
+        events,
+    );
+    assert_eq!(count, 1);
 }

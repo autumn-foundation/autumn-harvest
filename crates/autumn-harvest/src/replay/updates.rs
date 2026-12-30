@@ -9,14 +9,9 @@ use crate::event::WorkflowEvent;
 use crate::types::UpdateId;
 
 impl HistoryMatcher {
-    /// Returns the update ids admitted but not yet completed or failed, up to
-    /// the specified event index.
-    ///
-    /// `unfinished_update_handlers_at_index`, `unfinished_update_handler_count_at_index`
-    /// and `all_handlers_finished_at_index` each reshape this one scan.
-    fn active_update_handlers_at_index(&self, index: usize) -> HashSet<UpdateId> {
-        let events_slice = &self.events[..index];
-        let has_updates = events_slice
+    /// Scan a history or replay prefix without building replay indexes.
+    pub(crate) fn active_update_handlers(events: &[WorkflowEvent]) -> HashSet<UpdateId> {
+        let has_updates = events
             .iter()
             .any(|event| matches!(event, WorkflowEvent::UpdateAdmitted { .. }));
         if !has_updates {
@@ -24,7 +19,7 @@ impl HistoryMatcher {
         }
 
         let mut active = HashSet::new();
-        for event in events_slice {
+        for event in events {
             match event {
                 WorkflowEvent::UpdateAdmitted { update_id, .. } => {
                     active.insert(*update_id);
@@ -43,7 +38,7 @@ impl HistoryMatcher {
     /// up to the specified event index.
     #[must_use]
     pub fn unfinished_update_handlers_at_index(&self, index: usize) -> Vec<UpdateId> {
-        self.active_update_handlers_at_index(index)
+        Self::active_update_handlers(&self.events[..index])
             .into_iter()
             .collect()
     }
@@ -63,7 +58,7 @@ impl HistoryMatcher {
     /// Returns the number of unfinished update handlers up to the specified index.
     #[must_use]
     pub fn unfinished_update_handler_count_at_index(&self, index: usize) -> usize {
-        self.active_update_handlers_at_index(index).len()
+        Self::active_update_handlers(&self.events[..index]).len()
     }
 
     /// Returns the number of unfinished update handlers.
@@ -81,7 +76,7 @@ impl HistoryMatcher {
     /// Returns `true` if all admitted update handlers have completed or failed up to the specified index.
     #[must_use]
     pub fn all_handlers_finished_at_index(&self, index: usize) -> bool {
-        self.active_update_handlers_at_index(index).is_empty()
+        Self::active_update_handlers(&self.events[..index]).is_empty()
     }
 
     /// Returns `true` if all admitted update handlers have completed or failed.
