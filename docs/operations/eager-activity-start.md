@@ -80,6 +80,11 @@ setting has no effect there:
 | The worker lost its claim of the run | The decision rolls back, and it starts no row. |
 | Shutdown begins | The body runs in the drain, as each running body does. |
 
+The table is for Postgres. On SQLite, a crash or a dropped drive before the
+body puts the row back with no attempt spent. The next claim records a second
+`ActivityStarted` for the same attempt, and `ctx.earlier_starts()` counts it.
+The queue form does the same after a start.
+
 The hand-off bound is one second, or a quarter of the shortest attempt
 timeout when that is less.
 

@@ -185,9 +185,6 @@ impl Worker {
     /// fresh settle too, once. See [`Self::settle`]. A rest, or a settle that
     /// a decision end cuts, leaves the NOTIFY queued for the next wait. A
     /// dropped wait loses no NOTIFY.
-    // significant_drop_tightening: `capacity` borrows the worker, and one
-    // branch of the wait consumes it.
-    #[allow(clippy::significant_drop_tightening)]
     pub(super) async fn idle_wait_then_settle(&self, notify: &mut impl NotifyWait) {
         // No settle lasts longer than the longest delay. A wait with no
         // NOTIFY never cuts it, so a closed channel cannot spin.

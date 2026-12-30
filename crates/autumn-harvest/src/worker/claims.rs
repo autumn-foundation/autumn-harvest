@@ -482,7 +482,8 @@ impl Worker {
     /// `docs/design/DESIGN-claim-concurrency.md`.
     ///
     /// The caller joins this future with the leader. The drain therefore
-    /// starts only after every claim loop returns.
+    /// starts only after every claim loop returns. An eager activity start
+    /// needs no loop, so a draining decision can still start one.
     pub(super) async fn run_claim_followers(
         &self,
         targets: &[ClaimTarget<'_>],

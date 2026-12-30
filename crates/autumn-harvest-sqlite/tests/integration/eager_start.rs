@@ -485,6 +485,47 @@ async fn the_history_is_the_same_with_the_switch_on_and_off() {
     }
 }
 
+/// The outcome of each row of a cycle, in order.
+#[derive(Default, Clone)]
+struct Outcomes(Arc<Mutex<Vec<&'static str>>>);
+
+impl autumn_harvest::telemetry::MetricsRecorder for Outcomes {
+    fn record_activity_eager_start(&self, outcome: &'static str) {
+        self.0.lock().unwrap().push(outcome);
+    }
+}
+
+/// Each row of a cycle counts once, with its outcome. With the switch off,
+/// nothing counts, as on Postgres.
+#[tokio::test]
+async fn each_row_counts_its_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _path) = file_runtime(&dir);
+    register(&mut rt);
+    let outcomes = Outcomes::default();
+    rt.set_metrics(Arc::new(outcomes.clone()));
+    let exec = rt.start_workflow("eager_fan_out", json!(10)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let exec = rt.start_workflow("eager_one", one("eager_capped")).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let counted = std::mem::take(&mut *outcomes.0.lock().unwrap());
+    assert_eq!(
+        counted,
+        [
+            "started",
+            "no_capacity",
+            "no_capacity",
+            "started",
+            "concurrency_key"
+        ]
+    );
+
+    rt.set_eager_activity_start(false);
+    let exec = rt.start_workflow("eager_one", one("step")).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    assert!(outcomes.0.lock().unwrap().is_empty());
+}
+
 /// A fan-out starts its first branch and queues the rest. The bodies run in
 /// their schedule order.
 #[tokio::test]

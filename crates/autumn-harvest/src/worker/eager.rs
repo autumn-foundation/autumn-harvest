@@ -64,8 +64,14 @@ pub(super) struct EagerStarts {
     grant: Mutex<()>,
     /// The way to the dispatch loop. `None` while no loop runs. Then no
     /// decision starts a row.
-    outbox: Mutex<Option<mpsc::UnboundedSender<EagerStart>>>,
+    outbox: Mutex<Option<Outbox>>,
 }
+
+/// Sends one committed row to the dispatch loop.
+///
+/// The type hides [`EagerStart`]. A [`Worker`] holds this value, and clippy
+/// would else treat each `Worker` as a guard that must drop early.
+type Outbox = Arc<dyn Fn(EagerStart) + Send + Sync>;
 
 /// The fixed parts of an [`EagerStarts`].
 pub(super) struct EagerParts {
@@ -176,8 +182,7 @@ impl EagerStarts {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if let Some(outbox) = outbox {
-            // The error returns the row, and the row drops with it.
-            drop(outbox.send(start));
+            outbox(start);
         }
     }
 }
@@ -728,6 +733,8 @@ impl Worker {
             return body.await;
         }
         let (outbox, mut started) = mpsc::unbounded_channel();
+        // A send error returns the row, and the row drops with it.
+        let outbox: Outbox = Arc::new(move |start| drop(outbox.send(start)));
         let _closes = OutboxOpen::new(&self.eager, outbox);
         tokio::pin!(body);
         loop {
@@ -763,7 +770,7 @@ impl Worker {
 struct OutboxOpen<'a>(&'a EagerStarts);
 
 impl<'a> OutboxOpen<'a> {
-    fn new(starts: &'a EagerStarts, outbox: mpsc::UnboundedSender<EagerStart>) -> Self {
+    fn new(starts: &'a EagerStarts, outbox: Outbox) -> Self {
         *starts.outbox.lock().unwrap_or_else(PoisonError::into_inner) = Some(outbox);
         Self(starts)
     }

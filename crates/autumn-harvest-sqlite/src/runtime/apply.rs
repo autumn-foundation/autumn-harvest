@@ -1,5 +1,6 @@
 //! Applying the commands of one cycle.
 
+use autumn_harvest::eager_start::{Refusal, STARTED_LABEL};
 use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent};
 
 use crate::error::{SqliteError, SqliteResult};
@@ -387,6 +388,7 @@ impl SqliteRuntime {
         // batch with a local activity ends with no drain. The verdict of a
         // remote cycle keeps its tasks on the queue.
         let mut eager = None;
+        let mut eager_outcome = None;
         if self.eager_activity_start
             && !scheduled.is_empty()
             && local.is_none()
@@ -402,13 +404,22 @@ impl SqliteRuntime {
                 activities: &self.activities,
             };
             match eager_start::start_first(&tx, &cycle)? {
-                Ok(task) => eager = Some(Box::new(task)),
-                Err(refusal) => {
-                    tracing::trace!(%exec, reason = refusal.label(), "the task goes to the queue");
+                Ok(task) => {
+                    eager = Some(Box::new(task));
+                    eager_outcome = Some(STARTED_LABEL);
                 }
+                Err(refusal) => eager_outcome = Some(refusal.label()),
             }
         }
         tx.commit()?;
+        if let Some(outcome) = eager_outcome {
+            self.metrics.record_activity_eager_start(outcome);
+            // One file runs one body at a time, so the others had no slot.
+            for _ in 1..scheduled.len() {
+                self.metrics
+                    .record_activity_eager_start(Refusal::NoCapacity.label());
+            }
+        }
         self.deliver_progress(exec, commands);
         losers.record(self.metrics.as_ref());
         for secs in armed_secs {

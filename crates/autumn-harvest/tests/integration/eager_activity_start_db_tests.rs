@@ -10,6 +10,9 @@
 //! Set `HARVEST_TEST_DATABASE_URL` to a migrated Postgres to run against it.
 //! Otherwise each test boots a testcontainers Postgres.
 
+// `Bed::end` consumes each bed at the end of its test.
+#![allow(clippy::significant_drop_tightening)]
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -650,6 +653,13 @@ async fn a_shutdown_waits_for_an_eager_body() {
     bed.end().await;
 }
 
+/// Whether the trigger of [`on_first_commit`] ran.
+#[derive(diesel::QueryableByName)]
+struct Fired {
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    is_called: bool,
+}
+
 /// A shutdown during the `COMMIT` leaves no row that nobody owns. The row
 /// ends or goes back to the queue before the worker stops.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -658,11 +668,6 @@ async fn a_shutdown_in_the_commit_leaves_no_claimed_row() {
     let plan = Plan::new(&bed.queue, &[1]);
     let exec = bed.start(&plan).await;
     let mut conn = bed.conn().await;
-    #[derive(diesel::QueryableByName)]
-    struct Fired {
-        #[diesel(sql_type = diesel::sql_types::Bool)]
-        is_called: bool,
-    }
     for _ in 0..400 {
         let fired: Fired = diesel::sql_query("SELECT is_called FROM eager_fault")
             .get_result(&mut conn)

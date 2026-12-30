@@ -2150,7 +2150,9 @@ records the starts, the run durations and terminal statuses, the activity
 attempts, the timers, the schedule runs and skips, the retention passes and
 the SLA breaches. It also records the continue-as-new and workflow retry
 counters, and the metrics of each activity and child that loses a race, as
-on Postgres. A plugin with no scrape records on a no-op recorder.
+on Postgres. `harvest.activity.eager_start` counts each activity of a cycle
+that could start its rows. A plugin with no scrape records on a no-op
+recorder.
 
 A run that a call ends outside a cycle records its terminal status at the
 call, with no duration, as the Postgres route or scan that ends it. Such

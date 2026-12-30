@@ -254,7 +254,9 @@ impl Worker {
         let cancel_sleep = tokio::time::sleep_until(cancel_at(deadline));
         tokio::pin!(cancel_sleep);
 
-        // No body starts after this point, so the tracker can close.
+        // No claim loop runs now, so the tracker can close. A decision that
+        // still drains can start an activity. Its token keeps the tracker
+        // from an early end, and a closed tracker still takes a spawn.
         self.dispatched.tracker.close();
         let drain = async {
             // Every dispatch body has ended, including one that gives back a
