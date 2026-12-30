@@ -4486,9 +4486,14 @@ let profile = AgentProfile::new("assistant").sweep(sweep);
   call with an unknown key, no item, a blank instruction or more items than
   `max_items` gets an error result, and no child starts.
 - The result holds `text`, the answers joined as `label: answer`, then one
-  row for each item (`label`, `ok`, `status`, `tokens`, `error`), `stopped`
-  and `spent`. `spent` names the ceiling, the tokens and the cost of the
-  sweep tree.
+  row for each item (`label`, `ok`, `status`, `tokens`, `error`,
+  `verdict`), `stopped` and `spent`. `spent` names the ceiling, the tokens
+  and the cost of the sweep tree.
+- `verdict` is what the scorer said: `{"score": 0.5}` or
+  `{"reject": "reason"}`. So the model reads in the same op why a row is
+  not `ok`. A reason is cut to 256 bytes (`MAX_SWEEP_REASON_BYTES`). A row
+  with no draw has no `verdict`. A score carries no text, so a scorer that
+  must explain itself rejects with a reason.
 - The parent counts the usage and the cost of the sweep tree in its own
   report. A sweep that fails in the engine gives an error result. Its spend
   is in the ledger only.
