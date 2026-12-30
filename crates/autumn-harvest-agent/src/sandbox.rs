@@ -105,10 +105,12 @@ impl SandboxTool {
 
 /// Map a sandbox error to a tool error.
 ///
-/// A denial and a protocol violation have the `Tool` kind. An unavailable
-/// backend and a cancel have the `Unavailable` kind. A configuration error
-/// has the `Config` kind. The harness gives each error to the model as text,
-/// and the model can call the tool again.
+/// Use it for an error of a run. The code may have started, so a denial and
+/// a protocol violation have the `Tool` kind. [`SandboxTool`] checks the
+/// policy first, and gives a denial of that check the `Refused` kind. An
+/// unavailable backend and a cancel have the `Unavailable` kind. A
+/// configuration error has the `Config` kind. The harness gives each error to
+/// the model as text, and the model can call the tool again.
 #[must_use]
 pub fn tool_error(err: &SandboxError) -> AgentError {
     let kind = match err {
@@ -189,6 +191,14 @@ impl Tool for SandboxTool {
             if let Some(workspace) = &ctx.workspace {
                 mount(&mut request, workspace);
             }
+            // The runtime makes the same check. The error of its run cannot
+            // say whether the code started, because a backend also denies a
+            // command that does not start. A denial here comes before the
+            // run, so nothing changed.
+            self.runtime
+                .policy()
+                .plan(&request)
+                .map_err(|e| AgentError::refused(e.message()))?;
             // The run, the step and the call id form an idempotency key.
             let mut engine_env = BTreeMap::new();
             engine_env.insert(
@@ -818,13 +828,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_bad_request_is_a_tool_error_that_the_model_can_read() {
+    async fn a_bad_request_is_a_refusal_that_the_model_can_read() {
         let tool = tool(SandboxPolicy::default());
         let err = tool
             .execute(json!({"runtime": "cobol", "code": "x"}), &ctx())
             .await
             .expect_err("unknown runtime");
-        assert_eq!(err.kind(), ErrorKind::Tool);
+        assert_eq!(err.kind(), ErrorKind::Refused);
         assert!(err.message().contains("cobol"));
         // An input that does not decode never reaches the runtime, so it is
         // a refusal (issue #3012).
@@ -834,6 +844,59 @@ mod tests {
             .expect_err("unknown field");
         assert_eq!(err.kind(), ErrorKind::Refused);
         assert!(err.message().contains("unknown"), "{err}");
+    }
+
+    /// The policy denies each request before the backend sees it, so the
+    /// call changed nothing.
+    #[tokio::test]
+    async fn a_request_that_the_policy_denies_is_a_refusal_and_never_runs() {
+        let backend = Arc::new(EchoBackend::default());
+        let runtime = SandboxRuntime::new(backend.clone(), SandboxPolicy::default()).unwrap();
+        let tool = SandboxTool::new(Arc::new(runtime));
+        for input in [
+            json!({"runtime": "sh", "code": "x", "limits": {"timeout_ms": 0}}),
+            json!({"runtime": "sh", "code": "x", "files": [{"path": "../a", "text": ""}]}),
+            json!({"runtime": "sh", "code": "x", "files": [{"path": "a", "base64": "*"}]}),
+            json!({"runtime": "sh", "code": "x", "env": {"LD_PRELOAD": "a"}}),
+            json!({"runtime": "sh", "code": "x", "outputs": ["a", "a"]}),
+        ] {
+            let err = tool.execute(input.clone(), &ctx()).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Refused, "{input}: {err}");
+        }
+        assert!(backend.seen.lock().unwrap().is_empty());
+    }
+
+    /// A backend that denies the plan itself, as when a command does not
+    /// start in the guest.
+    struct DenyBackend;
+
+    impl SandboxBackend for DenyBackend {
+        fn isolation(&self) -> IsolationLevel {
+            IsolationLevel::MicroVm
+        }
+
+        fn supports_network(&self) -> bool {
+            true
+        }
+
+        fn execute(
+            &self,
+            _job: SandboxJob,
+            _cancel: CancellationToken,
+        ) -> SandboxFuture<'_, Result<SandboxOutcome, SandboxError>> {
+            Box::pin(async { Err(SandboxError::Denied("could not start".into())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_denial_of_the_backend_stays_an_unknown_outcome() {
+        let runtime = SandboxRuntime::new(Arc::new(DenyBackend), SandboxPolicy::default()).unwrap();
+        let tool = SandboxTool::new(Arc::new(runtime));
+        let err = tool
+            .execute(json!({"runtime": "sh", "code": "true"}), &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Tool);
     }
 
     #[tokio::test]
