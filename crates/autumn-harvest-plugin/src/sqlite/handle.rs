@@ -204,8 +204,9 @@ struct Inner {
     front: Option<Arc<super::front::Front>>,
     path: PathBuf,
     workflows: Vec<String>,
-    /// The registered definitions, for their input schemas.
-    infos: HashMap<String, WorkflowInfo>,
+    /// The registered definitions, for their input schemas. A stored DAG
+    /// name resolves to its trampoline definition.
+    infos: autumn_harvest::workflow_table::WorkflowTable<WorkflowInfo>,
     /// The registered definitions that the read routes need (issue #2468).
     catalog: Arc<Catalog>,
     /// The fleet tenant of this Harvest. `None` for the control Harvest.
@@ -322,7 +323,7 @@ impl HarvestSqlite {
             .collect();
         workflows.sort();
         workflows.dedup();
-        let infos = catalog
+        let infos: autumn_harvest::workflow_table::WorkflowTable<WorkflowInfo> = catalog
             .workflows
             .iter()
             .map(|info| (info.name.to_owned(), info.clone()))
@@ -512,6 +513,13 @@ impl HarvestSqlite {
     #[must_use]
     pub fn workflow_info(&self, name: &str) -> Option<&WorkflowInfo> {
         self.inner.infos.get(name)
+    }
+
+    /// Whether a registered handler serves the workflow type `name`. A
+    /// stored DAG name is served by its trampoline.
+    #[must_use]
+    pub fn serves_workflow(&self, name: &str) -> bool {
+        self.inner.infos.contains_key(name)
     }
 
     pub(super) async fn call<T>(

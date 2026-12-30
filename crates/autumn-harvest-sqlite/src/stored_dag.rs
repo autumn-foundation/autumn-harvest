@@ -429,3 +429,64 @@ impl autumn_harvest::stored_dag::ActiveDagSource for SqliteDagStore {
         Box::pin(std::future::ready(row))
     }
 }
+
+/// The version store of the stored DAG routes.
+///
+/// Each call runs its short statements on the calling thread, as
+/// [`SqliteDagStore::active`] does.
+impl autumn_harvest::stored_dag::DagVersionStore for SqliteDagStore {
+    fn publish<'a>(
+        &'a self,
+        checked: &'a CheckedDag,
+        published_by: &'a str,
+    ) -> autumn_harvest::stored_dag::StoreFuture<'a, PublishOutcome> {
+        let outcome = Self::publish(self, checked, published_by).map_err(|e| e.to_string());
+        Box::pin(std::future::ready(outcome))
+    }
+
+    fn activate<'a>(
+        &'a self,
+        name: &'a str,
+        hash: &'a str,
+        expected: &'a autumn_harvest::stored_dag::ExpectedActive,
+        actor: &'a str,
+    ) -> autumn_harvest::stored_dag::StoreFuture<'a, ActivateOutcome> {
+        let outcome = Self::activate(self, name, hash, expected.as_expected(), actor)
+            .map_err(|e| e.to_string());
+        Box::pin(std::future::ready(outcome))
+    }
+
+    fn active_all(&self) -> autumn_harvest::stored_dag::StoreFuture<'_, Vec<StoredDagRow>> {
+        Box::pin(std::future::ready(
+            Self::active_all(self).map_err(|e| e.to_string()),
+        ))
+    }
+
+    fn get<'a>(
+        &'a self,
+        name: &'a str,
+        hash: &'a str,
+    ) -> autumn_harvest::stored_dag::StoreFuture<'a, Option<StoredDagRow>> {
+        Box::pin(std::future::ready(
+            Self::get(self, name, hash).map_err(|e| e.to_string()),
+        ))
+    }
+
+    fn list<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> autumn_harvest::stored_dag::StoreFuture<'a, Vec<StoredDagRow>> {
+        Box::pin(std::future::ready(
+            Self::list(self, name).map_err(|e| e.to_string()),
+        ))
+    }
+
+    fn activations<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> autumn_harvest::stored_dag::StoreFuture<'a, Vec<ActivationRow>> {
+        Box::pin(std::future::ready(
+            Self::activations(self, name).map_err(|e| e.to_string()),
+        ))
+    }
+}

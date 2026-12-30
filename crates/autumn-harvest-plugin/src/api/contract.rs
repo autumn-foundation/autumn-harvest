@@ -236,6 +236,15 @@ pub const fn management_api_routes() -> &'static [(&'static str, &'static str)] 
         ("PUT", "/agents/{kind}/profile/policy"),
         ("POST", "/agents/{kind}/profile/policy/reset"),
         ("GET", "/agents/{kind}/profile/policy/changes"),
+        // Stored DAG versions (issue #3269).
+        ("GET", "/stored-dags"),
+        ("POST", "/stored-dags/check"),
+        ("POST", "/stored-dags"),
+        ("GET", "/stored-dags/{name}"),
+        ("GET", "/stored-dags/{name}/versions/{hash}"),
+        ("GET", "/stored-dags/{name}/activations"),
+        ("POST", "/stored-dags/{name}/activate"),
+        ("POST", "/stored-dags/{name}/rollback"),
         ("GET", "/admin/retention"),
         ("POST", "/admin/retention/run-now"),
         ("POST", "/admin/workflows/replay-canary"),
@@ -675,6 +684,19 @@ pub const fn management_api_request_fields()
             Some(&["policy", "expected_revision"]),
         ),
         ("POST", "/agents/{kind}/profile/policy/reset", Some(&[])),
+        // Stored DAG versions. The check body is the document itself.
+        ("POST", "/stored-dags/check", None), // free-form
+        (
+            "POST",
+            "/stored-dags",
+            Some(&["document", "activate", "expected_active"]),
+        ),
+        (
+            "POST",
+            "/stored-dags/{name}/activate",
+            Some(&["hash", "expected_active"]),
+        ),
+        ("POST", "/stored-dags/{name}/rollback", Some(&[])),
         // ── dead-letter queue ─────────────────────────────────────────────────
         (
             "POST",
@@ -2074,6 +2096,51 @@ pub const fn management_api_response_fields()
             "GET",
             "/agents/{kind}/profile/policy/changes",
             Some(&["kind", "changes"]),
+        ),
+        // Stored DAG versions (issue #3269).
+        ("GET", "/stored-dags", Some(&["dags"])),
+        (
+            "POST",
+            "/stored-dags/check",
+            Some(&["name", "hash", "warnings", "document"]),
+        ),
+        (
+            "POST",
+            "/stored-dags",
+            Some(&["name", "hash", "stored", "warnings", "activation"]),
+        ),
+        (
+            "GET",
+            "/stored-dags/{name}",
+            Some(&["name", "active", "versions"]),
+        ),
+        (
+            "GET",
+            "/stored-dags/{name}/versions/{hash}",
+            Some(&[
+                "name",
+                "hash",
+                "schema_version",
+                "published_by",
+                "published_at",
+                "active",
+                "document",
+            ]),
+        ),
+        (
+            "GET",
+            "/stored-dags/{name}/activations",
+            Some(&["name", "activations"]),
+        ),
+        (
+            "POST",
+            "/stored-dags/{name}/activate",
+            Some(&["name", "from", "to", "epoch", "changed", "actor"]),
+        ),
+        (
+            "POST",
+            "/stored-dags/{name}/rollback",
+            Some(&["name", "from", "to", "epoch", "changed", "actor"]),
         ),
         ("GET", "/admin/retention", None), // RetentionStatus (external model)
         ("POST", "/admin/retention/run-now", Some(&["ok"])),

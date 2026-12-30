@@ -176,6 +176,12 @@ impl PgDagSource {
     pub const fn new(pool: crate::worker::DbPool) -> Self {
         Self { pool }
     }
+
+    /// The pool of the store.
+    #[must_use]
+    pub const fn pool(&self) -> &crate::worker::DbPool {
+        &self.pool
+    }
 }
 
 #[cfg(feature = "db")]

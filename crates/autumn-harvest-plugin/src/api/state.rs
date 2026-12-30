@@ -384,6 +384,13 @@ pub struct HarvestApiState {
     #[cfg(feature = "sqlite")]
     sqlite_sampling_store:
         Arc<std::sync::OnceLock<Arc<autumn_harvest_agent::sampling::SqliteSamplingPolicyStore>>>,
+    /// The activity names that a stored DAG upload may use (issue #3269).
+    /// The build sets it from the registered activities.
+    #[cfg(feature = "stored-dags")]
+    stored_dag_catalog: Arc<Mutex<autumn_harvest::stored_dag::ActivityCatalog>>,
+    /// The stored DAG store of a SQLite app, on the control Harvest file.
+    #[cfg(all(feature = "sqlite", feature = "stored-dags"))]
+    sqlite_dag_store: Arc<std::sync::OnceLock<Arc<autumn_harvest_sqlite::SqliteDagStore>>>,
 }
 
 /// The SQLite handle of a [`HarvestApiState`].
@@ -470,6 +477,10 @@ impl Default for HarvestApiState {
             sqlite_run_tenants: Arc::default(),
             #[cfg(feature = "sqlite")]
             sqlite_sampling_store: Arc::default(),
+            #[cfg(feature = "stored-dags")]
+            stored_dag_catalog: Arc::default(),
+            #[cfg(all(feature = "sqlite", feature = "stored-dags"))]
+            sqlite_dag_store: Arc::default(),
         }
     }
 }
@@ -1481,6 +1492,53 @@ impl HarvestApiState {
         &self,
     ) -> Option<Arc<autumn_harvest_agent::sampling::SqliteSamplingPolicyStore>> {
         self.sqlite_sampling_store.get().cloned()
+    }
+
+    /// Set the activity names that a stored DAG upload may use.
+    #[cfg(feature = "stored-dags")]
+    pub fn set_stored_dag_catalog(&self, catalog: autumn_harvest::stored_dag::ActivityCatalog) {
+        *self
+            .stored_dag_catalog
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = catalog;
+    }
+
+    /// The activity names that a stored DAG upload may use.
+    #[cfg(feature = "stored-dags")]
+    pub(crate) fn stored_dag_catalog(&self) -> autumn_harvest::stored_dag::ActivityCatalog {
+        self.stored_dag_catalog
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Install the stored DAG store of the control Harvest file.
+    #[cfg(all(feature = "sqlite", feature = "stored-dags"))]
+    pub(crate) fn install_sqlite_dag_store(
+        &self,
+        store: Arc<autumn_harvest_sqlite::SqliteDagStore>,
+    ) {
+        let _ = self.sqlite_dag_store.set(store);
+    }
+
+    /// The stored DAG store: the control Harvest file of a SQLite app, else
+    /// the default shard.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a storage pool that startup has not installed.
+    #[cfg(feature = "stored-dags")]
+    pub(crate) fn dag_version_store(
+        &self,
+    ) -> HarvestResult<Arc<dyn autumn_harvest::stored_dag::DagVersionStore>> {
+        #[cfg(feature = "sqlite")]
+        if let Some(store) = self.sqlite_dag_store.get() {
+            return Ok(Arc::clone(store) as Arc<dyn autumn_harvest::stored_dag::DagVersionStore>);
+        }
+        let pool = self.storage_pool()?;
+        Ok(Arc::new(autumn_harvest::stored_dag::PgDagSource::new(
+            pool.default_pool().clone(),
+        )))
     }
 
     pub(crate) fn storage_pool(&self) -> HarvestResult<HarvestDbPool> {

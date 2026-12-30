@@ -348,6 +348,13 @@ impl HarvestBuilder {
         self
     }
 
+    /// Whether state of type `T` is registered. A plugin checks it before
+    /// it puts in a default, so it never replaces a value of the app.
+    #[must_use]
+    pub fn has_state<T: Any + Send + Sync>(&self) -> bool {
+        self.state.contains_key(&TypeId::of::<T>())
+    }
+
     /// Move the registered state out of this builder (issue #2467).
     ///
     /// The plugin's SQLite backend gives this map to `SqliteRuntime`, so

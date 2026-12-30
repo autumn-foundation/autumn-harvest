@@ -466,6 +466,7 @@ linux        autumn-harvest-plugin  start_source_integration         -          
 linux        autumn-harvest-plugin  start_throttle_integration       -                          -
 linux        autumn-harvest-plugin  status_summary_integration       -                          -
 linux        autumn-harvest-plugin  status_summary_stalled_perf      -                          -
+linux        autumn-harvest-plugin  stored_dags_integration          stored-dags                -
 linux        autumn-harvest-plugin  task_priority_integration        -                          -
 linux        autumn-harvest-plugin  telemetry_propagation_tests      -                          -
 linux        autumn-harvest-plugin  tenant_binding_integration       -                          -

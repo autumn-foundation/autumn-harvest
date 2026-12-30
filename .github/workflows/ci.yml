@@ -2414,6 +2414,13 @@ jobs:
       # (issue #2868). No Docker.
       - name: Inbound post-quantum TLS suite
         run: cargo test -p autumn-harvest-plugin --features sqlite,oidc,mcp,webhooks,connectors --test inbound_pq_tls
+      # Stored DAGs on a SQLite app (issue #3269): publish, activate and a
+      # start by name over HTTP. The feature links Rhai, so the lane builds
+      # the crate once more. No Docker.
+      - name: SQLite plugin stored DAG suite
+        run: cargo test -p autumn-harvest-plugin --features sqlite,stored-dags --test sqlite_plugin_stored_dags
+      - name: Clippy autumn-harvest-plugin (sqlite and stored-dags features)
+        run: cargo clippy -p autumn-harvest-plugin --features sqlite,stored-dags --lib --test sqlite_plugin_stored_dags -- -D warnings
 
   sqlite-plugin-split:
     name: SQLite HarvestPlugin, split mode (issue #2472)
