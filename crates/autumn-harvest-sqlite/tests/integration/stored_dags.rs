@@ -957,3 +957,43 @@ async fn a_pinned_start_of_a_named_type_must_match_the_name() {
     let state = rt.run_until_blocked(exec).await.unwrap();
     assert!(matches!(&state, RunState::Completed(_)), "{state:?}");
 }
+
+/// AC: `BlockingDagStore` runs each call on the blocking pool and answers
+/// as the store does. A current-thread runtime proves the call does not
+/// need the executor thread.
+#[tokio::test(flavor = "current_thread")]
+async fn the_blocking_store_answers_as_the_store_does() {
+    use autumn_harvest::stored_dag::{ActiveDagSource, DagVersionStore, ExpectedActive};
+    use autumn_harvest_sqlite::BlockingDagStore;
+
+    let store = BlockingDagStore::new(Arc::new(SqliteDagStore::open_in_memory().unwrap()));
+    let v1 = checked(&one_node("blocking", "sd_v1"));
+    let v2 = checked(&one_node("blocking", "sd_v2"));
+    assert_eq!(
+        store.publish(&v1, "ops").await.unwrap(),
+        PublishOutcome::Stored
+    );
+    store.publish(&v2, "ops").await.unwrap();
+    assert_eq!(store.list("blocking").await.unwrap().len(), 2);
+    let moved = store
+        .activate("blocking", v1.hash(), &ExpectedActive::Empty, "ops")
+        .await
+        .unwrap();
+    assert!(
+        matches!(moved, ActivateOutcome::Activated { .. }),
+        "{moved:?}"
+    );
+    let stale = store
+        .activate("blocking", v2.hash(), &ExpectedActive::Empty, "ops")
+        .await
+        .unwrap();
+    assert!(
+        matches!(stale, ActivateOutcome::Conflict { .. }),
+        "{stale:?}"
+    );
+    let active = ActiveDagSource::active(&store, "blocking").await.unwrap();
+    assert_eq!(active.map(|row| row.hash), Some(v1.hash().to_owned()));
+    assert_eq!(store.active_all().await.unwrap().len(), 1);
+    assert!(store.get("blocking", v2.hash()).await.unwrap().is_some());
+    assert_eq!(store.activations("blocking").await.unwrap().len(), 1);
+}

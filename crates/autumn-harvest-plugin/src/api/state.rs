@@ -1533,7 +1533,10 @@ impl HarvestApiState {
     ) -> HarvestResult<Arc<dyn autumn_harvest::stored_dag::DagVersionStore>> {
         #[cfg(feature = "sqlite")]
         if let Some(store) = self.sqlite_dag_store.get() {
-            return Ok(Arc::clone(store) as Arc<dyn autumn_harvest::stored_dag::DagVersionStore>);
+            // The blocking pool keeps a busy file off the async executor.
+            return Ok(Arc::new(autumn_harvest_sqlite::BlockingDagStore::new(
+                Arc::clone(store),
+            )));
         }
         let pool = self.storage_pool()?;
         Ok(Arc::new(autumn_harvest::stored_dag::PgDagSource::new(
