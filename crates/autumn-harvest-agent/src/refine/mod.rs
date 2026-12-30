@@ -15,6 +15,8 @@
 //! design is in `docs/design/DESIGN-2381.md`.
 //! [`lessons`] keeps a lesson for each adoption. Its design is in
 //! `docs/design/DESIGN-2382.md`.
+//! `holdout` scores a chosen overlay on held-out items before the gate. Its
+//! design is in `docs/design/DESIGN-3099.md`.
 //! The rule pick of a round never takes a candidate that failed its live
 //! re-probe.
 
@@ -23,6 +25,8 @@ pub mod bundle;
 #[cfg(feature = "eval")]
 pub mod compose;
 pub mod gate;
+#[cfg(feature = "eval")]
+pub mod holdout;
 pub mod ledger;
 pub mod lessons;
 pub mod meter;
@@ -50,6 +54,11 @@ pub use gate::{
     GateStep, REFINE_KIND_ATTR, REFINE_STATUS_ATTR, RefineDecision, SIGNAL_REFINE_APPROVAL,
     STATUS_FAILED, agent_refine_adopt, agent_refine_adopt_info, agent_refine_decide,
     agent_refine_decide_info, gate_step, refine_approval_signal,
+};
+#[cfg(feature = "eval")]
+pub use holdout::{
+    Holdout, HoldoutReport, HoldoutScore, HoldoutVerdict, Trial, TrialRequest, agent_refine_trial,
+    agent_refine_trial_info, holdout_keeps, prompt_bytes,
 };
 pub use ledger::{MAX_REFINE_K, MAX_SOURCE_RUNS, RefineError, RefineLedger, RefineMode};
 pub use lessons::{

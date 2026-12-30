@@ -406,11 +406,12 @@ fn register_refine(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>) {
 fn register_refine_run(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>) {
     use crate::refine::compose::{run_compose, run_select};
     use crate::refine::gate::{run_adopt, run_decide};
+    use crate::refine::holdout::run_trial;
     use crate::refine::run::{probe_calls, run_probe, run_start};
     use crate::refine::{
         agent_refine_adopt_info, agent_refine_compose_info, agent_refine_decide_info,
         agent_refine_info, agent_refine_probe_info, agent_refine_select_info,
-        agent_refine_start_info,
+        agent_refine_start_info, agent_refine_trial_info,
     };
 
     rt.register_workflow(&agent_refine_info());
@@ -426,6 +427,13 @@ fn register_refine_run(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>) {
         call(input, |input| {
             let h = Arc::clone(&h);
             async move { run_decide(&h, input).await }
+        })
+    });
+    let h = Arc::clone(harness);
+    rt.register_activity_with_body(&agent_refine_trial_info(), move |input| {
+        call(input, |input| {
+            let h = Arc::clone(&h);
+            async move { run_trial(&h, input).await }
         })
     });
     let h = Arc::clone(harness);

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::policy::{MAX_ANSWER_RETRIES, SamplingPolicy, ScorerId, ScorerRef, Scorers, Strategy};
 use super::sample::Tier;
+use crate::agent::overlay_store::OverlayVersion;
 use crate::answer_check::AnswerCheck;
 use crate::tool::ToolEffect;
 use crate::types::MAX_PARALLEL_CHILDREN;
@@ -121,6 +122,12 @@ pub enum Refusal {
     InvalidKind,
     /// No agent profile has the kind, so no task can be built.
     UnknownKind,
+    /// The run pins an overlay version, and the harness has no overlay
+    /// store (issue #3099).
+    NoOverlayStore {
+        /// The pinned version.
+        version: OverlayVersion,
+    },
     /// The mandate of the run refuses the draws. Each draw counts against
     /// `max_draws` and against the fan-out of the mandate.
     Mandate {
@@ -159,6 +166,7 @@ impl Refusal {
             Self::SampleOnly { .. } => "sample_only",
             Self::InvalidKind => "invalid_kind",
             Self::UnknownKind => "unknown_kind",
+            Self::NoOverlayStore { .. } => "no_overlay_store",
             Self::Mandate { mandate } => mandate.code(),
         }
     }
@@ -227,6 +235,10 @@ impl std::fmt::Display for Refusal {
             }
             Self::InvalidKind => f.write_str("the kind is not a valid agent kind"),
             Self::UnknownKind => f.write_str("no agent profile has the kind"),
+            Self::NoOverlayStore { version } => write!(
+                f,
+                "the run pins the overlay {version}, and the harness has no overlay store"
+            ),
             Self::Mandate { mandate } => {
                 write!(
                     f,
