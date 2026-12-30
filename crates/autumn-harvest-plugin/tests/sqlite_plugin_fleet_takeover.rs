@@ -754,6 +754,87 @@ async fn a_standby_host_reaches_the_shared_control_file() {
     b.close_all().await;
 }
 
+/// The state of the run `exec` that `host` reads, or `None` while its read
+/// fails.
+async fn run_state(host: &Host, exec: &str) -> Option<String> {
+    let response = host
+        .client
+        .get(&format!("/harvest/workflows/{exec}"))
+        .send()
+        .await;
+    if response.status != 200 {
+        return None;
+    }
+    let body: Value = serde_json::from_str(&response.text()).ok()?;
+    body["execution"]["state"].as_str().map(str::to_owned)
+}
+
+/// Wait until `host` reads the run `exec` in the state `state`.
+async fn wait_for_run_state(host: &Host, exec: &str, state: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let seen = run_state(host, exec).await;
+        if seen.as_deref() == Some(state) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the host never read the run as {state}; it reads {seen:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A host that does not hold the control slot reads one run of the shared
+/// control file from its follower copy. The copy follows the replica, so
+/// the read sees a write of the owner after the owner ships it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_host_reads_a_run_of_the_shared_control_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(
+        dir.path(),
+        &Options::replicated("host-a")
+            .owning("0-8191")
+            .sharing_control(),
+    );
+    let control = a.control().await;
+    let exec = control
+        .start(
+            "takeover_flow",
+            json!({ "token": "follower", "wait": true }),
+            StartOptions::default(),
+        )
+        .await
+        .expect("a starts a run in the control file")
+        .exec_id
+        .to_string();
+    wait_for_event(&control, &exec, "ActivityCompleted").await;
+    a.ship().await;
+    let b = boot(
+        dir.path(),
+        &Options::replicated("host-b")
+            .owning("8192-16383")
+            .sharing_control(),
+    );
+    wait_for_run_state(&b, &exec, "RUNNING").await;
+
+    control
+        .signal(
+            exec.parse().expect("an execution id"),
+            "go",
+            json!(null),
+            None,
+        )
+        .await
+        .expect("a signals its run");
+    wait_for_event(&control, &exec, "WorkflowCompleted").await;
+    a.ship().await;
+    wait_for_run_state(&b, &exec, "COMPLETED").await;
+    drop(control);
+    a.close_all().await;
+    b.close_all().await;
+}
+
 /// The fleet key of the control slot: the first slot of the set.
 fn control_key() -> FleetDbKey {
     let slot = fleet_slot_shards(SHARDS).expect("a slot count")[0];
@@ -903,8 +984,8 @@ async fn a_shared_control_write_waits_for_the_replica() {
 }
 
 /// A host that loses the control slot lets the shared control file go. It
-/// stops the driver, so its old handle commits nothing. A run read of its
-/// routes no longer reads its local copy, and it ships nothing more.
+/// stops the driver, so its old handle commits nothing. Its run reads then
+/// follow the replica of the new owner, and it ships nothing more.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_that_loses_the_control_slot_lets_the_control_file_go() {
     let dir = tempfile::tempdir().unwrap();
@@ -924,8 +1005,6 @@ async fn a_host_that_loses_the_control_slot_lets_the_control_file_go() {
     a.ship().await;
     let defaults = "/harvest/admin/workflow-types/takeover_flow/run-defaults";
     a.client.get(defaults).send().await.assert_ok();
-    let run = format!("/harvest/workflows/{exec}");
-    a.client.get(&run).send().await.assert_ok();
 
     let b = boot(
         dir.path(),
@@ -933,7 +1012,19 @@ async fn a_host_that_loses_the_control_slot_lets_the_control_file_go() {
             .after_the_lease()
             .sharing_control(),
     );
-    drop(b.control().await);
+    let on_b = b.control().await;
+    // The new owner completes the run. Only a host that reads the replica
+    // of the new owner sees that.
+    on_b.signal(
+        exec.parse().expect("an execution id"),
+        "go",
+        json!(null),
+        None,
+    )
+    .await
+    .expect("b signals the run");
+    wait_for_event(&on_b, &exec, "WorkflowCompleted").await;
+    drop(on_b);
     b.ship().await;
     let after_takeover = control_objects(dir.path());
     assert!(!after_takeover.is_empty(), "the control file shipped");
@@ -941,11 +1032,7 @@ async fn a_host_that_loses_the_control_slot_lets_the_control_file_go() {
     // A learns of the newer epoch of the control slot.
     let epoch = b.ownership().held()[0].1;
     assert!(a.ownership().lose(control_key().routing_slot(), epoch));
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while a.client.get(&run).send().await.status != 503 {
-        assert!(Instant::now() < deadline, "a never let the control file go");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_run_state(&a, &exec, "COMPLETED").await;
     let refused = on_a
         .signal(
             exec.parse().expect("an execution id"),

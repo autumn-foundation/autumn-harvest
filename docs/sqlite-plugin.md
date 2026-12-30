@@ -1157,9 +1157,15 @@ control file:
 - A read that fans out over the files, such as the run list, reads the
   control file through its driver.
 - Each other read of the control file, such as the describe of one run,
-  answers `503`. The host does not read its own copy, because that copy is
-  not the file that the driver writes. Send these reads to the host of the
-  control slot.
+  reads a follower copy beside the control file
+  (`<control file>.follower`). At each tick, the host restores that copy
+  from the replica when the replica changed. So such a read can lag the
+  driver by the ship interval (`rpo_secs`) plus one tick. A read after a
+  write of the same client can miss that write. Send a read that must see
+  the newest state to the host of the control slot. Until the replica
+  holds the control file, such a read answers `503`. The host never reads
+  its own control file, because that file is not the file that the driver
+  writes.
 
 The `HarvestSqlite` extractor gives only the control Harvest of a driver.
 On a host without the control slot it answers `503`. The code schedules of a control file

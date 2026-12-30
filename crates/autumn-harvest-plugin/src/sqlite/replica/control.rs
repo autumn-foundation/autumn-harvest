@@ -262,6 +262,54 @@ impl Replicas {
         }
     }
 
+    /// Refresh the follower copy of the shared control file at `follower`.
+    ///
+    /// A host that does not drive the shared control file reads this copy.
+    /// The refresh restores the newest state of the replica into a staging
+    /// file, then puts it in place of the copy. It skips the restore when
+    /// the replica has not changed since the last refresh. So a read of the
+    /// copy lags the driver by the ship interval and one tick.
+    ///
+    /// Returns `true` when the copy changed. With no replica yet, it
+    /// returns `false` and makes no copy.
+    ///
+    /// It blocks the thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the replica cannot be read, or when the
+    /// restore fails. The old copy then stays.
+    pub fn refresh_control_follower(&self, follower: &Path) -> Result<bool, String> {
+        let plan = match restore::plan(self.destination(), &self.control_root(), None) {
+            Ok(plan) => plan,
+            Err(RestoreError::NoReplica { .. }) => return Ok(false),
+            Err(error) => {
+                return Err(format!(
+                    "cannot plan the follower copy of the shared control file: {error}"
+                ));
+            }
+        };
+        let mut last = self.follower.lock().unwrap_or_else(PoisonError::into_inner);
+        if follower.exists() && last.as_ref() == Some(&plan) {
+            return Ok(false);
+        }
+        let staging = staging_of(follower);
+        if let Err(error) = restore::apply(self.destination(), &plan, &staging) {
+            discard(&staging);
+            return Err(format!(
+                "cannot restore the follower copy of the shared control file: {error}"
+            ));
+        }
+        let published = publish(&staging, follower, true);
+        discard(&staging);
+        published.map_err(|error| {
+            format!("cannot publish the follower copy of the shared control file: {error}")
+        })?;
+        *last = Some(plan);
+        drop(last);
+        Ok(true)
+    }
+
     /// Stop the shipper of the shared control file without a ship. A
     /// restore replaces the file next, or this host lost the control slot.
     pub fn drop_control(&self) {

@@ -3290,8 +3290,9 @@ impl ControlBoot {
     /// Give this process the front handle of the shared control file that
     /// another host drives. Its writes go through the inbox, and the
     /// fan-out sends its reads there too. A read with a closure reads the
-    /// follower copy at [`follower_path`]. Until a copy exists, such a read
-    /// fails, so no read sees a stale local file.
+    /// follower copy at [`follower_path`], which each tick of
+    /// [`share_until`](Self::share_until) refreshes from the replica. Until
+    /// a copy exists, such a read fails, so no read sees the local file.
     fn share_front(&self) {
         let Some(front) = self.front_handle_at(follower_path(&self.path)) else {
             return;
@@ -3423,7 +3424,7 @@ impl ControlBoot {
                 }
                 match self.take_shared().await {
                     Ok(Some(fence)) => break fence,
-                    Ok(None) => {}
+                    Ok(None) => self.refresh_follower().await,
                     Err(error) => {
                         tracing::warn!(%error, "this host cannot drive the shared control Harvest file yet");
                     }
@@ -3444,6 +3445,27 @@ impl ControlBoot {
                 "this host lost the control slot: it stops the shared control Harvest file"
             );
             self.demote().await;
+        }
+    }
+
+    /// Refresh the follower copy of the shared control file, which the
+    /// reads of this host open while another host drives the file. A
+    /// failed refresh keeps the old copy and logs a warning.
+    async fn refresh_follower(&self) {
+        let Some(fleet) = self.handles.fleet.get().cloned() else {
+            return;
+        };
+        let follower = follower_path(&self.path);
+        let refreshed =
+            tokio::task::spawn_blocking(move || fleet.refresh_control_follower(&follower)).await;
+        match refreshed {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the follower copy of the shared control Harvest file is not fresh");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the follower copy of the shared control Harvest file is not fresh");
+            }
         }
     }
 
