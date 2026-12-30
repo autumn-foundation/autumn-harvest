@@ -28,9 +28,9 @@ Statements: 3. Tables with no usable index: none.
 | 2 | `SELECT "harvest_completion_trigger_outbox"."id", "harvest_completion_trigger_outbox"."source_exec...` | `harvest_completion_trigger_outbox`: Bitmap Heap Scan on `idx_harvest_completion_trigger_outbox_shard_next_attempt` |
 | 3 | `SELECT "harvest_completion_trigger_outbox"."id", "harvest_completion_trigger_outbox"."source_exec...` | `harvest_completion_trigger_outbox`: Index Scan on `idx_harvest_completion_trigger_outbox_shard_next_attempt` |
 
-## `evaluate_triggers_for_execution_collecting_with_codecs`
+## `evaluate_triggers_with_reads`
 
-Statements: 7. Tables with no usable index: none.
+Statements: 5. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
@@ -39,8 +39,22 @@ Statements: 7. Tables with no usable index: none.
 | 3 | `INSERT INTO "harvest_completion_trigger_fires" ("source_exec_id", "trigger_id", "outcome", "targe...` | `harvest_completion_trigger_fires`: ModifyTable |
 | 4 | `INSERT INTO "harvest_completion_trigger_outbox" ("source_exec_id", "trigger_id", "target_shard", ...` | `harvest_completion_trigger_outbox`: ModifyTable |
 | 5 | `INSERT INTO "harvest_completion_trigger_outbox" ("source_exec_id", "trigger_id", "target_shard", ...` | `harvest_completion_trigger_outbox`: ModifyTable |
-| 6 | `SELECT "harvest_completion_triggers"."id", "harvest_completion_triggers"."source_workflow_name", ...` | `harvest_completion_triggers`: Index Scan on `idx_harvest_completion_triggers_source` |
-| 7 | `SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", "harves...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey` |
+
+## `load_terminal_execution`
+
+Statements: 1. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", "harves...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey` |
+
+## `load_triggers_for`
+
+Statements: 1. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT "harvest_completion_triggers"."id", "harvest_completion_triggers"."source_workflow_name", ...` | `harvest_completion_triggers`: Index Scan on `idx_harvest_completion_triggers_source` |
 
 ## `relay_gate_checked_start`
 
@@ -87,4 +101,3 @@ Statements: 4. Tables with no usable index: `harvest_completion_triggers`.
 | 2 | `DELETE FROM "harvest_completion_triggers" WHERE (("harvest_completion_triggers"."is_static" = $1)...` | `harvest_completion_triggers`: ModifyTable<br>`harvest_completion_triggers`: no usable index |
 | 3 | `INSERT INTO "harvest_completion_triggers" ("id", "source_workflow_name", "terminal_states", "targ...` | `harvest_completion_triggers`: ModifyTable |
 | 4 | `INSERT INTO "harvest_completion_triggers" ("id", "source_workflow_name", "terminal_states", "targ...` | `harvest_completion_triggers`: ModifyTable |
-

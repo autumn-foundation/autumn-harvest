@@ -1,10 +1,14 @@
 //! Replay state loads, the residency cache and the owner disk cache.
 
 use super::commands::PreparedWorkflowTask;
+use super::execution_state::load_workflow_execution;
+use super::history_cap::incremental_history_bytes_base;
 use super::suspended::{fail_execution_on_error, load_task_execution};
 #[cfg(test)]
 use super::suspended::{fence_repend_delay, load_failure_fails_task};
-use super::wake_ingest::{fail_task_only, ingest_wake_events_or_requeue};
+use super::wake_ingest::{
+    WakeReads, fail_task_only, ingest_wake_reads_or_requeue, send_wake_reads,
+};
 use crate::error::{HarvestError, HarvestResult};
 use crate::models::TaskQueueItem;
 #[cfg(feature = "owner-disk-cache")]
@@ -16,15 +20,101 @@ use diesel_async::AsyncPgConnection;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Loads the full history of a cache miss, after it ingests due wakes.
+/// The replies of [`send_cold_reads`].
+struct ColdReads {
+    rows: HarvestResult<Vec<store::SizedEventRow>>,
+    wakes: WakeReads,
+}
+
+/// Send the reads of a cache miss in one pipeline: the full history, then the
+/// due timers and the pending signals.
 ///
-/// The ingest needs only the next event id, so a one-row probe gives it.
-/// The one full read runs after the ingest. It returns the ingested events
-/// and sums the stored bytes for the history cap.
+/// The history goes first. See [`send_wake_reads`].
+async fn send_cold_reads(shared: &AsyncPgConnection, exec_id: ExecutionId) -> ColdReads {
+    let (rows, wakes) = futures::future::join(
+        store::load_sized_rows(shared, exec_id),
+        send_wake_reads(shared, exec_id),
+    )
+    .await;
+    ColdReads { rows, wakes }
+}
+
+/// The replies of [`send_warm_reads`].
+struct WarmReads {
+    delta: HarvestResult<Vec<store::SizedEventRow>>,
+    wakes: WakeReads,
+    /// The mark that covers the cached snapshot. `None` with no byte cap.
+    cached_bytes: Option<HarvestResult<crate::cache::HistoryBytesMark>>,
+}
+
+/// Send the reads of a cache hit in one pipeline.
+///
+/// They are the events after the cached snapshot, the due timers, the pending
+/// signals and the byte sum.
+///
+/// The byte sum covers the events from the cached mark up to the snapshot.
+/// The delta rows carry their own sizes. So no event counts twice, also when
+/// a writer appends between two of these reads.
+async fn send_warm_reads(
+    shared: &AsyncPgConnection,
+    exec_id: ExecutionId,
+    cached_next_event_id: i32,
+    mark: Option<crate::cache::HistoryBytesMark>,
+    byte_cap_on: bool,
+) -> WarmReads {
+    let base = incremental_history_bytes_base(mark, cached_next_event_id);
+    let cached_bytes = async {
+        if !byte_cap_on {
+            return None;
+        }
+        let from = base.map_or(0, |base| base.through);
+        let sum =
+            store::sum_history_bytes_between(shared, exec_id, from, cached_next_event_id).await;
+        Some(sum.map(|sum| crate::cache::HistoryBytesMark {
+            bytes: base.map_or(0, |base| base.bytes).saturating_add(sum),
+            through: cached_next_event_id,
+            warm_steps: base.map_or(0, |base| base.warm_steps.saturating_add(1)),
+        }))
+    };
+    let (delta, wakes, cached_bytes) = futures::future::join3(
+        store::load_sized_rows_since(shared, exec_id, cached_next_event_id),
+        send_wake_reads(shared, exec_id),
+        cached_bytes,
+    )
+    .await;
+    WarmReads {
+        delta,
+        wakes,
+        cached_bytes,
+    }
+}
+
+/// The history reads that went out with the execution row.
+enum ReadAhead {
+    /// Owner mode is on, so the execution row decides the next read.
+    None,
+    Warm(WarmReads),
+    Cold(ColdReads),
+}
+
+/// Loads the full history of a cache miss, and ingests due wakes.
+///
+/// One pipeline reads the history, the due timers and the pending signals.
+/// With nothing due, those rows are the history. Otherwise a second pipeline
+/// reads the events since then, and the wakes again. The ingest writes at the
+/// event id of that second read. The transfer of a long history then does not
+/// lie between that id and the ingest. A last read returns the ingested
+/// events. So the full history is read once.
+///
+/// The rows decode after the ingest. They also give the stored bytes for the
+/// history cap.
+///
+/// `reads` are the replies of [`send_cold_reads`], when they are in already.
 ///
 /// Returns `(history, history bytes, fired timers, delivered signals)`.
 /// `None` means that the ingest re-pended the task. A failed load fails the
 /// run through `fail_execution_on_error` and returns its error.
+#[allow(clippy::too_many_arguments)]
 async fn load_workflow_replay_state(
     conn: &mut AsyncPgConnection,
     task: &TaskQueueItem,
@@ -36,36 +126,54 @@ async fn load_workflow_replay_state(
     // encoded under. Passing the identity registry here while writes are
     // encrypted hands ciphertext envelopes straight to workflow code.
     codecs: &crate::payload_codec::PayloadCodecs,
+    reads: Option<ColdReads>,
 ) -> HarvestResult<Option<(store::EventHistory, u64, Vec<TimerId>, Vec<String>)>> {
-    let probe = super::activity_start::load_next_event_id(conn, exec_id).await;
-    let next_event_id = fail_execution_on_error(conn, task, worker_id, probe, codecs).await?;
-
-    // Single chronological ingest: due timer fires and pending signals are
-    // appended in occurrence order. A signal received before a deadline lands
-    // before that TimerFired (see merge_wake_events). A transient event-id
-    // conflict with a concurrent append_single_event committer re-drives the
-    // task instead of failing the run (issue #779).
-    let Some((timers_fired, signals_delivered)) = ingest_wake_events_or_requeue(
-        conn,
-        task,
-        worker_id,
-        sticky_timeout,
-        exec_id,
-        next_event_id,
-        codecs,
-    )
-    .await?
-    else {
-        return Ok(None);
+    let ColdReads { rows, wakes } = match reads {
+        Some(reads) => reads,
+        None => send_cold_reads(conn, exec_id).await,
     };
+    let mut rows = fail_execution_on_error(conn, task, worker_id, rows, codecs).await?;
+    let (mut timers_fired, mut signals_delivered) = (vec![], vec![]);
+    if !wakes.found_nothing() {
+        let shared: &AsyncPgConnection = conn;
+        let (newer, wakes) = futures::future::join(
+            store::load_sized_rows_since(shared, exec_id, store::next_id_after(&rows, 0)),
+            send_wake_reads(shared, exec_id),
+        )
+        .await;
+        rows.extend(fail_execution_on_error(conn, task, worker_id, newer, codecs).await?);
 
-    // Issue #1804: this load also sums the stored bytes for the byte cap.
-    let final_history_result =
-        store::load_history_inflated_with_bytes(conn, exec_id, codecs, offloader).await;
-    let (final_history, history_bytes) =
-        fail_execution_on_error(conn, task, worker_id, final_history_result, codecs).await?;
+        // Single chronological ingest: due timer fires and pending signals are
+        // appended in occurrence order. A signal received before a deadline lands
+        // before that TimerFired (see merge_wake_events). A transient event-id
+        // conflict with a concurrent append_single_event committer re-drives the
+        // task instead of failing the run (issue #779).
+        let ingest_at = store::next_id_after(&rows, 0);
+        let Some(ingested) = ingest_wake_reads_or_requeue(
+            conn,
+            task,
+            worker_id,
+            sticky_timeout,
+            exec_id,
+            ingest_at,
+            wakes,
+            codecs,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        (timers_fired, signals_delivered) = ingested;
+        let newer = store::load_sized_rows_since(conn, exec_id, ingest_at).await;
+        rows.extend(fail_execution_on_error(conn, task, worker_id, newer, codecs).await?);
+    }
+
+    // Issue #1804: the decode also sums the stored bytes for the byte cap.
+    let decoded = store::decode_sized_rows(exec_id, rows, 0, codecs, offloader).await;
+    let (history, history_bytes) =
+        fail_execution_on_error(conn, task, worker_id, decoded, codecs).await?;
     Ok(Some((
-        final_history,
+        history,
         history_bytes,
         timers_fired,
         signals_delivered,
@@ -99,6 +207,7 @@ pub async fn load_cold_replay_state_for_test(
         Duration::ZERO,
         None,
         codecs,
+        None,
     )
     .await?;
     Ok(loaded.map(|(history, bytes, ..)| (history, bytes)))
@@ -435,6 +544,8 @@ pub(super) async fn prepare_workflow_task_with_cache(
     // claim's pool that keys them.
     owned: &Arc<crate::decision_owner::OwnedPartitions>,
     owner_shard: crate::types::ShardId,
+    // Issue #1804: whether the byte cap is on, so a hit sums its bytes.
+    byte_cap_on: bool,
 ) -> HarvestResult<Option<PreparedWorkflowTask>> {
     let Some(exec_uuid) = task.workflow_exec_id else {
         let error = HarvestError::Config("workflow task missing workflow_exec_id".into());
@@ -455,9 +566,31 @@ pub(super) async fn prepare_workflow_task_with_cache(
     };
 
     // Issue #2251: in owner mode, a load failure re-pends instead of failing.
-    let Some(execution) =
-        load_task_execution(conn, task, exec_id, owned.owner_mode(owner_shard)).await?
-    else {
+    let owner_mode = owned.owner_mode(owner_shard);
+    // With owner mode off, no read below depends on the execution row. So
+    // they all go in one pipeline. The execution row goes first.
+    let (loaded, ahead) = if owner_mode {
+        (
+            load_workflow_execution(conn, exec_id).await,
+            ReadAhead::None,
+        )
+    } else {
+        let snapshot = cached
+            .as_ref()
+            .map(|(state, _, mark, _, _)| (state.next_event_id, *mark));
+        let shared: &AsyncPgConnection = conn;
+        let execution = load_workflow_execution(shared, exec_id);
+        if let Some((next_event_id, mark)) = snapshot {
+            let reads = send_warm_reads(shared, exec_id, next_event_id, mark, byte_cap_on);
+            let (loaded, reads) = futures::future::join(execution, reads).await;
+            (loaded, ReadAhead::Warm(reads))
+        } else {
+            let reads = send_cold_reads(shared, exec_id);
+            let (loaded, reads) = futures::future::join(execution, reads).await;
+            (loaded, ReadAhead::Cold(reads))
+        }
+    };
+    let Some(execution) = load_task_execution(conn, task, loaded, owner_mode).await? else {
         // A taken entry never outlives a cycle that did not commit.
         drop(cached);
         return Ok(None);
@@ -468,7 +601,6 @@ pub(super) async fn prepare_workflow_task_with_cache(
     let key = crate::decision_owner::OwnerKey::of(owner_shard, &execution.workflow_id);
     // Issue #2253: in owner mode, a foreign writer can leave an entry stale.
     // With owner mode off, the owner key does not filter a hit.
-    let owner_mode = owned.owner_mode(owner_shard);
     // An entry of another database is stale. The run moved.
     let cached = cached.filter(|(_, _, _, entry_key, _)| {
         !owner_mode || entry_key.is_none_or(|entry| entry == key)
@@ -484,26 +616,42 @@ pub(super) async fn prepare_workflow_task_with_cache(
     #[cfg(not(feature = "owner-disk-cache"))]
     let (mut disk_delta, disk_outcome): (Option<store::EventHistory>, _) = (None, None);
 
+    let (warm_reads, cold_reads) = match ahead {
+        ReadAhead::None => (None, None),
+        ReadAhead::Warm(reads) => (Some(reads), None),
+        ReadAhead::Cold(reads) => (None, Some(reads)),
+    };
+
     // Cache hit path. Load the delta first: other writers can append after
     // the snapshot. Then ingest timers and signals at the real
     // `next_event_id`. This avoids a unique-key collision on `event_id`.
     let mut hit = None;
     if let Some((cached_state, resident, cached_history_bytes, _, cached_event_bytes)) = cached {
-        let existing_delta_result = match disk_delta.take() {
-            Some(delta) => Ok(delta),
-            None => {
-                store::load_history_since_inflated(
-                    conn,
-                    exec_id,
-                    cached_state.next_event_id,
-                    codecs,
-                    offloader,
-                )
-                .await
-            }
+        let (existing_delta, wakes, warm_bytes) = if let Some(delta) = disk_delta.take() {
+            // The disk read gives no row sizes, so the byte sum runs later.
+            (delta, send_wake_reads(conn, exec_id).await, None)
+        } else {
+            let from = cached_state.next_event_id;
+            let reads = match warm_reads {
+                Some(reads) => reads,
+                None => {
+                    send_warm_reads(conn, exec_id, from, cached_history_bytes, byte_cap_on).await
+                }
+            };
+            let rows = fail_execution_on_error(conn, task, worker_id, reads.delta, codecs).await?;
+            let decoded = store::decode_sized_rows(exec_id, rows, from, codecs, offloader).await;
+            let (delta, delta_bytes) =
+                fail_execution_on_error(conn, task, worker_id, decoded, codecs).await?;
+            let through = delta.next_event_id;
+            let warm_bytes = reads.cached_bytes.map(|mark| {
+                mark.map(|mark| crate::cache::HistoryBytesMark {
+                    bytes: mark.bytes.saturating_add(delta_bytes),
+                    through,
+                    ..mark
+                })
+            });
+            (delta, reads.wakes, warm_bytes)
         };
-        let existing_delta =
-            fail_execution_on_error(conn, task, worker_id, existing_delta_result, codecs).await?;
         // Issue #2253: a foreign writer changed the state of the run, for
         // example a pause. The wake was lost, or it came while this decision
         // held the entry. The decision drops the entry and replays cold.
@@ -521,6 +669,8 @@ pub(super) async fn prepare_workflow_task_with_cache(
                 cached_history_bytes,
                 cached_event_bytes,
                 existing_delta,
+                wakes,
+                warm_bytes,
             ));
         }
     }
@@ -531,19 +681,23 @@ pub(super) async fn prepare_workflow_task_with_cache(
         cached_history_bytes,
         cached_event_bytes,
         existing_delta,
+        wakes,
+        mut warm_bytes,
     )) = hit
     {
+        let nothing_due = wakes.found_nothing();
         // Single chronological ingest of due timers + pending signals (see
         // merge_wake_events for the occurrence-order contract). A transient
         // event-id conflict with a concurrent append_single_event committer
         // re-drives the task instead of failing the run (issue #779).
-        let Some((timers_fired, signals_delivered)) = ingest_wake_events_or_requeue(
+        let Some((timers_fired, signals_delivered)) = ingest_wake_reads_or_requeue(
             conn,
             task,
             worker_id,
             sticky_timeout,
             exec_id,
             existing_delta.next_event_id,
+            wakes,
             codecs,
         )
         .await?
@@ -567,17 +721,28 @@ pub(super) async fn prepare_workflow_task_with_cache(
             return Ok(None);
         };
 
-        // Load events appended by the ingest.
-        let after_ingest_result = store::load_history_since_inflated(
-            conn,
-            exec_id,
-            existing_delta.next_event_id,
-            codecs,
-            offloader,
-        )
-        .await;
-        let after_ingest =
-            fail_execution_on_error(conn, task, worker_id, after_ingest_result, codecs).await?;
+        // Load events appended by the ingest. With nothing due, the delta above
+        // is already the newest read. An offloader can fetch a payload after
+        // that read, which takes long. So the second read stays for it.
+        let after_ingest = if nothing_due && offloader.is_none() {
+            store::EventHistory {
+                exec_id,
+                events: Vec::new(),
+                next_event_id: existing_delta.next_event_id,
+            }
+        } else {
+            // The mark does not cover these events, so the byte sum runs later.
+            warm_bytes = None;
+            let after_ingest_result = store::load_history_since_inflated(
+                conn,
+                exec_id,
+                existing_delta.next_event_id,
+                codecs,
+                offloader,
+            )
+            .await;
+            fail_execution_on_error(conn, task, worker_id, after_ingest_result, codecs).await?
+        };
 
         // Validate the snapshot against `next_event_id` (issue #1798). Each
         // load must hold one event per id it spans. A gap means that the
@@ -605,6 +770,7 @@ pub(super) async fn prepare_workflow_task_with_cache(
             signals_delivered,
             was_cache_hit: true,
             cold_history_bytes: None,
+            warm_history_bytes: warm_bytes,
             cached_history_bytes,
             cached_event_bytes,
             resident,
@@ -624,6 +790,7 @@ pub(super) async fn prepare_workflow_task_with_cache(
                 sticky_timeout,
                 offloader,
                 codecs,
+                cold_reads,
             )
             .await?
         else {
@@ -640,6 +807,7 @@ pub(super) async fn prepare_workflow_task_with_cache(
             signals_delivered,
             was_cache_hit: false,
             cold_history_bytes: Some(history_bytes),
+            warm_history_bytes: None,
             cached_history_bytes: None,
             cached_event_bytes: None,
             resident: crate::resident::Residency::Unknown,

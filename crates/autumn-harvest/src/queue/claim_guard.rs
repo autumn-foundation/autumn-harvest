@@ -112,6 +112,31 @@ pub async fn claim_still_held_for_update(
     }
 }
 
+/// The first try of [`claim_still_held_for_update`], for a pipeline.
+///
+/// `false` does not mean a lost claim, because a peer can hold the row for a
+/// moment. Call [`claim_still_held_for_update`] then, for its bounded wait.
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] if the query fails.
+pub async fn try_lock_claim(
+    shared: &AsyncPgConnection,
+    task_id: Uuid,
+    worker_id: &str,
+    crash_strikes: i32,
+    attempt: i32,
+) -> HarvestResult<bool> {
+    HeldClaim {
+        task_id,
+        worker_id,
+        crash_strikes,
+        attempt,
+    }
+    .lock(shared, true)
+    .await
+}
+
 /// The longest wait of [`claim_still_held_for_update`] for a locked row
 /// (issue #2252).
 ///
@@ -132,9 +157,10 @@ impl HeldClaim<'_> {
     /// Lock the row `FOR UPDATE` if this claim is current.
     ///
     /// `claim_held` is the claim-epoch predicate that activity writes use.
-    async fn lock(self, conn: &mut AsyncPgConnection, skip_locked: bool) -> HarvestResult<bool> {
+    async fn lock(self, shared: &AsyncPgConnection, skip_locked: bool) -> HarvestResult<bool> {
         use crate::schema::harvest_task_queue::dsl;
 
+        let mut shared = shared;
         let query = dsl::harvest_task_queue
             .find(self.task_id)
             .filter(crate::row_guard::row_guard(
@@ -144,9 +170,9 @@ impl HeldClaim<'_> {
             .select(dsl::id)
             .for_update();
         let row = if skip_locked {
-            query.skip_locked().first::<Uuid>(conn).await
+            query.skip_locked().first::<Uuid>(&mut shared).await
         } else {
-            query.first::<Uuid>(conn).await
+            query.first::<Uuid>(&mut shared).await
         };
         row.optional()
             .map(|row| row.is_some())

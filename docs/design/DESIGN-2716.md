@@ -91,7 +91,7 @@ pub struct SweepTool {
 }
 // AgentTask::sweep and AgentProfile::sweep carry it.
 pub struct SweepToolResult { text, items: Vec<SweepToolRow>, stopped, spent: SweepSpend }
-pub struct SweepToolRow { label, ok, status, tokens, error }
+pub struct SweepToolRow { label, ok, status, tokens, error, verdict }
 pub struct SweepSpend { ceiling, input_tokens, output_tokens, total_tokens, cost_usd_micros }
 pub struct Answered; // id "answered"
 ```
@@ -108,6 +108,11 @@ pub struct Answered; // id "answered"
 5. The parent adds the usage and the cost of `totals` to its own.
 6. The labels of the setting join the run once the child ran.
 7. A row is `ok` when the item completed and its scorer accepted it.
+8. A row carries the verdict of `SweepRow` (issue #3100): the score, or the
+   reject reason cut to `MAX_SWEEP_REASON_BYTES`. A rejected row has no
+   answer, so its reason takes less room than an answer does. The patch
+   `agent_sweep_row_verdict` gates the field, because the rows are part of
+   the next model input. An older history replays with no verdict.
 
 ## 6. Acceptance criteria and their tests
 
@@ -130,3 +135,5 @@ noted.
 | A read-only parent gives read-only draws | `a_read_only_parent_gives_read_only_draws` |
 | The labels of an item join the parent | `the_labels_that_an_item_exercised_join_the_parent` |
 | The history replays | `the_parent_history_replays_clean` |
+| Each row carries its verdict, cut to the bound | `each_row_tells_the_model_the_verdict_of_its_scorer`, `a_row_that_did_not_run_has_no_verdict` |
+| An old result parses, and an old history replays | `a_result_from_before_the_verdict_still_parses` in `src/sweep_tool.rs`, `a_history_from_before_the_verdict_still_replays` |

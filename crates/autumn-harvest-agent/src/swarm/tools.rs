@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::Verdict;
 use super::board::{ClaimOutcome, STALE_BASE, Swarm};
-use super::kernel::FenceRefusal;
+use super::kernel::{FenceRefusal, ItemStatus};
 use crate::error::AgentError;
 use crate::model::BoxFuture;
 use crate::reversibility::{
@@ -47,6 +47,10 @@ pub const SUBMIT_TOOL: &str = "swarm_submit";
 
 /// The default number of items and posts that one board read returns.
 pub const DEFAULT_BOARD_LIMIT: u32 = 50;
+
+/// The hint of a refusal with [`FenceRefusal::StaleEpoch`]. The board shows
+/// the current epoch, so the member can recover with one read.
+const EPOCH_HINT: &str = "you hold this item at another epoch; read its current epoch with swarm_board, then call again with that epoch";
 
 /// The six tools of a member of one swarm.
 #[derive(Debug, Clone)]
@@ -144,9 +148,43 @@ fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
         .ok_or_else(|| AgentError::refused(format!("the input needs the text field {name:?}")))
 }
 
+/// The optional field `name` of `input`, read by `read`.
+///
+/// A missing field and a null field are `None`. A field of another shape is
+/// refused with `expected` (issue #2918). A silent default there hides the
+/// mistake of the model: a cursor passed as a string read every post again.
+fn optional<'a, T>(
+    input: &'a Value,
+    name: &str,
+    expected: &str,
+    read: impl FnOnce(&'a Value) -> Option<T>,
+) -> Result<Option<T>, AgentError> {
+    match input.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => read(value).map(Some).ok_or_else(|| {
+            AgentError::refused(format!("the optional field {name:?} must be {expected}"))
+        }),
+    }
+}
+
 /// The optional text field `name` of `input`.
-fn opt_text<'a>(input: &'a Value, name: &str) -> Option<&'a str> {
-    input.get(name).and_then(Value::as_str)
+fn opt_text<'a>(input: &'a Value, name: &str) -> Result<Option<&'a str>, AgentError> {
+    optional(input, name, "a text", Value::as_str)
+}
+
+/// The optional number field `name` of `input`.
+fn opt_number(input: &Value, name: &str) -> Result<Option<u64>, AgentError> {
+    optional(input, name, "a whole number of at least 0", Value::as_u64)
+}
+
+/// The optional item status in the field `name` of `input`.
+fn opt_status<'a>(input: &'a Value, name: &str) -> Result<Option<&'a str>, AgentError> {
+    let expected = r#"one of "open", "claimed", "merged" and "dropped""#;
+    optional(input, name, expected, |value| {
+        value
+            .as_str()
+            .filter(|status| ItemStatus::parse(status).is_some())
+    })
 }
 
 /// The number field `name` of `input`.
@@ -213,6 +251,10 @@ fn fence_view(result: Result<ItemRow, FenceRefusal>, done: &str) -> Value {
             "epoch": row.epoch,
             "lease_until_ms": row.lease_until_ms,
         }),
+        Err(FenceRefusal::StaleEpoch) => json!({
+            "verdict": FenceRefusal::StaleEpoch.as_str(),
+            "hint": EPOCH_HINT,
+        }),
         Err(refusal) => json!({"verdict": refusal.as_str()}),
     }
 }
@@ -221,25 +263,22 @@ impl SwarmTool {
     async fn board(&self, input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
         let member = member(ctx)?;
         let swarm = &self.swarm;
-        let limit = input
-            .get("limit")
-            .and_then(Value::as_u64)
-            .map_or(DEFAULT_BOARD_LIMIT, |n| {
-                u32::try_from(n).unwrap_or(u32::MAX)
-            });
-        let mine = input.get("mine").and_then(Value::as_bool).unwrap_or(false);
+        let limit = opt_number(input, "limit")?.map_or(DEFAULT_BOARD_LIMIT, |n| {
+            u32::try_from(n).unwrap_or(u32::MAX)
+        });
+        let mine = optional(input, "mine", "true or false", Value::as_bool)?.unwrap_or(false);
         let query = ItemQuery {
-            lane: opt_text(input, "lane"),
-            status: opt_text(input, "status").or_else(|| mine.then_some("claimed")),
+            lane: opt_text(input, "lane")?,
+            status: opt_status(input, "status")?.or_else(|| mine.then_some("claimed")),
             holder: mine.then_some(member.as_str()),
-            after: opt_text(input, "after_item"),
+            after: opt_text(input, "after_item")?,
             limit,
         };
+        let channel = opt_text(input, "channel")?;
+        let after_post = opt_number(input, "after_post")?.unwrap_or(0);
+        let wanted = opt_text(input, "item")?;
         let items = swarm.items(query).await?;
-        let after_post = input.get("after_post").and_then(Value::as_u64).unwrap_or(0);
-        let posts = swarm
-            .posts(opt_text(input, "channel"), after_post, limit)
-            .await?;
+        let posts = swarm.posts(channel, after_post, limit).await?;
         let next_post = posts.last().map_or(after_post, |post| post.seq);
         let main = swarm.main().await?;
         let mut out = json!({
@@ -254,7 +293,7 @@ impl SwarmTool {
             "posts": posts.iter().map(post_view).collect::<Vec<_>>(),
             "next_post": next_post,
         });
-        if let Some(id) = opt_text(input, "item") {
+        if let Some(id) = wanted {
             out["item"] = swarm
                 .item(id)
                 .await?
@@ -393,6 +432,7 @@ impl SwarmTool {
             Some(Verdict::Fenced) if row.detail == STALE_BASE => {
                 "your workspace does not hold the checkout of this claim; claim the item again, then make your change again on it"
             }
+            Some(Verdict::Fenced) if row.detail == FenceRefusal::StaleEpoch.as_str() => EPOCH_HINT,
             Some(Verdict::Fenced) => "you do not hold this item at this epoch",
             Some(Verdict::JudgeFailed) => "the eval failed; submit again later",
             Some(Verdict::Contended) | None => "main kept moving; submit again",

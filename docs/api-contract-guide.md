@@ -175,13 +175,11 @@ The `harvest` CLI uses `api_request()` to translate every subcommand into an
 `crates/autumn-harvest-cli/tests/integration/contract_coverage.rs` asserts that
 every CLI subcommand maps to a documented contract route.
 
-To verify a specific CLI command manually:
+The CLI has no option that prints the route of a command. The tests in
+`crates/autumn-harvest-cli/tests/integration/request_mapping.rs` show the
+method and path of each one. To look up that route in the contract:
 
 ```bash
-# See which route a command uses (dry-run print, no network)
-harvest workflow cancel 00000000-0000-0000-0000-000000000001 --dry-run 2>&1 || true
-
-# Cross-reference against the contract
 jq '.routes[] | select(.path == "/workflows/{id}/cancel")' docs/api-contract.json
 ```
 

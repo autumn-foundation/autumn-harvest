@@ -707,7 +707,8 @@ pub(super) fn incremental_history_bytes_base(
 /// Stored history bytes below `prepared.next_event_id` (issue #1804).
 ///
 /// A cold decision reuses the sum from its full load. A warm decision adds
-/// only the events at or after the cached mark. A codec rotation can change
+/// only the events at or after the cached mark. `warm` is that sum when the
+/// reads of the cache hit already made it. A codec rotation can change
 /// stored sizes in place, so a mark can drift. Two rules bound the drift:
 ///
 /// - Every [`HISTORY_BYTES_FULL_SUM_INTERVAL`] warm decisions, the worker
@@ -723,10 +724,11 @@ pub(super) fn incremental_history_bytes_base(
 ///
 /// Returns a database error when a byte sum fails.
 pub(super) async fn measure_history_bytes(
-    conn: &mut AsyncPgConnection,
+    conn: &AsyncPgConnection,
     exec_id: ExecutionId,
     through: i32,
     cold_history_bytes: Option<u64>,
+    warm: Option<HarvestResult<crate::cache::HistoryBytesMark>>,
     cached: Option<crate::cache::HistoryBytesMark>,
     cap: u64,
 ) -> HarvestResult<crate::cache::HistoryBytesMark> {
@@ -737,7 +739,13 @@ pub(super) async fn measure_history_bytes(
             warm_steps: 0,
         });
     }
-    if let Some(base) = incremental_history_bytes_base(cached, through) {
+    if let Some(mark) = warm {
+        let mark = mark?;
+        // With no warm step, the mark is a full sum already.
+        if mark.bytes < cap || mark.warm_steps == 0 {
+            return Ok(mark);
+        }
+    } else if let Some(base) = incremental_history_bytes_base(cached, through) {
         let delta = store::sum_history_bytes_between(conn, exec_id, base.through, through).await?;
         let bytes = base.bytes.saturating_add(delta);
         if bytes < cap {

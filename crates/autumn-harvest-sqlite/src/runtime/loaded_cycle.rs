@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use autumn_harvest::builder::{DEFAULT_MAX_ACTIVITY_INPUT_BYTES, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES};
+use autumn_harvest::cancellation_scope::open_non_cancellable_blocks_after;
 use autumn_harvest::context::DEFAULT_CURRENT_DETAILS_CAP_BYTES;
 use autumn_harvest::executor::{LentCycle, run_workflow_lending_history_keep};
 use autumn_harvest::frame::boxed;
@@ -755,6 +756,11 @@ impl SqliteRuntime {
             history,
             caps: &caps,
         };
+        // Issue #3098: the cancel that ends the run when this cycle is refused.
+        // The commands count, because a refusal rolls their markers back.
+        let refused_cancel = cancel_reason
+            .as_deref()
+            .filter(|_| !leaves_a_block_open(history, &outcome, &pending));
         // The update results of the cycle, collected before any persist, as
         // the Postgres worker collects them. The drive records them after
         // their commit.
@@ -762,9 +768,12 @@ impl SqliteRuntime {
             history,
             update_result_command_source(&outcome, &pending),
         ));
-        let commands = match self.settle_outcome(&refs, failure_now, outcome, pending)? {
-            Settle::Done(state) => return Ok(state),
-            Settle::Suspend(commands) => commands,
+        let commands = match self.settle_outcome(&refs, failure_now, outcome, pending) {
+            Ok(Settle::Done(state)) => return Ok(state),
+            Ok(Settle::Suspend(commands)) => commands,
+            Err(error) => {
+                return self.cancel_refused_cycle(exec, refused_cancel, error, failure_now);
+            }
         };
         // A clone of the `Arc`, so the drive can borrow `self` mutably.
         let shared_state = self.shared_state.clone();
@@ -840,8 +849,46 @@ impl SqliteRuntime {
             )
         })
         .await;
+        let state = match state {
+            Err(error) => self.cancel_refused_cycle(exec, refused_cancel, error, failure_now),
+            settled => settled,
+        };
         loaded.residence = kept;
         state
+    }
+
+    /// End a cancelled run whose cycle a child start refused (issue #3098).
+    ///
+    /// A child over its quota, or in a slot file that this runtime cannot
+    /// reach, rolls the cycle back. The cycle then never reaches the cancel
+    /// seal of its suspension, and it adds no event to the cleanup budget. So
+    /// the run would wait until the quota frees. A Postgres cancel ends such a
+    /// parked run at once.
+    ///
+    /// `cancel` is `None` with no pending cancel, or while a non-cancellable
+    /// block is open. The run then keeps `error`, waits for its backoff and
+    /// tries the start again. Any other error comes back too.
+    ///
+    /// A pending activity does not defer this seal. Each refused cycle ends
+    /// before its drain, so that activity cannot run.
+    fn cancel_refused_cycle(
+        &mut self,
+        exec: ExecutionId,
+        cancel: Option<&str>,
+        error: SqliteError,
+        failure_now: &(dyn Fn() -> i64 + Send + Sync),
+    ) -> SqliteResult<RunState> {
+        let refused = matches!(
+            error,
+            SqliteError::QuotaExceeded { .. } | SqliteError::ShardUnavailable { .. }
+        );
+        let Some(reason) = cancel.filter(|_| refused) else {
+            return Err(error);
+        };
+        // The refusal rolled the whole cycle back, its planned signals
+        // included. A body that never read such a signal would not replay
+        // with it, so the seal adds only its own event, as on Postgres.
+        self.seal_cancelled(exec, reason, None, failure_now())
     }
 
     /// Persist each outcome of a cycle but a suspension, and hand the
@@ -1309,6 +1356,22 @@ impl SqliteRuntime {
         }
         self.classify_block(exec, commands)
     }
+}
+
+/// Whether a non-cancellable block stays open once the commands of a cycle
+/// commit on top of `history` (issue #3098).
+fn leaves_a_block_open(
+    history: &[WorkflowEvent],
+    outcome: &WorkflowOutcome,
+    pending: &[WorkflowCommand],
+) -> bool {
+    // A suspension carries its commands. Each other outcome leaves them in
+    // `pending`.
+    let commands = match outcome {
+        WorkflowOutcome::Suspended { commands } => commands.as_slice(),
+        _ => pending,
+    };
+    open_non_cancellable_blocks_after(history, commands) > 0
 }
 
 /// The inputs of one cold drive of a workflow body.

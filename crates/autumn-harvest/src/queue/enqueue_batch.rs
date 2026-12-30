@@ -5,6 +5,7 @@ use super::enqueue::EnqueueParams;
 use super::enqueue::check_enqueue_fairness_key;
 use super::enqueue::insert_task_rows;
 use super::enqueue::notify_enqueued;
+use super::enqueue::send_task_rows;
 use crate::cached_stmt::CachePreparedDsl as _;
 use crate::error::HarvestResult;
 use crate::models::NewTaskQueueItem;
@@ -205,53 +206,7 @@ pub async fn enqueue_batch(
         let param_chunk = &params[start..end];
         let id_chunk = &task_ids[start..end];
 
-        let rows: Vec<NewTaskQueueItem<'_>> = param_chunk
-            .iter()
-            .zip(id_chunk)
-            .map(|(p, &task_id)| {
-                let concurrency_cap = p
-                    .max_concurrent
-                    .map(|n| i32::try_from(n).unwrap_or(i32::MAX));
-                NewTaskQueueItem {
-                    id: task_id,
-                    queue_name: &p.queue_name,
-                    task_type: p.task_type.as_str(),
-                    workflow_exec_id: p.workflow_exec_id,
-                    activity_name: p.activity_name.as_deref(),
-                    activity_id: p.activity_id,
-                    input: p.input.clone(),
-                    priority: p.priority,
-                    max_attempts: p.max_attempts,
-                    scheduled_at: p.scheduled_at,
-                    heartbeat_timeout: p.heartbeat_timeout,
-                    start_to_close: p.start_to_close,
-                    schedule_to_start: p.schedule_to_start,
-                    retry_policy: p.retry_policy.clone(),
-                    heartbeat_details: None,
-                    sticky_worker_id: None,
-                    sticky_until: None,
-                    sticky_timeout: None,
-                    trace_context: p
-                        .trace_context
-                        .as_ref()
-                        .and_then(TraceContextCarrier::to_json),
-                    concurrency_key: p.concurrency_key.as_deref(),
-                    concurrency_cap,
-                    required_build_id: p.required_build_id.as_deref(),
-                    rate_limit_key: p.rate_limit_key.as_deref(),
-                    schedule_to_close_at: p.schedule_to_close_at,
-                    required_capabilities: p.required_capabilities.clone(),
-                    context_headers: p.context_headers.clone(),
-                    session_id: p.session_id,
-                    new_start: p.new_start,
-                    fairness_key: p.fairness_key.as_deref(),
-                    decision_partition: p
-                        .decision_partition
-                        .map(crate::decision_owner::DecisionPartition::as_i16),
-                }
-            })
-            .collect();
-
+        let rows = task_rows(param_chunk, id_chunk);
         let chunk_stamp = insert_task_rows(conn, &rows).await?;
         stamp = stamp.or(chunk_stamp);
     }
@@ -283,11 +238,71 @@ pub async fn enqueue_batch(
         }
     }
 
-    for (p, &task_id) in params.iter().zip(&task_ids) {
+    announce_tasks(conn, params, &task_ids, stamp).await?;
+    Ok(task_ids)
+}
+
+/// The insert rows of `params`, one per id. The sticky columns stay `NULL`.
+fn task_rows<'a>(params: &'a [EnqueueParams], task_ids: &[Uuid]) -> Vec<NewTaskQueueItem<'a>> {
+    params
+        .iter()
+        .zip(task_ids)
+        .map(|(p, &task_id)| {
+            let concurrency_cap = p
+                .max_concurrent
+                .map(|n| i32::try_from(n).unwrap_or(i32::MAX));
+            NewTaskQueueItem {
+                id: task_id,
+                queue_name: &p.queue_name,
+                task_type: p.task_type.as_str(),
+                workflow_exec_id: p.workflow_exec_id,
+                activity_name: p.activity_name.as_deref(),
+                activity_id: p.activity_id,
+                input: p.input.clone(),
+                priority: p.priority,
+                max_attempts: p.max_attempts,
+                scheduled_at: p.scheduled_at,
+                heartbeat_timeout: p.heartbeat_timeout,
+                start_to_close: p.start_to_close,
+                schedule_to_start: p.schedule_to_start,
+                retry_policy: p.retry_policy.clone(),
+                heartbeat_details: None,
+                sticky_worker_id: None,
+                sticky_until: None,
+                sticky_timeout: None,
+                trace_context: p
+                    .trace_context
+                    .as_ref()
+                    .and_then(TraceContextCarrier::to_json),
+                concurrency_key: p.concurrency_key.as_deref(),
+                concurrency_cap,
+                required_build_id: p.required_build_id.as_deref(),
+                rate_limit_key: p.rate_limit_key.as_deref(),
+                schedule_to_close_at: p.schedule_to_close_at,
+                required_capabilities: p.required_capabilities.clone(),
+                context_headers: p.context_headers.clone(),
+                session_id: p.session_id,
+                new_start: p.new_start,
+                fairness_key: p.fairness_key.as_deref(),
+                decision_partition: p
+                    .decision_partition
+                    .map(crate::decision_owner::DecisionPartition::as_i16),
+            }
+        })
+        .collect()
+}
+
+/// Stage the wakes of new tasks, then record their dispatch hints.
+async fn announce_tasks(
+    conn: &mut AsyncPgConnection,
+    params: &[EnqueueParams],
+    task_ids: &[Uuid],
+    stamp: Option<crate::notify::Stamp>,
+) -> HarvestResult<()> {
+    for (p, &task_id) in params.iter().zip(task_ids) {
         notify_enqueued(conn, stamp.clone(), p, task_id).await?;
     }
-
-    for (p, &task_id) in params.iter().zip(&task_ids) {
+    for (p, &task_id) in params.iter().zip(task_ids) {
         record_pending_hint(
             task_id,
             &p.queue_name,
@@ -296,6 +311,94 @@ pub async fn enqueue_batch(
             crate::dispatch::DispatchKind::from(p.task_type.as_str()),
         );
     }
+    Ok(())
+}
 
-    Ok(task_ids)
+/// An [`enqueue_batch`] that is checked and ready for a pipeline.
+///
+/// [`send`](Self::send) goes in a pipeline. [`announce`](Self::announce)
+/// follows once every reply of the pipeline is good.
+pub struct PreparedBatch<'a> {
+    params: &'a [EnqueueParams],
+    task_ids: Vec<Uuid>,
+    rows: Vec<NewTaskQueueItem<'a>>,
+    /// The insert returns the stamp of its transaction.
+    stamped: bool,
+}
+
+impl<'a> PreparedBatch<'a> {
+    /// Check `params` and build the rows of one insert.
+    ///
+    /// Returns `None` for a batch that is empty, that needs more than one
+    /// chunk, or that has a row with a sticky pin.
+    ///
+    /// Call it inside the transaction that the batch belongs to.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::HarvestError::Config`] for an invalid
+    /// [`EnqueueParams::fairness_key`].
+    pub(crate) fn new(
+        conn: &mut AsyncPgConnection,
+        params: &'a [EnqueueParams],
+    ) -> HarvestResult<Option<Self>> {
+        if params.iter().any(|p| p.sticky_worker_id.is_some())
+            || compute_chunk_bounds(params).len() != 1
+        {
+            return Ok(None);
+        }
+        for p in params {
+            check_enqueue_fairness_key(p)?;
+        }
+        let task_ids: Vec<Uuid> = params.iter().map(|_| Uuid::new_v4()).collect();
+        Ok(Some(Self {
+            params,
+            rows: task_rows(params, &task_ids),
+            task_ids,
+            stamped: crate::notify::stamp_wanted(conn),
+        }))
+    }
+
+    /// Insert the rows. It stages no wake and records no hint.
+    ///
+    /// A small batch goes as one insert for each row, in row order. The
+    /// connection caches the text of a single row only, for the reason in
+    /// [`send_task_rows`]. An insert of several rows is prepared each time, and
+    /// that costs one round trip. In a pipeline the single rows cost none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::HarvestError::Database`] on insert failure.
+    pub(crate) async fn send(
+        &self,
+        shared: &AsyncPgConnection,
+    ) -> HarvestResult<Option<crate::notify::Stamp>> {
+        if self.rows.len() > crate::cached_stmt::CACHED_BATCH_ROWS {
+            return send_task_rows(shared, &self.rows, self.stamped).await;
+        }
+        let singles = self
+            .rows
+            .chunks(1)
+            .map(|row| send_task_rows(shared, row, self.stamped));
+        // Every reply arrives before the first error is returned. All rows are
+        // in one transaction, so each stamp is the same.
+        let stamps: HarvestResult<Vec<_>> = futures::future::join_all(singles)
+            .await
+            .into_iter()
+            .collect();
+        Ok(stamps?.into_iter().flatten().next())
+    }
+
+    /// Stage the wakes and record the hints of the batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error when the stage call fails.
+    pub(crate) async fn announce(
+        self,
+        conn: &mut AsyncPgConnection,
+        stamp: Option<crate::notify::Stamp>,
+    ) -> HarvestResult<()> {
+        announce_tasks(conn, self.params, &self.task_ids, stamp).await
+    }
 }

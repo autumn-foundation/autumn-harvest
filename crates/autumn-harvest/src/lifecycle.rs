@@ -179,7 +179,7 @@ pub const TRANSITIONS: &[Transition] = &[
         Some(Running),
         Completed,
         "worker/execution_state.rs",
-        "update_workflow_execution_completed",
+        "send_completed_update",
     ),
     t(
         Some(Running),

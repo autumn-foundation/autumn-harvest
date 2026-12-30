@@ -87,7 +87,7 @@ impl FiniteF64 {
     ///
     /// It is the key of `f64::total_cmp`. For a finite value with no `-0.0`,
     /// `a < b` exactly when `key(a) < key(b)`.
-    const fn order_key(self) -> i64 {
+    pub(crate) const fn order_key(self) -> i64 {
         key_of_bits(self.0.to_bits().cast_signed())
     }
 }

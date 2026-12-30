@@ -123,6 +123,10 @@ The worker reads the request from the history that the cycle replayed:
   a successor cannot drop the cancel. A cycle that deadlocks or panics is
   cancelled too, because its retry cannot record the close of a block.
 - A cycle that completes keeps its result.
+- A cycle whose child start a quota refuses rolls back, and the close marker
+  of its block with it. The worker counts the markers of that cycle on top of
+  the history. With no block open, it completes the cancel and does not wait
+  for the quota (#3098).
 
 The same-shard parent-close cascade defers in the same way as the
 cross-shard path. A reset or a fork (#2000) drops a request that it copies from the source.
@@ -148,13 +152,17 @@ cancel reason name it. No other worker path changes.
   another child id.
 - A cancel that arrives when no shield is open is still terminal at once.
   A shield is open from the commit of the cycle that enters it. A cancel
-  that commits first discards that cycle, the shield's work included.
+  that commits first discards that cycle, the shield's work included. A cycle
+  that a child quota refused did not commit, so its new shield is not open
+  (#3098).
 - On SQLite, a cancel is cooperative (#2021): the body sees a pending request
   in `is_cancelled()`. A shield hides that request, so its cleanup runs.
   SQLite still seals the run `CANCELLED` when the body returns, also after a
   final shield. A body that parks inside an open shield keeps its run. The
   seal waits until the shield closes, as a Postgres cancel does. While the
   history holds an open shield, the body does not see the request at all. A
+  shield that a refused cycle opened also keeps the run on SQLite, because
+  the cancel cleanup itself can open it (#3098). A
   check before the shield then replays as it ran.
 - Local activities and external activities in a scope are not cancelled. The scope still drops the body, and replay consumes a
   late external result.

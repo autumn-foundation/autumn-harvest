@@ -1900,6 +1900,7 @@ impl AgentRun<'_> {
         let request = OverlayRead {
             kind: id.kind().to_owned(),
             profile: profile.clone(),
+            version: None,
         };
         let read: ProfileRead = self
             .ctx

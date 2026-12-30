@@ -1,7 +1,8 @@
 //! Persist of workflow completion and failure, pauses and non-determinism blocks.
 
 use super::execution_state::{
-    decode_retry_payload, update_workflow_execution_completed, workflow_execution_transition_error,
+    decode_retry_payload, read_nd_blocked, send_completed_update,
+    update_workflow_execution_completed, workflow_execution_transition_error,
 };
 use super::registry::HandlerRegistry;
 use super::retry_timing::{MAX_ACTIVITY_DURATION, saturating_fire_at};
@@ -149,15 +150,58 @@ pub async fn check_paused_and_park(
     attempt: i32,
     sticky_timeout: Duration,
 ) -> HarvestResult<bool> {
+    let locked_state = lock_execution_state(conn, exec_uuid).await;
+    park_if_locked_paused(
+        conn,
+        locked_state,
+        task_id,
+        worker_id,
+        crash_strikes,
+        attempt,
+        sticky_timeout,
+    )
+    .await
+}
+
+/// Lock the execution row `FOR UPDATE` and read its state. `None` means that
+/// no row has this id.
+///
+/// # Errors
+///
+/// Returns a database error when the query fails.
+pub(super) async fn lock_execution_state(
+    shared: &AsyncPgConnection,
+    exec_uuid: uuid::Uuid,
+) -> HarvestResult<Option<String>> {
     use crate::schema::harvest_workflow_executions::dsl as exec_dsl;
-    let locked_state: Option<String> = exec_dsl::harvest_workflow_executions
+    let mut shared = shared;
+    exec_dsl::harvest_workflow_executions
         .find(exec_uuid)
         .select(exec_dsl::state)
         .for_update()
-        .first::<String>(conn)
+        .first::<String>(&mut shared)
         .await
         .optional()
-        .map_err(crate::error::database_error)?;
+        .map_err(crate::error::database_error)
+}
+
+/// The rest of [`check_paused_and_park`], from the reply of
+/// [`lock_execution_state`] in the same transaction.
+///
+/// # Errors
+///
+/// Returns the error of `locked_state`. Otherwise the same as
+/// [`check_paused_and_park`].
+pub(super) async fn park_if_locked_paused(
+    conn: &mut AsyncPgConnection,
+    locked_state: HarvestResult<Option<String>>,
+    task_id: uuid::Uuid,
+    worker_id: &str,
+    crash_strikes: i32,
+    attempt: i32,
+    sticky_timeout: Duration,
+) -> HarvestResult<bool> {
+    let locked_state = locked_state?;
     if locked_state.as_deref() != Some("PAUSED") {
         return Ok(false);
     }
@@ -440,6 +484,36 @@ pub(super) fn resolve_workflow_concurrency(
         })
 }
 
+/// Run `body` in the open transaction of `conn`, or in a new one.
+///
+/// It opens no savepoint. Use it only when each caller with an open
+/// transaction rolls that transaction back on an error of `body`. A
+/// savepoint then costs two round trips and saves nothing.
+///
+/// # Errors
+///
+/// Returns the error of `body`, or a database error when the transaction
+/// manager is broken or the new transaction does not end.
+async fn in_open_or_new_transaction<T>(
+    conn: &mut AsyncPgConnection,
+    body: impl AsyncFnOnce(&mut AsyncPgConnection) -> HarvestResult<T>,
+) -> HarvestResult<T> {
+    use diesel_async::TransactionManager as _;
+    let open = diesel_async::AnsiTransactionManager::transaction_manager_status_mut(conn)
+        .transaction_depth()
+        .map_err(crate::error::database_error)?
+        .is_some();
+    if open {
+        body(conn).await
+    } else {
+        let start = crate::tx_pipeline::TxStart::open(conn)?;
+        let begin = start.send(conn).await;
+        start.check(conn, begin).await?;
+        let done = body(conn).await;
+        crate::tx_pipeline::finish(conn, done).await
+    }
+}
+
 /// Persists a `WorkflowCompleted` decision in one transaction.
 ///
 /// It checks the decision fence and the task claim first. It then appends the
@@ -448,6 +522,9 @@ pub(super) fn resolve_workflow_concurrency(
 /// transaction, it
 /// spawns the deferred starts and reports unfinished handlers of the closed
 /// children. Returns `(exec_id, None)`.
+///
+/// Inside an open transaction it opens no savepoint. A caller with an open
+/// transaction must roll it back on an error.
 ///
 /// # Errors
 ///
@@ -470,11 +547,11 @@ pub async fn persist_workflow_completion(
     // Issue #1243: the configured payload-codec registry, so this write
     // encodes under the same codecs replay decodes with.
     codecs: &crate::payload_codec::PayloadCodecs,
-    // Issue #1197, item 1: this function's own `conn.transaction()` below is
-    // demoted to a SAVEPOINT when called from inside `process_workflow_task`'s
-    // outer persist transaction. Production always calls it that way, via
-    // `persist_workflow_outcome`. So emitting right after that inner savepoint
-    // releases is NOT actually post-commit. The outer transaction can still
+    // Issue #1197, item 1: this function joins the transaction of its caller,
+    // when one is open. Production always calls it that way: from the outer
+    // persist transaction of `process_workflow_task`, via
+    // `persist_workflow_outcome`. So emitting at the end of this body is NOT
+    // actually post-commit. The outer transaction can still
     // roll it back (e.g. the `WORKER_PERSIST_BEFORE_COMMIT` chaos point, or
     // any later failure in that same closure). Collected samples are appended
     // to the CALLER's vector instead of emitted here. The caller must emit
@@ -485,7 +562,7 @@ pub async fn persist_workflow_completion(
         output: output.clone(),
     };
     let (deferred, closed_children, tx_cancel_metrics) =
-        Box::pin(conn.transaction::<_, HarvestError, _>(async |conn| {
+        Box::pin(in_open_or_new_transaction(conn, async |conn| {
             // Issue #2251: the owner fence comes first.
             crate::replication::assert_decision_fence(conn).await?;
             // Issue #1184: re-derive the task-row claim under its own lock
@@ -543,6 +620,207 @@ pub async fn persist_workflow_completion(
     check_and_report_unfinished_handlers_batch_for_worker(conn, &closed_children, metrics).await;
 
     Ok((exec_id, None))
+}
+
+/// The replies of [`send_completion_reads`].
+pub(super) struct CompletionReads {
+    pub(super) signal_pending: HarvestResult<bool>,
+    claim_held: HarvestResult<bool>,
+    nd_blocked: HarvestResult<bool>,
+    mutex_present: HarvestResult<bool>,
+}
+
+/// Send the reads that decide a plain completion, in one pipeline.
+///
+/// They are the pending signals, the claim of `task`, the non-determinism
+/// block and the probe of the mutex tables.
+///
+/// Send them after the lock of the execution row, in the same transaction.
+/// `send_signal` takes that lock too. So the signal read sees each signal that
+/// committed before this transaction, as in [`repend_for_late_signals`]. The
+/// claim lock never waits, so it adds no wait edge.
+pub(super) async fn send_completion_reads(
+    shared: &AsyncPgConnection,
+    exec_id: ExecutionId,
+    task: &TaskQueueItem,
+    worker_id: &str,
+) -> CompletionReads {
+    let (signal_pending, claim_held, nd_blocked, mutex_present) = futures::future::join4(
+        signal::has_pending_signals(shared, exec_id),
+        queue::try_lock_claim(shared, task.id, worker_id, task.crash_strikes, task.attempt),
+        read_nd_blocked(shared, exec_id),
+        crate::mutex::table_present(shared),
+    )
+    .await;
+    CompletionReads {
+        signal_pending,
+        claim_held,
+        nd_blocked,
+        mutex_present,
+    }
+}
+
+/// Check that `task` still holds its claim, from the first try in
+/// [`send_completion_reads`].
+///
+/// # Errors
+///
+/// Returns [`HarvestError::TerminalWriteClaimAmbiguous`] when the claim moved,
+/// and a database error when a lock fails.
+async fn require_completion_claim(
+    conn: &mut AsyncPgConnection,
+    task: &TaskQueueItem,
+    worker_id: &str,
+    first_try: HarvestResult<bool>,
+) -> HarvestResult<()> {
+    // Issue #1184: a stale dispatcher makes no terminal decision. The first
+    // try can miss a row that a peer claim holds for a moment, so a miss
+    // takes the bounded wait.
+    if first_try?
+        || queue::claim_still_held_for_update(
+            conn,
+            task.id,
+            worker_id,
+            task.crash_strikes,
+            task.attempt,
+        )
+        .await?
+    {
+        Ok(())
+    } else {
+        Err(HarvestError::TerminalWriteClaimAmbiguous { task_id: task.id })
+    }
+}
+
+/// [`persist_workflow_completion`] for a run that ends with no other command,
+/// from the replies of [`send_completion_reads`] in the same transaction.
+///
+/// One pipeline sends the three terminal writes and the reads that follow
+/// them. The statements, the locks and their order are those of the
+/// sequential form. An error of any of them rolls back the transaction of the
+/// caller.
+///
+/// The sequential form runs instead when the append needs a fence of its own.
+/// Its cascade and its trigger pass run instead when an open child or a block
+/// marker exists. Both can change the rows that the pipeline read.
+///
+/// # Errors
+///
+/// Same as [`persist_workflow_completion`].
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn persist_plain_completion(
+    conn: &mut AsyncPgConnection,
+    task: &TaskQueueItem,
+    exec_id: ExecutionId,
+    workflow_name: &str,
+    next_event_id: i32,
+    worker_id: &str,
+    output: serde_json::Value,
+    metrics: Option<&(dyn crate::telemetry::MetricsRecorder + Send + Sync)>,
+    codecs: &crate::payload_codec::PayloadCodecs,
+    pending_cancel_metrics: &mut Vec<crate::execution::StartCancelledRun>,
+    reads: CompletionReads,
+) -> HarvestResult<()> {
+    require_completion_claim(conn, task, worker_id, reads.claim_held).await?;
+    let nd_blocked = reads.nd_blocked?;
+    let mutex_present = reads.mutex_present?;
+    // The row and the task get the same stored form (issue #1979).
+    let stored_output = codecs.encode_column(&output)?;
+    let event = [WorkflowEvent::WorkflowCompleted {
+        output: output.clone(),
+    }];
+    let Some(append) = store::PreparedAppend::new(conn, exec_id, &event, next_event_id, codecs)?
+    else {
+        persist_workflow_completion(
+            conn,
+            task.id,
+            exec_id,
+            next_event_id,
+            worker_id,
+            task.crash_strikes,
+            task.attempt,
+            output,
+            metrics,
+            None,
+            codecs,
+            pending_cancel_metrics,
+        )
+        .await?;
+        return Ok(());
+    };
+
+    let claim = queue::TaskClaim::new(task.id, worker_id, task.attempt);
+    let shared: &AsyncPgConnection = conn;
+    let writes = futures::future::join3(
+        append.send(shared),
+        send_completed_update(shared, exec_id, worker_id, &stored_output),
+        queue::send_complete_task(shared, &claim, stored_output.clone()),
+    );
+    let mutex_keys = async {
+        if mutex_present {
+            Some(crate::mutex::load_terminal_keys(shared, exec_id).await)
+        } else {
+            None
+        }
+    };
+    let follow_ups = futures::future::join4(
+        crate::execution::load_open_children(shared, exec_id),
+        crate::completion_trigger::load_terminal_execution(shared, exec_id),
+        mutex_keys,
+        crate::completion_trigger::load_triggers_for(shared, workflow_name),
+    );
+    let ((inserted, updated, completed), (children, execution, mutex_keys, triggers)) =
+        futures::future::join(writes, follow_ups).await;
+
+    // The replies in statement order. A later error is only the
+    // aborted-transaction error.
+    let inserted = inserted?;
+    if updated? == 0 {
+        return Err(workflow_execution_transition_error(conn, exec_id).await?);
+    }
+    if !completed? {
+        return Err(HarvestError::NotFound(format!(
+            "task queue item {} is not running under this claim",
+            task.id
+        )));
+    }
+    let children = children?;
+    let reads = crate::completion_trigger::TerminalReads {
+        execution: execution?,
+        mutex_keys: mutex_keys.transpose()?,
+        triggers: triggers?,
+    };
+    append.notify(conn, inserted).await?;
+
+    // Each of the next two steps can change the rows that the pipeline read.
+    let reads = (!nd_blocked && children.is_empty()).then_some(reads);
+    if nd_blocked {
+        store::update_search_attrs(conn, exec_id, &nd_search_attrs_clear_patch()).await?;
+    }
+    let (mut deferred, closed_children) = if children.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        apply_parent_close_cascade(conn, exec_id, codecs).await?
+    };
+    let mut cancel_metrics = Vec::new();
+    let triggered = crate::completion_trigger::evaluate_triggers_with_reads(
+        conn,
+        exec_id,
+        crate::completion_trigger::TerminalState::Completed,
+        metrics,
+        &mut cancel_metrics,
+        codecs,
+        reads,
+    )
+    .await?;
+    deferred.extend(triggered);
+
+    for start in deferred {
+        start.spawn();
+    }
+    pending_cancel_metrics.extend(cancel_metrics);
+    check_and_report_unfinished_handlers_batch_for_worker(conn, &closed_children, metrics).await;
+    Ok(())
 }
 
 /// Reports the unfinished handlers of `exec_id`, and logs a failure.

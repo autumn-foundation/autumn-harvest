@@ -19,6 +19,8 @@
 //!    [`RefineLedger::check`].
 //! 6. A run that chose an overlay runs the adoption gate of
 //!    [`gate`](super::gate). A dry run ends before it.
+//!    A run with a held-out set first runs the check of
+//!    [`holdout`](super::holdout), also in a dry run.
 //! 7. A run that adopted an overlay adds one lesson to the library of
 //!    [`lessons`](super::lessons). A failed write is a note. The adoption
 //!    stands.
@@ -41,6 +43,7 @@ use super::compose::{
     agent_refine_compose_info, agent_refine_select_info, source_events,
 };
 use super::gate::{Gate, GateRecord, set_failed, set_status};
+use super::holdout::{Check, Holdout, HoldoutReport, HoldoutVerdict, preflight};
 use super::ledger::{MAX_REFINE_K, MAX_SOURCE_RUNS, RefineError, RefineLedger, RefineMode};
 use super::lessons::{
     LESSON_PATCH, Lesson, LessonOutcome, LessonRequest, agent_refine_lesson_info, lesson_scope,
@@ -66,6 +69,7 @@ use crate::harness::{AgentHarness, truncate};
 use crate::memory::MemorySnapshot;
 use crate::mesh_control::{MESH_ATTR, MeshBudget};
 use crate::message::TokenUsage;
+use crate::sampling::{ScorerRef, SweepItems};
 use crate::tool::ToolEffect;
 use crate::workflow::WORKFLOW_NAME;
 
@@ -117,9 +121,13 @@ pub struct RefineInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<MeshBudget>,
     /// End after the loop with the chosen overlay. A dry run stores no
-    /// version and opens no gate.
+    /// version and opens no gate. With a held-out set, it stores the chosen
+    /// overlay as an inactive version, because the check pins a version.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
+    /// The held-out set (issue #3099). `None` runs no check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdout: Option<Holdout>,
 }
 
 impl RefineInput {
@@ -140,11 +148,25 @@ impl RefineInput {
             seed,
             budget: None,
             dry_run: false,
+            holdout: None,
         }
     }
 
+    /// Keep the chosen overlay only when it improves the score of `scorer`
+    /// on `items`, or when it gives the same score with a shorter prompt.
+    ///
+    /// The loop never reads the items. The sampling policy of the kind must
+    /// allow the scorer. Any other overlay ends the run as
+    /// [`RefineStatus::HeldBack`].
+    #[must_use]
+    pub fn holdout(mut self, items: SweepItems, scorer: ScorerRef) -> Self {
+        self.holdout = Some(Holdout { items, scorer });
+        self
+    }
+
     /// Make the run a dry run. It ends with the chosen overlay, stores no
-    /// version and opens no gate.
+    /// version and opens no gate. A run with a held-out set stores an
+    /// inactive version, because the check pins one.
     #[must_use]
     pub const fn dry_run(mut self) -> Self {
         self.dry_run = true;
@@ -467,11 +489,13 @@ pub struct RefineReport {
     /// The source runs, in input order.
     pub source_runs: Vec<ExecutionId>,
     /// How the run ended. The loop gives [`RefineStatus::Unchanged`] or
-    /// [`RefineStatus::BudgetExhausted`]. A dry run gives
+    /// [`RefineStatus::BudgetExhausted`]. The held-out check gives
+    /// [`RefineStatus::HeldBack`]. A dry run gives
     /// [`RefineStatus::Chosen`]. The gate gives each other status.
     pub status: RefineStatus,
     /// The chosen overlay. `None` when the run changed nothing or spent its
-    /// budget.
+    /// budget. A run that ended as [`RefineStatus::HeldBack`] keeps it here,
+    /// so a person can read it.
     pub chosen: Option<ProfileOverlay>,
     /// Each stage, in run order.
     pub stages: Vec<StageRecord>,
@@ -479,6 +503,10 @@ pub struct RefineReport {
     pub selections: Vec<SelectionRecord>,
     /// The counts and the spend.
     pub ledger: RefineLedger,
+    /// The held-out check. `None` for a run with no held-out set, and for a
+    /// run that chose no overlay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdout: Option<HoldoutReport>,
     /// The adoption gate. `None` when the run chose no overlay, when the
     /// store found no change, when the pointer moved before the gate, and
     /// for a dry run.
@@ -634,6 +662,9 @@ pub(crate) async fn run_start(
             input.kind
         )))
     })?;
+    if let Some(holdout) = &input.holdout {
+        preflight(harness, &input.kind, holdout).await?;
+    }
     let ceilings = ceilings.resolve(&profile);
     let active = active_of(harness, &input.kind).await?;
     let current = active
@@ -1297,6 +1328,79 @@ impl Refine<'_> {
     }
 }
 
+impl Refine<'_> {
+    /// How the loop ended: the status and the chosen overlay.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RefineError`] payload when a whole plan breaks the ledger
+    /// identity.
+    fn loop_end(
+        &self,
+        start: &RefineStart,
+    ) -> Result<(RefineStatus, Option<ProfileOverlay>), String> {
+        // The last step can spend past the cap, so check once more. A spend
+        // at the cap after the whole plan passes. Only a spend above it
+        // fails.
+        let budget = self.input.budget.as_ref();
+        if self.exhausted || budget.is_some_and(|budget| over(budget, &self.ledger.spent())) {
+            return Ok((RefineStatus::BudgetExhausted, None));
+        }
+        let sources = u32::try_from(start.sources.len()).unwrap_or(u32::MAX);
+        self.ledger
+            .check(self.input.k, sources)
+            .map_err(|err| failure(&err))?;
+        Ok(if self.current == start.current {
+            (RefineStatus::Unchanged, None)
+        } else {
+            (RefineStatus::Chosen, Some(self.current.clone()))
+        })
+    }
+
+    /// Run the held-out check of a run that chose `chosen`. Returns the
+    /// status, the chosen overlay and the check. A run with no held-out set
+    /// and a run that chose nothing keep their status.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Check::run`].
+    async fn hold_out(
+        &mut self,
+        start: &RefineStart,
+        status: RefineStatus,
+        chosen: Option<ProfileOverlay>,
+    ) -> Result<(RefineStatus, Option<ProfileOverlay>, Option<HoldoutReport>), String> {
+        let (Some(holdout), Some(overlay)) = (&self.input.holdout, chosen.as_ref()) else {
+            return Ok((status, chosen, None));
+        };
+        let budget = self.input.budget.as_ref();
+        let check = Check {
+            ctx: self.ctx,
+            kind: &self.input.kind,
+            holdout,
+            budget,
+            active: start.active,
+            base: &start.current,
+            candidate: overlay,
+            ceilings: &self.ceilings,
+            effects: &self.effects,
+        };
+        let mut report = check.run(&mut self.ledger).await?;
+        // Nothing caps the cost of a sweep, so the last one can pass the
+        // cost cap. The loop ends the same way after its last step.
+        if budget.is_some_and(|budget| over(budget, &self.ledger.spent())) {
+            report.verdict = HoldoutVerdict::BudgetExhausted;
+        }
+        Ok(if report.verdict == HoldoutVerdict::BudgetExhausted {
+            (RefineStatus::BudgetExhausted, None, Some(report))
+        } else if report.verdict.keeps() {
+            (status, chosen, Some(report))
+        } else {
+            (RefineStatus::HeldBack, chosen, Some(report))
+        })
+    }
+}
+
 /// One refine run. See the [module docs](self).
 ///
 /// # Errors
@@ -1351,27 +1455,19 @@ pub async fn agent_refine(
             break;
         }
     }
-    // The last step can spend past the cap, so check once more. A spend at
-    // the cap after the whole plan passes. Only a spend above it fails.
-    let exhausted = run.exhausted
-        || input
-            .budget
-            .as_ref()
-            .is_some_and(|budget| over(budget, &run.ledger.spent()));
-    let (status, chosen) = if exhausted {
-        (RefineStatus::BudgetExhausted, None)
-    } else {
-        let sources = u32::try_from(start.sources.len()).unwrap_or(u32::MAX);
-        run.ledger
-            .check(input.k, sources)
-            .map_err(|err| failure(&err))?;
-        if run.current == start.current {
-            (RefineStatus::Unchanged, None)
-        } else {
-            (RefineStatus::Chosen, Some(run.current.clone()))
-        }
+    let (status, chosen) = run.loop_end(&start)?;
+    let (status, chosen, holdout) = Box::pin(run.hold_out(&start, status, chosen))
+        .await
+        .inspect_err(|_| set_failed(ctx, &input.kind))?;
+    let trial = holdout
+        .as_ref()
+        .and_then(|check| check.trial.map(|trial| trial.version));
+    let choice = Choice {
+        status,
+        overlay: chosen.as_ref(),
+        trial,
     };
-    let (status, gate) = gate_of(ctx, &input, &start, &policy, status, chosen.as_ref()).await?;
+    let (status, gate) = gate_of(ctx, &input, &start, &policy, choice).await?;
     set_status(ctx, &input.kind, status);
     let flow_labels = run_labels(&start);
     let adopted = gate.as_ref().and_then(|gate| gate.adopted);
@@ -1394,6 +1490,7 @@ pub async fn agent_refine(
         stages: run.stages,
         selections: run.selections,
         ledger: run.ledger,
+        holdout,
         gate,
         flow_labels: flow_labels.unwrap_or_default(),
         lesson,
@@ -1502,9 +1599,18 @@ async fn write_lesson(
     }
 }
 
-/// Run the adoption gate of a run that chose `chosen`. A dry run, a run
-/// that chose nothing and a start record of an older release keep
-/// `status`, with no gate.
+/// What a run chose, as its adoption gate reads it.
+#[derive(Clone, Copy)]
+struct Choice<'a> {
+    status: RefineStatus,
+    overlay: Option<&'a ProfileOverlay>,
+    /// The version that the held-out check stored for the overlay.
+    trial: Option<OverlayVersion>,
+}
+
+/// Run the adoption gate of `choice`. A dry run and a run that chose nothing
+/// keep their status, with no gate. So do a run whose check held the overlay
+/// back and a start record of an older release.
 ///
 /// # Errors
 ///
@@ -1515,10 +1621,10 @@ async fn gate_of(
     input: &RefineInput,
     start: &RefineStart,
     policy: &RefinePolicy,
-    status: RefineStatus,
-    chosen: Option<&ProfileOverlay>,
+    choice: Choice<'_>,
 ) -> Result<(RefineStatus, Option<GateRecord>), String> {
-    match chosen {
+    let status = choice.status;
+    match choice.overlay {
         Some(overlay) if status == RefineStatus::Chosen && !input.dry_run && start.active_read => {
             let gate = Gate {
                 ctx,
@@ -1527,6 +1633,7 @@ async fn gate_of(
                 expected: start.active,
                 policy,
                 ceilings: &start.ceilings,
+                trial: choice.trial,
             };
             gate.run()
                 .await

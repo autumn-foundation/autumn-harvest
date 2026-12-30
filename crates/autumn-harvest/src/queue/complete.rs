@@ -45,14 +45,29 @@ pub async fn complete_task(
     Ok(())
 }
 
+/// [`complete_task`] on a shared reference, for a pipeline. `false` means
+/// that the row is not running under `claim`.
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] if the update fails.
+pub async fn send_complete_task(
+    shared: &AsyncPgConnection,
+    claim: &TaskClaim,
+    output: serde_json::Value,
+) -> HarvestResult<bool> {
+    complete_task_inner(shared, claim, output).await
+}
+
 /// The one task completion write. It always takes a claim, so every
 /// completion is fenced.
 pub(super) async fn complete_task_inner(
-    conn: &mut AsyncPgConnection,
+    conn: &AsyncPgConnection,
     claim: &TaskClaim,
     output: serde_json::Value,
 ) -> HarvestResult<bool> {
     use crate::schema::harvest_task_queue::dsl;
+    let mut shared = conn;
 
     let update = diesel::update(dsl::harvest_task_queue.find(claim.task_id))
         .set((
@@ -65,7 +80,7 @@ pub(super) async fn complete_task_inner(
         .into_boxed();
     let updated = fence(update, Some(claim))
         .cache_prepared()
-        .execute(conn)
+        .execute(&mut shared)
         .await
         .map_err(crate::error::database_error)?;
     Ok(updated > 0)
@@ -101,12 +116,13 @@ pub async fn fail_task(
 }
 
 pub(super) async fn fail_task_inner(
-    conn: &mut AsyncPgConnection,
+    conn: &AsyncPgConnection,
     task_id: Uuid,
     claim: Option<&TaskClaim>,
     error: &str,
 ) -> HarvestResult<bool> {
     use crate::schema::harvest_task_queue::dsl;
+    let mut shared = conn;
 
     let update = diesel::update(dsl::harvest_task_queue.find(task_id).filter(
         crate::row_guard::row_guard(dsl::state.eq_any(["PENDING", "RUNNING"])),
@@ -120,7 +136,7 @@ pub(super) async fn fail_task_inner(
     .into_boxed();
     let updated = fence(update, claim)
         .cache_prepared()
-        .execute(conn)
+        .execute(&mut shared)
         .await
         .map_err(crate::error::database_error)?;
     Ok(updated > 0)

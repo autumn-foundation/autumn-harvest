@@ -26,14 +26,6 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `UPDATE "harvest_workflow_executions" SET "owner" = $1, "severity" = $2, "triage_note" = $3 WHERE ...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey`<br>`harvest_workflow_executions`: ModifyTable |
 
-## `apply_parent_close_cascade`
-
-Statements: 1. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", "harves...` | `harvest_workflow_executions`: Index Scan on `idx_harvest_we_parent_id` |
-
 ## `auto_resume_expired_pauses`
 
 Statements: 1. Tables with no usable index: none.
@@ -117,6 +109,14 @@ Statements: 1. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", "harves...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey` |
+
+## `load_open_children`
+
+Statements: 1. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", "harves...` | `harvest_workflow_executions`: Index Scan on `idx_harvest_we_parent_id` |
 
 ## `load_triage_for_update`
 
@@ -383,4 +383,3 @@ Statements: 1. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT "harvest_workflow_executions"."id" FROM "harvest_workflow_executions" WHERE ("harvest_work...` | `harvest_workflow_executions`: Index Scan on `idx_harvest_wfx_retry_of` |
-

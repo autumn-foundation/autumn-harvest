@@ -863,17 +863,19 @@ pub async fn signal_idempotency_key_exists(
 /// the query fails.
 #[cfg(feature = "db")]
 pub async fn has_pending_signals(
-    conn: &mut AsyncPgConnection,
+    conn: &AsyncPgConnection,
     exec_id: ExecutionId,
 ) -> HarvestResult<bool> {
     use crate::schema::harvest_signals::dsl;
 
+    // A shared reference lets a completion pipeline this read.
+    let mut shared = conn;
     diesel::select(diesel::dsl::exists(
         dsl::harvest_signals
             .filter(dsl::workflow_exec_id.eq(exec_id.as_uuid()))
             .filter(diesel::dsl::not(dsl::consumed)),
     ))
-    .get_result(conn)
+    .get_result(&mut shared)
     .await
     .map_err(crate::error::database_error)
 }

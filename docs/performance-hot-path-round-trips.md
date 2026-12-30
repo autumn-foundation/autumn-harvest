@@ -23,8 +23,8 @@ It keeps the rest, each with its reason.
 * **A claim that lands on a row takes four round trips, not six.** The
   queue lock and the rechecks go in one pipeline. The server still runs
   them in order, each with its own snapshot.
-* **Kept:** the execution and history reads of a decision, its second
-  history load and its unlocked pause read, and four poll-tick scanners.
+* **Kept:** four poll-tick scanners. The decision reads also stayed here,
+  until [a later change](performance-decision-round-trips.md).
   See [What stays](#what-stays).
 
 ## The method
@@ -113,8 +113,9 @@ persist transaction, and the failure write of `fail_execution_on_error`
 then fails too. That function now reports the first error when the second
 one is the aborted-transaction reply. The caller rolls back either way.
 
-The census shows 1,440 savepoints per run, not 5,760. The one that stays
-is the terminal persist, one for each workflow.
+The census shows 1,440 savepoints per run, not 5,760. The one that stayed
+was the terminal persist, one for each workflow. A
+[later change](performance-decision-round-trips.md) removed it.
 
 ### 4. The notify sender reads and sends in one statement
 
@@ -228,26 +229,10 @@ bench runs no race, so that case does not change this run.
 
 ## What stays
 
-**The execution, history, timer and signal reads of a decision are not one
-pipeline.** Only the timer and signal reads are (change 2). In owner mode
-the execution row decides which history read runs. An offloaded history
-runs more statements to inflate its payloads. And a failed read of each
-kind takes its own path: a missing run fails its task, and an owner-mode
-load failure re-pends it. A pipeline would have to apply those paths in
-the same order, for a gain of one round trip on a cold decision.
-
-**A cold decision still loads its history again after the wake ingest.**
-That load also reads events that a concurrent writer appended during the
-ingest, such as an activity completion. Without it, the decision persists
-at an older event id more often and collides on the event key. The bench
-measures one resident decision in four as cold, so the load costs one
-statement per workflow there.
-
-**The unlocked pause read before the persist stays.** It parks a paused
-run before the non-determinism block, the deadlock requeue, the panic
-retry, the cascade reads and the history-cap fail. Without it, each of
-those acts on a paused run. A pause during a decision is rare, but each
-of those outcomes differs.
+**Three items that this page kept are now done.** They were the pipeline of
+the decision reads, the second history load of a cold decision, and the
+pause read before each persist. See
+[three round trips for each task transaction](performance-decision-round-trips.md).
 
 **Four poll-tick scanners stay unnamed:**
 

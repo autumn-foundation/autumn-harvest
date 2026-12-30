@@ -264,11 +264,14 @@ These 0.12 behaviors need care during the roll.
    with `AUTUMN_MIGRATE=1`, as
    [Migrations](../getting-started/10-operations.md#migrations) shows. The
    `autumn migrate` command does not apply them. For a
-   split or external Harvest database, also run `harvest migrate run` on
+   split or external Harvest database, also install the `harvest` CLI of N,
+   then run `harvest migrate run` on
    each shard database, with `--include-dir` for the plugin migrations. See
    the [0.6.0 guide](0.6.0.md#split--external-mode-still-applies-its-own-harvest-migrations).
 3. Gate the deploy on `harvest migrate status --check`, with the same
-   `--include-dir`.
+   `--include-dir`. Use the CLI of N. The CLI of N-1 does not know the
+   migrations of N, so it exits `0` while they are pending. See
+   [Install the `harvest` CLI](../getting-started/10-operations.md#install-the-harvest-cli).
 4. Replace the N-1 processes with N processes, in any order and at any
    speed. Runs in flight continue on N. A known limit above can require a
    different order.

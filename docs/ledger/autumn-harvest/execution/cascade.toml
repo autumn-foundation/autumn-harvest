@@ -1,13 +1,5 @@
 # Ledger profiles for `crates/autumn-harvest/src/execution/cascade.rs`. See `docs/ledger/README.md`.
 
-["apply_parent_close_cascade"]
-driver = "per_task"
-backend = ["postgres"]
-kind = ["read"]
-tables = ["harvest_workflow_executions"]
-measured = "docs/performance-parent-close-cascade-unfinished-handlers.md"
-plan = "docs/ledger/plans/autumn-harvest/execution.md"
-
 ["cascade_cancel_detached_child"]
 driver = "per_task"
 backend = ["postgres"]
@@ -22,6 +14,14 @@ backend = ["postgres"]
 kind = ["write"]
 tables = ["harvest_workflow_executions"]
 measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"
+
+["load_open_children"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "docs/performance-decision-round-trips.md"
 plan = "docs/ledger/plans/autumn-harvest/execution.md"
 
 ["parent_close_cascade_event_count"]

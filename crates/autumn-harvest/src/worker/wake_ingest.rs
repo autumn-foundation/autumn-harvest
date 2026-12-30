@@ -74,11 +74,34 @@ pub async fn ingest_due_timers_and_signals(
     // encodes under the same codecs replay decodes with.
     codecs: &crate::payload_codec::PayloadCodecs,
 ) -> HarvestResult<(Vec<TimerId>, Vec<String>)> {
+    let reads = send_wake_reads(conn, exec_id).await;
+    ingest_wake_reads(conn, exec_id, next_event_id, reads, codecs).await
+}
+
+/// The replies of [`send_wake_reads`].
+pub(super) struct WakeReads {
+    due_timers: HarvestResult<Vec<HarvestTimer>>,
+    pending_signals: HarvestResult<Vec<crate::models::HarvestSignal>>,
+}
+
+impl WakeReads {
+    /// Both reads worked, and nothing is due.
+    pub(super) const fn found_nothing(&self) -> bool {
+        matches!(&self.due_timers, Ok(timers) if timers.is_empty())
+            && matches!(&self.pending_signals, Ok(signals) if signals.is_empty())
+    }
+}
+
+/// Read the due timers and the pending signals of a run in one pipeline.
+///
+/// The two reads are independent. The server runs them in this order, each
+/// with its own snapshot.
+///
+/// A caller that also reads the history sends that read first. An ingest then
+/// never pairs a due timer with an event id from after its `TimerFired`.
+pub(super) async fn send_wake_reads(shared: &AsyncPgConnection, exec_id: ExecutionId) -> WakeReads {
     use crate::schema::harvest_timers::dsl;
 
-    // The two reads are independent, so they go in one pipeline. The server
-    // runs them in this order, each with its own snapshot.
-    let shared: &AsyncPgConnection = conn;
     let due_timers = async {
         let mut shared = shared;
         dsl::harvest_timers
@@ -95,8 +118,28 @@ pub async fn ingest_due_timers_and_signals(
     };
     let pending_signals = signal::load_pending_signals(shared, exec_id);
     let (due_timers, pending_signals) = futures::future::join(due_timers, pending_signals).await;
-    let due_timers: Vec<HarvestTimer> = due_timers?;
-    let pending_signals = pending_signals?;
+    WakeReads {
+        due_timers,
+        pending_signals,
+    }
+}
+
+/// [`ingest_due_timers_and_signals`] for reads that are already in.
+///
+/// # Errors
+///
+/// Same as [`ingest_due_timers_and_signals`].
+async fn ingest_wake_reads(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+    next_event_id: i32,
+    reads: WakeReads,
+    codecs: &crate::payload_codec::PayloadCodecs,
+) -> HarvestResult<(Vec<TimerId>, Vec<String>)> {
+    use crate::schema::harvest_timers::dsl;
+
+    let due_timers = reads.due_timers?;
+    let pending_signals = reads.pending_signals?;
 
     if due_timers.is_empty() && pending_signals.is_empty() {
         return Ok((vec![], vec![]));
@@ -281,7 +324,37 @@ pub async fn ingest_wake_events_or_requeue(
     // same registry replay decodes with.
     codecs: &crate::payload_codec::PayloadCodecs,
 ) -> HarvestResult<Option<(Vec<TimerId>, Vec<String>)>> {
-    match ingest_due_timers_and_signals(conn, exec_id, next_event_id, codecs).await {
+    let reads = send_wake_reads(conn, exec_id).await;
+    ingest_wake_reads_or_requeue(
+        conn,
+        task,
+        worker_id,
+        sticky_timeout,
+        exec_id,
+        next_event_id,
+        reads,
+        codecs,
+    )
+    .await
+}
+
+/// [`ingest_wake_events_or_requeue`] for reads that are already in.
+///
+/// # Errors
+///
+/// Same as [`ingest_wake_events_or_requeue`].
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn ingest_wake_reads_or_requeue(
+    conn: &mut AsyncPgConnection,
+    task: &TaskQueueItem,
+    worker_id: &str,
+    sticky_timeout: Duration,
+    exec_id: ExecutionId,
+    next_event_id: i32,
+    reads: WakeReads,
+    codecs: &crate::payload_codec::PayloadCodecs,
+) -> HarvestResult<Option<(Vec<TimerId>, Vec<String>)>> {
+    match ingest_wake_reads(conn, exec_id, next_event_id, reads, codecs).await {
         Ok(pair) => Ok(Some(pair)),
         Err(e) if e.is_event_id_unique_violation() => {
             requeue_parent_on_transient_ingest_conflict(

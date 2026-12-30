@@ -41,7 +41,7 @@ pub async fn park_workflow_task(
     task_id: Uuid,
     sticky: Option<StickyHint<'_>>,
 ) -> HarvestResult<bool> {
-    park_workflow_task_inner(conn, task_id, sticky, true).await
+    park_statement(conn, task_id, sticky, true).await
 }
 
 /// [`park_workflow_task`] for the one caller whose park is **not** proof that
@@ -71,11 +71,28 @@ pub async fn park_workflow_task_preserving_capability_misses(
     task_id: Uuid,
     sticky: Option<StickyHint<'_>>,
 ) -> HarvestResult<bool> {
-    park_workflow_task_inner(conn, task_id, sticky, false).await
+    park_statement(conn, task_id, sticky, false).await
 }
 
-async fn park_workflow_task_inner(
-    conn: &mut AsyncPgConnection,
+/// [`park_workflow_task`] on a shared reference, for a pipeline.
+///
+/// It has no chaos point. The caller fires `QUEUE_PARK_BEFORE_UPDATE` before
+/// the first send of the pipeline.
+///
+/// # Errors
+///
+/// Same as [`park_workflow_task`].
+pub async fn send_park(
+    shared: &AsyncPgConnection,
+    task_id: Uuid,
+    sticky: Option<StickyHint<'_>>,
+) -> HarvestResult<bool> {
+    park_statement(shared, task_id, sticky, true).await
+}
+
+/// The park statement. A shared reference lets a caller send it in a pipeline.
+async fn park_statement(
+    shared: &AsyncPgConnection,
     task_id: Uuid,
     sticky: Option<StickyHint<'_>>,
     reset_capability_misses: bool,
@@ -89,6 +106,12 @@ async fn park_workflow_task_inner(
         had_wake_requested: bool,
     }
 
+    // Chaos: kill/delay between the pre-park liveness check and the park's
+    // atomic UPDATE — the #601 lost-wake window a concurrent wake can land in
+    // (AC4). A kill here (owned conn in the reproducer's spawned task) rolls the
+    // park back, leaving the task RUNNING with a dead worker.
+    crate::chaos_point!(QUEUE_PARK_BEFORE_UPDATE);
+
     // Raw SQL computes `sticky_until` from Postgres `NOW()`, the clock of
     // `wake_workflow_task` and `claim_task`. It also captures the pre-update
     // `wake_requested` value atomically in the statement that clears it. A
@@ -96,12 +119,7 @@ async fn park_workflow_task_inner(
     // `wake_requested`. The `updated` CTE then clears it. A SELECT-then-UPDATE
     // in two round trips would race with the fallback UPDATE of
     // `wake_workflow_task`, in exactly the gap this mechanism closes.
-    //
-    // Chaos: kill/delay between the pre-park liveness check and the park's
-    // atomic UPDATE — the #601 lost-wake window a concurrent wake can land in
-    // (AC4). A kill here (owned conn in the reproducer's spawned task) rolls the
-    // park back, leaving the task RUNNING with a dead worker.
-    crate::chaos_point!(QUEUE_PARK_BEFORE_UPDATE);
+    let mut shared = shared;
     // Issue #2252: the owner of the partition is the affinity of an owned
     // decision. Its row keeps no sticky pin, and the park clears an old one.
     let sticky = sticky.filter(|_| crate::decision_owner::pinned_decision().is_none());
@@ -112,7 +130,7 @@ async fn park_workflow_task_inner(
             .bind::<diesel::sql_types::Text, _>(hint.worker_id)
             .bind::<diesel::sql_types::Interval, _>(timeout.to_pg_interval())
             .cache_prepared()
-            .load(conn)
+            .load(&mut shared)
             .await
             .map_err(crate::error::database_error)?
     } else {
@@ -124,7 +142,7 @@ async fn park_workflow_task_inner(
         diesel::sql_query(park_workflow_task_query(reset_capability_misses))
             .bind::<diesel::sql_types::Uuid, _>(task_id)
             .cache_prepared()
-            .load(conn)
+            .load(&mut shared)
             .await
             .map_err(crate::error::database_error)?
     };
@@ -357,7 +375,45 @@ pub async fn wake_workflow_task(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
 ) -> HarvestResult<()> {
-    let mut repended = primary_repend_workflow_task(conn, exec_id).await?;
+    let replies = send_wake(conn, exec_id).await;
+    finish_wake(conn, exec_id, replies).await
+}
+
+/// The replies of [`send_wake`]. Hand them to [`finish_wake`].
+pub struct WakeReplies {
+    repended: HarvestResult<Vec<PendingHintRow>>,
+    already_due: HarvestResult<Vec<PendingHintRow>>,
+}
+
+/// Send the first two statements of [`wake_workflow_task`] in one pipeline:
+/// the primary re-pend, then the already-due read.
+///
+/// The read sees the row that the re-pend changed, as it does when the two
+/// run one after the other. A caller can put this in a pipeline of its own.
+pub async fn send_wake(shared: &AsyncPgConnection, exec_id: ExecutionId) -> WakeReplies {
+    let (repended, already_due) = futures::future::join(
+        primary_repend_workflow_task(shared, exec_id),
+        load_already_due(shared, exec_id),
+    )
+    .await;
+    WakeReplies {
+        repended,
+        already_due,
+    }
+}
+
+/// Finish the wake that [`send_wake`] started: the fallback for a claimed
+/// task, the dispatch hints and the notes.
+///
+/// # Errors
+///
+/// Same as [`wake_workflow_task`].
+pub async fn finish_wake(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+    replies: WakeReplies,
+) -> HarvestResult<()> {
+    let mut repended = replies.repended?;
 
     // Dropped-wake fix: this covers the case where no row was parked and
     // re-pended above. The target workflow task may then be claimed and
@@ -372,7 +428,7 @@ pub async fn wake_workflow_task(
     // `park_workflow_task` atomically reads and clears this flag when the
     // in-flight cycle later parks. If it was set, it re-pends at once instead
     // of parking. That closes the race, and this call never blocks or retries.
-    if repended.is_empty() {
+    let already_due = if repended.is_empty() {
         let fallback_updated = diesel::sql_query(wake_requested_fallback_query())
             .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
             .cache_prepared()
@@ -395,7 +451,12 @@ pub async fn wake_workflow_task(
             // retry catches it directly, without `wake_requested`.
             repended = primary_repend_workflow_task(conn, exec_id).await?;
         }
-    }
+        // The fallback can wait for a park. So read again, after it. The first
+        // read is not used here, so its error does not stop the fallback.
+        load_already_due(conn, exec_id).await?
+    } else {
+        replies.already_due?
+    };
 
     // A workflow task may already be PENDING with an elapsed `scheduled_at`.
     // For example, a timer fired while the execution was PAUSED (issue #383).
@@ -403,14 +464,6 @@ pub async fn wake_workflow_task(
     // claimable at once when the execution is RUNNING again. But no fresh
     // NOTIFY went out for it, so a LISTEN-based worker sleeps until the next
     // poll interval. Notify those queues too, so resume re-arms promptly.
-    let already_due: Vec<PendingHintRow> = diesel::sql_query(already_due_workflow_task_query())
-        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
-        .bind::<diesel::sql_types::Timestamptz, _>(Timestamp::now().to_diesel())
-        .cache_prepared()
-        .load(conn)
-        .await
-        .map_err(crate::error::database_error)?;
-
     repended.extend(already_due);
 
     // Dispatch hints (issue #1312), one per re-pended or already-due row. The
@@ -448,6 +501,25 @@ pub async fn wake_workflow_task(
     Ok(())
 }
 
+/// Reads the workflow task of `exec_id` when it is `PENDING` and due.
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] when the read fails.
+async fn load_already_due(
+    conn: &AsyncPgConnection,
+    exec_id: ExecutionId,
+) -> HarvestResult<Vec<PendingHintRow>> {
+    let mut shared = conn;
+    diesel::sql_query(already_due_workflow_task_query())
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .bind::<diesel::sql_types::Timestamptz, _>(Timestamp::now().to_diesel())
+        .cache_prepared()
+        .load(&mut shared)
+        .await
+        .map_err(crate::error::database_error)
+}
+
 /// Runs the primary re-pend `UPDATE` of [`wake_workflow_task`].
 ///
 /// It resets a parked (or elapsed mixed-signal-suspension) workflow task row
@@ -472,16 +544,17 @@ pub async fn wake_workflow_task(
 /// (issue #1312). A re-pended row is then published to the dispatch channel
 /// with its own id, due time and priority.
 async fn primary_repend_workflow_task(
-    conn: &mut AsyncPgConnection,
+    conn: &AsyncPgConnection,
     exec_id: ExecutionId,
 ) -> HarvestResult<Vec<PendingHintRow>> {
+    let mut shared = conn;
     let rows: Vec<PendingHintRow> = diesel::sql_query(primary_repend_workflow_task_query())
         .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
         .bind::<diesel::sql_types::Timestamptz, _>(
             (Timestamp::now() - IMMEDIATE_SCHEDULE_SKEW_ALLOWANCE).to_diesel(),
         )
         .cache_prepared()
-        .load(conn)
+        .load(&mut shared)
         .await
         .map_err(crate::error::database_error)?;
 

@@ -42,6 +42,22 @@ use crate::workflow::harness;
 /// The workflow name of [`agent_draws`].
 pub const DRAWS_WORKFLOW_NAME: &str = "agent_draws";
 
+/// The overlay that a sweep or a sample run applies in place of the active
+/// one (issue #3099).
+///
+/// It names a stored version, never overlay text. So each run under an
+/// overlay traces to one immutable version. It encodes as `"bare"` or
+/// `{"version": 2}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayPin {
+    /// The bare profile, also when a version is active.
+    Bare,
+    /// This stored version, active or not. It applies under the ceilings of
+    /// the refine policy, as the active version does.
+    Version(OverlayVersion),
+}
+
 /// The input of one strategy run.
 ///
 /// It denies unknown keys, so it never carries a policy field. It holds no
@@ -166,16 +182,22 @@ pub(super) async fn read_profile(
     ctx: &WorkflowContext,
     kind: &str,
 ) -> Result<Option<AgentProfile>, String> {
-    Ok(read_profile_versioned(ctx, kind)
+    Ok(read_profile_versioned(ctx, kind, None)
         .await?
         .map(|(profile, _)| profile))
 }
 
 /// [`read_profile`], with the overlay version that the profile holds.
 /// `None` is the bare profile.
+///
+/// With `pin`, the profile holds the pinned overlay in place of the active
+/// one. A read that returns another version is an error. A worker that
+/// predates the pin reads the active version, so the check stops a run that
+/// reports one version and runs another.
 pub(super) async fn read_profile_versioned(
     ctx: &WorkflowContext,
     kind: &str,
+    pin: Option<OverlayPin>,
 ) -> Result<Option<(AgentProfile, Option<OverlayVersion>)>, String> {
     let read: Option<ProfileRead> = ctx
         .execute_activity(&agent_profile_info(), kind.to_owned())
@@ -184,17 +206,31 @@ pub(super) async fn read_profile_versioned(
     let Some(read) = read else {
         return Ok(None);
     };
+    let pinned = match pin {
+        Some(OverlayPin::Bare) => return Ok(Some((read.profile, None))),
+        Some(OverlayPin::Version(version)) => Some(version),
+        None => None,
+    };
     if !read.overlay_store {
-        return Ok(Some((read.profile, None)));
+        return match pinned {
+            Some(version) => Err(Refusal::NoOverlayStore { version }.error_text()),
+            None => Ok(Some((read.profile, None))),
+        };
     }
     let request = OverlayRead {
         kind: kind.to_owned(),
         profile: read.profile.clone(),
+        version: pinned,
     };
     let op: ProfileRead = ctx
         .execute_activity(&agent_profile_overlay_info(), request)
         .await
         .map_err(|err| err.to_string())?;
+    if pinned.is_some() && op.overlay_version != pinned {
+        return Err(format!(
+            "the profile read ignored the pinned overlay version of the kind {kind:?}"
+        ));
+    }
     Ok(Some(match op.overlay_version {
         Some(version) => (overlaid(&read.profile, &op.profile), Some(version)),
         None => (read.profile, None),
@@ -367,6 +403,23 @@ mod tests {
         assert_eq!(draw.parallel_children, 0);
         assert_eq!(draw.run_id_source, RunIdSource::ExecutionId);
         assert!(!open.read_only, "a draw with a write effect may write");
+    }
+
+    #[test]
+    fn a_pin_names_a_stored_version_only() {
+        let version = OverlayVersion::new(2).unwrap();
+        for (pin, value) in [
+            (OverlayPin::Bare, serde_json::json!("bare")),
+            (
+                OverlayPin::Version(version),
+                serde_json::json!({"version": 2}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(pin).unwrap(), value);
+            assert_eq!(serde_json::from_value::<OverlayPin>(value).unwrap(), pin);
+        }
+        let text = serde_json::json!({"overlay": {"system": "x"}});
+        assert!(serde_json::from_value::<OverlayPin>(text).is_err());
     }
 
     #[test]

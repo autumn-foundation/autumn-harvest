@@ -44,7 +44,7 @@ pub use admit::{
     draw_plan, retry_after_reject, sample_step, sweep_plan, wave_end,
 };
 pub use draws::{
-    DRAWS_WORKFLOW_NAME, DrawsInput, DrawsReport, agent_draws, agent_draws_info,
+    DRAWS_WORKFLOW_NAME, DrawsInput, DrawsReport, OverlayPin, agent_draws, agent_draws_info,
     agent_sampling_policy, agent_sampling_policy_info,
 };
 pub(crate) use policy::refuse_policy_fields;
@@ -66,6 +66,8 @@ pub use store::{
     InMemorySamplingPolicyStore, MAX_AUDIT_ROWS, PolicyAction, PolicyAudit, PolicyChange,
     PolicyRead, PolicyStoreError, SamplingPolicyStore,
 };
+#[cfg(feature = "eval")]
+pub(crate) use sweep::admit_sweep;
 pub use sweep::{
     MAX_SWEEP_ANSWER_BYTES, MAX_SWEEP_ITEM_BYTES, MAX_SWEEP_ITEMS, MAX_SWEEP_LIST_BYTES,
     MAX_SWEEP_PAGE_BYTES, MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, SweepItem,

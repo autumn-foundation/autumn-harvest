@@ -17,6 +17,27 @@ use crate::error::{HarvestError, HarvestResult};
 use crate::event::{SideEffectKind, WorkflowEvent};
 use crate::types::{ActivityExecId, ExecutionId, TimerId};
 
+/// The markers in `commands` that open or close a non-cancellable block, in
+/// order and with no details (issue #3098).
+#[cfg(feature = "db")]
+pub(crate) fn block_marker_commands(commands: &[WorkflowCommand]) -> Vec<WorkflowCommand> {
+    commands
+        .iter()
+        .filter_map(|command| match command {
+            WorkflowCommand::RecordMarker { name, .. }
+                if name.starts_with(SHIELD_OPEN_MARKER_PREFIX)
+                    || name.starts_with(SHIELD_CLOSE_MARKER_PREFIX) =>
+            {
+                Some(WorkflowCommand::RecordMarker {
+                    name: name.clone(),
+                    details: Value::Null,
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The reason that a cancelled scope reports.
 const SCOPE_CANCEL_REASON: &str = "cancellation scope cancelled";
 
@@ -51,14 +72,36 @@ pub(crate) const SHIELD_CLOSE_MARKER_PREFIX: &str = "non_cancellable_close:";
 /// seal while a block is open, as the Postgres engine defers its cancel.
 #[must_use]
 pub fn open_non_cancellable_blocks(history: &[WorkflowEvent]) -> usize {
+    open_non_cancellable_blocks_after(history, &[])
+}
+
+/// The number of non-cancellable blocks that stay open once `commands` commit
+/// on top of `history` (issue #3098).
+///
+/// A child start over its quota rolls its decision cycle back, block markers
+/// included. The stored history then misses a block that the cycle opened or
+/// closed. A runtime uses this count to decide whether a pending cancel can
+/// end the run in place of the refused cycle. A marker that `history` already
+/// holds counts once.
+#[must_use]
+pub fn open_non_cancellable_blocks_after(
+    history: &[WorkflowEvent],
+    commands: &[WorkflowCommand],
+) -> usize {
+    let recorded = history.iter().filter_map(|event| match event {
+        WorkflowEvent::MarkerRecorded { name, .. } => Some(name.as_str()),
+        _ => None,
+    });
+    let emitted = commands.iter().filter_map(|command| match command {
+        WorkflowCommand::RecordMarker { name, .. } => Some(name.as_str()),
+        _ => None,
+    });
     let mut open = std::collections::HashSet::new();
-    for event in history {
-        if let WorkflowEvent::MarkerRecorded { name, .. } = event {
-            if let Some(seq) = name.strip_prefix(SHIELD_OPEN_MARKER_PREFIX) {
-                open.insert(seq);
-            } else if let Some(seq) = name.strip_prefix(SHIELD_CLOSE_MARKER_PREFIX) {
-                open.remove(seq);
-            }
+    for name in recorded.chain(emitted) {
+        if let Some(seq) = name.strip_prefix(SHIELD_OPEN_MARKER_PREFIX) {
+            open.insert(seq);
+        } else if let Some(seq) = name.strip_prefix(SHIELD_CLOSE_MARKER_PREFIX) {
+            open.remove(seq);
         }
     }
     open.len()
@@ -1119,6 +1162,32 @@ mod tests {
             last_error: None,
             scheduled_time: None,
         }
+    }
+
+    #[test]
+    fn a_refused_cycle_counts_the_blocks_that_it_opened_and_closed() {
+        let command = |name: &str| WorkflowCommand::RecordMarker {
+            name: name.into(),
+            details: Value::Null,
+        };
+        let history = [WorkflowEvent::MarkerRecorded {
+            name: "non_cancellable_open:1".into(),
+            details: Value::Null,
+        }];
+        let open = |commands: &[WorkflowCommand]| {
+            super::open_non_cancellable_blocks_after(&history, commands)
+        };
+
+        assert_eq!(open(&[]), 1);
+        assert_eq!(open(&[command("non_cancellable_open:1")]), 1, "once");
+        assert_eq!(open(&[command("non_cancellable_close:1")]), 0);
+        assert_eq!(
+            open(&[
+                command("non_cancellable_close:1"),
+                command("non_cancellable_open:2"),
+            ]),
+            1
+        );
     }
 
     fn scheduled(activity_id: ActivityExecId, name: &str) -> WorkflowEvent {

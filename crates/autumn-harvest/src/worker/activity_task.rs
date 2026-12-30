@@ -951,7 +951,7 @@ pub(super) async fn process_activity_task(
                     // connection then reads the marker. When it committed,
                     // the guest runs, as after an applied write.
                     if matches!(dispatch, crate::wasm_store::WasmDispatch::Invoke(_)) {
-                        match queue::mark_claim_handler_started(&mut conn, &activity_claim).await {
+                        match queue::mark_claim_handler_started(&conn, &activity_claim).await {
                             Ok(queue::ClaimWrite::Applied) => dispatch,
                             Ok(queue::ClaimWrite::LeaseLost) => {
                                 use crate::failure::IntoActivityErrorString as _;

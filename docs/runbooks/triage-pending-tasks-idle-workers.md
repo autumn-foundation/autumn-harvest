@@ -179,9 +179,12 @@ Common reason codes and their fixes:
 - **Meaning**: The pending tasks require a specific build ID (due to an active build policy), but connected workers are running an incompatible build.
 - **Fix**: 
   - Deploy workers running the required build.
-  - Or declare the current worker build compatible using:
+  - Or declare the current worker build compatible. The CLI has no command
+    for this. Call the management API, with an admin credential outside `dev`:
     ```bash
-    cargo run -p autumn-harvest-cli -- build-routing compat declare --build-id <worker-build> --compatible-with <task-required-build>
+    curl -s -X POST http://localhost:3000/api/harvest/admin/build-routing/compat \
+      -H 'Content-Type: application/json' \
+      -d '{"build_id":"<worker-build>","compatible_with":"<task-required-build>"}'
     ```
   - Or kick/update the build policy on the queue.
 

@@ -1084,7 +1084,7 @@ pages only on genuine failures.
 ### Triage steps
 
 1. Identify the `workflow` label from the alert.
-2. List recent failures: `harvest workflow list --state FAILED --workflow <name>`
+2. List recent failures: `harvest workflow list --state FAILED --workflow-name <name>`
    (or `GET /api/harvest/workflows?state=FAILED&workflow_name=<name>`) and read
    the `error` field on a sample of rows.
 3. Check the DLQ for poison-pill or retry-exhaustion entries from the same
