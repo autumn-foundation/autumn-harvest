@@ -233,6 +233,7 @@ pub use recheck::recheck_verdict;
 pub use recheck::release_claim_if_over_cap_query;
 pub(crate) use recheck::release_claim_via;
 pub(crate) use redrive::carry_starts;
+pub(crate) use redrive::carry_starts_query;
 pub(crate) use redrive::closed_activity_tasks;
 pub(crate) use redrive::reopen_closed_tasks;
 pub use release_claim::StickyHint;

@@ -139,9 +139,12 @@ pub async fn reopen_closed_tasks(
 
 /// SQL for [`carry_starts`]. Binds: `$1` = the row. `$2` = the starts.
 pub const fn carry_starts_query() -> &'static str {
-    "UPDATE harvest_task_queue \
-     SET attempt = attempt + $2, max_attempts = max_attempts + $2 \
-     WHERE id = $1 AND state = 'PENDING'"
+    concat!(
+        "UPDATE harvest_task_queue \
+         SET attempt = attempt + $2, max_attempts = max_attempts + $2 \
+         WHERE id = $1 AND ",
+        crate::row_guard::row_guard_sql!("state = 'PENDING'")
+    )
 }
 
 /// Count `starts` earlier starts of the activity in the new row `task_id`.
