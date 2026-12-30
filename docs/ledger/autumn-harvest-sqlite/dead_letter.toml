@@ -88,19 +88,18 @@ tables = ["harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"
 
+["run_has_one"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_dead_letters"]
+measured = "unmeasured"
+
 ["workflow_names"]
 driver = "per_request"
 backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_executions"]
-measured = "unmeasured"
-plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"
-
-["write_for_run"]
-driver = "per_task"
-backend = ["sqlite"]
-kind = ["read", "write"]
-tables = ["harvest_dead_letters", "harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"
 
@@ -110,3 +109,11 @@ backend = ["sqlite"]
 kind = ["read", "write"]
 tables = ["harvest_dead_letters", "harvest_executions"]
 measured = "unmeasured"
+
+["write_for_run"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_dead_letters", "harvest_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-sqlite/dead_letter.md"

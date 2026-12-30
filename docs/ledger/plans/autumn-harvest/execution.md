@@ -191,7 +191,7 @@ Statements: 2. Tables with no usable index: none.
 | 1 | `SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", "harves...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey` |
 | 2 | `UPDATE "harvest_workflow_executions" SET "state" = $1, "paused_at" = $2, "pause_reason" = $3, "pa...` | `harvest_workflow_executions`: Index Scan on `idx_harvest_we_canary_order`<br>`harvest_workflow_executions`: ModifyTable |
 
-## `reactivate_failed_execution_at`
+## `reopen_failed_execution`
 
 Statements: 2. Tables with no usable index: none.
 

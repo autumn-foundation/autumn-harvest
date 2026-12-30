@@ -28,7 +28,7 @@ use super::dispatch_support::{T0, TestClock, assert_replays, file_runtime, task_
 
 /// Doubles its input on the `remote` queue.
 #[activity(queue = "remote")]
-async fn far(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+pub async fn far(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     ctx.heartbeat(json!({ "seen": n }))
         .await
         .map_err(|e| e.to_string())?;
@@ -37,13 +37,13 @@ async fn far(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
 
 /// Adds one on the `default` queue.
 #[activity]
-async fn near(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+pub async fn near(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n + 1)
 }
 
 /// Fails on its first attempt on the `remote` queue, then doubles.
 #[activity(queue = "remote", retry = RetryPolicy::fixed(3, Duration::ZERO))]
-async fn flaky(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+pub async fn flaky(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     if ctx.info().attempt == 1 {
         return Err("first try".to_owned());
     }
@@ -80,7 +80,7 @@ async fn forgiving_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
 }
 
 /// A runtime that serves only `default`.
-fn served(dir: &tempfile::TempDir) -> (SqliteRuntime, std::path::PathBuf) {
+pub fn served(dir: &tempfile::TempDir) -> (SqliteRuntime, std::path::PathBuf) {
     let (mut rt, path) = file_runtime(dir);
     register(&mut rt);
     rt.set_served_queues(Some(vec!["default".to_owned()]));
@@ -141,7 +141,7 @@ fn serve<'a>(
 }
 
 /// Run `task` as a remote worker named `worker` would.
-async fn run_remote(task: &RemoteTask, worker: &str) -> RemoteResult {
+pub async fn run_remote(task: &RemoteTask, worker: &str) -> RemoteResult {
     let handler = match task.name.as_str() {
         "far" => far_info().handler,
         "flaky" => flaky_info().handler,

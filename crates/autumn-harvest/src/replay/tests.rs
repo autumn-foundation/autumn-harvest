@@ -3310,6 +3310,7 @@ fn redrive_marks_superseded_failed_and_redrive_transparent() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: Some("downstream fixed".into()),
+            activity_quarantine: false,
         },
     ];
     let matcher = HistoryMatcher::new(events);
@@ -3346,6 +3347,7 @@ fn redrive_pair_passes_unconsumed_check() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let mut matcher = HistoryMatcher::new(events);
@@ -3527,6 +3529,7 @@ fn redrive_tail_is_not_a_terminal_failure_tail() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let matcher = HistoryMatcher::new(events);
@@ -3706,6 +3709,7 @@ fn a_redrive_makes_abandoned_dispatch_records_transparent() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let mut matcher = HistoryMatcher::new(events);
@@ -3761,6 +3765,7 @@ fn a_marker_recorded_after_an_abandoned_dispatch_still_re_dispatches_live() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let mut matcher = HistoryMatcher::new(events);
@@ -3799,6 +3804,7 @@ fn a_bare_marker_before_a_redriven_terminal_still_re_dispatches_live() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let mut matcher = HistoryMatcher::new(events);
@@ -3857,6 +3863,7 @@ fn a_marker_from_an_earlier_completed_cycle_stays_opaque_across_a_redrive() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let matcher = HistoryMatcher::new(events);
@@ -3912,6 +3919,7 @@ fn a_redriven_run_still_reads_an_earlier_cycles_version_marker() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let mut matcher = HistoryMatcher::new(events);
@@ -3960,6 +3968,7 @@ fn a_side_effect_recorded_after_an_abandoned_dispatch_still_re_dispatches_live()
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let mut matcher = HistoryMatcher::new(events);
@@ -4017,6 +4026,7 @@ fn a_run_of_several_markers_after_an_abandoned_dispatch_is_fully_swallowed() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let mut matcher = HistoryMatcher::new(events);
@@ -4083,6 +4093,7 @@ fn a_marker_sandwiched_between_two_abandoned_dispatch_pairs_is_swallowed() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let mut matcher = HistoryMatcher::new(events);
@@ -4138,6 +4149,7 @@ fn a_marker_after_an_abandoned_activity_dispatch_still_re_dispatches_live() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let mut matcher = HistoryMatcher::new(events);
@@ -4190,6 +4202,7 @@ fn a_marker_written_after_the_last_redrive_stays_opaque() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
         WorkflowEvent::ChildWorkflowStarted {
             child_id: latest_child,
@@ -4273,6 +4286,7 @@ fn timer_and_detached_spawn_records_after_an_abandoned_dispatch_are_swallowed() 
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let mut matcher = HistoryMatcher::new(events);
@@ -4325,6 +4339,7 @@ fn abandoned_records_written_after_the_last_redrive_stay_opaque() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
         WorkflowEvent::ChildWorkflowStarted {
             child_id: latest_child,
@@ -4419,6 +4434,7 @@ fn a_genuine_activity_failure_quoting_the_reason_is_not_an_abandoned_record() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let matcher = HistoryMatcher::new(events);
@@ -4482,6 +4498,7 @@ fn a_genuine_activity_failure_with_an_intervening_started_is_not_an_abandoned_re
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let matcher = HistoryMatcher::new(events);
@@ -4529,6 +4546,7 @@ fn a_later_genuine_activity_does_not_mask_an_earlier_synthetic_pair() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
         WorkflowEvent::ActivityScheduled {
             activity_id: genuine_activity,
@@ -4554,6 +4572,7 @@ fn a_later_genuine_activity_does_not_mask_an_earlier_synthetic_pair() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let matcher = HistoryMatcher::new(events);
@@ -4633,6 +4652,7 @@ fn a_redrive_after_a_workflow_retry_still_supersedes_the_terminal() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let matcher = HistoryMatcher::new(events);
@@ -4668,6 +4688,7 @@ fn a_retry_then_redrive_with_no_dispatch_still_re_dispatches_live() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let mut matcher = HistoryMatcher::new(events);
@@ -4725,6 +4746,7 @@ fn a_marker_behind_retry_bookkeeping_still_re_dispatches_live() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let mut matcher = HistoryMatcher::new(events);
@@ -4801,6 +4823,7 @@ fn command_dispatch_past_redriven_tail_is_live_not_diverged() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let mut matcher = HistoryMatcher::new(events);
@@ -8479,6 +8502,7 @@ fn boundary_between_failed_and_redrive_keeps_redrive_transparency() {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         },
     ];
     let matcher = HistoryMatcher::new(events);

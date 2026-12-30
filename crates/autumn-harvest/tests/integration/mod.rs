@@ -366,6 +366,7 @@ mod rate_limit_bucket_gc_tests;
 mod rate_limit_key_tests;
 #[cfg(feature = "db")]
 mod rebalance_markers_db_tests;
+mod redrive_activity_resume_db_tests;
 mod redrive_tests;
 mod redundant_prefix_index_tests;
 mod release_pr_ci;

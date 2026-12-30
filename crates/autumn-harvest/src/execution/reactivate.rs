@@ -41,7 +41,9 @@ use crate::types::ExecutionId;
 /// [`crate::replay::HistoryMatcher`]).
 ///
 /// Runs on the caller's connection so it **joins the caller's transaction**.
-/// The caller re-enqueues the workflow task. The caller should already hold
+/// It writes no task row. The caller must open the closed task rows of the
+/// run, or the run stalls in `RUNNING` (issue #3095). The caller should
+/// already hold
 /// the execution row `FOR UPDATE` and have confirmed `FAILED`. The guards here
 /// are defensive and roll the transaction back if the state has changed.
 ///
@@ -80,6 +82,23 @@ pub async fn reactivate_failed_execution_at(
     dead_letter_id: Uuid,
     reason: Option<&str>,
     not_before: Option<jiff::Timestamp>,
+) -> HarvestResult<()> {
+    reopen_failed_execution(conn, exec_id, dead_letter_id, reason, not_before, false).await
+}
+
+/// [`reactivate_failed_execution_at`], with the `activity_quarantine` mark of
+/// the redrive event (issue #3095).
+///
+/// # Errors
+///
+/// The same as [`reactivate_failed_execution`].
+pub(crate) async fn reopen_failed_execution(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+    dead_letter_id: Uuid,
+    reason: Option<&str>,
+    not_before: Option<jiff::Timestamp>,
+    activity_quarantine: bool,
 ) -> HarvestResult<()> {
     let execution = harvest_workflow_executions::table
         .find(exec_id.as_uuid())
@@ -133,6 +152,7 @@ pub async fn reactivate_failed_execution_at(
             redriven_at: now,
             dead_letter_id,
             reason: reason.map(str::to_string),
+            activity_quarantine,
         }],
         history.next_event_id,
     )

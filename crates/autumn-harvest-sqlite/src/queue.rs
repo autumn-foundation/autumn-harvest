@@ -1377,6 +1377,119 @@ pub fn delete_pending_tasks_for_execution(
         .execute(params![exec_id.to_string()])?)
 }
 
+/// Mark each `PENDING` task of `exec_id` `FAILED`, for the seal of a run that
+/// a redrive can reopen (issue #3095). `last_error` stays, because a retry
+/// reads the error of its previous attempt.
+pub fn close_pending_tasks(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached(
+            "UPDATE harvest_tasks SET state = 'FAILED' WHERE exec_id = ?1 AND state = 'PENDING'",
+        )?
+        .execute(params![exec_id.to_string()])?)
+}
+
+/// Hold each open timer of `exec_id`: `fired` goes from 0 to 2. No timer
+/// scan reads a held row. [`release_held_timers`] opens it again.
+pub fn hold_open_timers(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached("UPDATE harvest_timers SET fired = 2 WHERE exec_id = ?1 AND fired = 0")?
+        .execute(params![exec_id.to_string()])?)
+}
+
+/// Open each timer of `exec_id` that [`hold_open_timers`] held. A timer keeps
+/// its `fire_at`, as on Postgres, so a passed one fires at the next drive.
+pub fn release_held_timers(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached("UPDATE harvest_timers SET fired = 0 WHERE exec_id = ?1 AND fired = 2")?
+        .execute(params![exec_id.to_string()])?)
+}
+
+/// The `FAILED` task rows of `exec_id`, newest first.
+pub fn closed_tasks(
+    conn: &Connection,
+    exec_id: ExecutionId,
+) -> SqliteResult<Vec<autumn_harvest::dlq_model::ClosedActivityTask>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT task_id, activity_id, name FROM harvest_tasks \
+         WHERE exec_id = ?1 AND state = 'FAILED' ORDER BY seq DESC",
+    )?;
+    let rows = stmt
+        .query_map(params![exec_id.to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(task_id, activity_id, activity_name)| {
+            Ok(autumn_harvest::dlq_model::ClosedActivityTask {
+                task_id: task_id
+                    .parse()
+                    .map_err(|_| SqliteError::corrupt("task_id"))?,
+                activity_id: Some(
+                    activity_id
+                        .parse()
+                        .map_err(|_| SqliteError::corrupt("activity_id"))?,
+                ),
+                activity_name,
+            })
+        })
+        .collect()
+}
+
+/// Put the closed task `task_id` back to `PENDING`, due at `due`.
+///
+/// `shift` is the time that the run was closed, up to `due`. No worker could
+/// run the task in that time, so its deadlines move by it.
+///
+/// A task that ran remotely when the seal closed it gets one more reclaim.
+/// Its body may have run, and a late result of that claim must not match.
+pub fn reopen_closed_task(
+    conn: &Connection,
+    task_id: uuid::Uuid,
+    due: i64,
+    shift: i64,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET state = 'PENDING', run_at = ?2, rate_deferred = 0, \
+         reclaims = reclaims + (last_error IS ?4), \
+         last_error = CASE WHEN last_error IS ?4 THEN NULL ELSE last_error END, \
+         schedule_to_close_at = schedule_to_close_at + ?3, \
+         schedule_to_start_at = schedule_to_start_at + ?3 \
+         WHERE task_id = ?1 AND state = 'FAILED'",
+    )?
+    .execute(params![
+        task_id.to_string(),
+        due,
+        shift,
+        crate::remote_task::CLOSED_RUN_ERROR
+    ])?;
+    Ok(())
+}
+
+/// Count the starts of the dead-lettered row `original` in the new row
+/// `task_id` of its activity.
+///
+/// The worker reports `attempt + reclaims` as
+/// `ActivityContext::earlier_starts`. A new row starts at 0, and a guarded
+/// write would then run twice. The dead claim itself is one more start. The
+/// count goes to `reclaims`, so the retry budget of the row stays fresh.
+pub fn carry_starts(
+    conn: &Connection,
+    task_id: uuid::Uuid,
+    original: uuid::Uuid,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET reclaims = reclaims + COALESCE( \
+           (SELECT o.attempt + o.reclaims + 1 FROM harvest_tasks o WHERE o.task_id = ?2), 0) \
+         WHERE task_id = ?1",
+    )?
+    .execute(params![task_id.to_string(), original.to_string()])?;
+    Ok(())
+}
+
 /// Delete every unfired timer row for an execution (issue #1068).
 ///
 /// It is the companion of [`delete_pending_tasks_for_execution`] for the

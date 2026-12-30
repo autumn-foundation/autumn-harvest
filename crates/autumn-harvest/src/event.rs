@@ -867,7 +867,8 @@ pub enum WorkflowEvent {
     /// a timer arm or cancel.
     /// [`crate::replay::HistoryMatcher::superseded_cycle_tail_indices`]
     /// marks those transparent too (issue #1262). A re-issued dispatch
-    /// still advances past them instead of diverging.
+    /// still advances past them instead of diverging. The quarantine of an
+    /// activity has no such cycle, so `activity_quarantine` turns this off.
     WorkflowRedriven {
         /// Wall-clock time the redrive reactivation was applied.
         redriven_at: Timestamp,
@@ -876,6 +877,14 @@ pub enum WorkflowEvent {
         /// Optional operator-supplied reason. `None` when no reason was given.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// Whether the superseded failure is the quarantine of an activity
+        /// (issue #3095).
+        ///
+        /// No decision cycle failed then, so the records before the failure
+        /// belong to a committed cycle. Replay must match them. An event of
+        /// an older release has no field and reads `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        activity_quarantine: bool,
     },
 
     // ── Workflow-level retry linkage (issue #523) ─────────────────────────────────
@@ -1497,6 +1506,7 @@ mod tests {
                 redriven_at: now,
                 dead_letter_id: uuid::Uuid::nil(),
                 reason: None,
+                activity_quarantine: false,
             },
         ];
         for event in &evicting {
@@ -2162,6 +2172,7 @@ mod tests {
                 redriven_at: Timestamp::now(),
                 dead_letter_id: Uuid::new_v4(),
                 reason: None,
+                activity_quarantine: false,
             },
             WorkflowEvent::WorkflowRetryScheduled {
                 retry_exec_id: ExecutionId::new(),
@@ -2682,6 +2693,7 @@ mod tests {
                 redriven_at: Timestamp::now(),
                 dead_letter_id: Uuid::new_v4(),
                 reason: None,
+                activity_quarantine: false,
             },
         ];
         for event in &non_terminal {
@@ -2776,6 +2788,7 @@ mod tests {
             redriven_at: Timestamp::now(),
             dead_letter_id: Uuid::new_v4(),
             reason: Some("downstream fixed".into()),
+            activity_quarantine: false,
         };
         assert_eq!(event.type_name(), "WorkflowRedriven");
         assert!(
@@ -2791,6 +2804,7 @@ mod tests {
             redriven_at: Timestamp::now(),
             dead_letter_id,
             reason: Some("credential rotated".into()),
+            activity_quarantine: false,
         };
         let json = serde_json::to_string(&event)?;
         // Adjacently-tagged: {"type":"WorkflowRedriven","data":{...}}
@@ -2818,11 +2832,12 @@ mod tests {
             redriven_at: Timestamp::now(),
             dead_letter_id: Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         };
         let json = serde_json::to_string(&event)?;
         assert!(
-            !json.contains("reason"),
-            "reason must be skipped when None, got {json}"
+            !json.contains("reason") && !json.contains("activity_quarantine"),
+            "the optional fields must be skipped at their defaults, got {json}"
         );
         let back: WorkflowEvent = serde_json::from_str(&json)?;
         assert!(matches!(

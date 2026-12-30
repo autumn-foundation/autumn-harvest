@@ -595,6 +595,17 @@ pub fn workflow_names(conn: &Connection, execs: &[Uuid]) -> SqliteResult<HashMap
         .collect()
 }
 
+/// Whether the run `exec` has a dead letter.
+///
+/// # Errors
+///
+/// Returns a persistence error.
+pub fn run_has_one(conn: &Connection, exec: ExecutionId) -> SqliteResult<bool> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM harvest_dead_letters WHERE exec_id = ?1)")?
+        .query_row(params![exec.to_string()], |row| row.get(0))?)
+}
+
 /// The columns of a run that a redrive reads.
 pub struct RedriveRun {
     /// The state of the run.
@@ -605,6 +616,8 @@ pub struct RedriveRun {
     pub execution_timeout_ms: Option<i64>,
     /// The SLA budget in milliseconds, if any.
     pub sla_ms: Option<i64>,
+    /// When the run closed, in epoch microseconds.
+    pub closed_at: Option<i64>,
 }
 
 /// The redrive columns of the run `exec`, if it is stored.
@@ -615,7 +628,8 @@ pub struct RedriveRun {
 pub fn redrive_run(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<RedriveRun>> {
     let row = conn
         .prepare_cached(
-            "SELECT state, harvest_decode_column(input_json), execution_timeout_ms, sla_ms \
+            "SELECT state, harvest_decode_column(input_json), execution_timeout_ms, sla_ms, \
+                    closed_at \
              FROM harvest_executions WHERE exec_id = ?1",
         )?
         .query_row(params![exec.to_string()], |r| {
@@ -624,15 +638,17 @@ pub fn redrive_run(conn: &Connection, exec: ExecutionId) -> SqliteResult<Option<
                 r.get::<_, String>(1)?,
                 r.get(2)?,
                 r.get(3)?,
+                r.get(4)?,
             ))
         })
         .optional()?;
-    row.map(|(state, input, execution_timeout_ms, sla_ms)| {
+    row.map(|(state, input, execution_timeout_ms, sla_ms, closed_at)| {
         Ok(RedriveRun {
             state,
             input: serde_json::from_str(&input).map_err(|_| SqliteError::corrupt("input_json"))?,
             execution_timeout_ms,
             sla_ms,
+            closed_at,
         })
     })
     .transpose()

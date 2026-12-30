@@ -87,6 +87,7 @@ pub use pause::release_claim_if_workflow_paused;
 pub use pause::release_claim_if_workflow_paused_query;
 pub use reactivate::reactivate_failed_execution;
 pub use reactivate::reactivate_failed_execution_at;
+pub(crate) use reactivate::reopen_failed_execution;
 pub use replace::replaced_run_outcome;
 pub use replace::replaced_run_outcome_state;
 pub use rerun::RERUNNABLE_SOURCE_STATES;

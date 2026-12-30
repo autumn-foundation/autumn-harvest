@@ -29,6 +29,25 @@ pub(super) fn delete_open_rows(conn: &Connection, exec: ExecutionId) -> SqliteRe
     Ok(())
 }
 
+/// Close the open rows of the failed `exec`, and keep them for a redrive
+/// (issue #3095).
+///
+/// A run with a dead letter can reopen. Its history still holds each
+/// scheduled activity and each started timer, so the reopened run never adds
+/// these rows again. A delete would make it wait for ever. So a pending task
+/// goes `FAILED`, as the Postgres seal does, and an open timer is held. An
+/// undelivered signal stays, as on Postgres. A run with no dead letter never
+/// reopens, so its rows go.
+pub(super) fn close_failed_rows(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> {
+    if !crate::dead_letter::run_has_one(conn, exec)? {
+        return delete_open_rows(conn, exec);
+    }
+    crate::remote_task::close_running(conn, exec)?;
+    queue::close_pending_tasks(conn, exec)?;
+    queue::hold_open_timers(conn, exec)?;
+    Ok(())
+}
+
 /// Insert a fresh execution row + its `WorkflowStarted` event inside the caller's
 /// start transaction (issue #1068), returning a `created == true`
 /// [`StartOutcome`]. `Some(id)` in `business_id` records the caller's verbatim

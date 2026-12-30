@@ -1720,6 +1720,19 @@ run in another state is refused, and so is a run with an erased input. A
 spread redrive holds each run until its slot, through the start time of the
 run. The redriven history replays on the core `WorkflowReplayer`.
 
+The seal of a run with a dead letter keeps its open rows, because a redrive
+can need them. It marks each pending task `FAILED` and holds each open timer.
+The redrive opens the rows that the history still waits for (issue #3095).
+The activity of an `activity` row gets a new task with a fresh retry budget.
+Each pending sibling activity gets its own row back, and each held timer
+opens again. An activity that settled does not run again. Each task is due
+at the slot of its run. The new task counts the starts of the old one in
+`ActivityContext::earlier_starts`. The shared `dlq_model::redrive_plan` rule
+picks the rows on both backends. Postgres also opens the closed workflow
+task. Here the run row drives the workflow, so there is no such task. A run
+that an older release sealed has no rows to open, because that release
+deleted them.
+
 The replay of an `activity` row follows the Postgres replay. The new task
 runs the one scheduled activity of the name with no terminal event. The
 shared `dlq_model::replayed_activity` rule finds it, as the Postgres worker

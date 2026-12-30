@@ -13,10 +13,8 @@
 //! threshold 1 quarantines it, and a redrive enqueues it again. A third
 //! worker then runs the redriven call.
 //!
-//! The test reads the recorded outcome of that call. The run does not go
-//! on after it. The redrive of an activity leaves the workflow task of the
-//! run `FAILED`, so no wake finds a parked task. That gap is in the engine,
-//! not in the guard.
+//! The test reads the recorded outcome of that call. The run then goes on:
+//! the model sees the unknown outcome and ends the run (issue #3095).
 //!
 //! A second test lists a run with a pending entry by the search attribute
 //! `agent_unknown_outcome` (issue #3026).
@@ -345,10 +343,11 @@ async fn a_redriven_write_does_not_run_again() {
     assert_eq!(redriven.attempt, 0, "a redriven row starts again");
 
     // The redriven call sees the earlier start, so the write never runs.
-    let _worker = run_worker(
+    let last = ScriptedModel::new(vec![answer("The send is unknown.", 1)]);
+    let worker = run_worker(
         &url,
         &[&queue, ACTIVITY_QUEUE],
-        harness(ScriptedModel::new(Vec::new()), &sends),
+        harness(Arc::clone(&last), &sends),
     );
     let outcome = settled_tool_call(&mut conn, exec).await;
     assert!(sends.runs().is_empty(), "the write never ran");
@@ -364,16 +363,34 @@ async fn a_redriven_write_does_not_run_again() {
         facts.attempt, 2,
         "one earlier start, so the re-run is attempt 2"
     );
+
+    // The run goes on after the redriven call, and the write still never ran.
+    let state = postgres::wait_run(&pg, exec, LIMIT).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    worker.stop().await;
+    assert_eq!(last.calls(), 1, "the model sees the outcome once");
+    assert!(sends.runs().is_empty(), "the write never ran");
+
     let history = store::load_history(&mut conn, exec).await.unwrap();
-    let starts = history
+    let settled = history
         .events
+        .iter()
+        .position(|event| matches!(event, WorkflowEvent::WorkflowRedriven { .. }))
+        .expect("the redrive event");
+    let (before, after) = history.events.split_at(settled);
+    let starts = before
         .iter()
         .filter(|event| matches!(event, WorkflowEvent::ActivityStarted { .. }))
         .count();
-    assert_eq!(
-        starts, 4,
-        "the model turn, the notice, the dead start and the redriven start"
-    );
+    assert_eq!(starts, 3, "the model turn, the notice and the dead start");
+    let tool_calls = after
+        .iter()
+        .filter(|event| {
+            matches!(event, WorkflowEvent::ActivityCompleted { activity_id, .. }
+                if Some(activity_id.as_uuid()) == pending.activity_id)
+        })
+        .count();
+    assert_eq!(tool_calls, 1, "the redriven call completes once");
 }
 
 /// Wait for the completed tool call of `exec`, and return its outcome.

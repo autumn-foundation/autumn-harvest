@@ -5889,6 +5889,7 @@ async fn a_redriven_history_re_dispatches_the_work_its_failing_cycle_abandoned()
             redriven_at: Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: Some("config fixed".to_string()),
+            activity_quarantine: false,
         },
     ];
     let report = WorkflowReplayer::new()
@@ -5951,6 +5952,7 @@ async fn a_redriven_history_re_dispatches_past_a_trailing_marker() {
             redriven_at: Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: Some("config fixed".to_string()),
+            activity_quarantine: false,
         },
     ];
     let report = WorkflowReplayer::new()
@@ -6030,6 +6032,7 @@ async fn a_redriven_run_re_derives_a_version_gate_past_the_swallowed_marker() {
             redriven_at: Timestamp::now(),
             dead_letter_id: uuid::Uuid::new_v4(),
             reason: Some("config fixed".to_string()),
+            activity_quarantine: false,
         },
     ];
     let report = WorkflowReplayer::new()

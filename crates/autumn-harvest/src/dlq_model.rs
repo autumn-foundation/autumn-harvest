@@ -105,17 +105,11 @@ pub enum ReplayedActivity {
     Ambiguous,
 }
 
-/// The activity of `history` that a replayed task of `activity_name` runs.
-///
-/// A dead letter names its activity, not its activity id. So a replayed
-/// task matches the one pending `ActivityScheduled` of the name. The
-/// Postgres worker matches a task row with no activity id in this way at
-/// its claim.
-#[must_use]
-pub fn replayed_activity(
+/// The scheduled activities of `history` with no terminal event, with their
+/// names, in schedule order.
+fn pending_activities(
     history: &[crate::event::WorkflowEvent],
-    activity_name: &str,
-) -> ReplayedActivity {
+) -> Vec<(crate::types::ActivityExecId, &str)> {
     use crate::event::WorkflowEvent;
     let settled: std::collections::HashSet<_> = history
         .iter()
@@ -128,16 +122,148 @@ pub fn replayed_activity(
             _ => None,
         })
         .collect();
-    let mut pending = history.iter().filter_map(|event| match event {
-        WorkflowEvent::ActivityScheduled {
-            activity_id, name, ..
-        } if name == activity_name && !settled.contains(activity_id) => Some(*activity_id),
-        _ => None,
-    });
-    match (pending.next(), pending.next()) {
-        (Some(id), None) => ReplayedActivity::Pending(id),
+    history
+        .iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::ActivityScheduled {
+                activity_id, name, ..
+            } if !settled.contains(activity_id) => Some((*activity_id, name.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The one activity of `pending` with the name `activity_name`.
+fn one_pending(
+    pending: &[(crate::types::ActivityExecId, &str)],
+    activity_name: &str,
+) -> ReplayedActivity {
+    let mut named = pending.iter().filter(|(_, name)| *name == activity_name);
+    match (named.next(), named.next()) {
+        (Some((id, _)), None) => ReplayedActivity::Pending(*id),
         (None, _) => ReplayedActivity::Settled,
         (Some(_), Some(_)) => ReplayedActivity::Ambiguous,
+    }
+}
+
+/// The activity of `history` that a replayed task of `activity_name` runs.
+///
+/// A dead letter names its activity, not its activity id. So a replayed
+/// task matches the one pending `ActivityScheduled` of the name. The
+/// Postgres worker matches a task row with no activity id in this way at
+/// its claim.
+#[must_use]
+pub fn replayed_activity(
+    history: &[crate::event::WorkflowEvent],
+    activity_name: &str,
+) -> ReplayedActivity {
+    one_pending(&pending_activities(history), activity_name)
+}
+
+/// One activity task row that the seal of a failed run closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedActivityTask {
+    /// The id of the task row.
+    pub task_id: Uuid,
+    /// The activity of the row. An earlier Postgres redrive wrote a row
+    /// with no activity id.
+    pub activity_id: Option<crate::types::ActivityExecId>,
+    /// The name of the activity.
+    pub activity_name: String,
+}
+
+/// The activity tasks of a run that a redrive brings back (issue #3095).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedrivePlan {
+    /// The activity id that the row of the dead letter records, if any.
+    pub recorded: Option<crate::types::ActivityExecId>,
+    /// The activity of the redriven dead letter. A recorded id wins over the
+    /// name, so the letter never runs another activity of the same name.
+    pub activity: ReplayedActivity,
+    /// The closed rows of the other pending activities.
+    pub siblings: Vec<Uuid>,
+}
+
+/// Whether the last failure of `history` is the quarantine that wrote the
+/// activity dead letter with `letter_error` (issue #3095).
+///
+/// A quarantine writes one error text to the dead letter and to
+/// `WorkflowFailed`, and the activity stays pending. An activity that used up
+/// its attempts settled, so the workflow code itself ended that run.
+#[must_use]
+pub fn is_activity_quarantine(
+    history: &[crate::event::WorkflowEvent],
+    plan: &RedrivePlan,
+    letter_error: &str,
+) -> bool {
+    plan.activity != ReplayedActivity::Settled
+        && history.iter().rev().find_map(|event| match event {
+            crate::event::WorkflowEvent::WorkflowFailed { error, .. } => Some(error.as_str()),
+            _ => None,
+        }) == Some(letter_error)
+}
+
+/// Plan the activity tasks of a redrive (issue #3095).
+///
+/// The seal of a run closes each open task row. The history still waits for
+/// these activities, so a reopened run needs one open row for each of them.
+/// `closed` holds the `FAILED` activity rows of the run, newest first.
+///
+/// `letter` is the original task id and the activity name of an activity
+/// dead letter. The redrive enqueues a new row for that activity. So the
+/// plan never brings back a closed row of it. An earlier redrive of the same
+/// activity can have left more than one such row.
+///
+/// A row with no activity id matches by name. It comes back only when one
+/// pending activity of the name has no other row. A guess could run a
+/// settled activity again.
+#[must_use]
+pub fn redrive_plan(
+    history: &[crate::event::WorkflowEvent],
+    letter: Option<(Uuid, &str)>,
+    closed: &[ClosedActivityTask],
+) -> RedrivePlan {
+    let mut pending = pending_activities(history);
+    let recorded = letter.and_then(|(task_id, _)| {
+        closed
+            .iter()
+            .find(|row| row.task_id == task_id)
+            .and_then(|row| row.activity_id)
+    });
+    let activity = match (recorded, letter) {
+        (Some(id), _) if pending.iter().any(|(other, _)| *other == id) => {
+            ReplayedActivity::Pending(id)
+        }
+        (Some(_), _) | (None, None) => ReplayedActivity::Settled,
+        (None, Some((_, name))) => one_pending(&pending, name),
+    };
+    if let ReplayedActivity::Pending(id) = activity {
+        pending.retain(|(other, _)| *other != id);
+    }
+    let others = || {
+        closed
+            .iter()
+            .filter(|row| letter.is_none_or(|(task_id, _)| row.task_id != task_id))
+    };
+    let mut siblings = Vec::new();
+    for row in others() {
+        if let Some(id) = row.activity_id
+            && let Some(at) = pending.iter().position(|(other, _)| *other == id)
+        {
+            pending.remove(at);
+            siblings.push(row.task_id);
+        }
+    }
+    for row in others().filter(|row| row.activity_id.is_none()) {
+        if let ReplayedActivity::Pending(id) = one_pending(&pending, &row.activity_name) {
+            pending.retain(|(other, _)| *other != id);
+            siblings.push(row.task_id);
+        }
+    }
+    RedrivePlan {
+        recorded,
+        activity,
+        siblings,
     }
 }
 
@@ -1319,7 +1445,10 @@ pub fn group_dead_letter_rows(
 
 #[cfg(test)]
 mod replayed_activity_tests {
-    use super::{ReplayedActivity, replayed_activity};
+    use super::{
+        ClosedActivityTask, ReplayedActivity, is_activity_quarantine, redrive_plan,
+        replayed_activity,
+    };
     use crate::event::WorkflowEvent;
     use crate::types::ActivityExecId;
 
@@ -1376,5 +1505,112 @@ mod replayed_activity_tests {
             replayed_activity(&history, "send"),
             ReplayedActivity::Ambiguous
         );
+    }
+
+    fn closed(activity_id: Option<ActivityExecId>, name: &str) -> ClosedActivityTask {
+        ClosedActivityTask {
+            task_id: uuid::Uuid::new_v4(),
+            activity_id,
+            activity_name: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_plan_brings_back_the_pending_siblings_only() {
+        let [poison, open, done] = [(); 3].map(|()| ActivityExecId::new());
+        let history = [
+            scheduled(poison, "poison"),
+            scheduled(open, "open"),
+            scheduled(done, "done"),
+            completed(done),
+        ];
+        let rows = [
+            closed(Some(done), "done"),
+            closed(Some(open), "open"),
+            closed(Some(poison), "poison"),
+        ];
+
+        let plan = redrive_plan(&history, Some((rows[2].task_id, "poison")), &rows);
+        assert_eq!(plan.activity, ReplayedActivity::Pending(poison));
+        assert_eq!(plan.siblings, [rows[1].task_id]);
+
+        // The dead letter of a workflow task brings back each pending one.
+        let plan = redrive_plan(&history, None, &rows);
+        assert_eq!(plan.siblings, [rows[1].task_id, rows[2].task_id]);
+    }
+
+    #[test]
+    fn a_plan_never_brings_back_an_older_row_of_the_letter() {
+        let poison = ActivityExecId::new();
+        let history = [scheduled(poison, "poison")];
+        // The first quarantine closed the row with the id. Its redrive wrote
+        // the row without one, and the second quarantine closed that row.
+        let rows = [closed(None, "poison"), closed(Some(poison), "poison")];
+        let plan = redrive_plan(&history, Some((rows[0].task_id, "poison")), &rows);
+        assert_eq!(plan.activity, ReplayedActivity::Pending(poison));
+        assert_eq!(plan.siblings, []);
+    }
+
+    #[test]
+    fn a_recorded_id_tells_two_activities_of_one_name_apart() {
+        let (first, second) = (ActivityExecId::new(), ActivityExecId::new());
+        let mut history = vec![scheduled(first, "send"), scheduled(second, "send")];
+        let rows = [closed(Some(first), "send"), closed(Some(second), "send")];
+        let letter = Some((rows[0].task_id, "send"));
+
+        let plan = redrive_plan(&history, letter, &rows);
+        assert_eq!(plan.activity, ReplayedActivity::Pending(first));
+        assert_eq!(plan.siblings, [rows[1].task_id]);
+
+        // A settled activity does not become the other one of its name.
+        history.push(completed(first));
+        let plan = redrive_plan(&history, letter, &rows);
+        assert_eq!(plan.recorded, Some(first));
+        assert_eq!(plan.activity, ReplayedActivity::Settled);
+        assert_eq!(plan.siblings, [rows[1].task_id]);
+    }
+
+    #[test]
+    fn a_row_with_no_id_comes_back_once_and_only_for_an_uncovered_activity() {
+        let (poison, sibling) = (ActivityExecId::new(), ActivityExecId::new());
+        let history = [scheduled(poison, "poison"), scheduled(sibling, "sibling")];
+        let rows = [
+            closed(None, "sibling"),
+            closed(None, "sibling"),
+            closed(Some(poison), "poison"),
+        ];
+        let letter = Some((rows[2].task_id, "poison"));
+        let plan = redrive_plan(&history, letter, &rows);
+        assert_eq!(plan.siblings, [rows[0].task_id]);
+
+        // The row that has the id wins.
+        let rows = [
+            rows[0].clone(),
+            closed(Some(sibling), "sibling"),
+            rows[2].clone(),
+        ];
+        let plan = redrive_plan(&history, letter, &rows);
+        assert_eq!(plan.siblings, [rows[1].task_id]);
+    }
+
+    #[test]
+    fn only_the_failure_of_the_letter_itself_is_a_quarantine() {
+        let poison = ActivityExecId::new();
+        let mut history = vec![
+            scheduled(poison, "poison"),
+            WorkflowEvent::workflow_failed("crashed".to_owned()),
+        ];
+        let letter = Some((uuid::Uuid::new_v4(), "poison"));
+        let plan = redrive_plan(&history, letter, &[]);
+        assert!(is_activity_quarantine(&history, &plan, "crashed"));
+        assert!(!is_activity_quarantine(&history, &plan, "other"));
+
+        // A settled activity did not end the run by a quarantine.
+        history.insert(1, completed(poison));
+        let plan = redrive_plan(&history, letter, &[]);
+        assert!(!is_activity_quarantine(&history, &plan, "crashed"));
+        // Neither did a workflow dead letter.
+        let plan = redrive_plan(&history, None, &[]);
+        assert!(!is_activity_quarantine(&history, &plan, "crashed"));
     }
 }
