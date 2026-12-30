@@ -531,7 +531,7 @@ pub(super) async fn process_activity_task(
     // The wait of an eager row starts at its write, before the dispatch.
     let local_wait = born_started
         .as_ref()
-        .map_or(dispatched_at.elapsed(), BornStarted::age);
+        .map_or_else(|| dispatched_at.elapsed(), BornStarted::age);
     let started = if let Some(born) = born_started {
         if born.is_late(task) {
             // A peer can hold the row by now, so the body must not run. The

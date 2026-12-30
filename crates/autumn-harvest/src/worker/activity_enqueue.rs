@@ -475,7 +475,12 @@ pub(super) fn build_activity_enqueue_plan(
 /// Returns the errors of [`build_activity_enqueue_plan`], an owner-fence
 /// error when this process no longer owns the decision, and a database error
 /// when a write fails.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+// significant_drop_tightening: the pipeline or the fallback takes `start`.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::significant_drop_tightening
+)]
 pub(super) async fn persist_scheduled_activities(
     conn: &mut AsyncPgConnection,
     registry: &HandlerRegistry,

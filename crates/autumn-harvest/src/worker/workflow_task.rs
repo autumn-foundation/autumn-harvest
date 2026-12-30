@@ -95,7 +95,13 @@ use std::time::Duration;
 /// propagate unchanged, so the dispatcher can reset or release the task. A
 /// database error propagates when a read or write fails outside the paths
 /// that durably fail the run.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+// significant_drop_tightening: `persistence` borrows the eager starts and
+// lives to the end of the persist.
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::significant_drop_tightening
+)]
 pub(super) async fn process_workflow_task(
     conn: &mut AsyncPgConnection,
     registry: &HandlerRegistry,

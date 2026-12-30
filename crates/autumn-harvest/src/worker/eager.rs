@@ -408,16 +408,20 @@ impl EagerCycle {
             start_to_close: std(row.start_to_close),
             heartbeat_timeout: std(row.heartbeat_timeout),
         };
-        needs.refusal().or_else(|| match gate {
+        let held = match gate {
             None => Some(Refusal::NoCapacity),
-            Some(gate) => (!gate.admits(name)).then_some(Refusal::Held),
-        })
+            Some(gate) if gate.admits(name) => None,
+            Some(_) => Some(Refusal::Held),
+        };
+        needs.refusal().or(held)
     }
 
     /// Keep the rows that the open transaction started.
     ///
     /// `queued` is true when the decision also wrote a row to claim, or when
     /// a wake raced the park.
+    // significant_drop_tightening: the state takes the held rows.
+    #[allow(clippy::significant_drop_tightening)]
     pub(super) fn hold(
         &self,
         picked: Picked,
@@ -465,6 +469,8 @@ impl EagerCycle {
     ///
     /// It has no `.await`, so a cancel cannot come between the reply and the
     /// hand-over.
+    // significant_drop_tightening: the loop consumes the state.
+    #[allow(clippy::significant_drop_tightening)]
     pub(super) fn committed(&self) {
         let state = std::mem::take(&mut *self.lock());
         for outcome in state.outcomes {
@@ -539,6 +545,8 @@ pub(super) struct EagerStart {
 }
 
 impl Drop for EagerStart {
+    // significant_drop_tightening: the spawned future takes `starts`.
+    #[allow(clippy::significant_drop_tightening)]
     fn drop(&mut self) {
         if let Some(permit) = self.permit.take() {
             drop(permit);

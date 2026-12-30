@@ -679,6 +679,9 @@ impl Worker {
     /// A Postgres claim that a peer can add to wakes one follower through
     /// `more_work`.
     /// See [`Self::run_claim_followers`].
+    // significant_drop_tightening: `capacity` borrows the worker, and one
+    // branch of the wait consumes it.
+    #[allow(clippy::significant_drop_tightening)]
     async fn run_poll_loop_multi(
         &self,
         shard_targets: Vec<(crate::types::ShardId, DbPool)>,

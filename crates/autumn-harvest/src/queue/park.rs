@@ -147,11 +147,11 @@ pub async fn send_fenced_park(
 
     let mut shared = shared;
     let task_id = fence.claim.task_id;
-    let timeout = sticky.map(|hint| hint.chrono_timeout()).transpose()?;
+    let timeout = sticky.map(StickyHint::chrono_timeout).transpose()?;
     let parked: Option<Parked> = diesel::sql_query(FENCED_PARK_SQL)
         .bind::<diesel::sql_types::Uuid, _>(task_id)
         .bind::<Nullable<Text>, _>(sticky.map(|hint| hint.worker_id))
-        .bind::<Nullable<Interval>, _>(timeout.map(|timeout| timeout.to_pg_interval()))
+        .bind::<Nullable<Interval>, _>(timeout.map(ToPgInterval::to_pg_interval))
         .bind::<Text, _>(&fence.claim.worker_id)
         .bind::<Integer, _>(fence.claim.attempt)
         .bind::<Integer, _>(fence.crash_strikes)

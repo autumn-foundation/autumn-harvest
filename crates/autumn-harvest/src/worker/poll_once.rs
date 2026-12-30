@@ -534,7 +534,7 @@ impl Worker {
     /// row was never in the queue, so it says nothing to the slot tuner. Its
     /// start is in history, so shutdown does not give its claim back. The
     /// body runs, and the drain waits for it.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub(super) fn dispatch_task(
         &self,
         task: TaskQueueItem,

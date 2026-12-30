@@ -97,6 +97,7 @@ pub const MAX_CANCELLATION_GRACE_PERIOD: Duration = Duration::from_hours(24);
 /// Built from [`WorkerConfig`] (the user-facing builder) via `From`, which
 /// auto-generates a unique worker ID.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // Each flag is one setting.
 pub struct WorkerRuntimeConfig {
     /// Unique identifier for this worker instance.
     pub worker_id: String,

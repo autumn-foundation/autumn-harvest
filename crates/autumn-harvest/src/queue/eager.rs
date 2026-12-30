@@ -24,7 +24,8 @@ pub struct QueueGate {
 
 impl QueueGate {
     /// The gate of `queue`. `paused` names the activity types on hold.
-    pub(crate) const fn new(queue: String, open: bool, paused: Vec<String>) -> Self {
+    #[must_use]
+    pub const fn new(queue: String, open: bool, paused: Vec<String>) -> Self {
         Self {
             queue,
             open,
@@ -41,14 +42,14 @@ impl QueueGate {
 
 /// The reply of [`read_queue_gate`].
 #[derive(Debug, diesel::QueryableByName)]
-pub(crate) struct QueueGateRow {
+pub struct QueueGateRow {
     /// The queue has no pause, and the run is `RUNNING` with no passed
     /// deadline.
     #[diesel(sql_type = diesel::sql_types::Bool)]
-    pub(crate) open: bool,
+    pub open: bool,
     /// The paused activity types.
     #[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Text>)]
-    pub(crate) paused: Vec<String>,
+    pub paused: Vec<String>,
 }
 
 /// SQL for [`read_queue_gate`].
@@ -74,7 +75,7 @@ const QUEUE_GATE_SQL: &str = "SELECT \
 /// # Errors
 ///
 /// Returns [`crate::error::HarvestError::Database`] on query failure.
-pub(crate) async fn read_queue_gate(
+pub async fn read_queue_gate(
     shared: &AsyncPgConnection,
     queue: &str,
     exec_id: ExecutionId,
