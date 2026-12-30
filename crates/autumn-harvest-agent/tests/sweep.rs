@@ -998,3 +998,29 @@ async fn a_pin_with_no_stored_version_fails_before_any_model_call() {
     }
     assert_eq!(model.requests().len(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_is_too_large_to_score_marks_its_row() {
+    let (_dir, db) = fresh_db();
+    // The score input holds the item and the answer. Each fits the activity
+    // cap, and both do not.
+    let text = "x".repeat(60_000);
+    let long = "y".repeat(usize::try_from(DEFAULT_MAX_ACTIVITY_INPUT_BYTES).unwrap() - 40_000);
+    let model = TryFnModel::new(move |request: &ChatRequest| {
+        let large = item_of(request).starts_with('x');
+        answer(if large { &long } else { "4" }, 5)
+    });
+    let mut rt = runtime(&db, harness(model));
+    let items = vec![SweepItem::new(text), SweepItem::new("2").expected("3")];
+    let input = SweepInput::new(
+        KIND,
+        SweepItems::inline(items),
+        SampleStrategy::single(),
+        exact(),
+    );
+    let report = sweep_report(drive(&mut rt, &input).await);
+    let faulted: Vec<bool> = report.rows.iter().map(|row| row.faulted).collect();
+    assert_eq!(faulted, [true, false], "{:?}", report.rows[0].verdict);
+    let reason = format!("{:?}", report.rows[0].verdict);
+    assert!(reason.contains("too large"), "{reason}");
+}

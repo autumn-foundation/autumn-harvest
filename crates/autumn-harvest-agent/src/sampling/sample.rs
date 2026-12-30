@@ -578,6 +578,10 @@ pub struct SampleDraw {
     /// epoch milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_until_ms: Option<i64>,
+    /// Whether the score input was too large to record, so no scorer read
+    /// the answer (issue #3099). The verdict is then a reject.
+    #[serde(default, skip_serializing_if = "crate::types::is_false")]
+    pub unscored: bool,
 }
 
 /// The result of one `agent_sample` run.
@@ -1645,6 +1649,7 @@ async fn score_draw(
 ) -> Result<(Scored, Option<SampleStop>), String> {
     let unscored = |reason: &str| (Verdict::reject(reason), TokenUsage::default(), 0);
     let mut stop = None;
+    let mut too_large = false;
     let (verdict, usage, cost) = if report.stop == AgentStop::Failed {
         unscored("the draw failed, so the run did not score it")
     } else if report.stop == AgentStop::BudgetExceeded {
@@ -1672,6 +1677,7 @@ async fn score_draw(
             Err(err) => return Err(err.to_string()),
         }
     } else {
+        too_large = true;
         unscored("the score input is too large to record")
     };
     let record = SampleDraw {
@@ -1685,6 +1691,7 @@ async fn score_draw(
         cost_usd_micros: report.cost_usd_micros.saturating_add(cost),
         beam: None,
         parked_until_ms: report.parked_until_ms,
+        unscored: too_large,
     };
     let one = Scored {
         record,
@@ -1750,6 +1757,7 @@ async fn vote_draw(
         beam: None,
         model: None,
         parked_until_ms: report.parked_until_ms,
+        unscored: false,
     };
     let scored = Scored {
         record,
@@ -2110,6 +2118,7 @@ mod tests {
                 fate: BeamFate::Pruned,
             }),
             parked_until_ms: None,
+            unscored: false,
         };
         Scored {
             record,

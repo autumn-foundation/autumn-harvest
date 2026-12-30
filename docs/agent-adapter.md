@@ -4549,8 +4549,8 @@ let input = SweepInput::new("researcher", items, SampleStrategy::single(), score
 - `draws`, `usage` and `cost_usd_micros`: the spend of the item tree,
   judge calls included;
 - `revision` and `overlay_version`: the configuration of the child;
-- `faulted`: whether a draw or its score failed. The verdict then says
-  nothing about the answer;
+- `faulted`: whether a draw or its score failed, or an answer was too
+  large to score. The verdict then says nothing about the answer;
 - `error`: the error of a child that failed in the engine. The sweep goes
   on after a failed child.
 

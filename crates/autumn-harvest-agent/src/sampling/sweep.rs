@@ -315,8 +315,8 @@ pub struct SweepRow {
     /// child. `None` is the bare profile, or no child report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_version: Option<OverlayVersion>,
-    /// Whether a draw failed or its score failed (issue #3099). The verdict
-    /// then says nothing about the answer. A provider outage gives a reject,
+    /// Whether a draw or its score failed, or no scorer could read an answer
+    /// (issue #3099). The verdict then says nothing about the answer. A provider outage gives a reject,
     /// as a wrong answer does.
     #[serde(default, skip_serializing_if = "crate::types::is_false")]
     pub faulted: bool,
@@ -768,7 +768,7 @@ fn row_of(item: u32, result: Result<Value, String>) -> (SweepRow, bool) {
             || report
                 .draws
                 .iter()
-                .any(|draw| draw.stop == AgentStop::Failed),
+                .any(|draw| draw.stop == AgentStop::Failed || draw.unscored),
         flow_labels: report.flow_labels.clone(),
     };
     (row, report.refused)
@@ -1096,6 +1096,9 @@ mod tests {
         };
         assert!(!row("completed", &rejected).faulted, "a wrong answer");
         assert!(row("score_failed", &rejected).faulted);
+        let mut unscored = rejected.clone();
+        unscored["unscored"] = serde_json::json!(true);
+        assert!(row("completed", &unscored).faulted);
         let mut failed = rejected;
         failed["stop"] = serde_json::json!("failed");
         assert!(row("completed", &failed).faulted);
