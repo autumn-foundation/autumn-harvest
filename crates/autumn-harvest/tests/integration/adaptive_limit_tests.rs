@@ -420,6 +420,7 @@ fn build_worker_polling(
                 claim_slots_per_shard: None,
                 claim_batch_max: None,
                 claim_lean: true,
+                eager_activity_start: true,
                 poll_interval,
                 shutdown_timeout: Duration::from_secs(5),
                 cancellation_grace_period: Duration::from_secs(1),

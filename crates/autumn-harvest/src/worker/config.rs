@@ -136,6 +136,9 @@ pub struct WorkerRuntimeConfig {
     /// batch claim sends no lean statement. See
     /// [`crate::builder::WorkerConfig::with_claim_lean`].
     pub claim_lean: bool,
+    /// Whether a decision starts its activities at once on this worker. See
+    /// [`crate::builder::WorkerConfig::with_eager_activity_start`].
+    pub eager_activity_start: bool,
     /// Interval between queue poll attempts when idle.
     pub poll_interval: Duration,
     /// Interval of the database gauge samplers (issue #2668). The value
@@ -464,6 +467,7 @@ impl From<WorkerConfig> for WorkerRuntimeConfig {
             claim_slots_per_shard: cfg.claim_slots_per_shard,
             claim_batch_max: cfg.claim_batch_max,
             claim_lean: cfg.claim_lean,
+            eager_activity_start: cfg.eager_activity_start,
             poll_interval: DEFAULT_WORKER_POLL_INTERVAL,
             gauge_sample_interval: cfg.gauge_sample_interval,
             shutdown_timeout: cfg.shutdown_timeout,

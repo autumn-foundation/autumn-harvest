@@ -158,6 +158,8 @@ pub struct WorkerConfigView {
     /// Whether a claim of one row sends the lean claim statement first. A
     /// batch claim sends no lean statement.
     pub claim_lean: bool,
+    /// Whether a decision starts its activities at once on this worker.
+    pub eager_activity_start: bool,
     /// Worker poll interval, milliseconds.
     pub poll_interval_ms: u64,
     /// Population sampler interval, milliseconds (issue #2668).
@@ -446,6 +448,7 @@ impl WorkerConfigView {
             claim_slots_per_shard,
             claim_batch_max,
             claim_lean,
+            eager_activity_start,
             shutdown_timeout,
             workflow_cache_size,
             workflow_cache_bytes,
@@ -510,6 +513,7 @@ impl WorkerConfigView {
             claim_slots_per_shard: claim_slots_per_shard.map(std::num::NonZeroU16::get),
             claim_batch_max: claim_batch_max.map(std::num::NonZeroU8::get),
             claim_lean: *claim_lean,
+            eager_activity_start: *eager_activity_start,
             poll_interval_ms: dur_ms(poll_interval),
             gauge_sample_interval_ms: dur_ms(*gauge_sample_interval),
             shutdown_timeout_ms: dur_ms(*shutdown_timeout),

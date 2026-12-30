@@ -262,6 +262,7 @@ async fn test_delayed_start_no_premature_dispatch() {
                 claim_slots_per_shard: None,
                 claim_batch_max: None,
                 claim_lean: true,
+                eager_activity_start: true,
                 poll_interval: Duration::from_millis(50),
                 shutdown_timeout: Duration::from_secs(1),
                 cancellation_grace_period: Duration::from_secs(1),

@@ -1721,6 +1721,7 @@ fn build_worker(queue: &str, registry: Arc<HandlerRegistry>) -> Arc<Worker> {
                 claim_slots_per_shard: None,
                 claim_batch_max: None,
                 claim_lean: true,
+                eager_activity_start: true,
                 poll_interval: Duration::from_millis(10),
                 shutdown_timeout: Duration::from_secs(5),
                 cancellation_grace_period: Duration::from_secs(1),
