@@ -204,10 +204,10 @@ fn registered(
     bool,
 )> {
     let catalog = handle.catalog();
-    let info = catalog
-        .workflows
-        .iter()
-        .find(|info| info.name == workflow_name);
+    // A stored DAG type runs on its trampoline. Its overrides stay keyed by
+    // the requested name.
+    let handler = autumn_harvest::workflow_table::handler_name(workflow_name);
+    let info = catalog.workflows.iter().find(|info| info.name == handler);
     let is_dag = catalog.dags.iter().any(|dag| dag.name == workflow_name);
     let code = code_fields(info, is_dag)?;
     Some((code, CodePolicies::of(info), is_dag))

@@ -118,6 +118,21 @@ pub const OP_AGENT_PROFILE_POLICY_SET: &str = "agent_profile.policy_set";
 ///
 /// The row has the same form as [`OP_AGENT_PROFILE_POLICY_SET`].
 pub const OP_AGENT_PROFILE_POLICY_RESET: &str = "agent_profile.policy_reset";
+/// Audit operation: Published a stored DAG version (issue #3269).
+///
+/// The target id is the DAG name. A succeeded row keeps the hash, and
+/// `activated` when the request also moved the active pointer.
+pub const OP_STORED_DAG_PUBLISH: &str = "stored_dag.publish";
+/// Audit operation: Moved the active pointer of a stored DAG name (issue
+/// #3269).
+///
+/// The target id is the DAG name. A succeeded row keeps both hashes.
+pub const OP_STORED_DAG_ACTIVATE: &str = "stored_dag.activate";
+/// Audit operation: Rolled a stored DAG name back to the version that was
+/// active before the last move (issue #3269).
+///
+/// The row has the same form as [`OP_STORED_DAG_ACTIVATE`].
+pub const OP_STORED_DAG_ROLLBACK: &str = "stored_dag.rollback";
 /// Audit operation: Created a new workflow schedule.
 pub const OP_SCHEDULE_CREATE: &str = "schedule.create";
 /// Audit operation: Edited an existing workflow schedule in place (issue #771).
@@ -343,6 +358,8 @@ pub const TARGET_AGENT_KIND: &str = "agent_kind";
 pub const TARGET_TLS_POLICY: &str = "tls_policy";
 /// Audit target type: the overlay pointer of one agent kind (issue #2374).
 pub const TARGET_AGENT_PROFILE: &str = "agent_profile";
+/// Audit target type: the versions of one stored DAG name (issue #3269).
+pub const TARGET_STORED_DAG: &str = "stored_dag";
 
 // ── Status constants ──────────────────────────────────────────────────────────
 
@@ -636,6 +653,19 @@ pub const CLASSIFIED_ROUTES: &[(&str, RouteClass)] = &[
         "GET /agents/{kind}/profile/policy/changes",
         RouteClass::ReadOnly,
     ),
+    // Stored DAG versions (issue #3269). The check writes nothing. The three
+    // writes are in ADMIN_SCOPE_ROUTES too.
+    ("GET /stored-dags", RouteClass::ReadOnly),
+    ("POST /stored-dags/check", RouteClass::ReadOnly),
+    ("POST /stored-dags", RouteClass::Mutating),
+    ("GET /stored-dags/{name}", RouteClass::ReadOnly),
+    (
+        "GET /stored-dags/{name}/versions/{hash}",
+        RouteClass::ReadOnly,
+    ),
+    ("GET /stored-dags/{name}/activations", RouteClass::ReadOnly),
+    ("POST /stored-dags/{name}/activate", RouteClass::Mutating),
+    ("POST /stored-dags/{name}/rollback", RouteClass::Mutating),
     ("GET /admin/history/exports", RouteClass::ReadOnly),
     ("GET /admin/history/export-sample", RouteClass::ReadOnly),
     ("GET /admin/external-handoffs", RouteClass::ReadOnly),
@@ -1060,6 +1090,10 @@ pub const ADMIN_SCOPE_ROUTES: &[&str] = &[
     "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}",
     "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/undo/{signal_name}",
     AGENT_COMPENSATION_ROUTE,
+    // A stored DAG version can run SQL and HTTP steps (issue #3269).
+    "POST /stored-dags",
+    "POST /stored-dags/{name}/activate",
+    "POST /stored-dags/{name}/rollback",
 ];
 
 /// The post-terminal undo route of an agent run tree (issue #3049).
@@ -1124,6 +1158,9 @@ pub const AUDITED_OPERATIONS: &[&str] = &[
     OP_AGENT_PROFILE_ROLLBACK,
     OP_AGENT_PROFILE_POLICY_SET,
     OP_AGENT_PROFILE_POLICY_RESET,
+    OP_STORED_DAG_PUBLISH,
+    OP_STORED_DAG_ACTIVATE,
+    OP_STORED_DAG_ROLLBACK,
     OP_SCHEDULE_CREATE,
     OP_SCHEDULE_UPDATE,
     OP_SCHEDULE_PAUSE,
@@ -1361,6 +1398,12 @@ pub const EXCLUDED_ROUTES: &[&str] = &[
     "GET /admin/schedules/{id}/preview",
     "POST /admin/schedules/preview",
     "GET /admin/schedules/herd",
+    // Stored DAG reads and the check, which writes nothing (issue #3269).
+    "GET /stored-dags",
+    "POST /stored-dags/check",
+    "GET /stored-dags/{name}",
+    "GET /stored-dags/{name}/versions/{hash}",
+    "GET /stored-dags/{name}/activations",
     "GET /calendars",
     "GET /calendars/{name}",
     "GET /workers/{worker_id}/pinned",
@@ -1560,6 +1603,21 @@ pub const ALL_MUTATION_ROUTES: &[(&str, Option<&str>)] = &[
         Some(OP_AGENT_PROFILE_POLICY_RESET),
     ),
     ("GET /agents/{kind}/profile/policy/changes", None),
+    // Stored DAG versions (issue #3269).
+    ("GET /stored-dags", None),
+    ("POST /stored-dags/check", None),
+    ("POST /stored-dags", Some(OP_STORED_DAG_PUBLISH)),
+    ("GET /stored-dags/{name}", None),
+    ("GET /stored-dags/{name}/versions/{hash}", None),
+    ("GET /stored-dags/{name}/activations", None),
+    (
+        "POST /stored-dags/{name}/activate",
+        Some(OP_STORED_DAG_ACTIVATE),
+    ),
+    (
+        "POST /stored-dags/{name}/rollback",
+        Some(OP_STORED_DAG_ROLLBACK),
+    ),
     ("GET /admin/history/exports", None),
     ("GET /admin/history/export-sample", None),
     ("GET /admin/external-handoffs", None),

@@ -665,7 +665,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
 
     // The canary goes in after the MCP and webhook routes read the
     // workflows, so neither one serves a probe.
-    builder = with_canary(builder, api_state.canary_config().as_ref());
+    builder = with_late_workflows(builder, &api_state);
     let start_parts = StartParts::take(&mut builder, metrics, cost_deferral, per_tenant);
 
     let slot = Arc::new(Mutex::new(Slot {
@@ -715,6 +715,13 @@ pub(crate) fn open_reader(
 
 /// `builder` with the probes of the synthetic canary `cfg`, if any.
 ///
+/// The canary and stored DAGs register their workflows after the app ones.
+/// Stored DAGs read the control file (issue #3269).
+fn with_late_workflows(builder: HarvestBuilder, api_state: &HarvestApiState) -> HarvestBuilder {
+    let builder = with_canary(builder, api_state.canary_config().as_ref());
+    crate::stored_dag_api::wire(builder, api_state)
+}
+
 /// The canary registers its probe workflows, its activity, its schedules
 /// and a retention override, as on Postgres. Each schedule has the single
 /// writer shape, so the probe starts on its probe queue in the file.
@@ -1663,6 +1670,8 @@ async fn install_control_stores(
     let auth_store = Arc::new(stores.auth);
     api_state.install_sqlite_auth_store(Arc::clone(&auth_store));
     api_state.install_sqlite_sampling_store(Arc::new(stores.sampling));
+    #[cfg(feature = "stored-dags")]
+    api_state.install_sqlite_dag_store(Arc::new(stores.dags));
     keep_tls_refresh(slot, &auth_store, api_state);
     Ok(auth_store)
 }
@@ -2850,6 +2859,9 @@ struct ControlStores {
     auth: autumn_harvest_sqlite::SqliteAuthStore,
     /// The store of the sampling policy routes.
     sampling: autumn_harvest_agent::sampling::SqliteSamplingPolicyStore,
+    /// The store of the stored DAG routes (issue #3269).
+    #[cfg(feature = "stored-dags")]
+    dags: autumn_harvest_sqlite::SqliteDagStore,
 }
 
 /// The answer of an open of the control file.
@@ -3073,9 +3085,18 @@ async fn open_control_stores(
                     path.display()
                 )
             })?;
+        #[cfg(feature = "stored-dags")]
+        let dags = autumn_harvest_sqlite::SqliteDagStore::open(&path).map_err(|error| {
+            format!(
+                "cannot open the stored DAG store on {}: {error}",
+                path.display()
+            )
+        })?;
         Ok::<_, String>(ControlStores {
             auth: auth_store,
             sampling,
+            #[cfg(feature = "stored-dags")]
+            dags,
         })
     })
     .await

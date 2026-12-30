@@ -98,6 +98,10 @@ oidc = ["autumn-web/oauth2"]
 # build. See `docs/sqlite-plugin.md`. The agent store of the sampling policy
 # routes then lives in the Harvest file too.
 sqlite = ["autumn-web/sqlite", "dep:autumn-harvest-sqlite", "autumn-harvest-agent/sqlite"]
+# Stored DAGs (issue #3269): the `/stored-dags` routes, the trampoline
+# workflow and the resolve activity. Rhai links `smartstring`, so the feature
+# is off by default. Without it, each `/stored-dags` route answers 404.
+stored-dags = ["autumn-harvest/stored-dags", "autumn-harvest-sqlite?/stored-dags"]
 
 
 [dependencies]
@@ -328,6 +332,16 @@ required-features = ["sqs"]
 
 # `HarvestPlugin` on the SQLite backend, end to end (issue #2467). It needs no
 # Postgres and no Docker. CI runs it in the `sqlite-plugin` job.
+[[test]]
+name = "stored_dags_integration"
+path = "tests/stored_dags_integration.rs"
+required-features = ["stored-dags"]
+
+[[test]]
+name = "sqlite_plugin_stored_dags"
+path = "tests/sqlite_plugin_stored_dags.rs"
+required-features = ["sqlite", "stored-dags"]
+
 [[test]]
 name = "sqlite_plugin"
 required-features = ["sqlite"]

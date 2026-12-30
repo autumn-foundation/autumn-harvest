@@ -250,7 +250,7 @@ pub(super) fn plain_workflow_refusal(
         .dags
         .iter()
         .any(|dag| dag.name == workflow_name);
-    if !is_dag && !handle.workflow_names().iter().any(|n| n == workflow_name) {
+    if !is_dag && !handle.serves_workflow(workflow_name) {
         let error = AutumnError::not_found_msg(format!("workflow '{workflow_name}'"));
         return Some(("workflow not registered", error));
     }
