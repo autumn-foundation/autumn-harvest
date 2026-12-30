@@ -138,12 +138,15 @@ async fn check_continue_as_new_type<'a>(
 ) -> HarvestResult<Result<ContinueAsNewTypeCheck<'a>, String>> {
     let error = match classify_continue_as_new_target(registry, new_workflow_type) {
         Ok(ContinueAsNewTypeCheck::CrossType(info)) => {
+            // A stored DAG name resolves to the trampoline `info`. The successor
+            // row keeps the requested type, so each check keys on that type.
+            let target = new_workflow_type.unwrap_or(info.name);
             // Routing first (PR #1159). The slot resolution below can only see the
             // shard of the predecessor. So it is only sound once the target key is
             // known to route to that same shard.
             if let Err(error) = reject_cross_shard_continue_as_new(
                 conn,
-                info.name,
+                target,
                 &execution.workflow_name,
                 &execution.workflow_id,
                 execution.shard_id,
@@ -152,13 +155,13 @@ async fn check_continue_as_new_type<'a>(
             {
                 error
             } else if let Err(error) = classify_successor_deadline_representable(
-                info.name,
+                target,
                 // Judge the EFFECTIVE timeout (post-ceiling), which matches what
                 // `resolve_continue_as_new_successor_defaults` stores. Otherwise a
                 // configured ceiling that makes the declaration valid would still be
                 // rejected. Issue #2387: judge the operator override too.
                 registry
-                    .apply_run_defaults(info.name, info.execution_timeout, None)
+                    .apply_run_defaults(target, info.execution_timeout, None)
                     .0
                     .and_then(|d| jiff::SignedDuration::try_from(d).ok())
                     .map(|t| {
@@ -176,7 +179,7 @@ async fn check_continue_as_new_type<'a>(
                 // free it. Resolve that slot now, in the same transaction. Then a
                 // collision is an actionable terminal failure, not a bare Postgres unique
                 // violation that rolls the whole cycle back.
-                match resolve_successor_slot(conn, info.name, &execution.workflow_id, execution.id)
+                match resolve_successor_slot(conn, target, &execution.workflow_id, execution.id)
                     .await?
                 {
                     Ok(resolved) => {
@@ -387,8 +390,9 @@ pub(super) fn continue_as_new_certainly_redirects(
         Ok(ContinueAsNewTypeCheck::SameType) => return false,
         Ok(ContinueAsNewTypeCheck::CrossType(info)) => info,
     };
+    let target = new_workflow_type.unwrap_or(target_info.name);
     let effective_timeout = registry
-        .apply_run_defaults(target_info.name, target_info.execution_timeout, None)
+        .apply_run_defaults(target, target_info.execution_timeout, None)
         .0
         .and_then(|d| jiff::SignedDuration::try_from(d).ok())
         .map(|t| {
@@ -397,12 +401,8 @@ pub(super) fn continue_as_new_certainly_redirects(
                 .and_then(|d| jiff::SignedDuration::try_from(d).ok())
                 .map_or(t, |ceiling| t.min(ceiling))
         });
-    if classify_successor_deadline_representable(
-        target_info.name,
-        effective_timeout,
-        jiff::Timestamp::now(),
-    )
-    .is_err()
+    if classify_successor_deadline_representable(target, effective_timeout, jiff::Timestamp::now())
+        .is_err()
     {
         return true;
     }
@@ -1091,8 +1091,11 @@ pub(super) async fn persist_workflow_continue_as_new_with_verdict(
     // the values of its run, as before.
     let target_info = target_info.map(|info| {
         let mut effective = info.clone();
-        (effective.execution_timeout, effective.sla) =
-            registry.apply_run_defaults(info.name, info.execution_timeout, info.sla);
+        (effective.execution_timeout, effective.sla) = registry.apply_run_defaults(
+            new_workflow_type.as_deref().unwrap_or(info.name),
+            info.execution_timeout,
+            info.sla,
+        );
         effective
     });
     let defaults = resolve_continue_as_new_successor_defaults(

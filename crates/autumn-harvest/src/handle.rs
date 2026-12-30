@@ -881,7 +881,7 @@ impl WorkflowHandleClient {
         let shard = self.resolve_transactional_shard(&options);
         let exec_id = ExecutionId::new_for_shard(shard);
         let queue_name = self.resolve_transactional_queue_name(&options);
-        let defaults = self.resolve_transactional_start_defaults(info, &input);
+        let defaults = self.resolve_transactional_start_defaults(workflow_name, info, &input);
 
         let params = self.build_transactional_start_params(
             TransactionalStartIdentity {
@@ -1243,13 +1243,17 @@ impl WorkflowHandleClient {
 
     /// Resolve every `WorkflowInfo`-derived and client-ceiling default for a
     /// transactional start (issue #763), like `POST /workflows/{name}/start`.
+    ///
+    /// Overrides key on `workflow_name`, the requested type. A stored DAG
+    /// name resolves to the trampoline `info`, but its overrides keep its name.
     fn resolve_transactional_start_defaults(
         &self,
+        workflow_name: &str,
         info: &crate::info::WorkflowInfo,
         input: &Value,
     ) -> ResolvedStartDefaults {
         // Issue #2407: an operator override wins over the declared limit.
-        let policy = self.apply_concurrency_run_default(info.name, info.concurrency);
+        let policy = self.apply_concurrency_run_default(workflow_name, info.concurrency);
         let concurrency_key = policy
             .as_ref()
             .and_then(|policy| crate::concurrency::resolve_concurrency_key(policy.key_expr, input));
@@ -1262,7 +1266,7 @@ impl WorkflowHandleClient {
 
         // Issue #2387: an operator override wins over the declared value.
         let (execution_timeout, sla) =
-            self.apply_run_defaults(info.name, info.execution_timeout, info.sla);
+            self.apply_run_defaults(workflow_name, info.execution_timeout, info.sla);
         let execution_timeout = execution_timeout.and_then(crate::time::from_std_bounded);
         // Effective SLA clamped to at most the hard execution timeout, mirroring
         // the HTTP start route's resolution (never a soft deadline past the hard
@@ -1272,7 +1276,7 @@ impl WorkflowHandleClient {
             .map(|sla| execution_timeout.map_or(sla, |hard| sla.min(hard)));
         // Issue #2406: the operator override of the chain cap wins too.
         let chain_execution_timeout = self
-            .apply_chain_run_default(info.name, info.chain_execution_timeout)
+            .apply_chain_run_default(workflow_name, info.chain_execution_timeout)
             .and_then(crate::time::from_std_bounded);
         let max_workflow_input_bytes = self.max_workflow_input_bytes(info.max_input_bytes);
         let max_workflow_execution_timeout_ceiling = self
@@ -2853,6 +2857,44 @@ mod tests {
             Some(hour),
             "another type keeps its declared value"
         );
+    }
+
+    /// A transactional start of a stored DAG name takes the overrides of that
+    /// name, not those of the trampoline type.
+    #[cfg(feature = "stored-dags")]
+    #[test]
+    fn a_stored_dag_start_takes_the_overrides_of_its_name() {
+        let hour = Duration::from_secs(3600);
+        let cache = Arc::new(crate::run_defaults::RunDefaultsCache::new());
+        cache.write_through(
+            "harvest_stored_dag@nightly",
+            crate::run_defaults::RunDefaultFields {
+                execution_timeout: Some(2 * hour),
+                sla: Some(hour / 2),
+                chain_execution_timeout: Some(3 * hour),
+                ..crate::run_defaults::RunDefaultFields::default()
+            },
+        );
+        let client = residency_client().with_run_defaults(cache);
+        let info = crate::stored_dag::workflow_info();
+        let input = serde_json::json!({});
+        let named = client.resolve_transactional_start_defaults(
+            "harvest_stored_dag@nightly",
+            &info,
+            &input,
+        );
+        assert_eq!(
+            named.execution_timeout,
+            crate::time::from_std_bounded(2 * hour)
+        );
+        assert_eq!(named.sla, crate::time::from_std_bounded(hour / 2));
+        assert_eq!(
+            named.chain_execution_timeout,
+            crate::time::from_std_bounded(3 * hour)
+        );
+        let other =
+            client.resolve_transactional_start_defaults("harvest_stored_dag@weekly", &info, &input);
+        assert_ne!(other.execution_timeout, named.execution_timeout);
     }
 
     /// Issue #2407: the typed stubs and the transactional start resolve the
