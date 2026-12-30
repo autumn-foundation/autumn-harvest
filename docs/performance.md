@@ -3213,6 +3213,10 @@ standalone note rather than part of the claim-path attribution table above:
   replay was quadratic: 52.16% of all `Ir` of the signal inbox at N=400.
   An index by timer id and signal name answers it now: -50.91% `Ir` for the
   inbox, -30.38% for the child runs, -18.80% for a poller.
+* [`docs/performance-race-timer-teardown.md`](performance-race-timer-teardown.md)
+  — the same runs, and the deadline timers of their past races. Each decision
+  deleted each of them again, one statement per race: 16.34% of all `Ir` of
+  the signal inbox at N=400, and one round trip per race on Postgres.
 * [`docs/performance-child-fan-out-drive.md`](performance-child-fan-out-drive.md)
   — a parent that starts N child runs and joins them, on `SqliteRuntime`.
   Each parent cycle checked each open child again, and wrote nothing: up to

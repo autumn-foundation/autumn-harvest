@@ -161,6 +161,28 @@ fn parent_two_sequential(ctx: &WorkflowContext, _input: Value) -> WfFuture<'_> {
     })
 }
 
+/// Races of [`parent_many_sequential`].
+const MANY_RACES: usize = 30;
+
+/// Runs [`MANY_RACES`] children one after the other, with a deadline on each.
+fn parent_many_sequential(ctx: &WorkflowContext, _input: Value) -> WfFuture<'_> {
+    Box::pin(async move {
+        let mut won = 0;
+        for i in 0..MANY_RACES {
+            let child = ctx
+                .spawn_child_workflow_timeout(
+                    "child_wf",
+                    serde_json::json!(i),
+                    std::time::Duration::from_secs(3600),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            won += usize::from(child.is_some());
+        }
+        Ok(serde_json::json!(won))
+    })
+}
+
 /// Poll the parent's children until exactly `expected` exist and the child at
 /// `idx` reaches `state`, or panic after ~10s. Returns the children snapshot.
 async fn wait_for_child_state(
@@ -367,6 +389,42 @@ async fn two_sequential_child_timeouts_resolve_independently() {
     assert_eq!(
         hung.state, "CANCELLED",
         "the timed-out child must be sealed CANCELLED"
+    );
+}
+
+/// Each decision replays every past race and tears its deadline down again.
+/// `docs/performance-race-timer-teardown.md` counts the statements of this run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn many_sequential_child_timeouts_leave_no_deadline_behind() {
+    let (database_url, _guard) = setup_test_database_url_or_env().await;
+    let mut conn = <AsyncPgConnection as AsyncConnection>::establish(&database_url)
+        .await
+        .expect("connect");
+
+    let exec_id = insert_workflow_execution(&mut conn).await;
+    enqueue_started_workflow_task(&mut conn, exec_id, Value::Null).await;
+
+    let worker = build_runtime_worker(
+        "worker-child-timeout-many",
+        2,
+        1,
+        registry(
+            wf_info("e2e_test_workflow", parent_many_sequential),
+            wf_info("child_wf", fast_child),
+        ),
+    );
+    let pool = build_test_pool(&database_url);
+    let handle = spawn_test_worker(Arc::clone(&worker), pool);
+
+    let parent = wait_for_execution_state(&database_url, exec_id, "COMPLETED").await;
+    worker.shutdown();
+    handle.await.expect("join");
+
+    assert_eq!(parent.output, Some(serde_json::json!(MANY_RACES)));
+    let timers = load_timers_for_execution_from_url(&database_url, exec_id).await;
+    assert!(
+        timers.is_empty(),
+        "each won race drops its deadline: {timers:?}"
     );
 }
 
