@@ -1657,8 +1657,9 @@ The #1804 hard caps apply, with the Postgres defaults:
 fails, and the drive returns `RunState::Failed` with the reason JSON. The
 `WorkflowFailed` event holds the same JSON in `error`. The event is
 byte-identical to the one the Postgres worker writes. Parse the JSON as
-`HistoryCapReason`. The seal removes the run's pending tasks, unfired timers
-and unkeyed staged signals.
+`HistoryCapReason`. The run gets a dead letter, so the seal closes its open
+rows and keeps them for a redrive. See
+[Dead letters](#dead-letters).
 
 A continuing run is exempt, because its successor starts a new history. The
 event count includes the decision's own appends. The byte count is the stored
@@ -1722,6 +1723,7 @@ run. The redriven history replays on the core `WorkflowReplayer`.
 
 The seal of a run with a dead letter keeps its open rows, because a redrive
 can need them. It marks each pending task `FAILED` and holds each open timer.
+A signal that the history does not hold yet stays staged, as on Postgres.
 The redrive opens the rows that the history still waits for (issue #3095).
 The activity of an `activity` row gets a new task with a fresh retry budget.
 Each pending sibling activity gets its own row back, and each held timer

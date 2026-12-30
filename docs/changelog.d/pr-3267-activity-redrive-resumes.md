@@ -17,7 +17,7 @@ sweep keeps a `FAILED` activity row while its run has a dead letter.
 SQLite had the same defect and gets the same fix. Its seal deleted the pending
 tasks and the timers of the run, and its redrive never enqueued the activity.
 The seal now keeps these rows closed when the run has a dead letter, and the
-redrive opens them. Both backends pick the rows with
+redrive opens them. The seal also keeps the signals that the run did not read yet. Both backends pick the rows with
 `dlq_model::redrive_plan`.
 
 Replay hid the markers and timers just before a superseded failure, because a
