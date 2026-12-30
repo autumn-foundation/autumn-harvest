@@ -32,6 +32,7 @@ use crate::sampling::{
     MAX_SWEEP_ITEM_BYTES, MAX_SWEEP_ITEMS, SampleStrategy, ScorerRef, SweepInput, SweepItem,
     SweepItemStatus, SweepItems, SweepReport,
 };
+use crate::score::Verdict;
 
 /// The name of the sweep tool.
 pub const SWEEP_TOOL: &str = "sweep";
@@ -275,6 +276,15 @@ pub struct SweepToolRow {
     /// The error of a failed item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The verdict of the scorer on the item (issue #3100): the score, or
+    /// the reason of a reject.
+    ///
+    /// The sweep cuts a reason to
+    /// [`MAX_SWEEP_REASON_BYTES`](crate::sampling::MAX_SWEEP_REASON_BYTES),
+    /// so many rejected rows do not fill the context of the model. `None`
+    /// when no draw ran, and in a result from before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
 }
 
 /// The spend of one call.
@@ -307,7 +317,15 @@ pub struct SweepToolResult {
 }
 
 /// The result of `report` for the items `labels`.
-pub(crate) fn result_of(labels: &[String], report: &SweepReport, ceiling: u32) -> SweepToolResult {
+///
+/// The rows carry the verdicts only when `verdicts` is `true`. A run from
+/// before issue #3100 replays with `false`.
+pub(crate) fn result_of(
+    labels: &[String],
+    report: &SweepReport,
+    ceiling: u32,
+    verdicts: bool,
+) -> SweepToolResult {
     let mut paragraphs = Vec::new();
     let mut items = Vec::with_capacity(report.rows.len());
     for row in &report.rows {
@@ -325,6 +343,7 @@ pub(crate) fn result_of(labels: &[String], report: &SweepReport, ceiling: u32) -
             status: row.status,
             tokens: row.usage.total(),
             error: row.error.clone(),
+            verdict: row.verdict.clone().filter(|_| verdicts),
         });
     }
     let usage = report.totals.usage;
@@ -408,6 +427,16 @@ mod tests {
         assert_eq!(ceiling(&settings, Some(5_000), 500), 1_000);
         assert_eq!(ceiling(&settings, Some(800), 500), 300);
         assert_eq!(ceiling(&settings, Some(400), 500), 0);
+    }
+
+    #[test]
+    fn a_result_from_before_the_verdict_still_parses() {
+        let old = json!({"label": "a", "ok": true, "status": "completed", "tokens": 7});
+        let row: SweepToolRow =
+            serde_json::from_value(old.clone()).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(row.verdict, None);
+        // A row with no verdict keeps the bytes of the old shape.
+        assert_eq!(serde_json::to_value(&row).ok(), Some(old));
     }
 
     #[test]
