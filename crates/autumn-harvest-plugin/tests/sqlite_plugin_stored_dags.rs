@@ -168,3 +168,39 @@ async fn an_upload_may_use_only_registered_activities() {
     let (status, body) = get(&client, "/harvest/stored-dags/sweep").await;
     assert_eq!(status, 404, "{body}");
 }
+
+/// AC: the run-default routes accept a stored DAG type. The override stays
+/// keyed by the requested name, not by the trampoline.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_run_default_routes_accept_a_stored_dag_type() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let client = app(dir.path());
+    let route = "/harvest/admin/workflow-types/harvest_stored_dag@sweep/run-defaults";
+
+    let (status, body) = get(&client, route).await;
+    assert_eq!(status, 200, "{body}");
+    let response = client
+        .patch(route)
+        .json(&json!({ "sla_secs": 300, "reason": "nightly sweep" }))
+        .send()
+        .await;
+    let status = response.status.as_u16();
+    let body: Value = response.json();
+    assert_eq!(status, 200, "{body}");
+
+    let (_, trampoline) = get(
+        &client,
+        "/harvest/admin/workflow-types/harvest_stored_dag/run-defaults",
+    )
+    .await;
+    assert_ne!(
+        trampoline, body,
+        "the override must not move to the trampoline"
+    );
+    let (status, _) = get(
+        &client,
+        "/harvest/admin/workflow-types/not_registered@sweep/run-defaults",
+    )
+    .await;
+    assert_eq!(status, 404);
+}
