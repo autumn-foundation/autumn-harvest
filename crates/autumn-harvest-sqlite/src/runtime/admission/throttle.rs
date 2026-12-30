@@ -319,10 +319,13 @@ pub(super) fn hold(
     })
 }
 
+/// See [`drop_expired`]. `idx_harvest_start_throttle_expires` serves it.
+const DROP_EXPIRED_SQL: &str = "DELETE FROM harvest_start_throttle WHERE expires_at <= ?1";
+
 /// Delete each held row that expired at `now`. Returns how many it deleted.
 pub(super) fn drop_expired(conn: &Connection, now: i64) -> SqliteResult<usize> {
     Ok(conn
-        .prepare_cached("DELETE FROM harvest_start_throttle WHERE expires_at <= ?1")?
+        .prepare_cached(DROP_EXPIRED_SQL)?
         .execute(params![now])?)
 }
 
@@ -344,26 +347,44 @@ pub(super) struct DueRow {
 /// scan takes at most [`FIRE_BATCH_SIZE`]. The rank in the bucket comes
 /// first, so ready buckets share the scan. A row that a quota put back waits
 /// until its `deferred_at`. `?4` is a JSON array of the registered types,
-/// as in the debounce and batch scan. A row with no bucket stays a
-/// candidate, and its take fails. The balance takes the rate and the burst
+/// as in the debounce and batch scan. A row with no bucket is left out,
+/// because its take always fails. The balance takes the rate and the burst
 /// in effect at `?1`, so an operator override counts.
+///
+/// The token balance lives on the bucket, so the read starts there (issue
+/// #2835). `held` steps through the distinct bucket keys of the held rows,
+/// with one index seek for each key. It does not start at the bucket table,
+/// because that table also keeps each idle bucket. The read then takes the
+/// head rows of each ready bucket through
+/// `idx_harvest_start_throttle_bucket`. A pass that fires nothing thus reads
+/// no held row. `CROSS JOIN` keeps that order.
 const DUE_ROWS_SQL: &str = "\
+WITH RECURSIVE held(bucket_key) AS ( \
+    SELECT MIN(bucket_key) FROM harvest_start_throttle \
+    UNION ALL \
+    SELECT (SELECT MIN(n.bucket_key) FROM harvest_start_throttle n \
+             WHERE n.bucket_key > held.bucket_key) \
+      FROM held WHERE held.bucket_key IS NOT NULL \
+) \
 SELECT id, workflow_name, bucket_key, workflow_id, input, start_options FROM ( \
     SELECT s.id, s.workflow_name, s.bucket_key, s.workflow_id, s.input, s.start_options, \
            s.deferred_at, \
            ROW_NUMBER() OVER (PARTITION BY s.bucket_key ORDER BY s.deferred_at, s.id) AS n \
-      FROM harvest_start_throttle s \
-      LEFT JOIN harvest_start_throttle_buckets b ON b.bucket_key = s.bucket_key \
-     WHERE s.deferred_at <= ?1 AND s.workflow_name IN (SELECT value FROM json_each(?4)) \
-       AND (b.bucket_key IS NULL \
-            OR MIN(CASE WHEN b.override_expires_at > ?1 \
-                        THEN COALESCE(b.override_burst, b.burst) ELSE b.burst END, \
-                   b.tokens + MAX(0, ?1 - b.last_refilled_at) / 1000.0 \
-                     * CASE WHEN b.override_expires_at > ?1 \
-                            THEN COALESCE(b.override_refill_rate, b.refill_rate) \
-                            ELSE b.refill_rate END) \
-               >= ?5) \
-) WHERE n <= ?2 ORDER BY n, deferred_at, id LIMIT ?3";
+      FROM held \
+      CROSS JOIN harvest_start_throttle_buckets b ON b.bucket_key = held.bucket_key \
+      CROSS JOIN harvest_start_throttle s ON s.id IN ( \
+           SELECT h.id FROM harvest_start_throttle h \
+            WHERE h.bucket_key = b.bucket_key AND h.deferred_at <= ?1 \
+              AND h.workflow_name IN (SELECT value FROM json_each(?4)) \
+            ORDER BY h.deferred_at, h.id LIMIT ?2) \
+     WHERE MIN(CASE WHEN b.override_expires_at > ?1 \
+                    THEN COALESCE(b.override_burst, b.burst) ELSE b.burst END, \
+               b.tokens + MAX(0, ?1 - b.last_refilled_at) / 1000.0 \
+                 * CASE WHEN b.override_expires_at > ?1 \
+                        THEN COALESCE(b.override_refill_rate, b.refill_rate) \
+                        ELSE b.refill_rate END) \
+           >= ?5 \
+) ORDER BY n, deferred_at, id LIMIT ?3";
 
 /// See [`DUE_ROWS_SQL`].
 pub(super) fn due_rows(conn: &Connection, now: i64, registered: &str) -> SqliteResult<Vec<DueRow>> {
@@ -403,4 +424,194 @@ pub(super) fn hold_until(conn: &Connection, id: i64, at: i64) -> SqliteResult<()
     conn.prepare_cached("UPDATE harvest_start_throttle SET deferred_at = ?2 WHERE id = ?1")?
         .execute(params![id, at])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::{Connection, StatementStatus, params};
+
+    use super::{
+        DROP_EXPIRED_SQL, DUE_ROWS_SQL, FIRE_BATCH_SIZE, FIRE_PER_KEY_CAP, TOKEN_EPSILON,
+        drop_expired, due_rows,
+    };
+
+    const NOW: i64 = 1_000_000_000;
+
+    /// The due read before issue #2835, as the reference of the comparison.
+    /// Its `LEFT JOIN` is a `JOIN` here. A row with no bucket was a candidate
+    /// before, and its take always failed.
+    const REFERENCE_SQL: &str = "\
+        SELECT id FROM ( \
+            SELECT s.id, s.deferred_at, \
+                   ROW_NUMBER() OVER (PARTITION BY s.bucket_key ORDER BY s.deferred_at, s.id) AS n \
+              FROM harvest_start_throttle s \
+              JOIN harvest_start_throttle_buckets b ON b.bucket_key = s.bucket_key \
+             WHERE s.deferred_at <= ?1 AND s.workflow_name IN (SELECT value FROM json_each(?4)) \
+               AND MIN(CASE WHEN b.override_expires_at > ?1 \
+                            THEN COALESCE(b.override_burst, b.burst) ELSE b.burst END, \
+                       b.tokens + MAX(0, ?1 - b.last_refilled_at) / 1000.0 \
+                         * CASE WHEN b.override_expires_at > ?1 \
+                                THEN COALESCE(b.override_refill_rate, b.refill_rate) \
+                                ELSE b.refill_rate END) \
+                   >= ?5 \
+        ) WHERE n <= ?2 ORDER BY n, deferred_at, id LIMIT ?3";
+
+    fn store() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::SCHEMA).unwrap();
+        conn
+    }
+
+    /// `keys` keys that cycle through the states of the Postgres twin,
+    /// `the_due_read_picks_the_rows_of_the_old_read`: ready, empty, an
+    /// override that refills, an override that caps, an override that ended,
+    /// no bucket, a refill since the last write, and no held row. Some rows
+    /// wait for a later `deferred_at`, and some have a type that is not
+    /// registered.
+    fn seed_states(conn: &Connection, keys: i64) {
+        for n in 1..=keys {
+            let bucket = format!("start-throttle:wf:{n}");
+            let state = n % 8;
+            if state != 5 {
+                conn.execute(
+                    "INSERT INTO harvest_start_throttle_buckets (bucket_key, tokens, \
+                       refill_rate, burst, last_refilled_at, override_refill_rate, \
+                       override_burst, override_expires_at) \
+                     VALUES (?1, ?2, ?3, 5, ?4, ?5, ?6, ?7)",
+                    params![
+                        bucket,
+                        if matches!(state, 0 | 3 | 7) { 5.0 } else { 0.0 },
+                        if state == 6 { 1.0 } else { 0.0 },
+                        NOW - 60_000,
+                        (state == 2).then_some(10.0),
+                        (state == 3).then_some(0.5),
+                        match state {
+                            2 | 3 => Some(NOW + 3_600_000),
+                            4 => Some(NOW - 30_000),
+                            _ => None,
+                        },
+                    ],
+                )
+                .unwrap();
+            }
+            for g in 0..=(n % 25) {
+                if state == 7 {
+                    break;
+                }
+                conn.execute(
+                    "INSERT INTO harvest_start_throttle (workflow_name, throttle_key, \
+                       bucket_key, workflow_id, input, start_options, deferred_at) \
+                     VALUES (?1, ?2, ?3, ?4, 'null', '{}', ?5)",
+                    params![
+                        if n % 11 == 0 { "other" } else { "wf" },
+                        n.to_string(),
+                        bucket,
+                        format!("{n}-{g}"),
+                        NOW + 5_000 - (g * 7_919 + n) % 50_000,
+                    ],
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn the_due_read_picks_the_rows_of_the_old_read() {
+        for keys in [5, 40, 2_000] {
+            let conn = store();
+            seed_states(&conn, keys);
+            let want: Vec<i64> = conn
+                .prepare(REFERENCE_SQL)
+                .unwrap()
+                .query_map(
+                    params![
+                        NOW,
+                        FIRE_PER_KEY_CAP,
+                        FIRE_BATCH_SIZE,
+                        "[\"wf\"]",
+                        1.0 - TOKEN_EPSILON
+                    ],
+                    |row| row.get(0),
+                )
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let got: Vec<i64> = due_rows(&conn, NOW, "[\"wf\"]")
+                .unwrap()
+                .iter()
+                .map(|row| row.id)
+                .collect();
+            assert!(!want.is_empty(), "{keys} keys must give due rows");
+            assert_eq!(got, want, "{keys} keys");
+        }
+    }
+
+    #[test]
+    fn a_store_with_no_held_row_gives_no_due_row() {
+        assert!(due_rows(&store(), NOW, "[\"wf\"]").unwrap().is_empty());
+    }
+
+    /// The steps that SQLite runs for `sql` over `held` rows of one empty
+    /// bucket, half of them with a later deadline.
+    fn steps(sql: &str, held: i64) -> i32 {
+        let conn = store();
+        conn.execute_batch(&format!(
+            "INSERT INTO harvest_start_throttle_buckets \
+               (bucket_key, tokens, refill_rate, burst, last_refilled_at) \
+             VALUES ('b', 0, 0, 5, 0); \
+             WITH RECURSIVE g(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM g WHERE n < {held}) \
+             INSERT INTO harvest_start_throttle (workflow_name, throttle_key, bucket_key, \
+               workflow_id, input, start_options, deferred_at, expires_at) \
+             SELECT 'wf', '', 'b', n, 'null', '{{}}', n, \
+                    CASE n % 2 WHEN 0 THEN {NOW} + 1 END FROM g;"
+        ))
+        .unwrap();
+        let mut stmt = conn.prepare(sql).unwrap();
+        let all = params![
+            NOW,
+            FIRE_PER_KEY_CAP,
+            FIRE_BATCH_SIZE,
+            "[\"wf\"]",
+            1.0 - TOKEN_EPSILON
+        ];
+        let mut rows = stmt.query(&all[..stmt.parameter_count()]).unwrap();
+        assert!(rows.next().unwrap().is_none(), "nothing is due");
+        drop(rows);
+        stmt.get_status(StatementStatus::VmStep)
+    }
+
+    /// The cost of a pass that fires nothing does not grow with the held
+    /// rows. Postgres twin: `a_waiting_tick_reads_no_backlog_row`.
+    #[test]
+    fn a_waiting_pass_reads_no_held_row() {
+        let old = (steps(REFERENCE_SQL, 100), steps(REFERENCE_SQL, 5_000));
+        assert!(old.1 > 10 * old.0, "the old read grows: {old:?}");
+        for sql in [DUE_ROWS_SQL, DROP_EXPIRED_SQL] {
+            let (few, many) = (steps(sql, 100), steps(sql, 5_000));
+            assert_eq!(few, many, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_drop_deletes_only_the_expired_rows() {
+        let conn = store();
+        for (id, expires_at) in [("none", None), ("due", Some(NOW)), ("later", Some(NOW + 1))] {
+            conn.execute(
+                "INSERT INTO harvest_start_throttle (workflow_name, throttle_key, bucket_key, \
+                   workflow_id, input, start_options, deferred_at, expires_at) \
+                 VALUES ('wf', '', 'b', ?1, 'null', '{}', 0, ?2)",
+                params![id, expires_at],
+            )
+            .unwrap();
+        }
+        assert_eq!(drop_expired(&conn, NOW).unwrap(), 1);
+        let left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM harvest_start_throttle WHERE workflow_id <> 'due'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 2);
+    }
 }

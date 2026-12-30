@@ -1552,6 +1552,115 @@ fn collect_distinct_bucket_keys(due_rows: &[FireDueRow]) -> std::collections::BT
     due_rows.iter().map(|row| row.bucket_key.clone()).collect()
 }
 
+/// Renders the due read of the throttle scanner. `$1` is
+/// [`THROTTLE_FIRE_PER_KEY_CAP`] and `$2` is [`THROTTLE_FIRE_BATCH_SIZE`].
+///
+/// Public for the Ledger harness and its equivalence test only.
+///
+/// # Fairness (issue #607)
+///
+/// A flat `ORDER BY deferred_at ASC LIMIT N` lets one key with a large
+/// backlog monopolize every scanner tick, because its rows are always the
+/// globally oldest. Newer rows under other keys then starve. So one
+/// `bucket_key` gives at most `$1` rows. `selected` orders the candidates by
+/// the rank in their key first and `deferred_at` second, so several ready keys
+/// share the batch.
+///
+/// # Candidates
+///
+/// A row is a candidate in two cases only:
+///
+/// - Its bucket is ready: the *effective* token level is at least 1.0
+///   (`effective_available_tokens_expr`, issue #945). That level honors a live
+///   TTL'd rate-limit override. A baseline-only formula would silently defeat
+///   an operator who raises the rate to unstick a backlog, because the debit
+///   is override-aware and would fire those rows.
+/// - It is past its `schedule_to_start` deadline, so that AC-c can time it
+///   out. In a bucket that is not ready, only the expired rows are ranked.
+///
+/// Without this filter, enough exhausted keys fill the batch with rows that
+/// never fire. Beyond `$2` distinct exhausted keys, their rank-1 rows take the
+/// whole budget on every tick, and a ready key starves forever.
+///
+/// A row whose bucket does not exist is no candidate until it expires. It is a
+/// data anomaly: `reserve_or_defer` creates the bucket before it inserts the
+/// row, and the bucket sweeper keeps a bucket that has pending rows. Such a
+/// row cannot fire, because `try_consume_rate_limit_token` finds no bucket to
+/// debit. It fires after a later start of its key creates the bucket.
+///
+/// # Cost (issue #2835)
+///
+/// The token level lives on the bucket, so no index on
+/// `harvest_start_throttle` can answer it. A filter on each row thus read the
+/// whole backlog on every tick, even when no bucket could fire. This read
+/// starts at the buckets instead:
+///
+/// - `ready` holds the ready buckets that have a pending row. The planner
+///   picks the side to start from, so many idle buckets stay cheap.
+/// - The `LATERAL` read takes the head of each ready bucket from
+///   `idx_harvest_start_throttle_bucket_deferred`. With `$2` or more ready
+///   buckets, the rank-1 rows alone fill the batch. The read then takes one
+///   row for each bucket.
+/// - The expired rows come from `idx_harvest_start_throttle_expires_at`.
+///
+/// The last `SELECT` takes its ids through `ARRAY(...)`, not through a join.
+/// The planner then plans the lookup by itself. With a join, a high estimate
+/// for the candidates hides the cost of a nested loop over the whole table.
+///
+/// Postgres forbids `FOR UPDATE` in the query block of a window function. So
+/// the last `SELECT`, which has none, takes the locks.
+#[cfg(feature = "db")]
+#[doc(hidden)]
+#[must_use]
+pub fn due_rows_sql() -> String {
+    let tokens = crate::queue::effective_available_tokens_expr("b");
+    format!(
+        "
+        WITH ready AS (
+            SELECT b.key, COUNT(*) OVER () AS ready_keys
+            FROM harvest_rate_limit_buckets b
+            WHERE {tokens} >= 1.0
+              AND EXISTS (SELECT 1 FROM harvest_start_throttle p WHERE p.bucket_key = b.key)
+        ),
+        candidates AS (
+            SELECT h.id, h.deferred_at, h.rn
+            FROM ready r
+            CROSS JOIN LATERAL (
+                SELECT f.id, f.deferred_at,
+                       ROW_NUMBER() OVER (ORDER BY f.deferred_at ASC) AS rn
+                FROM (
+                    SELECT t.id, t.deferred_at
+                    FROM harvest_start_throttle t
+                    WHERE t.bucket_key = r.key
+                    ORDER BY t.deferred_at ASC
+                    LIMIT CASE WHEN r.ready_keys >= $2 THEN 1 ELSE $1 END
+                ) f
+            ) h
+            UNION ALL
+            SELECT t.id, t.deferred_at,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY t.bucket_key ORDER BY t.deferred_at ASC
+                   ) AS rn
+            FROM harvest_start_throttle t
+            LEFT JOIN harvest_rate_limit_buckets b ON b.key = t.bucket_key
+            WHERE t.expires_at < NOW()
+              AND ({tokens} >= 1.0) IS NOT TRUE
+        ),
+        selected AS (
+            SELECT id FROM candidates WHERE rn <= $1
+            ORDER BY rn ASC, deferred_at ASC LIMIT $2
+        )
+        SELECT t.id, t.workflow_name, t.throttle_key, t.bucket_key, t.workflow_id,
+               t.queue_name, t.input, t.start_options, t.expires_at, t.shard_id,
+               t.deferred_at
+        FROM harvest_start_throttle t
+        WHERE t.id = ANY (ARRAY(SELECT id FROM selected))
+        ORDER BY t.deferred_at ASC
+        FOR UPDATE OF t SKIP LOCKED
+        "
+    )
+}
+
 /// Scan and fire due throttle rows on a single shard connection.
 #[cfg(feature = "db")]
 async fn fire_due_on_conn(
@@ -1609,82 +1718,7 @@ async fn fire_due_on_conn(
                 conn.transaction::<Vec<FiredThrottle>, crate::error::HarvestError, _>(
                     async |conn| {
                         let now = Timestamp::now();
-                        // Per-key-fair claim (issue #607). A flat
-                        // `ORDER BY deferred_at ASC LIMIT N` lets one key with a large
-                        // backlog monopolize every scanner tick, because its rows are
-                        // always the globally oldest. Newer rows under other keys then
-                        // starve indefinitely. The `candidates` CTE caps the rows that
-                        // one `bucket_key` can contribute (THROTTLE_FIRE_PER_KEY_CAP)
-                        // before the outer LIMIT applies.
-                        //
-                        // `candidates` keeps only rows that this tick can examine. A
-                        // row qualifies when it is past its `schedule_to_start`
-                        // deadline, so that AC-c can time it out. It also qualifies
-                        // when the *effective* token level of its bucket shows >= 1.0
-                        // available (`effective_available_tokens_expr`, issue #945).
-                        // That level honors a live TTL'd rate-limit override, not only
-                        // the declared baseline `refill_rate`/`burst`. A genuinely
-                        // exhausted bucket is out of the candidate set at any scale
-                        // (issue #607).
-                        //
-                        // A baseline-only formula here would silently defeat an
-                        // operator override (issue #945). An operator raises the rate
-                        // of a throttled workflow to unstick its deferred backlog. That
-                        // is the whole point of an override on this bucket family. The
-                        // pre-filter would still never admit those rows. Yet the debit
-                        // below (`fire_claimed_throttle_row` ->
-                        // `try_consume_rate_limit_token`) is already override-aware
-                        // and would fire them.
-                        //
-                        // Without this pre-filter, enough concurrently-exhausted keys
-                        // can permanently fill the batch with rows that never fire.
-                        // Ordering cannot help. Rank-then-date ordering alone only
-                        // bounds the damage to the first `THROTTLE_FIRE_BATCH_SIZE`
-                        // distinct exhausted keys. Beyond that, their rank-1 rows fill
-                        // the whole budget on every tick and starve a ready key
-                        // forever.
-                        //
-                        // A row with a missing bucket is a data anomaly, because
-                        // `reserve_or_defer` always creates the bucket before it
-                        // inserts the pending row. Such a row conservatively stays a
-                        // candidate. `try_consume_rate_limit_token` leaves it parked,
-                        // not deleted, when there is no bucket to debit.
-                        //
-                        // `selected` orders the *pre-filtered* candidates by per-key
-                        // rank first and `deferred_at` second. It still caps one key
-                        // at `THROTTLE_FIRE_PER_KEY_CAP`, so several ready keys share
-                        // the batch fairly. Postgres forbids `FOR UPDATE` in the same
-                        // query block as a window function. So the outer,
-                        // window-function-free SELECT takes the lock
-                        // (`FOR UPDATE OF t`, not a bare `FOR UPDATE`).
-                        let effective_tokens = crate::queue::effective_available_tokens_expr("b");
-                        let due_sql = format!(
-                            "
-                WITH candidates AS (
-                    SELECT t.id, t.deferred_at,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY t.bucket_key ORDER BY t.deferred_at ASC
-                           ) AS rn
-                    FROM harvest_start_throttle t
-                    LEFT JOIN harvest_rate_limit_buckets b ON b.key = t.bucket_key
-                    WHERE (t.expires_at IS NOT NULL AND t.expires_at < NOW())
-                       OR b.key IS NULL
-                       OR {effective_tokens} >= 1.0
-                ),
-                selected AS (
-                    SELECT id FROM candidates WHERE rn <= $1
-                    ORDER BY rn ASC, deferred_at ASC LIMIT $2
-                )
-                SELECT t.id, t.workflow_name, t.throttle_key, t.bucket_key, t.workflow_id,
-                       t.queue_name, t.input, t.start_options, t.expires_at, t.shard_id,
-                       t.deferred_at
-                FROM harvest_start_throttle t
-                JOIN selected s ON s.id = t.id
-                ORDER BY t.deferred_at ASC
-                FOR UPDATE OF t SKIP LOCKED
-            "
-                        );
-                        let due_rows: Vec<FireDueRow> = diesel::sql_query(due_sql)
+                        let due_rows: Vec<FireDueRow> = diesel::sql_query(due_rows_sql())
                             .bind::<diesel::sql_types::BigInt, _>(THROTTLE_FIRE_PER_KEY_CAP)
                             .bind::<diesel::sql_types::BigInt, _>(THROTTLE_FIRE_BATCH_SIZE)
                             .load(conn)

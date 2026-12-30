@@ -1376,6 +1376,9 @@ CREATE INDEX IF NOT EXISTS idx_harvest_start_throttle_bucket
     ON harvest_start_throttle (bucket_key, deferred_at, id);
 CREATE INDEX IF NOT EXISTS idx_harvest_start_throttle_id
     ON harvest_start_throttle (workflow_name, workflow_id);
+-- Each fire pass drops the expired rows (issue #2835).
+CREATE INDEX IF NOT EXISTS idx_harvest_start_throttle_expires
+    ON harvest_start_throttle (expires_at) WHERE expires_at IS NOT NULL;
 
 -- The token buckets of the activity rate limits, as on Postgres. The first
 -- schedule of a key adds its row with a full bucket. A claim takes one token.

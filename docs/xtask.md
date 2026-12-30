@@ -188,6 +188,7 @@ below it.
 | `cargo xtask perf quota-history-bytes` | `xtask/src/perf/quota_history_bytes.rs` | `autumn-harvest/scripts/quota_history_bytes_perf_repro.sh` |
 | `cargo xtask perf quota-reconcile-candidate-scan` | `xtask/src/perf/quota_reconcile_candidate_scan.rs` | `autumn-harvest/scripts/quota_reconcile_candidate_scan_perf_repro.sh` |
 | `cargo xtask perf schedule-to-close-claim` | `xtask/src/perf/schedule_to_close_claim.rs` | `autumn-harvest/scripts/schedule_to_close_claim_perf_repro.sh` |
+| `cargo xtask perf start-throttle-due-scan` | `xtask/src/perf/start_throttle_due_scan.rs` | none (new command) |
 | `cargo xtask perf sticky-routing-claim` | `xtask/src/perf/sticky_routing_claim.rs` | `autumn-harvest/scripts/sticky_routing_claim_perf_repro.sh` |
 | `cargo xtask perf usage-report-activity-lookback` | `xtask/src/perf/usage_report_activity_lookback.rs` | `autumn-harvest/scripts/usage_report_activity_lookback_perf_repro.sh` |
 | `cargo xtask perf worker-session-claim` | `xtask/src/perf/worker_session_claim.rs` | `autumn-harvest/scripts/worker_session_claim_perf_repro.sh` |
