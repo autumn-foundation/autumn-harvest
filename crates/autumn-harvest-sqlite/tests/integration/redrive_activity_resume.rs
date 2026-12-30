@@ -281,6 +281,35 @@ async fn a_redrive_brings_back_a_sibling_activity() {
     fx.completes("fan_out", exec, &json!([2, 4])).await;
 }
 
+/// The total deadline of a sibling moves by the whole time that the run was
+/// closed.
+#[tokio::test]
+async fn a_redriven_sibling_keeps_the_rest_of_its_total_deadline() {
+    let mut fx = Fixture::new();
+    let exec = fx.waiting_run("fan_out").await;
+    let (letter, _) = fx.quarantine(exec);
+    let deadline = T0 + 2_000;
+    let raw = rusqlite::Connection::open(&fx.path).unwrap();
+    // The seal stores the wall time. Put it on the test clock.
+    raw.execute(
+        "UPDATE harvest_executions SET closed_at = ?2 WHERE exec_id = ?1",
+        rusqlite::params![exec.to_string(), T0 * 1_000],
+    )
+    .unwrap();
+    raw.execute(
+        "UPDATE harvest_tasks SET schedule_to_close_at = ?2 WHERE exec_id = ?1",
+        rusqlite::params![exec.to_string(), deadline],
+    )
+    .unwrap();
+    fx.clock.advance(3_600_000);
+
+    fx.redrive(letter);
+
+    let moved = Some((deadline + 3_600_000).to_string());
+    let deadlines = task_column(&fx.path, exec, "schedule_to_close_at");
+    assert!(deadlines.contains(&moved), "{deadlines:?}");
+}
+
 /// A sibling that waited in the queue comes back too, with no extra start.
 #[tokio::test]
 async fn a_redrive_brings_back_a_sibling_that_never_ran() {

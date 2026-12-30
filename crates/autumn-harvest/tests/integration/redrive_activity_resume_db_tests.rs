@@ -41,6 +41,7 @@ use diesel::prelude::*;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use jiff::Timestamp;
+use jiff_diesel::ToDiesel;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -641,6 +642,43 @@ async fn a_redrive_brings_back_a_sibling_activity() {
     fx.completes("fan_out", &[exec], &json!([1, 2])).await;
     let history = fx.history(exec).await;
     assert_eq!(count(&history, "ActivityStarted"), 3, "{history:#?}");
+}
+
+/// A sibling keeps the whole rest of its total deadline. An immediate task
+/// has a backdated `scheduled_at`, and that offset takes nothing from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redriven_sibling_keeps_the_rest_of_its_total_deadline() {
+    let mut fx = Fixture::new().await;
+    let (exec, dead_letter) = fx.quarantined_run("fan_out", true).await;
+    let closed = Timestamp::now() - jiff::SignedDuration::from_secs(3600);
+    let rest = jiff::SignedDuration::from_secs(2);
+    diesel::update(
+        harvest_task_queue::table
+            .filter(harvest_task_queue::workflow_exec_id.eq(Some(exec.as_uuid())))
+            .filter(harvest_task_queue::queue_name.eq(SIBLING_QUEUE)),
+    )
+    .set((
+        harvest_task_queue::completed_at.eq(Some(closed.to_diesel())),
+        harvest_task_queue::schedule_to_close_at.eq(Some((closed + rest).to_diesel())),
+    ))
+    .execute(&mut fx.conn)
+    .await
+    .expect("close the sibling one hour ago");
+
+    fx.redrive(dead_letter).await;
+
+    let sibling = fx
+        .tasks(exec)
+        .await
+        .into_iter()
+        .find(|r| r.queue_name == SIBLING_QUEUE && r.state == "PENDING")
+        .expect("the sibling is open again");
+    // The redrive writes `created_at` and the deadline in one statement.
+    let left = sibling
+        .schedule_to_close_at
+        .expect("a total deadline")
+        .duration_since(sibling.created_at.expect("a creation time"));
+    assert!((left - rest).abs().as_millis() <= 100, "{sibling:#?}");
 }
 
 /// Two pending activities of one name do not mix. The redriven row keeps its

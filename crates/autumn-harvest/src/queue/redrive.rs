@@ -57,6 +57,8 @@ pub async fn closed_activity_tasks(
 ///   worker.
 /// - The total deadline moves by the time that the row was closed. No worker
 ///   could run the task in that time.
+///   It ends at the slot or now, the later one. An immediate task has a
+///   backdated due time, which would cut the deadline short.
 pub const fn reopen_closed_tasks_query() -> &'static str {
     concat!(
         "UPDATE harvest_task_queue AS t \
@@ -77,7 +79,7 @@ pub const fn reopen_closed_tasks_query() -> &'static str {
              sticky_until = CASE WHEN t.session_id IS NULL THEN NULL \
                  ELSE t.sticky_until END, \
              schedule_to_close_at = t.schedule_to_close_at + GREATEST( \
-                 $4 - t.completed_at, INTERVAL '0'), \
+                 GREATEST($4, clock_timestamp()) - t.completed_at, INTERVAL '0'), \
              created_at = clock_timestamp(), \
              scheduled_at = $4 \
          WHERE t.workflow_exec_id = $1 AND ",
