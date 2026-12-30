@@ -105,6 +105,7 @@ mod run;
 mod scaffold;
 mod schema_check;
 mod shard;
+mod stored_dag;
 mod tables;
 #[cfg(test)]
 mod tests;

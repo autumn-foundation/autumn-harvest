@@ -233,6 +233,11 @@ pub enum CliError {
     #[error("`agents profile policy set` has no single API request")]
     AgentProfilePolicySetIsMultiStep,
 
+    /// A stored DAG command that reads the active version first has no
+    /// single request (issue #3269).
+    #[error("this `dag` command reads the active version first, so it has no single API request")]
+    StoredDagIsMultiStep,
+
     /// `--wait` timed out before the worker reached `Stopped`.
     #[error("timed out waiting for worker '{worker_id}' to stop (last status: {last_status})")]
     DrainWaitTimeout {

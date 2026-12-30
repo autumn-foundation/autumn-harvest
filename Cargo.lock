@@ -561,6 +561,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "rustls-native-certs",
+ "serde-saphyr",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
