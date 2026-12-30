@@ -164,7 +164,9 @@ pub enum FenceRefusal {
     NotClaimed,
     /// Another member holds the item.
     NotHolder,
-    /// The caller holds the item, but at a newer epoch than the call names.
+    /// The caller holds the item, but the call names an epoch that is not the
+    /// current one. The fence compares for equality only, so a future epoch
+    /// that a caller invents gives this refusal too.
     StaleEpoch,
 }
 
