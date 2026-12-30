@@ -110,14 +110,17 @@ pub fn history_fingerprint(events: &[crate::event::WorkflowEvent]) -> String {
             .to_be_bytes(),
     );
     hasher.update([u8::from(matcher.has_non_lifecycle_unconsumed())]);
-    hasher.update([u8::from(matcher.all_handlers_finished_at_end())]);
+    let mut unfinished = matcher.unfinished_update_handlers_at_end();
+    hasher.update([u8::from(unfinished.is_empty())]);
     for (name, count) in matcher.unconsumed_signals_by_name() {
         hasher.update(name.as_bytes());
         hasher.update(b"=");
         hasher.update(count.to_be_bytes());
         hasher.update([0u8]);
     }
-    for update_id in matcher.unfinished_update_handlers_at_end() {
+    // Independent replay cursors can enumerate the same HashSet in different orders.
+    unfinished.sort_unstable_by_key(crate::types::UpdateId::as_uuid);
+    for update_id in unfinished {
         hasher.update(update_id.to_string().as_bytes());
         hasher.update([0u8]);
     }
@@ -154,4 +157,26 @@ pub fn raw_history_fingerprint(raw: &serde_json::Value) -> String {
     }
     hasher.update(&canonical);
     lower_hex(&hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::history_fingerprint;
+    use crate::event::WorkflowEvent;
+    use crate::types::UpdateId;
+
+    #[test]
+    fn identical_histories_with_unfinished_updates_agree() {
+        let events: Vec<_> = (1..=16)
+            .rev()
+            .map(|id| WorkflowEvent::UpdateAdmitted {
+                update_id: UpdateId::from_uuid(uuid::Uuid::from_u128(id)),
+                name: "pending".into(),
+                input: serde_json::Value::Null,
+                timestamp: Default::default(),
+            })
+            .collect();
+        let copy = events.clone();
+        assert_eq!(history_fingerprint(&events), history_fingerprint(&copy));
+    }
 }
