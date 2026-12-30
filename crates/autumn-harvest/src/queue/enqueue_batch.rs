@@ -324,6 +324,15 @@ pub struct PreparedBatch<'a> {
     rows: Vec<NewTaskQueueItem<'a>>,
     /// The insert returns the stamp of its transaction.
     stamped: bool,
+    /// The first rows of the batch that this worker starts at once.
+    started: Option<(usize, &'a str)>,
+}
+
+/// The replies of [`PreparedBatch::send`].
+pub struct SentBatch {
+    stamp: Option<crate::notify::Stamp>,
+    /// The rows that the insert wrote as started.
+    pub(crate) started: Vec<crate::models::TaskQueueItem>,
 }
 
 impl<'a> PreparedBatch<'a> {
@@ -356,7 +365,27 @@ impl<'a> PreparedBatch<'a> {
             rows: task_rows(params, &task_ids),
             task_ids,
             stamped: crate::notify::stamp_wanted(conn),
+            started: None,
         }))
+    }
+
+    /// Write the first `rows` rows as claimed and started by `worker_id`.
+    ///
+    /// See [`crate::eager_start`]. Such a row needs no wake and no hint.
+    pub(crate) const fn starting(mut self, rows: usize, worker_id: &'a str) -> Self {
+        self.started = Some((rows, worker_id));
+        self
+    }
+
+    /// The number of rows that the batch writes as started.
+    fn started_rows(&self) -> usize {
+        self.started
+            .map_or(0, |(rows, _)| rows.min(self.rows.len()))
+    }
+
+    /// The number of rows that wait for a claim.
+    pub(crate) fn queued_rows(&self) -> usize {
+        self.rows.len() - self.started_rows()
     }
 
     /// Insert the rows. It stages no wake and records no hint.
@@ -369,27 +398,38 @@ impl<'a> PreparedBatch<'a> {
     /// # Errors
     ///
     /// Returns [`crate::error::HarvestError::Database`] on insert failure.
-    pub(crate) async fn send(
-        &self,
-        shared: &AsyncPgConnection,
-    ) -> HarvestResult<Option<crate::notify::Stamp>> {
-        if self.rows.len() > crate::cached_stmt::CACHED_BATCH_ROWS {
-            return send_task_rows(shared, &self.rows, self.stamped).await;
-        }
-        let singles = self
-            .rows
-            .chunks(1)
-            .map(|row| send_task_rows(shared, row, self.stamped));
-        // Every reply arrives before the first error is returned. All rows are
-        // in one transaction, so each stamp is the same.
-        let stamps: HarvestResult<Vec<_>> = futures::future::join_all(singles)
-            .await
-            .into_iter()
-            .collect();
-        Ok(stamps?.into_iter().flatten().next())
+    pub(crate) async fn send(&self, shared: &AsyncPgConnection) -> HarvestResult<SentBatch> {
+        let (started, queued) = self.rows.split_at(self.started_rows());
+        let worker_id = self.started.map_or("", |(_, worker_id)| worker_id);
+        let started = futures::future::join_all(
+            started
+                .iter()
+                .map(|row| super::eager::send_started_row(shared, row, worker_id)),
+        );
+        let queued = async {
+            if queued.len() > crate::cached_stmt::CACHED_BATCH_ROWS {
+                return send_task_rows(shared, queued, self.stamped).await;
+            }
+            let singles = queued
+                .chunks(1)
+                .map(|row| send_task_rows(shared, row, self.stamped));
+            // All rows are in one transaction, so each stamp is the same.
+            let stamps: HarvestResult<Vec<_>> = futures::future::join_all(singles)
+                .await
+                .into_iter()
+                .collect();
+            Ok(stamps?.into_iter().flatten().next())
+        };
+        // Every reply arrives before the first error is returned.
+        let (started, stamp) = futures::future::join(started, queued).await;
+        Ok(SentBatch {
+            started: started.into_iter().collect::<HarvestResult<_>>()?,
+            stamp: stamp?,
+        })
     }
 
-    /// Stage the wakes and record the hints of the batch.
+    /// Stage the wakes and record the hints of the rows that wait for a claim.
+    /// Returns the rows that the insert wrote as started.
     ///
     /// # Errors
     ///
@@ -397,8 +437,11 @@ impl<'a> PreparedBatch<'a> {
     pub(crate) async fn announce(
         self,
         conn: &mut AsyncPgConnection,
-        stamp: Option<crate::notify::Stamp>,
-    ) -> HarvestResult<()> {
-        announce_tasks(conn, self.params, &self.task_ids, stamp).await
+        sent: SentBatch,
+    ) -> HarvestResult<Vec<crate::models::TaskQueueItem>> {
+        let first = self.started_rows();
+        let (params, task_ids) = (&self.params[first..], &self.task_ids[first..]);
+        announce_tasks(conn, params, task_ids, sent.stamp).await?;
+        Ok(sent.started)
     }
 }

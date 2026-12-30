@@ -1,0 +1,682 @@
+//! The eager start of the activities that a decision schedules.
+//!
+//! A decision writes an activity row as claimed and started, and its worker
+//! runs the body after the commit. See
+//! `docs/design/DESIGN-eager-activity-start.md`.
+//!
+//! The commit faults come from a deferred constraint trigger. It runs inside
+//! the `COMMIT`, so it can make that statement slow or make it fail.
+//!
+//! Set `HARVEST_TEST_DATABASE_URL` to a migrated Postgres to run against it.
+//! Otherwise each test boots a testcontainers Postgres.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use autumn_harvest::activity_pause::{pause_activity, resume_activity};
+use autumn_harvest::event::WorkflowEvent;
+use autumn_harvest::prelude::*;
+use autumn_harvest::queue_pause::{pause_queue, resume_queue};
+use autumn_harvest::telemetry::{ClaimKind, MetricsRecorder, TelemetryConfig};
+use autumn_harvest::types::{ExecutionId, ShardId};
+use autumn_harvest::worker::{DbPool, Worker, WorkerRuntimeConfig};
+use diesel_async::{AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
+use uuid::Uuid;
+
+use crate::cross_region_dr_tests::RegistryGuard;
+use crate::decision_owner_claim_tests::OwnDb;
+use crate::integration_e2e::{
+    build_test_pool, load_history_from_url, wait_for_execution_state_with_timeout,
+};
+use crate::lean_claim_db_tests as lean;
+
+const DONE_WITHIN: Duration = Duration::from_secs(60);
+
+// ── Handlers ────────────────────────────────────────────────────────────────
+
+/// How many bodies of [`eager_step`] ran, by the key of their run.
+static BODIES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+fn bodies(key: &str) -> u64 {
+    BODIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(key)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// What one run does.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Plan {
+    /// Names the run in [`BODIES`].
+    key: String,
+    /// The queue of the activities.
+    queue: String,
+    activity: String,
+    /// The activities of each decision, in run order.
+    steps: Vec<u64>,
+    /// How long the first decision blocks before it returns.
+    hold_ms: u64,
+    /// How long each body takes.
+    body_ms: u64,
+}
+
+impl Plan {
+    fn new(queue: &str, steps: &[u64]) -> Self {
+        Self {
+            key: Uuid::new_v4().simple().to_string(),
+            queue: queue.to_owned(),
+            activity: "eager_step".to_owned(),
+            steps: steps.to_vec(),
+            hold_ms: 0,
+            body_ms: 0,
+        }
+    }
+}
+
+async fn run_body(plan: Plan) -> u64 {
+    tokio::time::sleep(Duration::from_millis(plan.body_ms)).await;
+    let mut bodies = BODIES.lock().unwrap_or_else(PoisonError::into_inner);
+    let count = bodies.entry(plan.key).or_default();
+    *count += 1;
+    *count
+}
+
+#[activity(start_to_close = "30s")]
+async fn eager_step(_ctx: &ActivityContext, plan: Plan) -> Result<u64, String> {
+    Ok(run_body(plan).await)
+}
+
+/// Its hand-off bound is a quarter of a second.
+#[activity(start_to_close = "1s")]
+async fn eager_short_step(_ctx: &ActivityContext, plan: Plan) -> Result<u64, String> {
+    Ok(run_body(plan).await)
+}
+
+#[activity(
+    start_to_close = "30s",
+    max_concurrent = 4,
+    concurrency_key = "eager-capped"
+)]
+async fn eager_capped_step(_ctx: &ActivityContext, plan: Plan) -> Result<u64, String> {
+    Ok(run_body(plan).await)
+}
+
+/// A slow decision. A peer can take its claim in this time.
+fn block_the_decision(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+#[workflow]
+async fn eager_flow(ctx: &WorkflowContext, plan: Plan) -> Result<String, String> {
+    if plan.hold_ms > 0 && !ctx.is_replaying() {
+        block_the_decision(plan.hold_ms);
+    }
+    for width in &plan.steps {
+        let input = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
+        let calls = (0..*width)
+            .map(|_| ctx.execute_activity_raw(&plan.activity, input.clone(), &plan.queue));
+        for call in futures::future::join_all(calls).await {
+            call.map_err(|e| e.to_string())?;
+        }
+    }
+    Ok("done".to_owned())
+}
+
+// ── The outcome counter ─────────────────────────────────────────────────────
+
+#[derive(Default, Clone)]
+struct Outcomes(Arc<Mutex<BTreeMap<&'static str, u64>>>, Arc<AtomicU64>);
+
+impl Outcomes {
+    fn of(&self, outcome: &str) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(outcome)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The claims that took an activity row.
+    fn activity_claims(&self) -> u64 {
+        self.1.load(Ordering::Relaxed)
+    }
+
+    fn all(&self) -> BTreeMap<&'static str, u64> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl MetricsRecorder for Outcomes {
+    fn record_activity_eager_start(&self, outcome: &'static str) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(outcome)
+            .or_default() += 1;
+    }
+
+    fn record_claim_duration(&self, kind: ClaimKind, _shard: u16, _seconds: f64) {
+        if matches!(kind, ClaimKind::Activity) {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+// ── The bed ─────────────────────────────────────────────────────────────────
+
+/// One database, one running worker and its outcome counter.
+struct Bed {
+    db: OwnDb,
+    pool: DbPool,
+    queue: String,
+    outcomes: Outcomes,
+    worker: Arc<Worker>,
+    handle: tokio::task::JoinHandle<()>,
+    _registry: RegistryGuard,
+}
+
+impl Bed {
+    /// A default worker.
+    async fn default() -> Self {
+        Self::new("", |_| {}).await
+    }
+
+    /// A default worker, changed by `tune`. It serves
+    /// `queue` and `queue-b`. `sql` runs before the worker starts.
+    async fn new(sql: &str, tune: impl FnOnce(&mut WorkerRuntimeConfig)) -> Self {
+        static BEDS: AtomicU64 = AtomicU64::new(0);
+        let registry = lean::clear_fence_registry().await;
+        let db = OwnDb::new().await;
+        db.conn().await.batch_execute(sql).await.expect("bed SQL");
+        let queue = format!("eager-{}", BEDS.fetch_add(1, Ordering::Relaxed));
+        let pool = build_test_pool(&db.url);
+        let outcomes = Outcomes::default();
+        let second = format!("{queue}-b");
+        let built = HarvestBuilder::new()
+            .workflows(workflows![eager_flow])
+            .activities(activities![eager_step, eager_short_step, eager_capped_step])
+            .worker(WorkerConfig::default().with_queues([queue.as_str(), second.as_str()]))
+            .telemetry(
+                TelemetryConfig::builder()
+                    .metrics(Arc::new(outcomes.clone()))
+                    .build(),
+            )
+            .build();
+        let (handlers, _dags, _schedules, worker_config) = built.into_worker_parts();
+        let mut runtime: WorkerRuntimeConfig = worker_config.into();
+        runtime.worker_id = format!("{queue}-worker");
+        runtime.poll_interval = Duration::from_millis(50);
+        runtime.shutdown_timeout = Duration::from_secs(20);
+        runtime.shard_assignments = vec![ShardId::new(0)];
+        tune(&mut runtime);
+        let worker = Arc::new(Worker::new(runtime, Arc::new(handlers)).expect("the worker builds"));
+        let runner = Arc::clone(&worker);
+        let run_pool = pool.clone();
+        let handle = tokio::spawn(async move { runner.run(&run_pool).await });
+        Self {
+            db,
+            pool,
+            queue,
+            outcomes,
+            worker,
+            handle,
+            _registry: registry,
+        }
+    }
+
+    async fn conn(&self) -> AsyncPgConnection {
+        self.db.conn().await
+    }
+
+    async fn start(&self, plan: &Plan) -> ExecutionId {
+        let client = WorkflowHandleClient::single(self.pool.clone(), self.db.url.clone());
+        EagerFlowStub::start_with_options(
+            &mut self.conn().await,
+            &client,
+            &plan.key,
+            plan.clone(),
+            TypedStartOptions {
+                queue_name: Some(self.queue.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start")
+        .exec_id()
+    }
+
+    async fn completes(&self, exec: ExecutionId) {
+        wait_for_execution_state_with_timeout(&self.db.url, exec, "COMPLETED", DONE_WITHIN).await;
+    }
+
+    /// The `ActivityStarted` events of each activity, in schedule order.
+    async fn starts(&self, exec: ExecutionId) -> Vec<usize> {
+        let history = load_history_from_url(&self.db.url, exec).await;
+        let events = history.events;
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { activity_id, .. } => Some(*activity_id),
+                _ => None,
+            })
+            .map(|scheduled| {
+                events
+                    .iter()
+                    .filter(|event| {
+                        matches!(event, WorkflowEvent::ActivityStarted { activity_id, .. }
+                            if *activity_id == scheduled)
+                    })
+                    .count()
+            })
+            .collect()
+    }
+
+    async fn end(self) {
+        self.worker.shutdown();
+        self.handle.await.expect("the worker joins");
+        drop(self.pool);
+        self.db.drop_db().await;
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, diesel::QueryableByName)]
+struct ActivityRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    state: String,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    attempt: i32,
+}
+
+async fn activity_rows(conn: &mut AsyncPgConnection, exec: ExecutionId) -> Vec<ActivityRow> {
+    diesel::sql_query(
+        "SELECT state, attempt FROM harvest_task_queue \
+         WHERE workflow_exec_id = $1 AND task_type = 'activity' ORDER BY created_at",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(exec.as_uuid())
+    .load(conn)
+    .await
+    .expect("read the activity rows")
+}
+
+/// Wait until `check` holds for the activity rows of `exec`.
+async fn until_rows(
+    bed: &Bed,
+    exec: ExecutionId,
+    what: &str,
+    check: impl Fn(&[ActivityRow]) -> bool,
+) -> Vec<ActivityRow> {
+    let mut conn = bed.conn().await;
+    for _ in 0..600 {
+        let rows = activity_rows(&mut conn, exec).await;
+        if check(&rows) {
+            return rows;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let rows = activity_rows(&mut conn, exec).await;
+    panic!("{what}: {rows:?}, outcomes {:?}", bed.outcomes.all());
+}
+
+// ── The start ───────────────────────────────────────────────────────────────
+
+/// Each activity of a run starts with its decision, once, and at attempt 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_activity_starts_with_its_decision() {
+    let bed = Bed::default().await;
+    let plan = Plan::new(&bed.queue, &[1, 3, 1]);
+    let exec = bed.start(&plan).await;
+    bed.completes(exec).await;
+
+    assert_eq!(
+        bed.outcomes.all(),
+        BTreeMap::from([("started", 5)]),
+        "every row started with its decision"
+    );
+    assert_eq!(bed.outcomes.activity_claims(), 0, "no row needs a claim");
+    assert_eq!(
+        bed.starts(exec).await,
+        [1; 5],
+        "one start for each activity"
+    );
+    assert_eq!(bodies(&plan.key), 5);
+    let rows = activity_rows(&mut bed.conn().await, exec).await;
+    assert!(
+        rows.iter()
+            .all(|row| row.state == "COMPLETED" && row.attempt == 1),
+        "{rows:?}"
+    );
+    bed.end().await;
+}
+
+/// The setting turns the eager start off, and so does a claim order that
+/// takes one row at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_is_off_or_ordered_starts_no_row() {
+    let tunes: [fn(&mut WorkerRuntimeConfig); 2] = [
+        |config| config.eager_activity_start = false,
+        |config| config.priority_aging_secs = Some(60),
+    ];
+    for tune in tunes {
+        let bed = Bed::new("", tune).await;
+        let plan = Plan::new(&bed.queue, &[2]);
+        let exec = bed.start(&plan).await;
+        bed.completes(exec).await;
+        assert_eq!(bed.outcomes.all(), BTreeMap::new());
+        assert_eq!(bed.starts(exec).await, [1, 1]);
+        bed.end().await;
+    }
+}
+
+/// The claim loops keep a permit, so a worker with one slot starts no row.
+/// A wide decision starts eight rows at most.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_leaves_a_permit_to_the_claim_loops() {
+    let bed = Bed::new("", |config| config.max_concurrent_activities = 1).await;
+    let plan = Plan::new(&bed.queue, &[2]);
+    let exec = bed.start(&plan).await;
+    bed.completes(exec).await;
+    assert_eq!(bed.outcomes.all(), BTreeMap::from([("no_capacity", 2)]));
+    bed.end().await;
+
+    let bed = Bed::default().await;
+    let mut plan = Plan::new(&bed.queue, &[20]);
+    plan.body_ms = 50;
+    let exec = bed.start(&plan).await;
+    bed.completes(exec).await;
+    assert_eq!(
+        bed.outcomes.all(),
+        BTreeMap::from([("started", 8), ("no_capacity", 12)])
+    );
+    assert_eq!(bed.starts(exec).await, [1; 20]);
+    assert_eq!(bodies(&plan.key), 20);
+    bed.end().await;
+}
+
+/// A row that needs a gate of the claim goes to the queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_with_a_claim_gate_goes_to_the_queue() {
+    let bed = Bed::default().await;
+    let mut plan = Plan::new(&bed.queue, &[2]);
+    plan.activity = "eager_capped_step".to_owned();
+    let exec = bed.start(&plan).await;
+    bed.completes(exec).await;
+    assert_eq!(bed.outcomes.all(), BTreeMap::from([("concurrency_key", 2)]));
+    assert_eq!(bodies(&plan.key), 2);
+    bed.end().await;
+}
+
+// ── The operator holds ──────────────────────────────────────────────────────
+
+/// A pause of the queue or of the activity type holds the rows, and a resume
+/// lets them run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_holds_the_rows_of_a_later_decision() {
+    let bed = Bed::default().await;
+    let activities = format!("{}-b", bed.queue);
+    let mut conn = bed.conn().await;
+
+    pause_queue(&mut conn, &activities, "test", "test", None)
+        .await
+        .expect("pause the queue");
+    let plan = Plan::new(&activities, &[2]);
+    let exec = bed.start(&plan).await;
+    let held = until_rows(&bed, exec, "the queue pause", |rows| rows.len() == 2).await;
+    assert!(
+        held.iter()
+            .all(|row| row.state == "PENDING" && row.attempt == 0)
+    );
+    assert_eq!(bed.outcomes.all(), BTreeMap::from([("held", 2)]));
+    resume_queue(&mut conn, &activities, "test")
+        .await
+        .expect("resume the queue");
+    bed.completes(exec).await;
+
+    pause_activity(&mut conn, "eager_step", "test", "test", None)
+        .await
+        .expect("pause the type");
+    let plan = Plan::new(&bed.queue, &[1]);
+    let exec = bed.start(&plan).await;
+    let held = until_rows(&bed, exec, "the type pause", |rows| rows.len() == 1).await;
+    assert!(
+        held.iter()
+            .all(|row| row.state == "PENDING" && row.attempt == 0)
+    );
+    assert_eq!(bed.outcomes.all(), BTreeMap::from([("held", 3)]));
+    resume_activity(&mut conn, "eager_step")
+        .await
+        .expect("resume the type");
+    bed.completes(exec).await;
+    bed.end().await;
+}
+
+/// A pause transaction that is still open holds the queue lock. A decision
+/// does not wait for it, and it starts no row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_pause_transaction_holds_the_rows_without_a_wait() {
+    let bed = Bed::default().await;
+    let activities = format!("{}-b", bed.queue);
+    let mut pauser = bed.conn().await;
+    pauser.batch_execute("BEGIN").await.expect("begin");
+    autumn_harvest::queue_pause::lock_queue_for_pause(&mut pauser, &activities)
+        .await
+        .expect("take the queue lock");
+
+    let plan = Plan::new(&activities, &[1]);
+    let exec = bed.start(&plan).await;
+    until_rows(&bed, exec, "the open pause", |rows| {
+        rows.iter().map(|row| row.state.as_str()).eq(["PENDING"])
+    })
+    .await;
+    assert_eq!(bed.outcomes.all(), BTreeMap::from([("held", 1)]));
+    pauser.batch_execute("ROLLBACK").await.expect("rollback");
+    bed.completes(exec).await;
+    bed.end().await;
+}
+
+// ── The faults of a commit ──────────────────────────────────────────────────
+
+/// A deferred trigger on each new row of an activity that has started. `body`
+/// runs in the `COMMIT` of the decision. It runs once, because a sequence
+/// keeps its value over a rollback.
+fn on_first_commit(body: &str) -> String {
+    format!(
+        "CREATE SEQUENCE eager_fault; \
+         CREATE FUNCTION eager_fault() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             IF NEW.task_type = 'activity' AND NEW.state = 'RUNNING' \
+                AND nextval('eager_fault') = 1 THEN \
+                 {body} \
+             END IF; \
+             RETURN NULL; \
+         END $$; \
+         CREATE CONSTRAINT TRIGGER eager_fault AFTER INSERT ON harvest_task_queue \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION eager_fault();"
+    )
+}
+
+/// The decision is cut during a `COMMIT` that then succeeds. The worker does
+/// not run the body. It gives the row back, and the queue runs attempt 2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decision_cut_in_its_commit_gives_the_row_back() {
+    let bed = Bed::new(&on_first_commit("PERFORM pg_sleep(2.5);"), |config| {
+        config.workflow_task_timeout = Duration::from_secs(1);
+        config.max_local_activity_start_to_close = Duration::from_secs(1);
+    })
+    .await;
+    let plan = Plan::new(&bed.queue, &[1]);
+    let exec = bed.start(&plan).await;
+    bed.completes(exec).await;
+
+    assert_eq!(bodies(&plan.key), 1, "one attempt ran its body");
+    let rows = activity_rows(&mut bed.conn().await, exec).await;
+    assert_eq!(
+        rows,
+        [ActivityRow {
+            state: "COMPLETED".to_owned(),
+            attempt: 2,
+        }]
+    );
+    assert_eq!(bed.starts(exec).await, [2]);
+    bed.end().await;
+}
+
+/// The `COMMIT` fails, so there is no row. The next decision starts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_commit_starts_nothing() {
+    let bed = Bed::new(
+        &on_first_commit("RAISE EXCEPTION 'injected' USING ERRCODE = '40001';"),
+        |_| {},
+    )
+    .await;
+    let plan = Plan::new(&bed.queue, &[1]);
+    let exec = bed.start(&plan).await;
+    bed.completes(exec).await;
+    assert_eq!(bodies(&plan.key), 1);
+    let rows = activity_rows(&mut bed.conn().await, exec).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].attempt, 1);
+    assert_eq!(bed.starts(exec).await, [1]);
+    bed.end().await;
+}
+
+/// The connection dies in the `COMMIT`. The transaction ends with no commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_connection_in_the_commit_starts_nothing() {
+    let bed = Bed::new(
+        &on_first_commit("PERFORM pg_terminate_backend(pg_backend_pid());"),
+        |_| {},
+    )
+    .await;
+    let plan = Plan::new(&bed.queue, &[1]);
+    let exec = bed.start(&plan).await;
+    bed.completes(exec).await;
+    assert_eq!(bodies(&plan.key), 1);
+    assert_eq!(bed.starts(exec).await, [1]);
+    bed.end().await;
+}
+
+/// The hand-off of a row takes longer than its bound, so the worker does not
+/// run the body. It gives the row back, and the queue runs attempt 2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_hand_off_gives_the_row_back() {
+    let bed = Bed::new(&on_first_commit("PERFORM pg_sleep(0.6);"), |_| {}).await;
+    let mut plan = Plan::new(&bed.queue, &[1]);
+    plan.activity = "eager_short_step".to_owned();
+    let exec = bed.start(&plan).await;
+    bed.completes(exec).await;
+    assert_eq!(bodies(&plan.key), 1, "one attempt ran its body");
+    let rows = activity_rows(&mut bed.conn().await, exec).await;
+    assert_eq!(rows[0].attempt, 2, "{rows:?}");
+    assert_eq!(bed.starts(exec).await, [2]);
+    bed.end().await;
+}
+
+// ── A decision that lost its claim ──────────────────────────────────────────
+
+/// A peer takes the workflow task while the decision runs. The decision then
+/// commits nothing, so it starts no activity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decision_that_lost_its_claim_starts_nothing() {
+    let bed = Bed::default().await;
+    let mut plan = Plan::new(&bed.queue, &[1]);
+    plan.hold_ms = 1_500;
+    let exec = bed.start(&plan).await;
+    let mut conn = bed.conn().await;
+    let mut taken = 0;
+    for _ in 0..400 {
+        taken = diesel::sql_query(
+            "UPDATE harvest_task_queue SET worker_id = 'peer', attempt = attempt + 1 \
+             WHERE workflow_exec_id = $1 AND task_type = 'workflow' \
+               AND state = 'RUNNING' AND worker_id IS NOT NULL",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(exec.as_uuid())
+        .execute(&mut conn)
+        .await
+        .expect("take the claim");
+        if taken == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(taken, 1, "the peer takes the claim during the decision");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(activity_rows(&mut conn, exec).await, []);
+    assert_eq!(bed.starts(exec).await, Vec::<usize>::new());
+    assert_eq!(bodies(&plan.key), 0);
+
+    // The peer gives the task back, and the run goes on.
+    diesel::sql_query(
+        "UPDATE harvest_task_queue SET state = 'PENDING', worker_id = NULL, started_at = NULL \
+         WHERE workflow_exec_id = $1 AND task_type = 'workflow'",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(exec.as_uuid())
+    .execute(&mut conn)
+    .await
+    .expect("give the task back");
+    bed.completes(exec).await;
+    assert_eq!(bodies(&plan.key), 1);
+    bed.end().await;
+}
+
+// ── Shutdown ────────────────────────────────────────────────────────────────
+
+/// A shutdown waits for an eager body, and the body records its result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_waits_for_an_eager_body() {
+    let bed = Bed::default().await;
+    let mut plan = Plan::new(&bed.queue, &[1]);
+    plan.body_ms = 1_500;
+    let exec = bed.start(&plan).await;
+    until_rows(&bed, exec, "the eager start", |rows| {
+        rows.iter().any(|row| row.state == "RUNNING")
+    })
+    .await;
+    bed.worker.shutdown();
+    until_rows(&bed, exec, "the drain", |rows| {
+        rows.iter().map(|row| row.state.as_str()).eq(["COMPLETED"])
+    })
+    .await;
+    assert_eq!(bodies(&plan.key), 1);
+    assert_eq!(bed.outcomes.of("started"), 1);
+    bed.end().await;
+}
+
+/// A shutdown during the `COMMIT` leaves no row that nobody owns. The row
+/// ends or goes back to the queue before the worker stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_in_the_commit_leaves_no_claimed_row() {
+    let bed = Bed::new(&on_first_commit("PERFORM pg_sleep(1);"), |_| {}).await;
+    let plan = Plan::new(&bed.queue, &[1]);
+    let exec = bed.start(&plan).await;
+    let mut conn = bed.conn().await;
+    #[derive(diesel::QueryableByName)]
+    struct Fired {
+        #[diesel(sql_type = diesel::sql_types::Bool)]
+        is_called: bool,
+    }
+    for _ in 0..400 {
+        let fired: Fired = diesel::sql_query("SELECT is_called FROM eager_fault")
+            .get_result(&mut conn)
+            .await
+            .expect("read the sequence");
+        if fired.is_called {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    bed.worker.shutdown();
+    until_rows(&bed, exec, "the drain", |rows| {
+        rows.len() == 1 && rows[0].state != "RUNNING"
+    })
+    .await;
+    bed.end().await;
+}

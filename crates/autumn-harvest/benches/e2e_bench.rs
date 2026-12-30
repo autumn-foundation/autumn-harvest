@@ -364,6 +364,16 @@ fn print_environment(capacity_ran: bool) {
         ),
         e2e_bench_support::CLAIM_BATCH_ENV_VAR,
     );
+    let eager = e2e_bench_support::eager_start_enabled(
+        std::env::var(e2e_bench_support::EAGER_ENV_VAR)
+            .ok()
+            .as_deref(),
+    );
+    println!(
+        "| Eager activity start | {} (`{}`) |",
+        if eager { "on" } else { "off" },
+        e2e_bench_support::EAGER_ENV_VAR,
+    );
     println!(
         "| Poll interval | {} ms (LISTEN/NOTIFY wired per shard) |",
         e2e_bench_support::POLL_INTERVAL_MS

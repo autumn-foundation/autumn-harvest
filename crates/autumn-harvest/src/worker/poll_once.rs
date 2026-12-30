@@ -9,6 +9,7 @@ use super::claim_reset::{releases_claim_after_error, reset_timed_out_workflow_ta
 use super::commands::ClaimedTaskKind;
 use super::config::DbPool;
 use super::dispatch_loop::{DispatchReservation, LiveClaim, UnstartedClaim};
+use super::eager::{BornStarted, EagerRole};
 use super::escalation::CapabilityMissPolicy;
 use super::local_activity::effective_workflow_task_timeout;
 use super::poll::{
@@ -223,7 +224,7 @@ impl Worker {
                             "claimed task (weighted)"
                         );
                         let permit = permits.take(&task.task_type);
-                        self.dispatch_task(task, pool, shard, None, permit, None);
+                        self.dispatch_task(task, pool, shard, None, permit, None, None);
                         // Queue weights claim one row, so a success always
                         // wakes a peer.
                         return self.polled(1, decider_runs, batch_cap);
@@ -314,14 +315,17 @@ impl Worker {
                 // recorded here. The sample runs from task eligibility. It
                 // includes the `PENDING` wait behind a saturated worker (issue
                 // #1787) and the short permit wait after the claim.
+                self.eager
+                    .note_claim(1, 1, usize::from(task.task_type == "activity"));
                 let permit = permits.take(&task.task_type);
-                self.dispatch_task(task, pool, shard, None, permit, None);
+                self.dispatch_task(task, pool, shard, None, permit, None, None);
                 // The permit of the other kind goes back first, so the wake
                 // rule sees it as free.
                 permits.release();
                 self.polled(1, decider_runs, batch_cap)
             }
             Ok(None) => {
+                self.eager.note_claim(1, 0, 0);
                 if role == PollRole::Leader {
                     self.emit_throttle_metrics(&mut conn).await;
                 }
@@ -367,17 +371,24 @@ impl Worker {
         let Some(max) = self.config.claim_batch_max else {
             return 1;
         };
-        let one_row = !self.config.queue_weights.is_empty()
+        if self.needs_ordered_claims() {
+            return 1;
+        }
+        queue::ClaimBatch::at_most(usize::from(max.get())).map_or(1, queue::ClaimBatch::rows)
+    }
+
+    /// Whether a setting of this worker chooses each row by a rule that needs
+    /// one claim for each row.
+    ///
+    /// Such a worker claims no batch, and it starts no activity eagerly.
+    pub(super) fn needs_ordered_claims(&self) -> bool {
+        !self.config.queue_weights.is_empty()
             || self.config.fairness_keys
             || self.config.priority_aging_secs.is_some_and(|secs| secs > 0)
             || self.registry.adaptive_limits.any_policy()
             || self.registry.cost_hold().is_some()
             || !self.shard_dispatch.is_empty()
-            || self.global_dispatch.get().is_some_and(Option::is_some);
-        if one_row {
-            return 1;
-        }
-        queue::ClaimBatch::at_most(usize::from(max.get())).map_or(1, queue::ClaimBatch::rows)
+            || self.global_dispatch.get().is_some_and(Option::is_some)
     }
 
     /// The permits per kind that one claim may hold. It is the free permits
@@ -452,6 +463,14 @@ impl Worker {
         match claimed {
             Ok(queue::SlottedBatch::Claimed(tasks)) => {
                 let claimed = tasks.len();
+                self.eager.note_claim(
+                    batch.rows(),
+                    claimed,
+                    tasks
+                        .iter()
+                        .filter(|task| task.task_type == "activity")
+                        .count(),
+                );
                 for task in tasks {
                     tracing::debug!(
                         task_id = %task.id,
@@ -460,12 +479,13 @@ impl Worker {
                         "claimed task (batch)"
                     );
                     let permit = permits.take(&task.task_type);
-                    self.dispatch_task(task, pool, shard, None, permit, None);
+                    self.dispatch_task(task, pool, shard, None, permit, None, None);
                 }
                 self.return_batch_permits(permits);
                 self.polled(claimed, activities_only, batch_cap)
             }
             Ok(queue::SlottedBatch::Empty | queue::SlottedBatch::NoSlot) => {
+                self.eager.note_claim(batch.rows(), 0, 0);
                 self.return_batch_permits(permits);
                 if role == PollRole::Leader {
                     self.emit_throttle_metrics(conn).await;
@@ -509,6 +529,11 @@ impl Worker {
     /// permit (issue #1312). `acked` holds the task's hint for its own row
     /// until the batch ack of a dispatch read. A task of an unknown kind is
     /// logged and dropped.
+    ///
+    /// `born_started` is set for an activity that its decision started. That
+    /// row was never in the queue, so it says nothing to the slot tuner. Its
+    /// start is in history, so shutdown does not give its claim back. The
+    /// body runs, and the drain waits for it.
     #[allow(clippy::too_many_lines)]
     pub(super) fn dispatch_task(
         &self,
@@ -518,6 +543,7 @@ impl Worker {
         reservation: Option<DispatchReservation>,
         held_permit: Option<tokio::sync::OwnedSemaphorePermit>,
         acked: Option<tokio::sync::watch::Receiver<bool>>,
+        born_started: Option<BornStarted>,
     ) {
         // Debug-only tripwire (issue #548). Dispatch must never race
         // ahead of `spawn_monitoring_tasks`, which withholds a tuned
@@ -555,6 +581,7 @@ impl Worker {
         // Only populated when a slot tuner is configured (issue #548); the
         // hot dispatch path performs no extra work otherwise.
         let permit_wait_micros = match kind {
+            _ if born_started.is_some() => None,
             ClaimedTaskKind::Workflow => self.workflow_permit_wait_micros.clone(),
             ClaimedTaskKind::Activity => self.activity_permit_wait_micros.clone(),
         };
@@ -579,7 +606,7 @@ impl Worker {
         };
         let queue_wait = permit_wait_micros
             .as_ref()
-            .filter(|_| AtomicBool::swap(gate_refused, false, Ordering::Relaxed))
+            .filter(|_| takes_refusal(born_started.is_some(), gate_refused))
             .map(|_| {
                 Duration::try_from_secs_f64(queue::schedule_to_start_secs(
                     task.scheduled_at,
@@ -672,6 +699,14 @@ impl Worker {
         // inside a dispatch buffering scope (issue #1312).
         let drain_cancel = self.drain_cancel.clone();
         let unstarted = UnstartedClaim::of(&task, &self.registry, &self.dispatched.live);
+        let quiet_wake = Arc::new(AtomicBool::new(false));
+        let eager = match born_started {
+            Some(born) => EagerRole::Started(born),
+            None if matches!(kind, ClaimedTaskKind::Workflow) => {
+                self.eager_decision(&task, &pool, shard, &quiet_wake)
+            }
+            None => EagerRole::None,
+        };
         let task_body = async move {
             chaos_point!(WORKER_DISPATCH_BEFORE_START);
             // Acquire semaphore permit — blocks if at concurrency limit. A
@@ -702,14 +737,15 @@ impl Worker {
                 &capacity_freed,
             )
             .waking_deciders(decider_wake)
-            .waking_leader(leader_wake);
+            .waking_leader(leader_wake)
+            .unless_quiet(quiet_wake);
             // The permit is held, so the reference no longer needs a
             // reservation against it (issue #1312). The early return above
             // drops it too, so a closed semaphore cannot leak one.
             drop(reservation);
             // A task that has not started when shutdown begins gives its
             // claim back, so a peer runs it at once (issue #1813).
-            if shutdown.is_cancelled() {
+            if shutdown.is_cancelled() && !matches!(eager, EagerRole::Started(_)) {
                 unstarted.release(&pool).await;
                 return;
             }
@@ -795,6 +831,7 @@ impl Worker {
                         &pool_labels,
                         &drain_cancel,
                         owner_shard,
+                        eager,
                     ),
                 ))
                 .await;
@@ -1100,6 +1137,7 @@ impl Worker {
                         &pool_labels,
                         &drain_cancel,
                         owner_shard,
+                        eager,
                     ),
                 ))
                 .await;
@@ -1227,5 +1265,28 @@ impl Worker {
                 task_body.await;
             }
         });
+    }
+}
+
+/// Whether this dispatch gives its queue wait to the slot tuner. It takes
+/// the refusal flag of its kind when it does.
+///
+/// A born-started activity never waited in the queue. If it took the flag,
+/// the wait of the backlog behind it would be lost, and the pool would not
+/// grow.
+fn takes_refusal(born_started: bool, gate_refused: &AtomicBool) -> bool {
+    !born_started && AtomicBool::swap(gate_refused, false, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_eager_start_leaves_the_backlog_signal_to_the_next_claimed_row() {
+        let refused = AtomicBool::new(true);
+        assert!(!takes_refusal(true, &refused), "it gives no sample");
+        assert!(takes_refusal(false, &refused), "the claimed row gives it");
+        assert!(!takes_refusal(false, &refused), "once for each refusal");
     }
 }

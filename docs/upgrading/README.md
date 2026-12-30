@@ -22,6 +22,8 @@ Some changes have their own guide:
   version, and post-quantum key exchange on inbound TLS.
 - [`autumn-web` 0.11](autumn-web-0.11.md): the `autumn-web` 0.11 bump, and
   Harvest runtimes as Autumn background tasks.
+- [Eager activity start](eager-activity-start.md): a decision starts its
+  activities on the same worker, ahead of the queue.
 - [Code schedules in slot mode](sqlite-slot-schedules.md): the first boot
   in SQLite slot mode moves each code schedule off the control file, onto
   its slot file (issue #2949).

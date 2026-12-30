@@ -434,8 +434,9 @@ Issue #2252 builds the step as `decision_owner::enable_owner_mode`:
 
 After step 3, no task can be claimed in two ways. An old binary can still
 finish a decision that it claimed before step 3. Step 4 and the execution
-row lock bound that case. Activities stay on the shared claim in both
-modes.
+row lock bound that case. Activities stay on the shared claim in owner mode.
+A worker without it can also
+[start an activity with its decision](../operations/eager-activity-start.md).
 
 The disable step clears the switch row first, then removes the guard.
 `decision_owner::disable_owner_mode` does both in one transaction. It

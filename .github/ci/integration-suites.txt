@@ -159,6 +159,7 @@ linux        autumn-harvest         integration                      -          
 linux        autumn-harvest         integration                      -                          dst_differential_tests
 linux        autumn-harvest         integration                      -                          dst_world_tests
 linux        autumn-harvest         integration                      -                          durable_stream_tests
+linux        autumn-harvest         integration                      -                          eager_activity_start_db_tests
 linux        autumn-harvest         integration                      -                          entity_state_db_tests
 linux        autumn-harvest         integration                      -                          entity_tests
 linux        autumn-harvest         integration                      -                          erasure_dead_letter_db_tests

@@ -295,6 +295,9 @@ pub struct WorkflowTaskPersistence<'a> {
     /// verbatim, so `ctx.scheduled_time()` survives the fork. `None` for a run
     /// that is not scheduled.
     pub(super) carryover_scheduled_time: Option<jiff::Timestamp>,
+    /// The eager starts of this decision. `None` when it starts no activity
+    /// itself.
+    pub(super) eager: Option<&'a super::eager::EagerCycle>,
 }
 
 impl<'a> WorkflowTaskPersistence<'a> {
@@ -330,6 +333,7 @@ impl<'a> WorkflowTaskPersistence<'a> {
             carryover_result,
             carryover_error,
             carryover_scheduled_time,
+            eager: None,
         }
     }
 

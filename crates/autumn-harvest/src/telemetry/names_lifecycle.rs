@@ -409,6 +409,13 @@ pub const METRIC_CIRCUIT_CLOSED: &str = "harvest.activity.circuit.closed";
 /// Labeled by `activity.name`. `execution.id` stays span-only per ADR-0001 §7.
 pub const METRIC_CIRCUIT_DEFERRED: &str = "harvest.activity.circuit.deferred";
 
+/// Counter: one activity row that a decision committed, by what happened to
+/// it.
+///
+/// Labeled by `outcome`: `started` when the decision also started the row, or
+/// the reason why the row went to the queue. See [`crate::eager_start`].
+pub const METRIC_ACTIVITY_EAGER_START: &str = "harvest.activity.eager_start";
+
 /// Counter: incremented each time an activity handler **panics** (unwinds)
 /// instead of returning a clean `Err` (issue #782).
 ///

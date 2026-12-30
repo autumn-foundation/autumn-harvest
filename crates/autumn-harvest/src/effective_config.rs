@@ -1234,6 +1234,18 @@ mod tests {
     }
 
     #[test]
+    fn view_reports_the_eager_start_switch() {
+        let view = |config: &WorkerConfig| {
+            WorkerConfigView::from_worker_config(config, Duration::from_millis(500))
+                .eager_activity_start
+        };
+        assert!(view(&WorkerConfig::default()));
+        assert!(!view(
+            &WorkerConfig::default().with_eager_activity_start(false)
+        ));
+    }
+
+    #[test]
     fn derived_bools_track_their_source_tunable() {
         // Off: zero sticky timeout, zero poison-pill threshold, no tuner.
         let off = WorkerConfig {

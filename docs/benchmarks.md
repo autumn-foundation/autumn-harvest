@@ -93,7 +93,10 @@ instead. The canonical workflow this page measures is claimed off
 `harvest_task_queue` **7** times per completed run: the workflow task is
 claimed once to start the run, then once more each time an activity
 completes and wakes it (three activities, so four workflow-task claims in
-total), plus one claim per activity task (three). A claim is a dispatch —
+total), plus one claim per activity task (three). These numbers were taken
+with the [eager activity start](operations/eager-activity-start.md) off. A
+default worker has it on, and it then starts most activities with no claim.
+A claim is a dispatch —
 a worker picking up and running a queued row — not a count of distinct rows;
 the workflow task keeps one row for the whole run, reused through park and
 wake updates, and gets claimed four times from it. So a number in this
@@ -226,6 +229,7 @@ HARVEST_BENCH_SCENARIOS=signal_roundtrip HARVEST_BENCH_SHARDS=1 cargo xtask benc
 | `HARVEST_BENCH_WORKER_SLOTS` | slots per worker as `<workflows>x<activities>`; unset keeps `8x16`. `20x50` gives the slots of a default worker. The [claim demand page](performance-claim-demand.md) compares three sizes |
 | `HARVEST_BENCH_CLAIM_BATCH` | the most rows of one claim statement (`WorkerConfig::with_claim_batch_max`). Unset, `0`, `1` or `off` keeps one row per claim, as the published numbers were taken. A number above 1 sets that cap. `default` takes the worker default. The report header prints the rows per claim statement |
 | `HARVEST_BENCH_CLAIM_LEAN` | `0` or `off` turns the lean claim statement off (`WorkerConfig::with_claim_lean(false)`), so one binary runs both arms of a comparison. Unset keeps the worker default, which is on |
+| `HARVEST_BENCH_EAGER` | `1` or `on` lets a decision start its activities (`WorkerConfig::with_eager_activity_start(true)`). Unset, `0` or `off` keeps it off, as the published numbers were taken. The report header prints it. See [the eager start page](performance-eager-activity-start.md) |
 | `HARVEST_BENCH_WORKER_PROCESSES` | worker processes per shard. Capacity arms only; the default is 4. Each process adds 33 connections per shard, and a cell refuses to run past `max_connections` |
 | `HARVEST_BENCH_CHECK` | also print the reproduction verdict |
 | `HARVEST_BENCH_KEEP` | leave the containers running afterwards |

@@ -312,7 +312,13 @@ fn step(
             "task {task}: the trace must start at the row's insert"
         );
         let view = view_of(first, spec, 0);
-        let line = trace_line("init", &view, None);
+        let mut line = trace_line("init", &view, None);
+        // An eager start inserts the row as started. The insert and the
+        // event are one step then, so the init line holds both.
+        let born_started = spec == "ActivityClaim" && view.state == "RUNNING";
+        if born_started {
+            line["by"] = json!(started_by(rows));
+        }
         traces.insert(
             task,
             TaskTrace {
@@ -322,6 +328,10 @@ fn step(
             },
         );
         slot.insert((view, first.heartbeat_at.clone()));
+        if born_started {
+            assert_eq!(mine.len(), 1, "task {task}: a second write in its insert");
+            return;
+        }
     }
 
     let (old, old_hb) = views.get(&task).cloned().expect("the row has a view");
@@ -348,15 +358,18 @@ fn step(
         if started {
             // The start fence appends ActivityStarted under the worker that
             // the event names.
-            let worker = rows
-                .iter()
-                .find(|r| r.event_type.as_deref() == Some("ActivityStarted"))
-                .and_then(|r| r.event_worker.clone());
-            line["by"] = json!(worker);
+            line["by"] = json!(started_by(rows));
         }
         traces.get_mut(&task).expect("trace").lines.push(line);
     }
     views.insert(task, (view, hb));
+}
+
+/// The worker of the `ActivityStarted` event among `rows`.
+fn started_by(rows: &[&LogRow]) -> Option<String> {
+    rows.iter()
+        .find(|r| r.event_type.as_deref() == Some("ActivityStarted"))
+        .and_then(|r| r.event_worker.clone())
 }
 
 /// The view of one logged row write.

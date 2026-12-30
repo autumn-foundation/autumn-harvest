@@ -227,7 +227,8 @@ pub fn sweep_step(datname: &str) -> super::claim_bench_support::SweepStep {
 /// Task dispatches per completed `bench_workflow` run.
 ///
 /// A dispatch is a claim: a worker picks up a `harvest_task_queue` row and
-/// runs it. The workflow task keeps one row for the whole execution, reused
+/// runs it. With [`EAGER_ENV_VAR`] on, an activity can also start with its
+/// decision and no claim. The count of dispatches stays the same. The workflow task keeps one row for the whole execution, reused
 /// through park and wake updates. The engine still claims that one row
 /// several times. It claims the row once to start the run, then once more
 /// each time an activity completes and wakes it. Three sequential activities
@@ -373,6 +374,24 @@ pub fn claim_lean_enabled(raw: Option<&str>) -> bool {
     !raw.is_some_and(|value| {
         let value = value.trim();
         value == "0" || value.eq_ignore_ascii_case("off")
+    })
+}
+
+/// Set to `1` or `on` to let a decision start its activities.
+///
+/// Unset keeps it off, not the worker default. The published baselines were
+/// taken that way, and the reproduction check compares against them.
+pub const EAGER_ENV_VAR: &str = "HARVEST_BENCH_EAGER";
+
+/// Whether the [`EAGER_ENV_VAR`] value turns the eager activity start on.
+///
+/// Only `1` and `on` turn it on, so a typo does not change the arm that a
+/// run measures.
+#[must_use]
+pub fn eager_start_enabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| {
+        let value = value.trim();
+        value == "1" || value.eq_ignore_ascii_case("on")
     })
 }
 
@@ -2194,6 +2213,16 @@ mod tests {
         assert!(!claim_lean_enabled(Some(" 0 ")));
         assert!(!claim_lean_enabled(Some("off")));
         assert!(!claim_lean_enabled(Some(" OFF ")));
+    }
+
+    #[test]
+    fn the_eager_start_knob_is_off_unless_it_asks_for_it() {
+        for on in ["1", " 1 ", "on", " ON "] {
+            assert!(eager_start_enabled(Some(on)), "{on}");
+        }
+        for off in [None, Some(""), Some("0"), Some("off"), Some("onn")] {
+            assert!(!eager_start_enabled(off), "{off:?}");
+        }
     }
 
     #[test]
@@ -4475,6 +4504,8 @@ pub mod db {
         if !super::claim_lean_enabled(std::env::var(super::CLAIM_LEAN_ENV_VAR).ok().as_deref()) {
             runtime.claim_lean = false;
         }
+        runtime.eager_activity_start =
+            super::eager_start_enabled(std::env::var(super::EAGER_ENV_VAR).ok().as_deref());
         runtime.sharded_pool = Some(sharded.clone());
         Arc::new(Worker::new(runtime, Arc::clone(registry)).expect("bench worker should build"))
     }

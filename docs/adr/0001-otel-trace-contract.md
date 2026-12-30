@@ -267,6 +267,7 @@ The following metrics are defined by the constants in `telemetry/`. The
 | `METRIC_SHARD_STRANDED_PENDING` | `harvest.shard.stranded_pending` | Gauge | `shard` (≤ 256)                       | `execution.id` — claimable pending tasks on a shard with no covering live worker (issue #522) |
 | `METRIC_SHARD_DISPATCHED`  | `harvest.shard.dispatched`    | Counter      | `shard` (≤ 256)                               | `execution.id` — per-shard dispatch split; the shard-dimension twin of `harvest.queue.dispatched` (issue #961) |
 | `METRIC_QUEUE_DISPATCHED`  | `harvest.queue.dispatched`    | Counter      | `queue` (bounded)                             | `execution.id` — per-queue dispatch split for weighted-drain verification (issue #515) |
+| `METRIC_ACTIVITY_EAGER_START` | `harvest.activity.eager_start` | Counter | `outcome` (bounded) | `execution.id`, activity name |
 | `METRIC_TASK_CAPABILITY_MISS` | `harvest.task.capability_miss` | Counter | `queue` (bounded), `task_type` (2 values: workflow/activity), `outcome` (3 values: released/escalated/escalated_never_offered) | `execution.id`, workflow/activity name |
 | `METRIC_QUEUE_PAUSED`      | `harvest.queue.paused`        | Gauge        | `queue` (bounded)                             | 1 = operator hold in effect (issue #619) |
 | `METRIC_COST_HOLD`         | `harvest.cost.hold`           | Gauge        | none                                          | 1 = a cost signal holds deferrable activity types (autumn#1720) |

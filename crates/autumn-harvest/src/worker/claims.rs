@@ -172,6 +172,7 @@ impl Worker {
             AtomicBool::store(&self.gate_refused.workflow, true, Ordering::Relaxed);
         }
         if activity {
+            self.eager.note_backlog();
             AtomicBool::store(&self.gate_refused.activity, true, Ordering::Relaxed);
         }
     }
@@ -442,6 +443,7 @@ impl Worker {
 
     /// Record the claim targets of the claim loops (issue #2255).
     pub(super) fn set_claim_targets(&self, targets: &[ClaimTarget<'_>]) {
+        self.eager.set_claim_targets(targets.len());
         *self
             .claim_targets
             .write()
@@ -922,7 +924,7 @@ impl Worker {
                 }
                 // The task holds the permit from here, so it is a slot in use.
                 let permit = held.take(&task.task_type);
-                self.dispatch_task(*task, target.pool, target.shard, None, permit, None);
+                self.dispatch_task(*task, target.pool, target.shard, None, permit, None, None);
             }
             DeciderEvent::Taken(exec, OwnerTake::Empty) => {
                 state.missed(exec, now);

@@ -41,6 +41,10 @@ pub const MIN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 /// The part of an attempt timeout that the hand-off can use, as a divisor.
 const HANDOFF_SHARE: u32 = 4;
 
+/// The outcome label of a started row on the `harvest.activity.eager_start`
+/// metric. [`Refusal::label`] gives the other ones.
+pub const STARTED_LABEL: &str = "started";
+
 /// Why an activity row goes to the queue and does not start eagerly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -191,24 +195,57 @@ pub struct PermitReserve {
     pub backlog: bool,
 }
 
-impl PermitReserve {
-    /// The part of the permits that a backlog keeps, as a divisor.
-    const BACKLOG_SHARE: usize = 4;
+/// The part of the permits that a backlog keeps, as a divisor.
+const BACKLOG_SHARE: usize = 4;
 
+/// The permits that an eager start must leave free.
+///
+/// `formal/verus/src/eager_start.rs` proves that it is at least one, and at
+/// least one for each claim target.
+const fn permits_to_keep(claim_targets: usize, total: usize, backlog: bool) -> usize {
+    let base = if claim_targets > 1 { claim_targets } else { 1 };
+    let share = total / BACKLOG_SHARE;
+    if backlog && share > base { share } else { base }
+}
+
+/// How many of `wanted` rows can start, with `free` free permits of which
+/// `keep` stay free.
+///
+/// `formal/verus/src/eager_start.rs` proves that the grants of any run of
+/// decisions leave `keep` permits free.
+const fn permits_to_grant(free: usize, keep: usize, wanted: usize) -> usize {
+    let spare = if free > keep { free - keep } else { 0 };
+    let capped = if wanted < MAX_EAGER_ROWS {
+        wanted
+    } else {
+        MAX_EAGER_ROWS
+    };
+    if spare < capped { spare } else { capped }
+}
+
+/// Whether activity rows still wait in the queue, by the last claim.
+///
+/// `was` is the answer before the claim. `asked` is the row limit of the
+/// claim, `claimed` its rows, and `activities` its activity rows. A short
+/// claim took every row that it could. A full claim with an activity row
+/// leaves more rows behind. A full claim with workflow tasks only says
+/// nothing about activities.
+///
+/// `formal/verus/src/eager_start.rs` proves these three cases.
+#[must_use]
+pub const fn backlog_after(was: bool, asked: usize, claimed: usize, activities: usize) -> bool {
+    if claimed < asked {
+        false
+    } else {
+        was || activities > 0
+    }
+}
+
+impl PermitReserve {
     /// The permits that an eager start must leave free. It is at least one.
     #[must_use]
     pub const fn keep_free(self) -> usize {
-        let base = if self.claim_targets > 1 {
-            self.claim_targets
-        } else {
-            1
-        };
-        let share = self.total / Self::BACKLOG_SHARE;
-        if self.backlog && share > base {
-            share
-        } else {
-            base
-        }
+        permits_to_keep(self.claim_targets, self.total, self.backlog)
     }
 
     /// How many of `wanted` rows can start now, with `free` free permits.
@@ -217,13 +254,7 @@ impl PermitReserve {
     /// [`keep_free`](Self::keep_free) permits free.
     #[must_use]
     pub const fn grant(self, free: usize, wanted: usize) -> usize {
-        let spare = free.saturating_sub(self.keep_free());
-        let capped = if wanted < MAX_EAGER_ROWS {
-            wanted
-        } else {
-            MAX_EAGER_ROWS
-        };
-        if spare < capped { spare } else { capped }
+        permits_to_grant(free, self.keep_free(), wanted)
     }
 }
 
@@ -237,6 +268,19 @@ mod tests {
             total,
             backlog,
         }
+    }
+
+    #[test]
+    fn the_backlog_follows_the_last_claim() {
+        // A short claim emptied the queue.
+        assert!(!backlog_after(true, 8, 7, 7));
+        assert!(!backlog_after(true, 1, 0, 0));
+        // A full claim with an activity row leaves more rows behind.
+        assert!(backlog_after(false, 8, 8, 1));
+        assert!(backlog_after(false, 1, 1, 1));
+        // A full claim of workflow tasks says nothing about activities.
+        assert!(!backlog_after(false, 8, 8, 0));
+        assert!(backlog_after(true, 8, 8, 0));
     }
 
     #[test]

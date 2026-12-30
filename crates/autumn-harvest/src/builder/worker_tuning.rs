@@ -445,10 +445,10 @@ impl WorkerConfig {
     /// started by this worker, and the body runs right after the commit. The
     /// activity then costs no claim and no start transaction.
     ///
-    /// An activity goes to the queue as before when it needs a gate of the
-    /// claim, for example a rate limit, a concurrency key or a session. It
-    /// also goes there when the queue or the activity type is paused, and
-    /// when too few activity slots are free. Queue weights, fairness keys,
+    /// An activity that needs a gate of the claim goes to the queue as before.
+    /// Examples are a rate limit, a concurrency key and a session. It also
+    /// goes there when the queue or the activity type is paused, and when too
+    /// few activity slots are free. Queue weights, fairness keys,
     /// priority ageing, an adaptive limit, a cost hold and a dispatch
     /// channel turn the eager start off. So do owner mode and a DR fence.
     ///

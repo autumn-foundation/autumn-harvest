@@ -129,6 +129,9 @@ pub(super) async fn process_workflow_task(
     // The pool of the claim. A local activity sends its live chunks with
     // `pg_notify` on it, as a dispatched activity does. `None` drops them.
     live_progress: Option<&super::DbPool>,
+    // The eager starts of this decision. `None` when it starts no activity
+    // itself.
+    eager: Option<&super::eager::EagerCycle>,
 ) -> HarvestResult<()> {
     // Issue #2257: the resident duration starts before the history load.
     let prepare_started = std::time::Instant::now();
@@ -2401,7 +2404,7 @@ pub(super) async fn process_workflow_task(
     } else {
         (None, None, None)
     };
-    let persistence = WorkflowTaskPersistence {
+    let mut persistence = WorkflowTaskPersistence {
         task,
         worker_id,
         exec_id: prepared.exec_id,
@@ -2410,6 +2413,7 @@ pub(super) async fn process_workflow_task(
         carryover_result,
         carryover_error,
         carryover_scheduled_time,
+        eager,
     };
 
     // Issue #383: authoritatively enforce pause across the persistence path.
@@ -2437,6 +2441,11 @@ pub(super) async fn process_workflow_task(
     let check_deferred_cancel =
         deferred_cancel_reason.is_some() && matches!(&outcome, WorkflowOutcome::Suspended { .. });
     let cancel_deferred = deferred_cancel_reason.is_some();
+    if cancel_deferred {
+        // The cancel can end the run in this same transaction. The rows of
+        // the decision then end too, so none of them starts.
+        persistence.eager = None;
+    }
     // Issue #3098: a child start over its quota rolls the block markers of
     // this cycle back. The deferred cancel reads them from here instead.
     let block_markers = match &outcome {
@@ -2535,6 +2544,16 @@ pub(super) async fn process_workflow_task(
         && (execution_ref.parent_id.is_none() || execution_ref.parent_close_policy.is_some())
         && registry.payload_offloader().is_none();
 
+    let eager = persistence.eager.map(|cycle| {
+        let queue = match &outcome {
+            WorkflowOutcome::Suspended { commands } if !crate::fork::is_fork(execution_ref) => {
+                cycle.queue_to_gate(registry, commands)
+            }
+            _ => None,
+        };
+        (cycle, queue)
+    });
+
     // Issue #1815: the `persist` op spans the whole transaction, COMMIT
     // included. The guard also records a transaction that a timeout cancels.
     let persist_timer = PersistTimer::start_decision();
@@ -2543,6 +2562,7 @@ pub(super) async fn process_workflow_task(
         conn,
         prepared.exec_id,
         plain_completion.then_some((task, worker_id)),
+        eager,
         async |conn, start| {
             // Issue #2248: the body ends when this guard drops.
             let _body = PersistBodyEnd;
@@ -3392,17 +3412,25 @@ struct PersistStart {
 /// Such a decision fences its owner row before the execution row (ADR 0009
 /// decision 6).
 ///
+/// `eager` names the eager starts of the decision. It also names the queue of
+/// its activities when a row can start. The gate of that queue follows the row
+/// lock in the same pipeline. The rows that `body` starts get their owner
+/// here: see [`super::eager`].
+///
 /// # Errors
 ///
-/// Returns the error of the `BEGIN`, of `body` or of the commit. Nothing
-/// commits on an error.
+/// Returns the error of the `BEGIN`, of the gate, of `body` or of the commit.
+/// Nothing commits on an error before the `COMMIT`.
 async fn persist_transaction<T>(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
     completion: Option<(&TaskQueueItem, &str)>,
+    eager: Option<(&super::eager::EagerCycle, Option<String>)>,
     body: impl AsyncFnOnce(&mut AsyncPgConnection, Option<PersistStart>) -> HarvestResult<T>,
 ) -> HarvestResult<T> {
     let start = crate::tx_pipeline::TxStart::open(conn)?;
+    let (cycle, gate_queue) = eager.map_or((None, None), |(cycle, queue)| (Some(cycle), queue));
+    let mut gate = None;
     let (begin, replies) = if crate::decision_owner::pinned_decision().is_some() {
         (start.send(conn).await, None)
     } else {
@@ -3415,12 +3443,20 @@ async fn persist_transaction<T>(
                 None => None,
             }
         };
-        let (begin, locked_state, completion) = futures::future::join3(
+        let queue_gate = async {
+            match gate_queue {
+                Some(queue) => Some(super::eager::send_queue_gate(shared, exec_id, queue).await),
+                None => None,
+            }
+        };
+        let (begin, locked_state, completion, queue_gate) = futures::future::join4(
             start.send(shared),
             lock_execution_state(shared, exec_id.as_uuid()),
             completion,
+            queue_gate,
         )
         .await;
+        gate = queue_gate;
         (
             begin,
             Some(PersistStart {
@@ -3430,6 +3466,30 @@ async fn persist_transaction<T>(
         )
     };
     start.check(conn, begin).await?;
-    let done = body(conn, replies).await;
-    crate::tx_pipeline::finish(conn, done).await
+    let done = match (gate, cycle) {
+        // A failed row lock comes first, because its error aborts the gate.
+        (Some(Err(error)), _)
+            if replies
+                .as_ref()
+                .is_none_or(|replies| replies.locked_state.is_ok()) =>
+        {
+            Err(error)
+        }
+        (Some(Ok(gate)), Some(cycle)) => {
+            cycle.set_gate(gate);
+            body(conn, replies).await
+        }
+        _ => body(conn, replies).await,
+    };
+    if let Some(cycle) = cycle
+        && done.is_ok()
+    {
+        cycle.arm();
+    }
+    let done = crate::tx_pipeline::finish(conn, done).await?;
+    // No `.await` sits between the reply of the `COMMIT` and this call.
+    if let Some(cycle) = cycle {
+        cycle.committed();
+    }
+    Ok(done)
 }

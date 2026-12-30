@@ -1,0 +1,6 @@
+{"spec":"ActivityClaim","case":"a decision starts the row, its worker gives it back, and a second worker finishes","checks":{"fixed":"accept"}}
+{"op":"init","state":"RUNNING","worker":"w1","attempt":1,"strikes":0,"terminal":0,"actor":null,"by":"w1"}
+{"op":"write","state":"PENDING","worker":null,"attempt":1,"strikes":0,"terminal":0,"actor":{"worker":"w1","attempt":1}}
+{"op":"write","state":"RUNNING","worker":"w2","attempt":2,"strikes":0,"terminal":0,"actor":null}
+{"op":"start","state":"RUNNING","worker":"w2","attempt":2,"strikes":0,"terminal":0,"actor":{"worker":"w2","attempt":2},"by":"w2"}
+{"op":"write","state":"COMPLETED","worker":"w2","attempt":2,"strikes":0,"terminal":1,"actor":{"worker":"w2","attempt":2}}

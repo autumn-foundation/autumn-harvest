@@ -419,6 +419,14 @@ fn the_lean_claim_is_on_by_default_and_the_switch_turns_it_off() {
 }
 
 #[test]
+fn the_eager_start_is_on_by_default_and_the_switch_turns_it_off() {
+    assert!(WorkerConfig::default().eager_activity_start);
+    let off = WorkerConfig::default().with_eager_activity_start(false);
+    assert!(!off.eager_activity_start);
+    assert!(off.with_eager_activity_start(true).eager_activity_start);
+}
+
+#[test]
 fn worker_heartbeat_interval_defaults_to_5s() {
     assert_eq!(
         WorkerConfig::default().worker_heartbeat_interval,

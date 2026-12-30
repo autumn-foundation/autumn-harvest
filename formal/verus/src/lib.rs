@@ -38,6 +38,7 @@ mod claim_recheck;
 mod tx_pipeline;
 mod claim_window;
 mod claim_batch;
+mod eager_start;
 mod restore_target;
 mod set_aside;
 mod session_steps;

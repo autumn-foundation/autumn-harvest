@@ -121,6 +121,10 @@ Start with [Chapter 1 →](01-project-skeleton.md)
 - **Lean claim.** [`claim-lean.md`](../operations/claim-lean.md) puts a
   smaller claim statement in front of a claim of one row. It is on by
   default. A batch claim sends no lean statement.
+- **Eager activity start.**
+  [`eager-activity-start.md`](../operations/eager-activity-start.md) starts
+  an activity on the worker that schedules it, with no claim. It is on by
+  default. `with_eager_activity_start(false)` turns it off.
 - **Pre-deploy analyses.**
   [`dag-and-retry-analyses.md`](../dag-and-retry-analyses.md) checks DAG
   slack, retry envelopes, retry storms, throttle waits, run shapes and

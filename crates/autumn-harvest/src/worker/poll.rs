@@ -12,7 +12,7 @@ use crate::models::TaskQueueItem;
 use crate::queue;
 use crate::telemetry::SlotType;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
@@ -412,6 +412,8 @@ pub(super) struct CapacityPermit {
     /// Also wakes the leader when a workflow permit frees (issue #2418).
     /// The task has committed the tasks that it schedules.
     leader: Option<Arc<tokio::sync::Notify>>,
+    /// Set when the task left no row to claim. The leader then stays asleep.
+    quiet: Option<Arc<AtomicBool>>,
 }
 
 impl CapacityPermit {
@@ -426,6 +428,7 @@ impl CapacityPermit {
             freed: Arc::clone(freed),
             decider: None,
             leader: None,
+            quiet: None,
         }
     }
 
@@ -440,6 +443,15 @@ impl CapacityPermit {
         self.leader = leader;
         self
     }
+
+    /// This permit, which wakes no leader when `quiet` is set at the release.
+    ///
+    /// A decision that started all its activities sets it. The other wakes
+    /// stay, because the free slot is real.
+    pub(super) fn unless_quiet(mut self, quiet: Arc<AtomicBool>) -> Self {
+        self.quiet = Some(quiet);
+        self
+    }
 }
 
 impl Drop for CapacityPermit {
@@ -451,7 +463,13 @@ impl Drop for CapacityPermit {
         }
         // `notify_one` stores the wake while the leader polls. The leader
         // then polls once more instead of a settle.
-        if let Some(leader) = &self.leader {
+        let quiet = self
+            .quiet
+            .as_ref()
+            .is_some_and(|quiet| AtomicBool::load(quiet, Ordering::Relaxed));
+        if let Some(leader) = &self.leader
+            && !quiet
+        {
             leader.notify_one();
         }
     }

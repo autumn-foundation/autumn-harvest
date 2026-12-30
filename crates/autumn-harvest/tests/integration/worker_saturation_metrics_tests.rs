@@ -1883,7 +1883,8 @@ async fn a_worker_splits_claims_by_kind_and_persists_by_phase() {
     let claims = recorder.claims.lock().unwrap().clone();
     let count = |kind: ClaimKind| claims.iter().filter(|k| **k == kind).count();
     assert!(count(ClaimKind::Workflow) >= 2, "{claims:?}");
-    assert_eq!(count(ClaimKind::Activity), 2, "one per attempt: {claims:?}");
+    // Attempt 1 starts with its decision, so only the retry needs a claim.
+    assert_eq!(count(ClaimKind::Activity), 1, "the retry: {claims:?}");
     assert!(count(ClaimKind::Empty) >= 1, "an idle poll: {claims:?}");
 
     let phases = recorder.phases.lock().unwrap().clone();
