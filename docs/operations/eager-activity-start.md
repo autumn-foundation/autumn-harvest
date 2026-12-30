@@ -28,19 +28,30 @@ that needs a gate goes to the queue as before:
 - a WASM guest;
 - a run that is pinned to another build;
 - a queue that the worker does not serve;
-- a start-to-close or a heartbeat timeout under one second;
+- a start-to-close or a heartbeat timeout under one second, or less than one
+  second to the schedule-to-close deadline;
 - a paused queue or a paused activity type.
 
-A pause stays exact. After `pause_queue` returns, no decision starts a row
-of that queue.
+A queue pause stays exact. After `pause_queue` returns, no decision starts a
+row of that queue. An activity-type pause has no lock, on a claim or here. A
+decision that already commits when the pause returns can still start up to 8
+rows of that type. Their next attempts are held.
 
-On Postgres, a decision starts at most 8 rows. The other rows of the same
-decision go to the queue in the same commit. A decision that also changes a
-timer, a child, a mutex, a search attribute or an update result starts no
-row.
+On Postgres, a decision starts at most 8 rows, all on one queue. That is the
+queue of its first activity on a served queue. The other rows of the same
+decision go to the queue in the same commit.
+
+On Postgres, a decision starts rows only when it has nothing but activity
+schedules, markers and side effects. Any other command sends all its rows to
+the queue. Examples are a timer, a child, a mutex, a search attribute, an
+update result, an external signal, a progress chunk, the current details and
+a durable log line. A wait for an activity that still runs is one too. Such a
+decision counts no outcome. SQLite has no such
+filter.
 
 On SQLite, one file runs one body at a time. So a decision starts one row at
-most, and only when its run has no other ready row.
+most, and only the row that the next claim would take. The claim order does
+not change there.
 
 ## The claim order
 
@@ -61,13 +72,16 @@ order turns the setting off.
 
 ## Workers that never start a row eagerly
 
-A worker with one of these keeps one ordered claim for each row, so the
-setting has no effect there:
+The setting has no effect on a worker with one of these. The first three
+need one ordered claim for each row. The last three need statements of their
+own in the transaction of the decision.
 
 - queue weights, fairness keys or priority ageing;
 - an adaptive limit or a cost hold;
 - a dispatch channel;
-- owner mode, or a DR generation fence.
+- owner mode;
+- a DR generation fence;
+- a payload store (`HarvestBuilder::payload_store`).
 
 ## What happens on a fault
 
@@ -75,9 +89,10 @@ setting has no effect there:
 |---|---|
 | The decision rolls back | There is no row. The next decision starts again. |
 | The reply of the `COMMIT` is lost | The worker gives the row back. If the commit took effect, the queue runs attempt 2. |
-| The hand-off to the body takes over one second | The worker does not run the body. It gives the row back, and the queue runs attempt 2. |
+| The hand-off to the body takes longer than its bound | The worker does not run the body. It gives the row back, and the queue runs attempt 2. |
 | The worker crashes | Orphan reclaim takes the row, as for each started row. |
 | The worker lost its claim of the run | The decision rolls back, and it starts no row. |
+| The row closes during a slow hand-off | The body does not run, and the row stays closed. |
 | Shutdown begins | The body runs in the drain, as each running body does. |
 
 The table is for Postgres. On SQLite, a crash or a dropped drive before the
@@ -85,8 +100,16 @@ body puts the row back with no attempt spent. The next claim records a second
 `ActivityStarted` for the same attempt, and `ctx.earlier_starts()` counts it.
 The queue form does the same after a start.
 
-The hand-off bound is one second, or a quarter of the shortest attempt
-timeout when that is less.
+The hand-off bound is one second. It is less in two cases:
+
+- a quarter of the shortest attempt timeout, or of the time to the
+  schedule-to-close deadline;
+- on a worker with a heartbeat interval under one second, half of the time
+  in which no peer can see the worker as stale.
+
+After a hand-off of 50 ms or more, the worker reads the claim again before
+the body. A cancel, a terminate or a run deadline that closed the row then
+stops the body.
 
 A row that is given back used one attempt, and its body did not run. The next
 attempt always runs, with any `max_attempts`. A later failure then has one
@@ -123,11 +146,17 @@ to the queue:
 | `no_capacity` | No activity slot was free above the reserve, or the decision had more than 8 rows. |
 | `held` | The queue or the activity type is paused, or the run is past its deadline. |
 | `concurrency_key`, `rate_limit`, `fairness_key`, `session`, `capabilities`, `circuit_breaker`, `sandboxed` | The row needs that gate of the claim. |
-| `other_build`, `other_queue`, `not_registered` | This worker cannot run the row. |
-| `short_timeout` | An attempt timeout is under one second. |
+| `other_build`, `not_registered` | This worker cannot run the row. |
+| `other_queue` | This worker does not serve the queue. On Postgres, also a row on another queue than the first row of the decision. |
+| `short_timeout` | An attempt timeout is under one second, or the schedule-to-close deadline is that close. |
 
-A high `no_capacity` share means that the activity slots are full. Add
-workers or raise `max_concurrent_activities`.
+On Postgres, a high `no_capacity` share means that the activity slots are
+full. Add workers or raise `max_concurrent_activities`. On SQLite, one body
+runs at a time. So each other row of a fan-out counts as `no_capacity`, which
+is normal.
+
+The built-in scrape endpoint renders the counter as
+`harvest_activity_eager_start_total`.
 
 `harvest.queue.schedule_to_start` counts an eager row too, with a wait near
 zero. So its p99 can stay low while a few queued rows wait. Read it with

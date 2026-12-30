@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4cf6e88769975ca673ce5df9c5b7ac48bcbbcedee39a9f07262644a980029825 # shrinks to first = Scheduled(0, false), evs = [Scheduled(0, false), Scheduled(2, false), Started(2)], ops = [AtCursor, Activity(false), AtCursor], budget = None, small = None

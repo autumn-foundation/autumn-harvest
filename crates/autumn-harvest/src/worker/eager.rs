@@ -23,7 +23,9 @@ use super::dispatch_loop::{LiveClaim, LiveClaims, settle_claim};
 use super::registry::HandlerRegistry;
 use super::runtime::Worker;
 use crate::context::WorkflowCommand;
-use crate::eager_start::{PermitReserve, Refusal, StartNeeds, backlog_after, handoff_bound};
+use crate::eager_start::{
+    PermitReserve, Refusal, StartNeeds, backlog_after, handoff_bound, worker_handoff,
+};
 use crate::error::{HarvestError, HarvestResult};
 use crate::models::{TaskQueueItem, WorkflowExecution};
 use crate::queue::{self, EnqueueParams, QueueGate, TaskClaim};
@@ -48,6 +50,13 @@ const RELEASE_RETRY_MAX: Duration = Duration::from_secs(5);
 /// The lease keeper then gives the claim back, so the drain does not wait
 /// for a database that is down.
 const RELEASE_TRIES_AT_SHUTDOWN: u32 = 3;
+
+/// The hand-off after which the worker reads the claim before the body.
+///
+/// A cancel, a terminate or a run deadline can close the row between the
+/// commit and the body. A usual hand-off is much shorter than this, so it
+/// costs no round trip.
+const RECHECK_AFTER: Duration = Duration::from_millis(50);
 
 /// The parts of a [`Worker`] that its eager starts need.
 ///
@@ -85,6 +94,8 @@ pub(super) struct EagerParts {
     pub(super) permits: Arc<Semaphore>,
     /// The permits behind `permits`.
     pub(super) permit_total: usize,
+    /// The heartbeat interval of the worker. It bounds the hand-off.
+    pub(super) heartbeat_interval: Duration,
     /// Wakes a claim loop that waits for a permit.
     pub(super) capacity_freed: Arc<Notify>,
     /// The claims of this worker instance.
@@ -95,6 +106,17 @@ pub(super) struct EagerParts {
     pub(super) shutdown: CancellationToken,
     /// Counts the outcome of each row.
     pub(super) metrics: Arc<dyn crate::telemetry::MetricsRecorder>,
+}
+
+impl EagerParts {
+    /// The longest hand-off of this worker.
+    fn longest_handoff(&self) -> Duration {
+        let stale = crate::shard_rules::worker_stale_secs(self.heartbeat_interval);
+        worker_handoff(
+            self.heartbeat_interval,
+            Duration::from_secs(stale.unsigned_abs()),
+        )
+    }
 }
 
 impl std::fmt::Debug for EagerStarts {
@@ -125,10 +147,21 @@ impl EagerStarts {
 
     /// Record what one claim says about the activity backlog.
     ///
-    /// See [`backlog_after`] for the rule and the arguments. A race between
-    /// two claim loops keeps the answer of either one. The next claim
-    /// corrects it.
-    pub(super) fn note_claim(&self, asked: usize, claimed: usize, activities: usize) {
+    /// See [`backlog_after`] for the rule and the arguments. A claim of
+    /// workflow tasks only (`kind`) says nothing about activities. It runs
+    /// while no activity slot is free, so its answer would clear the flag of
+    /// [`Self::note_backlog`]. A race between two claim loops keeps the
+    /// answer of either one. The next claim corrects it.
+    pub(super) fn note_claim(
+        &self,
+        kind: Option<queue::TaskType>,
+        asked: usize,
+        claimed: usize,
+        activities: usize,
+    ) {
+        if kind == Some(queue::TaskType::Workflow) {
+            return;
+        }
         let was = AtomicBool::load(&self.backlog, Ordering::Relaxed);
         let backlog = backlog_after(was, asked, claimed, activities);
         AtomicBool::store(&self.backlog, backlog, Ordering::Relaxed);
@@ -152,8 +185,10 @@ impl EagerStarts {
 
     /// Take permits for up to `wanted` rows. It never waits.
     ///
-    /// The permits come from [`PermitReserve::grant`], so a claim loop always
-    /// finds a permit that no decision can take.
+    /// The permits come from [`PermitReserve::grant`]. The lock excludes the
+    /// other decisions only. A claim loop can take permits between the read
+    /// and the take. One decision can then use a permit of the reserve, and
+    /// the loop waits for the next free one.
     fn take_permits(&self, wanted: usize) -> Vec<OwnedSemaphorePermit> {
         if self.parts.shutdown.is_cancelled() {
             return Vec::new();
@@ -412,6 +447,9 @@ impl EagerCycle {
             not_registered: registry.activity(name).is_none(),
             start_to_close: std(row.start_to_close),
             heartbeat_timeout: std(row.heartbeat_timeout),
+            schedule_to_close: std(row
+                .schedule_to_close_at
+                .map(|at| at.duration_since(jiff::Timestamp::now()))),
         };
         let held = match gate {
             None => Some(Refusal::NoCapacity),
@@ -445,6 +483,7 @@ impl EagerCycle {
                         written,
                         workflow_id: execution.workflow_id.clone(),
                         workflow_name: execution.workflow_name.clone(),
+                        longest: self.starts.parts.longest_handoff(),
                     },
                 }),
                 permit: Some(permit),
@@ -459,6 +498,11 @@ impl EagerCycle {
         state.held = held;
         state.outcomes = picked.outcomes;
         state.nothing_to_claim = !queued;
+    }
+
+    /// Note that the transaction wrote a row to claim after [`Self::hold`].
+    pub(super) fn note_queued(&self) {
+        self.lock().nothing_to_claim = false;
     }
 
     /// Note that the `COMMIT` goes out now.
@@ -507,6 +551,19 @@ pub(super) struct BornStarted {
     written: Instant,
     pub(super) workflow_id: String,
     pub(super) workflow_name: String,
+    /// The longest hand-off of this worker.
+    longest: Duration,
+}
+
+/// What the hand-off of an eager row allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HandOff {
+    /// The body runs.
+    Run,
+    /// The claim is lost, so nothing is left to do.
+    Lost,
+    /// The body must not run. The caller gives the row back.
+    Late,
 }
 
 impl BornStarted {
@@ -515,16 +572,61 @@ impl BornStarted {
         self.written.elapsed()
     }
 
-    /// Whether the hand-off of `task` took too long to run the body.
+    /// Whether the body of `task` can run now.
     ///
-    /// A peer can hold the row then. The caller gives it back with
-    /// [`release_start`] and runs nothing.
-    pub(super) fn is_late(&self, task: &TaskQueueItem) -> bool {
-        let std = |timeout: Option<jiff::SignedDuration>| {
-            timeout.and_then(|timeout| Duration::try_from(timeout).ok())
-        };
-        self.age() > handoff_bound(std(task.start_to_close), std(task.heartbeat_timeout))
+    /// Past the bound a peer can hold the row. The caller then gives it back
+    /// with [`release_start`]. After [`RECHECK_AFTER`] it reads the claim, as
+    /// the start transaction of a claimed row does.
+    pub(super) async fn hand_off(&self, pool: &DbPool, task: &TaskQueueItem) -> HandOff {
+        if self.is_late(task) {
+            return HandOff::Late;
+        }
+        if self.age() <= RECHECK_AFTER {
+            return HandOff::Run;
+        }
+        match claim_is_current(pool, task).await {
+            Ok(false) => HandOff::Lost,
+            // The read can take long too.
+            Ok(true) if !self.is_late(task) => HandOff::Run,
+            Ok(true) => HandOff::Late,
+            Err(error) => {
+                tracing::warn!(
+                    task_id = %task.id,
+                    %error,
+                    "failed to check the claim of an eager activity start"
+                );
+                HandOff::Late
+            }
+        }
     }
+
+    /// Whether the hand-off of `task` took too long to run the body.
+    fn is_late(&self, task: &TaskQueueItem) -> bool {
+        let std = |timeout: Option<jiff::SignedDuration>| {
+            timeout.map(|timeout| Duration::try_from(timeout).unwrap_or_default())
+        };
+        let total = task
+            .schedule_to_close_at
+            .zip(task.started_at)
+            .map(|(deadline, started_at)| deadline.duration_since(started_at));
+        let timeouts = [
+            std(task.start_to_close),
+            std(task.heartbeat_timeout),
+            std(total),
+        ];
+        self.age() > handoff_bound(self.longest, timeouts)
+    }
+}
+
+/// Whether the claim of an eager row is still current.
+///
+/// # Errors
+///
+/// Returns a pool error or a database error.
+async fn claim_is_current(pool: &DbPool, task: &TaskQueueItem) -> HarvestResult<bool> {
+    let claim = super::activity_start::claim_of_task(task)?;
+    let mut conn = crate::pool::acquire_within_pool_bound(pool).await?;
+    queue::claim_is_current(&mut conn, &claim).await
 }
 
 /// An activity row that a decision started, with the facts of its body.
@@ -779,5 +881,47 @@ impl<'a> OutboxOpen<'a> {
 impl Drop for OutboxOpen<'_> {
     fn drop(&mut self) {
         *self.0.outbox.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn starts(permits: usize) -> EagerStarts {
+        EagerStarts::new(EagerParts {
+            worker_id: "worker".to_owned(),
+            build_id: "build".to_owned(),
+            queues: vec!["default".to_owned()],
+            permits: Arc::new(Semaphore::new(permits)),
+            permit_total: permits,
+            heartbeat_interval: Duration::from_secs(5),
+            capacity_freed: Arc::default(),
+            claims: LiveClaims::default(),
+            tracker: TaskTracker::new(),
+            shutdown: CancellationToken::new(),
+            metrics: Arc::new(crate::telemetry::NoOpMetrics),
+        })
+    }
+
+    #[test]
+    fn a_workflow_only_claim_keeps_the_backlog_of_a_busy_pool() {
+        let starts = starts(16);
+        assert_eq!(starts.spare(16), 8, "one permit stays free");
+        starts.note_backlog();
+        assert_eq!(starts.spare(16), 8, "a quarter stays free");
+        let _busy: Vec<_> = (0..10)
+            .map(|_| starts.parts.permits.clone().try_acquire_owned().unwrap())
+            .collect();
+        assert_eq!(starts.spare(16), 2, "4 of the 6 free permits stay");
+
+        starts.note_claim(Some(queue::TaskType::Workflow), 1, 0, 0);
+        assert_eq!(starts.spare(16), 2, "the claim could see no activity row");
+        starts.note_claim(Some(queue::TaskType::Activity), 1, 0, 0);
+        assert_eq!(starts.spare(16), 5, "a short activity claim ends it");
+        starts.note_claim(None, 8, 8, 1);
+        assert_eq!(starts.spare(16), 2, "a full claim with an activity");
+        starts.note_claim(None, 8, 3, 1);
+        assert_eq!(starts.spare(16), 5, "a short mixed claim ends it");
     }
 }

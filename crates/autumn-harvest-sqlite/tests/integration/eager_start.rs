@@ -195,6 +195,21 @@ async fn eager_after_older(ctx: &WorkflowContext, n: i64) -> Result<Value, Strin
     Ok(json!([held.map_err(|e| e.to_string())?, tail?]))
 }
 
+/// Runs `eager_backs_off` beside a signal and a step.
+#[workflow]
+async fn eager_beside_backoff(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    let (slow, step) = tokio::join!(
+        ctx.execute_activity_raw("eager_backs_off", json!(n), "default"),
+        async {
+            ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+            ctx.execute_activity_raw("step", json!(n + 1), "default")
+                .await
+                .map_err(|e| e.to_string())
+        },
+    );
+    Ok(json!([slow.map_err(|e| e.to_string())?, step?]))
+}
+
 /// Opens a session and runs one member on it.
 #[workflow]
 async fn eager_session(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
@@ -266,6 +281,15 @@ async fn eager_flaky(ctx: &ActivityContext, _n: i64) -> Result<Value, String> {
     Ok(json!([attempt, ctx.earlier_starts()]))
 }
 
+/// Fails once, and waits a minute for its second attempt.
+#[activity(retry = RetryPolicy::fixed(2, Duration::from_secs(60)))]
+async fn eager_backs_off(ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    if ctx.info().attempt < 2 {
+        return Err("the first attempt".to_owned());
+    }
+    Ok(n)
+}
+
 /// Reports its attempt and its earlier starts.
 #[activity]
 async fn eager_starts(ctx: &ActivityContext, _n: i64) -> Result<Value, String> {
@@ -293,6 +317,7 @@ fn register(rt: &mut SqliteRuntime) -> Arc<Mutex<Vec<i64>>> {
     rt.register_workflow(&eager_race_info());
     rt.register_workflow(&eager_after_older_info());
     rt.register_workflow(&eager_session_info());
+    rt.register_workflow(&eager_beside_backoff_info());
     rt.register_activity(&eager_plain_info());
     rt.register_activity(&eager_timed_info());
     rt.register_activity(&eager_capped_info());
@@ -309,6 +334,7 @@ fn register(rt: &mut SqliteRuntime) -> Arc<Mutex<Vec<i64>>> {
     rt.register_activity(&info);
     rt.register_activity(&eager_flaky_info());
     rt.register_activity(&eager_starts_info());
+    rt.register_activity(&eager_backs_off_info());
     rt.register_activity(&eager_closes_info());
     rt.register_activity(&eager_starts_by_info());
     let runs: Arc<Mutex<Vec<i64>>> = Arc::default();
@@ -526,6 +552,51 @@ async fn each_row_counts_its_outcome() {
     assert!(outcomes.0.lock().unwrap().is_empty());
 }
 
+/// A hold and an unserved queue count by their own reason, also when the
+/// runtime has a list of served queues.
+#[tokio::test]
+async fn a_hold_and_an_unserved_queue_count_by_their_own_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _path) = file_runtime(&dir);
+    register(&mut rt);
+    let outcomes = Outcomes::default();
+    rt.set_metrics(Arc::new(outcomes.clone()));
+    rt.set_served_queues(Some(vec!["default".to_owned()]));
+
+    rt.pause_activity("step", "outage", "ops").unwrap();
+    let exec = rt.start_workflow("eager_one", one("step")).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    rt.resume_activity("step").unwrap();
+    let input = json!({ "name": "step", "n": 8, "queue": "other" });
+    let exec = rt.start_workflow("eager_one", input).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    assert_eq!(*outcomes.0.lock().unwrap(), ["held", "other_queue"]);
+}
+
+/// A row close to its total deadline goes to the queue, as on Postgres.
+#[tokio::test]
+async fn a_short_total_deadline_goes_to_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, path) = file_runtime(&dir);
+    register(&mut rt);
+    let mut info = eager_closes_info();
+    info.name = "eager_closes_soon";
+    info.default_schedule_to_close = Some(Duration::from_millis(900));
+    rt.register_activity(&info);
+    let outcomes = Outcomes::default();
+    rt.set_metrics(Arc::new(outcomes.clone()));
+    let commits = record_commits(&mut rt, &path);
+    for (name, state) in [
+        ("eager_closes_soon", "PENDING"),
+        ("eager_closes", "RUNNING"),
+    ] {
+        let exec = rt.start_workflow("eager_one", one(name)).unwrap();
+        assert_completed(&rt.run_until_blocked(exec).await.unwrap(), &json!(7), name);
+        assert_eq!(taken(&commits), [[state]], "{name}");
+    }
+    assert_eq!(*outcomes.0.lock().unwrap(), ["short_timeout", "started"]);
+}
+
 /// A fan-out starts its first branch and queues the rest. The bodies run in
 /// their schedule order.
 #[tokio::test]
@@ -577,6 +648,30 @@ async fn a_failed_eager_attempt_retries_with_one_start_for_each_attempt() {
     assert_completed(&state, &json!([3, 2]), "the third attempt succeeds");
     assert_eq!(taken(&commits), [["RUNNING"]]);
     assert_eq!(starts(&rt, exec), 3);
+}
+
+/// The start event of an open activity is in history when the run issues its
+/// next command. That command is new, and it is not drift.
+#[tokio::test]
+async fn a_new_step_beside_a_started_activity_runs_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _) = file_runtime(&dir);
+    let runs = register(&mut rt);
+    let clock = TestClock::install(&mut rt, T0);
+    let exec = rt.start_workflow("eager_beside_backoff", json!(1)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    assert_eq!(starts(&rt, exec), 1, "the first attempt started");
+
+    rt.send_signal(exec, "go", json!(null)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    assert_eq!(*runs.lock().unwrap(), [2], "the step waits for no retry");
+
+    clock.advance(61_000);
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert_completed(&state, &json!([1, 2]), "both ran");
+    let handler = eager_beside_backoff_info().handler;
+    let history = rt.load_history(exec).unwrap();
+    assert_replays("eager_beside_backoff", handler, history).await;
 }
 
 // ── The refusals ─────────────────────────────────────────────────────────────

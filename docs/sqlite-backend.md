@@ -4140,7 +4140,8 @@ eager form   cycle ────────────────────�
   fan-out stay `PENDING`, and the claim takes them in order.
 - **A task that needs a gate goes to the queue.** The gates are a
   concurrency key, a rate limit, a fairness key, a session, `requires`, a
-  circuit breaker and an attempt timeout under one second. The rule is
+  circuit breaker, an attempt timeout under one second, and a total deadline
+  that is less than one second away. The rule is
   `autumn_harvest::eager_start`, which Postgres uses too.
 - **These also use the queue:** a paused activity type or queue, a cost hold,
   a queue that this runtime does not serve, an activity with no registered

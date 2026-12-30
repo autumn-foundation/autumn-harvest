@@ -8735,3 +8735,128 @@ fn mixed_resolved_and_unresolved_updates_are_reported_independently() {
     assert_eq!(matcher.unfinished_update_handler_count_at_index(3), 1);
     assert!(!matcher.all_handlers_finished_at_index(3));
 }
+
+// ── The progress events of an open activity ─────────────────────────────────
+
+/// A history of one activity that has started and has no terminal event.
+/// `tail` follows its progress events.
+fn open_activity_history(
+    activity_id: ActivityExecId,
+    tail: Vec<WorkflowEvent>,
+) -> Vec<WorkflowEvent> {
+    let mut events = vec![
+        WorkflowEvent::ActivityScheduled {
+            activity_id,
+            name: "slow_task".into(),
+            input: Value::Null,
+            queue: "default".into(),
+            result_cap: None,
+        },
+        WorkflowEvent::ActivityStarted {
+            activity_id,
+            worker_id: WorkerId::new("worker-a"),
+        },
+        WorkflowEvent::ActivityHeartbeat {
+            activity_id,
+            details: Value::Null,
+        },
+    ];
+    events.extend(tail);
+    events
+}
+
+/// The next command of a run is new, not drift, while an earlier activity
+/// runs. An eager start writes the start event with the schedule, so the
+/// next decision always finds one here.
+#[test]
+fn a_new_command_beside_a_started_activity_is_no_divergence() {
+    let slow = ActivityExecId::new();
+    let open = HistoryMatch::ActivityInProgress { activity_id: slow };
+    let matcher = || {
+        let mut matcher = HistoryMatcher::new(open_activity_history(slow, Vec::new()));
+        assert_eq!(matcher.match_activity("slow_task"), open);
+        matcher
+    };
+
+    assert_eq!(matcher().match_activity("next"), HistoryMatch::NoMatch);
+    assert_eq!(
+        matcher().match_activity_strict("next", &Value::Null),
+        HistoryMatch::NoMatch
+    );
+    assert_eq!(matcher().match_timer("next"), HistoryMatch::NoMatch);
+    assert_eq!(
+        matcher().match_local_activity("next"),
+        HistoryMatch::NoMatch
+    );
+    assert_eq!(
+        matcher().match_child_workflow("next", &Value::Null),
+        HistoryMatch::NoMatch
+    );
+    assert!(!matcher().is_replaying());
+}
+
+/// The same holds when the start event comes after a signal, and for a
+/// command that history does record after the progress events.
+#[test]
+fn a_recorded_command_after_a_started_activity_still_matches() {
+    let slow = ActivityExecId::new();
+    let fast = ActivityExecId::new();
+    let history = open_activity_history(
+        slow,
+        vec![
+            WorkflowEvent::ActivityScheduled {
+                activity_id: fast,
+                name: "fast_task".into(),
+                input: Value::Null,
+                queue: "default".into(),
+                result_cap: None,
+            },
+            WorkflowEvent::ActivityStarted {
+                activity_id: fast,
+                worker_id: WorkerId::new("worker-a"),
+            },
+        ],
+    );
+    let mut matcher = HistoryMatcher::new(history);
+    assert_eq!(
+        matcher.match_activity("slow_task"),
+        HistoryMatch::ActivityInProgress { activity_id: slow }
+    );
+    assert_eq!(
+        matcher.match_activity("fast_task"),
+        HistoryMatch::ActivityInProgress { activity_id: fast }
+    );
+    assert_eq!(matcher.match_activity("next"), HistoryMatch::NoMatch);
+}
+
+/// Two activities run at once. The scan of the first one leaves the start
+/// event of the second one for its own scan.
+#[test]
+fn two_started_activities_leave_no_progress_event_at_the_cursor() {
+    let ids = [ActivityExecId::new(), ActivityExecId::new()];
+    let mut events: Vec<_> = ids
+        .iter()
+        .map(|&activity_id| WorkflowEvent::ActivityScheduled {
+            activity_id,
+            name: "slow_task".into(),
+            input: Value::Null,
+            queue: "default".into(),
+            result_cap: None,
+        })
+        .collect();
+    events.extend(
+        ids.iter()
+            .map(|&activity_id| WorkflowEvent::ActivityStarted {
+                activity_id,
+                worker_id: WorkerId::new("worker-a"),
+            }),
+    );
+    let mut matcher = HistoryMatcher::new(events);
+    for activity_id in ids {
+        assert_eq!(
+            matcher.match_activity("slow_task"),
+            HistoryMatch::ActivityInProgress { activity_id }
+        );
+    }
+    assert_eq!(matcher.match_activity("next"), HistoryMatch::NoMatch);
+}

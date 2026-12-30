@@ -450,7 +450,8 @@ impl WorkerConfig {
     /// goes there when the queue or the activity type is paused, and when too
     /// few activity slots are free. Queue weights, fairness keys,
     /// priority ageing, an adaptive limit, a cost hold and a dispatch
-    /// channel turn the eager start off. So do owner mode and a DR fence.
+    /// channel turn the eager start off. So do owner mode, a DR fence and a
+    /// payload store.
     ///
     /// An eager activity can start before an older queued activity, or one
     /// with a higher priority. The worker always keeps at least one activity

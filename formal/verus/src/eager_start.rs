@@ -3,11 +3,13 @@
 //! An eager start takes an activity slot without a claim. The queued rows
 //! must not wait behind it. `permits_to_keep` gives the permits that stay
 //! free, and `permits_to_grant` gives the rows that can start. The theorems
-//! show that any run of decisions leaves the reserve free. So a claim loop
-//! always finds a permit that no decision took.
+//! show that any run of decisions leaves the reserve free.
 //!
-//! One lock makes the read of the free permits and the grant one step. See
-//! `EagerStarts::take_permits` in `crates/autumn-harvest/src/worker/eager.rs`.
+//! One lock makes the read of the free permits and the grant one step among
+//! decisions. See `EagerStarts::take_permits` in
+//! `crates/autumn-harvest/src/worker/eager.rs`. A claim loop does not take
+//! that lock. The model has no step of a claim loop between the read and the
+//! grant. There one grant can use a permit of the reserve.
 
 use vstd::prelude::*;
 

@@ -316,7 +316,7 @@ impl Worker {
                 // includes the `PENDING` wait behind a saturated worker (issue
                 // #1787) and the short permit wait after the claim.
                 self.eager
-                    .note_claim(1, 1, usize::from(task.task_type == "activity"));
+                    .note_claim(kind, 1, 1, usize::from(task.task_type == "activity"));
                 let permit = permits.take(&task.task_type);
                 self.dispatch_task(task, pool, shard, None, permit, None, None);
                 // The permit of the other kind goes back first, so the wake
@@ -325,7 +325,7 @@ impl Worker {
                 self.polled(1, decider_runs, batch_cap)
             }
             Ok(None) => {
-                self.eager.note_claim(1, 0, 0);
+                self.eager.note_claim(kind, 1, 0, 0);
                 if role == PollRole::Leader {
                     self.emit_throttle_metrics(&mut conn).await;
                 }
@@ -464,6 +464,7 @@ impl Worker {
             Ok(queue::SlottedBatch::Claimed(tasks)) => {
                 let claimed = tasks.len();
                 self.eager.note_claim(
+                    kind,
                     batch.rows(),
                     claimed,
                     tasks
@@ -485,7 +486,7 @@ impl Worker {
                 self.polled(claimed, activities_only, batch_cap)
             }
             Ok(queue::SlottedBatch::Empty | queue::SlottedBatch::NoSlot) => {
-                self.eager.note_claim(batch.rows(), 0, 0);
+                self.eager.note_claim(kind, batch.rows(), 0, 0);
                 self.return_batch_permits(permits);
                 if role == PollRole::Leader {
                     self.emit_throttle_metrics(conn).await;

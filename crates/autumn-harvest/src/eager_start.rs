@@ -32,13 +32,13 @@ pub const MAX_EAGER_ROWS: usize = 8;
 /// the row already, for example after a stall of this process.
 pub const MAX_HANDOFF: Duration = Duration::from_secs(1);
 
-/// The shortest start-to-close or heartbeat timeout of an eager row.
+/// The shortest attempt timeout or total deadline of an eager row.
 ///
 /// The timeout runs from the write of the row. With a shorter timeout, a
 /// slow commit would use a large part of it.
 pub const MIN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// The part of an attempt timeout that the hand-off can use, as a divisor.
+/// The part of a timeout that the hand-off can use, as a divisor.
 const HANDOFF_SHARE: u32 = 4;
 
 /// The outcome label of a started row on the `harvest.activity.eager_start`
@@ -66,7 +66,8 @@ pub enum Refusal {
     Sandboxed,
     /// The run belongs to another build.
     OtherBuild,
-    /// The attempt timeout is shorter than [`MIN_ATTEMPT_TIMEOUT`].
+    /// An attempt timeout or the time to the total deadline is shorter than
+    /// [`MIN_ATTEMPT_TIMEOUT`].
     ShortTimeout,
     /// The worker does not serve the queue of the row, or the row is on
     /// another queue than the first row of the decision.
@@ -131,6 +132,8 @@ pub struct StartNeeds {
     pub start_to_close: Option<Duration>,
     /// The heartbeat timeout of one attempt.
     pub heartbeat_timeout: Option<Duration>,
+    /// The time that is left to the schedule-to-close deadline.
+    pub schedule_to_close: Option<Duration>,
 }
 
 impl StartNeeds {
@@ -155,29 +158,49 @@ impl StartNeeds {
         .find_map(|(needed, refusal)| needed.then_some(refusal))
     }
 
-    /// Whether an attempt timeout is under [`MIN_ATTEMPT_TIMEOUT`].
+    /// Whether a timeout is under [`MIN_ATTEMPT_TIMEOUT`].
     fn short_timeout(&self) -> bool {
-        self.start_to_close
-            .into_iter()
-            .chain(self.heartbeat_timeout)
-            .any(|timeout| timeout < MIN_ATTEMPT_TIMEOUT)
+        [
+            self.start_to_close,
+            self.heartbeat_timeout,
+            self.schedule_to_close,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|timeout| timeout < MIN_ATTEMPT_TIMEOUT)
     }
 }
 
-/// The longest hand-off of an attempt with these timeouts.
+/// The longest hand-off of a worker that beats each `heartbeat_interval` and
+/// is stale after `stale_after`.
 ///
-/// It is [`MAX_HANDOFF`], or a quarter of the shortest attempt timeout when
-/// that is less.
+/// Orphan reclaim takes the rows of a stale worker. The last heartbeat can be
+/// one interval old at the write of a row. So the row is safe for
+/// `stale_after` less one interval. The hand-off gets half of that, and at
+/// most [`MAX_HANDOFF`].
+///
+/// An interval past `stale_after` means that the worker beats once, at its
+/// start. Then only `stale_after` counts.
 #[must_use]
-pub fn handoff_bound(
-    start_to_close: Option<Duration>,
-    heartbeat_timeout: Option<Duration>,
-) -> Duration {
-    start_to_close
+pub fn worker_handoff(heartbeat_interval: Duration, stale_after: Duration) -> Duration {
+    let safe = stale_after
+        .checked_sub(heartbeat_interval)
+        .filter(|safe| !safe.is_zero())
+        .unwrap_or(stale_after);
+    (safe / 2).min(MAX_HANDOFF)
+}
+
+/// The longest hand-off of an attempt with these timeouts, on a worker with
+/// the bound `longest`.
+///
+/// It is `longest`, or a quarter of the shortest timeout when that is less.
+#[must_use]
+pub fn handoff_bound(longest: Duration, timeouts: [Option<Duration>; 3]) -> Duration {
+    timeouts
         .into_iter()
-        .chain(heartbeat_timeout)
+        .flatten()
         .map(|timeout| timeout / HANDOFF_SHARE)
-        .fold(MAX_HANDOFF, Duration::min)
+        .fold(longest, Duration::min)
 }
 
 /// The activity permits that eager starts leave to the claim loops.
@@ -398,19 +421,47 @@ mod tests {
 
     #[test]
     fn the_handoff_uses_at_most_a_quarter_of_a_timeout() {
-        assert_eq!(handoff_bound(None, None), MAX_HANDOFF);
+        let bound = |timeouts: [Option<u64>; 3]| {
+            handoff_bound(
+                MAX_HANDOFF,
+                timeouts.map(|secs| secs.map(Duration::from_secs)),
+            )
+        };
+        assert_eq!(bound([None, None, None]), MAX_HANDOFF);
+        assert_eq!(bound([Some(60), None, None]), MAX_HANDOFF);
+        assert_eq!(bound([Some(60), Some(2), None]), Duration::from_millis(500));
         assert_eq!(
-            handoff_bound(Some(Duration::from_secs(60)), None),
-            MAX_HANDOFF
-        );
-        assert_eq!(
-            handoff_bound(Some(Duration::from_secs(60)), Some(Duration::from_secs(2))),
-            Duration::from_millis(500)
-        );
-        assert_eq!(
-            handoff_bound(Some(Duration::from_secs(1)), Some(Duration::from_secs(2))),
+            bound([Some(1), Some(2), Some(60)]),
             Duration::from_millis(250)
         );
+        assert_eq!(
+            bound([None, None, Some(1)]),
+            Duration::from_millis(250),
+            "a total deadline bounds the hand-off too"
+        );
+        assert_eq!(
+            handoff_bound(Duration::from_millis(100), [None; 3]),
+            Duration::from_millis(100)
+        );
+    }
+
+    #[test]
+    fn the_handoff_ends_before_the_worker_can_be_stale() {
+        let bound = |millis| {
+            let interval = Duration::from_millis(millis);
+            let stale = crate::shard_rules::worker_stale_secs(interval);
+            let stale = Duration::from_secs(stale.unsigned_abs());
+            let bound = worker_handoff(interval, stale);
+            assert!(interval + bound < stale, "{millis} ms");
+            bound
+        };
+        assert_eq!(bound(5_000), MAX_HANDOFF);
+        assert_eq!(bound(500), Duration::from_millis(250));
+        let year = Duration::from_secs(31_536_000);
+        assert_eq!(worker_handoff(Duration::MAX, year), MAX_HANDOFF);
+        for millis in 1..10_000 {
+            assert!(bound(millis) >= Duration::from_millis(250), "{millis} ms");
+        }
     }
 
     #[test]

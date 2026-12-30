@@ -36,20 +36,23 @@ rule is simple: a row that needs a gate goes to the queue.
 fairness key, a session, required capabilities, a circuit breaker, a WASM
 guest and another build. A row on a queue that the worker does not serve
 goes to the queue too. So does a row with an attempt timeout under one
-second.
+second, or with less than one second to its total deadline.
 
 ### Postgres
 
 The switch is also off for a worker with queue weights, fairness keys,
 priority ageing, an adaptive limit, a cost hold or a dispatch channel. Those
-need ordered claims. It is off in owner mode and under a DR fence.
+need ordered claims. It is off in owner mode, under a DR fence and with a
+payload store.
 
-The decision must be a plain activity suspension. A decision with a timer
-change, a race, a child, a mutex, an update result or a search attribute
-uses the old path. So does a fork, and a run with a pending cancel.
+The decision must be a plain activity suspension. It can hold activity
+schedules, markers and side effects only. Each other command has a statement
+of its own, and the locks of the queue gate must not wait behind it. So such
+a decision uses the old path. So does a fork, and a run with a pending
+cancel.
 
-A decision starts at most 8 rows. The other rows of the decision go to the
-queue in the same transaction.
+A decision starts at most 8 rows, and it reads the gate of one queue only.
+The other rows of the decision go to the queue in the same transaction.
 
 ### SQLite
 
@@ -75,9 +78,15 @@ the claim order. A permit reserve bounds it.
 
 An eager start takes a permit only while more than one free permit for each
 claim target stays free. While the last claim shows a backlog, a quarter of
-the permits stays free. So a claim loop always finds a permit that no eager
-start can take. Each queued row then starts in queue order, at the rate of
-the reserved permits or better.
+the permits stays free. A claim of workflow tasks only does not change that
+flag, because it could see no activity row. So the claim loops keep a permit
+that no run of decisions takes. Each queued row then starts in queue order,
+at the rate of the reserved permits or better.
+
+A lock excludes the other decisions between the read of the free permits and
+the take. It does not exclude the claim loops. So one decision can use a
+permit of the reserve when a loop takes permits in that short time. The loop
+then waits for the next free one.
 
 The worker takes the permits before the write, and never waits for one in an
 open transaction.
@@ -117,10 +126,22 @@ permit.
 
 **A slow hand-off.** Today the start transaction checks the claim again. An
 eager row skips that check. So the worker measures the time from the write
-of the row to the start of the body. The bound is one second, or a quarter
-of the shortest attempt timeout. Past the bound the worker gives the row
-back and runs nothing. A peer can only take the row from a live worker after
-a timeout or a stale heartbeat, and both are longer than the bound.
+of the row to the start of the body. Past a bound the worker gives the row
+back and runs nothing. A peer takes the row from a live worker only after a
+timeout, a passed deadline or a stale heartbeat. The bound is shorter than
+each of them:
+
+- it is one second at most;
+- it is a quarter of the shortest attempt timeout, and of the time to the
+  total deadline;
+- it is half of the time in which no peer can see the worker as stale. The
+  last heartbeat can be one interval old at the write.
+
+A cancel, a terminate and a run deadline close the row at any time. So after
+50 ms the worker reads the claim before the body, and a closed row runs
+nothing. A usual hand-off takes a few milliseconds and pays no round trip. In
+those milliseconds the close races the body, as it does after a start
+transaction.
 
 At shutdown a started row runs under the drain. It is never given back as
 unstarted, because that would restore `attempt` and record a second start
@@ -131,7 +152,8 @@ for one attempt.
 Each finished decision wakes the leader claim loop. The wake finds the row
 that the decision wrote. When every row of the decision started eagerly,
 there is nothing to claim. So the decision skips that wake. It keeps the
-wake for a freed permit.
+wake for a freed permit, and for a run that an inline external operation made
+due again.
 
 ## Rejected
 

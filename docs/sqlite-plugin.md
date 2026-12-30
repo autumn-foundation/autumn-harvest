@@ -3695,7 +3695,7 @@ These options do nothing on SQLite, because they tune Postgres machinery that
 this backend does not have: `worker(..)` other than
 `max_concurrent_sessions`, `labels`, `cost_hold`, `build_id`,
 `workflow_task_timeout`, `poison_pill_threshold`,
-`eager_activity_start` and `max_workflow_pause_duration`, the durable-route limits, the status
+`max_workflow_pause_duration`, the durable-route limits, the status
 thresholds and `harvest.outbox.claim_ttl_ms`.
 
 `load_shed` works on SQLite. The plugin samples the backlog of each

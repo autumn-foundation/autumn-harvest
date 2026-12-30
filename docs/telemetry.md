@@ -65,7 +65,9 @@ connector dashboard panels — without them a dropped metric would be
 indistinguishable from an idle consumer. It also covers
 `harvest.build.ramp_aborted` from the build ramp guard (issue #1814), which
 backs the starter dashboard's ramp-abort panel. It also covers
-`harvest.cost.hold` from a worker cost hold (autumn#1720). **It does not back the full starter alert pack**
+`harvest.cost.hold` from a worker cost hold (autumn#1720), and
+`harvest.activity.eager_start`, which shows if activities start with their
+decision. **It does not back the full starter alert pack**
 (`docs/alerts/starter-pack-v0.1.0.json`), which also references metrics this
 endpoint never emits (e.g. `harvest_workflow_terminal_total`,
 `harvest_activity_attempts_total`/`retries_total`,

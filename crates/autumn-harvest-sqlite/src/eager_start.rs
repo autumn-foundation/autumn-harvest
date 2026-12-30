@@ -92,19 +92,14 @@ pub fn start_first(
     }
     // A damaged older row fails this read. The claim after the commit reads
     // the same row and reports the error, so the cycle still commits.
-    let next = queue::next_ready_task(
-        tx,
-        cycle.exec,
-        cycle.now,
-        -1,
-        owner.served_queues,
-        owner.worker_build,
-    )
-    .unwrap_or(None);
-    let Some((_, mut task)) = next else {
-        // The claim also takes no row of an unserved queue, of a hold or of
-        // another build.
-        return Ok(Err(if owner.served_queues.is_some() {
+    let next = |served| {
+        queue::next_ready_task(tx, cycle.exec, cycle.now, -1, served, owner.worker_build)
+            .unwrap_or(None)
+    };
+    let Some((_, mut task)) = next(owner.served_queues) else {
+        // A second read with every queue tells an unserved queue from a hold.
+        let unserved = owner.served_queues.is_some() && next(None).is_some();
+        return Ok(Err(if unserved {
             Refusal::OtherQueue
         } else {
             Refusal::Held
@@ -135,6 +130,7 @@ fn refusal(
 ) -> Option<Refusal> {
     let owner = cycle.owner;
     let reserved = autumn_harvest::is_reserved_session_activity_name(&task.name);
+    let decided_at = cycle.decided_at.max(cycle.now);
     let needs = StartNeeds {
         concurrency_key: task.dispatch.concurrency_key.is_some(),
         rate_limit: task.dispatch.rate_limit_key.is_some(),
@@ -153,12 +149,16 @@ fn refusal(
             .start_to_close_ms
             .map(|ms| Duration::from_millis(u64::try_from(ms).unwrap_or(0))),
         heartbeat_timeout: task.dispatch.heartbeat_timeout(),
+        schedule_to_close: task.schedule_to_close_at.map(|at| {
+            let left = at.saturating_sub(decided_at);
+            Duration::from_millis(u64::try_from(left).unwrap_or(0))
+        }),
     };
     needs.refusal().or_else(|| {
         if task.held || dispatch::cost_holds(owner.cost_hold, &task.name) {
             return Some(Refusal::Held);
         }
         // A row past a deadline runs no body. The drain times it out.
-        worker::passed_bound(task, cycle.decided_at.max(cycle.now)).map(|_| Refusal::ShortTimeout)
+        worker::passed_bound(task, decided_at).map(|_| Refusal::ShortTimeout)
     })
 }

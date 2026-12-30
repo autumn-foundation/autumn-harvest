@@ -665,6 +665,7 @@ impl Worker {
             queues: config.queues.clone(),
             permits: Arc::clone(&activity_parts.semaphore),
             permit_total: activity_parts.permit_total,
+            heartbeat_interval: config.worker_heartbeat_interval,
             capacity_freed: Arc::clone(&capacity_freed),
             claims: Arc::clone(&dispatched.live),
             tracker: dispatched.tracker.clone(),

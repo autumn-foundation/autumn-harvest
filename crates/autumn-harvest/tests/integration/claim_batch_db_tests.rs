@@ -1526,7 +1526,9 @@ async fn a_default_worker_claims_a_backlog_in_batches_and_one_row_turns_it_off()
     let _registry = lean::clear_fence_registry().await;
     let db = OwnDb::new().await;
 
-    let (sent, with_a_row) = drain_a_backlog(&db, WorkerConfig::default(), RUNS).await;
+    // An eager start needs no claim, and each leg counts the claims.
+    let queued = || WorkerConfig::default().with_eager_activity_start(false);
+    let (sent, with_a_row) = drain_a_backlog(&db, queued(), RUNS).await;
     println!("default worker: {sent:?}, {with_a_row} claim statements took a row");
     assert!(
         sent.batch >= 5,
@@ -1537,10 +1539,7 @@ async fn a_default_worker_claims_a_backlog_in_batches_and_one_row_turns_it_off()
         "some statement took two rows or more: {with_a_row} statements, {sent:?}"
     );
 
-    // An eager start needs no claim, and this leg counts the claims.
-    let one_row = WorkerConfig::default()
-        .with_claim_batch_max(1)
-        .with_eager_activity_start(false);
+    let one_row = queued().with_claim_batch_max(1);
     let (sent, with_a_row) = drain_a_backlog(&db, one_row, RUNS).await;
     println!("one row per claim: {sent:?}, {with_a_row} claim statements took a row");
     assert_eq!(sent.batch, 0, "one row per claim: {sent:?}");

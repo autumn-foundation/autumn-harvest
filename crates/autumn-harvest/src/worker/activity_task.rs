@@ -30,7 +30,7 @@ use super::attempt_support::{
 use super::capability_miss::CapabilityMissKind;
 use super::claim_reset::releases_activity_claim;
 use super::config::DbPool;
-use super::eager::BornStarted;
+use super::eager::{BornStarted, HandOff};
 use super::registry::HandlerRegistry;
 use super::retry_timing::task_attempt;
 #[cfg(feature = "wasm-activities")]
@@ -533,12 +533,18 @@ pub(super) async fn process_activity_task(
         .as_ref()
         .map_or_else(|| dispatched_at.elapsed(), BornStarted::age);
     let started = if let Some(born) = born_started {
-        if born.is_late(task) {
-            // A peer can hold the row by now, so the body must not run. The
-            // attempt has no side effect, and `budget_guard` undoes its
-            // deposit.
-            super::eager::release_start(pool, task, shutdown).await;
-            return Ok(());
+        // Without a body the attempt has no side effect, and `budget_guard`
+        // undoes its deposit.
+        match born.hand_off(pool, task).await {
+            HandOff::Run => {}
+            HandOff::Lost => {
+                log_lease_lost(task, "start");
+                return Ok(());
+            }
+            HandOff::Late => {
+                super::eager::release_start(pool, task, shutdown).await;
+                return Ok(());
+            }
         }
         let Some(activity_id) = task.activity_id else {
             let mut conn = crate::pool::acquire_within_pool_bound(pool).await?;

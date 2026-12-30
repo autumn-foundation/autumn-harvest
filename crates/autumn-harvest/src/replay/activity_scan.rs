@@ -328,6 +328,11 @@ impl HistoryMatcher {
     /// The activity was scheduled but never finished, so the history is
     /// incomplete. The cursor goes back to the first interleaved command, if
     /// any.
+    ///
+    /// The scan consumes the progress events of the activity, as a settle
+    /// does. The next command of the run can be new. Without this, it meets
+    /// the start event at the cursor and diverges. An eager start writes that
+    /// event with the schedule, so each later decision has one.
     fn rewind_open_activity(
         &mut self,
         activity_id: ActivityExecId,
@@ -335,8 +340,9 @@ impl HistoryMatcher {
     ) -> HistoryMatch {
         if let Some(command_cursor) = first_interleaved_command {
             self.cursor = command_cursor;
-            self.advance_to_next_unconsumed_event();
         }
+        self.consume_activity_progress(activity_id, self.cursor..self.events.len());
+        self.advance_to_next_unconsumed_event();
         HistoryMatch::ActivityInProgress { activity_id }
     }
 
