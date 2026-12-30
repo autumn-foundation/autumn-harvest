@@ -495,7 +495,7 @@ The writer classes, from the inventory of issue #2253:
 | Cancel and terminate | `execution/cancel.rs`: `cancel_workflow_execution_collect_mode`, `inline_cancel`. `execution/terminate.rs`: `terminate_workflow_execution_collect` | Store append of a terminal | Yes |
 | Deferred cancel | `execution/cancel.rs`: `defer_cancel_for_open_block` | None. The open block reads it. | No |
 | Pause and resume | `execution/pause.rs`: `pause_workflow_execution`. `execution/resume.rs`: `resume_workflow_execution` | Store append. A resume also calls `wake_workflow_task`. | Yes |
-| Reactivate | `execution/reactivate.rs`: `reactivate_failed_execution_at`. `dlq.rs`: `redrive_dead_letter_at` | Store append, then `enqueue` | Yes |
+| Reactivate | `execution/reactivate.rs`: `reopen_failed_execution`. `dlq.rs`: `redrive_dead_letter_at` | Store append, then `enqueue` | Yes |
 | Parent close cascade | `execution/cascade.rs`: `apply_parent_close_cascade`, `cascade_cancel_detached_child`, `cascade_terminate_detached_child` | Store append of a terminal | Yes |
 | Cross-shard relay | `cross_shard_child.rs`: `deliver_terminal`, `apply_cascade_bookkeeping`, `start_child_on_target` | `wake_workflow_task`, store append, `enqueue` | Cascade only |
 | External tasks | `external_task.rs`: `complete_externally_with_codecs`, `fail_externally` | `wake_workflow_task` | No |

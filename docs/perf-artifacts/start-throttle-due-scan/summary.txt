@@ -1,0 +1,11 @@
+arm|rows|buckets|due rows|buffers before|buffers after
+waiting|1000|500|0|80|9
+waiting|10000|500|0|709|10
+waiting|100000|500|0|7049|10
+draining|1000|500|100|250|663
+draining|10000|500|100|1109|847
+draining|100000|500|100|7549|1820
+a fifth expired|100000|500|100|7549|7221
+every bucket ready|100000|500|100|7549|4420
+100,000 buckets, all ready|100000|100000|100|9024|200958
+100,000 buckets, none ready|100000|100000|0|8524|1431

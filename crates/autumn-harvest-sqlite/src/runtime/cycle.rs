@@ -18,7 +18,8 @@ use super::commands::is_dispatch;
 use super::completion::Fire;
 use super::outcome::{RunState, UNSUPPORTED_FEATURE_ERROR_TYPE};
 use super::run_rows::{
-    ChainMode, RunFields, delete_open_rows, insert_run, start_retry, successor_config,
+    ChainMode, RunFields, close_failed_rows, delete_open_rows, insert_run, start_retry,
+    successor_config,
 };
 use super::start_tx::{FreshRun, SEALED_STATE};
 use super::successor::Successor;
@@ -628,8 +629,9 @@ impl SqliteRuntime {
         // The cycle's own cleanup, such as a race's loser cancellation, rolled
         // back with the cycle. Retention removes only whole runs, once they
         // age out (issue #2031). So remove the work no one can use any more
-        // now, as the `TerminateIfRunning` seal does.
-        delete_open_rows(&tx, exec)?;
+        // now, as the `TerminateIfRunning` seal does. A run with a dead letter
+        // can reopen, so it keeps its rows closed (issue #3095).
+        close_failed_rows(&tx, exec)?;
         let effects = super::completion::terminal_effects!(self);
         composition::close_execution(&tx, exec, event, closed_at, Fire::All(&effects))?;
         tx.commit()?;

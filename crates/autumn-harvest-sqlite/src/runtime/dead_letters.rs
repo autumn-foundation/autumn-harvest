@@ -27,8 +27,9 @@ use autumn_harvest::WorkflowEvent;
 use autumn_harvest::completion_callback::DeliveryRedriveOutcome;
 use autumn_harvest::dlq_model::{
     BulkDlqFailure, BulkDlqResult, DlqAggregateParams, DlqAggregatePartial, DlqGroupDimension,
-    RedriveFilter, RedriveOutcome, RedriveResult, group_dead_letter_rows, redrive_schedule,
-    redrive_spread_window,
+    RedriveFilter, RedriveOutcome, RedrivePlan, RedriveResult, ReplayedActivity,
+    group_dead_letter_rows, is_activity_quarantine, open_dead_letter_input, redrive_plan,
+    redrive_schedule, redrive_spread_window, replayed_activity,
 };
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -37,8 +38,8 @@ use crate::ExecutionId;
 use crate::completion_callback as callbacks;
 use crate::dead_letter::{self as stored, DeadLetter, DeadLetterSelection, ReopenWindows};
 use crate::error::{SqliteError, SqliteResult};
-use crate::store;
 use crate::visibility::SqliteReader;
+use crate::{queue, store};
 
 use super::SqliteRuntime;
 
@@ -165,8 +166,17 @@ impl SqliteRuntime {
                 state: run.state,
             });
         }
-        let requeued = if row.task_type.eq_ignore_ascii_case("activity") {
-            requeue_activity(&tx, &row, exec, &self.payload_codecs, not_before, now)?
+        let requeued = if is_activity(&row) {
+            let activity = replayed_activity(&store::load_history(&tx, exec)?, activity_name(&row));
+            requeue_activity(
+                &tx,
+                &row,
+                exec,
+                activity,
+                &self.payload_codecs,
+                not_before,
+                now,
+            )?
         } else {
             None
         };
@@ -406,6 +416,12 @@ impl SqliteRuntime {
                 .map(|ms| window_start.saturating_add(ms)),
             sla_deadline: run.sla_ms.map(|ms| window_start.saturating_add(ms)),
         };
+        let history = store::load_history(&tx, exec)?;
+        let plan = redrive_plan(
+            &history,
+            is_activity(&row).then_some((row.original_task_id, activity_name(&row))),
+            &queue::closed_tasks(&tx, exec)?,
+        );
         store::append_event(
             &tx,
             exec,
@@ -413,6 +429,7 @@ impl SqliteRuntime {
                 redriven_at: now,
                 dead_letter_id: id,
                 reason: reason.map(str::to_string),
+                activity_quarantine: is_activity_quarantine(&history, &plan, &row.error),
             },
         )?;
         if !stored::reopen_failed(&tx, exec, &windows)? {
@@ -420,6 +437,13 @@ impl SqliteRuntime {
                 "workflow execution {exec} is no longer FAILED"
             )));
         }
+        let slot = Reopen {
+            due: window_start,
+            closed_at: run.closed_at.map(|micros| micros / 1000),
+            not_before,
+            now,
+        };
+        reopen_run_tasks(&tx, &row, exec, &plan, &self.payload_codecs, &slot)?;
         stored::delete(&tx, id)?;
         tx.commit()?;
         // The cache holds the sealed history, without the new event.
@@ -710,13 +734,74 @@ fn dry_run_result(matched: usize, ids: &[Uuid]) -> BulkDlqResult {
     }
 }
 
+/// Whether `row` is the dead letter of an activity task.
+fn is_activity(row: &DeadLetter) -> bool {
+    row.task_type.eq_ignore_ascii_case("activity")
+}
+
+/// The activity name of the dead letter `row`.
+fn activity_name(row: &DeadLetter) -> &str {
+    row.activity_name.as_deref().unwrap_or_default()
+}
+
+/// When the tasks of a reopened run become due.
+struct Reopen {
+    /// The due time in epoch milliseconds.
+    due: i64,
+    /// When the run closed, in epoch milliseconds.
+    closed_at: Option<i64>,
+    /// The slot of the redrive, if any.
+    not_before: Option<Timestamp>,
+    /// The time of the redrive.
+    now: Timestamp,
+}
+
+/// Open the closed rows of the reopened run `exec` again (issue #3095).
+///
+/// The seal closed the tasks and held the timers. The history still waits
+/// for them, so the run stalls without these rows. The activity of the dead
+/// letter `row` gets a new task with a fresh retry budget, and each pending
+/// sibling gets its own row back. The run row itself drives the workflow, so
+/// this backend has no workflow task to open.
+fn reopen_run_tasks(
+    tx: &rusqlite::Connection,
+    row: &DeadLetter,
+    exec: ExecutionId,
+    plan: &RedrivePlan,
+    codecs: &autumn_harvest::payload_codec::PayloadCodecs,
+    slot: &Reopen,
+) -> SqliteResult<()> {
+    let shift = slot
+        .closed_at
+        .map_or(0, |at| slot.due.saturating_sub(at).max(0));
+    for &task_id in &plan.siblings {
+        queue::reopen_closed_task(tx, task_id, slot.due, shift)?;
+    }
+    queue::release_held_timers(tx, exec)?;
+    if is_activity(row)
+        && let Some(task_id) = requeue_activity(
+            tx,
+            row,
+            exec,
+            plan.activity,
+            codecs,
+            slot.not_before,
+            slot.now,
+        )?
+    {
+        queue::carry_starts(tx, task_id, row.original_task_id)?;
+    }
+    Ok(())
+}
+
 /// Put the activity of the dead letter `row` back on the queue, as the
 /// Postgres replay does. Returns the id of the new task row.
 ///
-/// The new task runs the one scheduled activity of the name that has no
-/// terminal event, under the shared `replayed_activity` rule. With no such
-/// activity, the task would have no work. The Postgres worker drops such a
-/// task at its claim, so this replay adds none and returns `None`.
+/// The new task runs `activity`. A replay takes it from the shared
+/// `replayed_activity` rule, and a redrive from the shared `redrive_plan`.
+/// With no pending activity, the task would have no work. The Postgres worker
+/// drops such a task at its claim, so this replay adds none and returns
+/// `None`.
 ///
 /// The task becomes due at `not_before`, or at `now` without a slot. Its
 /// `scheduled_at` anchor is the same time, as the Postgres `requeue_params`
@@ -737,14 +822,13 @@ fn requeue_activity(
     tx: &rusqlite::Connection,
     row: &DeadLetter,
     exec: ExecutionId,
+    activity: ReplayedActivity,
     codecs: &autumn_harvest::payload_codec::PayloadCodecs,
     not_before: Option<Timestamp>,
     now: Timestamp,
 ) -> SqliteResult<Option<Uuid>> {
-    use autumn_harvest::dlq_model::{ReplayedActivity, open_dead_letter_input, replayed_activity};
-    let name = row.activity_name.as_deref().unwrap_or_default();
-    let history = store::load_history(tx, exec)?;
-    let activity_id = match replayed_activity(&history, name) {
+    let name = activity_name(row);
+    let activity_id = match activity {
         ReplayedActivity::Pending(activity_id) => activity_id,
         ReplayedActivity::Settled => return Ok(None),
         ReplayedActivity::Ambiguous => {
@@ -759,7 +843,7 @@ fn requeue_activity(
     let max_attempts = u32::try_from(row.attempts.max(1)).unwrap_or(1);
     let due = not_before.unwrap_or(now).as_millisecond();
     let task_id = if decoded {
-        crate::queue::enqueue_activity(
+        queue::enqueue_activity(
             tx,
             exec,
             activity_id,
@@ -774,7 +858,7 @@ fn requeue_activity(
             false,
         )?
     } else {
-        crate::queue::enqueue_activity_stored(
+        queue::enqueue_activity_stored(
             tx,
             exec,
             activity_id,

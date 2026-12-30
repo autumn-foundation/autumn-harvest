@@ -1661,8 +1661,9 @@ The #1804 hard caps apply, with the Postgres defaults:
 fails, and the drive returns `RunState::Failed` with the reason JSON. The
 `WorkflowFailed` event holds the same JSON in `error`. The event is
 byte-identical to the one the Postgres worker writes. Parse the JSON as
-`HistoryCapReason`. The seal removes the run's pending tasks, unfired timers
-and unkeyed staged signals.
+`HistoryCapReason`. The run gets a dead letter, so the seal closes its open
+rows and keeps them for a redrive. See
+[Dead letters](#dead-letters).
 
 A continuing run is exempt, because its successor starts a new history. The
 event count includes the decision's own appends. The byte count is the stored
@@ -1723,6 +1724,20 @@ clears. A row of a `RUNNING` or `PAUSED` run is a skip, and the row goes. A
 run in another state is refused, and so is a run with an erased input. A
 spread redrive holds each run until its slot, through the start time of the
 run. The redriven history replays on the core `WorkflowReplayer`.
+
+The seal of a run with a dead letter keeps its open rows, because a redrive
+can need them. It marks each pending task `FAILED` and holds each open timer.
+A signal that the history does not hold yet stays staged, as on Postgres.
+The redrive opens the rows that the history still waits for (issue #3095).
+The activity of an `activity` row gets a new task with a fresh retry budget.
+Each pending sibling activity gets its own row back, and each held timer
+opens again. An activity that settled does not run again. Each task is due
+at the slot of its run. The new task counts the starts of the old one in
+`ActivityContext::earlier_starts`. The shared `dlq_model::redrive_plan` rule
+picks the rows on both backends. Postgres also opens the closed workflow
+task. Here the run row drives the workflow, so there is no such task. A run
+that an older release sealed has no rows to open, because that release
+deleted them.
 
 The replay of an `activity` row follows the Postgres replay. The new task
 runs the one scheduled activity of the name with no terminal event. The

@@ -1,0 +1,3 @@
+WAL bytes of 1,000 deferrals, half with a deadline
+without the index|551748
+with the index|570980

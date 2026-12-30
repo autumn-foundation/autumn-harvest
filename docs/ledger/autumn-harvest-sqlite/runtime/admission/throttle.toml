@@ -17,14 +17,14 @@ driver = "per_tick"
 backend = ["sqlite"]
 kind = ["write"]
 tables = ["harvest_start_throttle"]
-measured = "unmeasured"
+measured = "docs/performance-start-throttle-due-scan.md"
 
 ["due_rows"]
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_start_throttle", "harvest_start_throttle_buckets"]
-measured = "unmeasured"
+measured = "docs/performance-start-throttle-due-scan.md"
 
 ["ensure_bucket"]
 driver = "per_request"

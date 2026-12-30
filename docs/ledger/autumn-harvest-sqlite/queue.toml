@@ -16,6 +16,13 @@ tables = ["harvest_tasks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
 
+["carry_starts"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+
 ["claim_is_current"]
 driver = "per_task"
 backend = ["sqlite"]
@@ -23,6 +30,20 @@ kind = ["read"]
 tables = ["harvest_tasks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
+
+["close_pending_tasks"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+
+["closed_tasks"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
 
 ["defer_task"]
 driver = "per_task"
@@ -133,6 +154,13 @@ tables = ["harvest_timers"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
 
+["hold_open_timers"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_timers"]
+measured = "unmeasured"
+
 ["insert_activity"]
 driver = "per_task"
 backend = ["sqlite"]
@@ -241,6 +269,20 @@ tables = ["harvest_tasks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
 
+["release_held_timers"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_timers"]
+measured = "unmeasured"
+
+["reopen_closed_task"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+
 ["requeue_task"]
 driver = "per_task"
 backend = ["sqlite"]
@@ -292,4 +334,3 @@ backend = ["sqlite"]
 kind = ["write"]
 tables = ["harvest_tasks"]
 measured = "unmeasured"
-

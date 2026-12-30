@@ -737,6 +737,11 @@ The response distinguishes `matched` (total filtered), `redriven`,
   appended after the superseded `WorkflowFailed`.
 - The `harvest.dlq.redriven{queue, outcome}` counter increments once per row
   (one of `redriven` / `skipped` / `failed`).
+- The run reaches its next decision. The quarantine closes the workflow task
+  and each sibling activity task of the run. The redrive opens the ones that
+  the run still waits for, at the slot of the redriven task (issue #3095). A
+  sibling that was in progress at the quarantine runs again, so its activity
+  must be idempotent, as for each retry.
 
 ### Guarantees
 

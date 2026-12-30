@@ -124,6 +124,7 @@ mod tests {
             redriven_at: jiff::Timestamp::now(),
             dead_letter_id: Uuid::new_v4(),
             reason: None,
+            activity_quarantine: false,
         }
     }
 

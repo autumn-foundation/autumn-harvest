@@ -1,0 +1,734 @@
+-- waiting, 1000 rows, 500 buckets --
+LockRows  (cost=890.61..890.73 rows=10 width=519) (actual time=0.359..0.362 rows=0 loops=1)
+  Buffers: shared hit=9
+  InitPlan 1 (returns $3)
+    ->  Subquery Scan on selected  (cost=833.40..834.65 rows=100 width=16) (actual time=0.351..0.354 rows=0 loops=1)
+          Buffers: shared hit=9
+          ->  Limit  (cost=833.40..833.65 rows=100 width=32) (actual time=0.351..0.354 rows=0 loops=1)
+                Buffers: shared hit=9
+                ->  Sort  (cost=833.40..833.70 rows=121 width=32) (actual time=0.350..0.353 rows=0 loops=1)
+                      Sort Key: "*SELECT* 1".rn, "*SELECT* 1".deferred_at
+                      Sort Method: quicksort  Memory: 25kB
+                      Buffers: shared hit=9
+                      ->  Append  (cost=91.83..829.21 rows=121 width=32) (actual time=0.349..0.351 rows=0 loops=1)
+                            Buffers: shared hit=9
+                            ->  Subquery Scan on "*SELECT* 1"  (cost=91.83..812.05 rows=120 width=32) (actual time=0.340..0.342 rows=0 loops=1)
+                                  Buffers: shared hit=8
+                                  ->  Nested Loop  (cost=91.83..810.85 rows=120 width=32) (actual time=0.340..0.341 rows=0 loops=1)
+                                        Buffers: shared hit=8
+                                        ->  WindowAgg  (cost=91.55..132.83 rows=120 width=37) (actual time=0.340..0.340 rows=0 loops=1)
+                                              Buffers: shared hit=8
+                                              ->  Hash Join  (cost=91.55..131.33 rows=120 width=29) (actual time=0.339..0.339 rows=0 loops=1)
+                                                    Hash Cond: ((b.key)::text = p.bucket_key)
+                                                    Buffers: shared hit=8
+                                                    ->  Seq Scan on harvest_rate_limit_buckets b  (cost=0.00..38.00 rows=167 width=29) (actual time=0.338..0.338 rows=0 loops=1)
+                                                          Filter: (LEAST(COALESCE(CASE WHEN (override_expires_at > now()) THEN override_burst ELSE NULL::double precision END, burst), ((tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(override_expires_at, last_refilled_at), now()) - last_refilled_at))))::double precision * COALESCE(override_refill_rate, refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(override_expires_at, last_refilled_at), last_refilled_at)))))::double precision * refill_rate))) >= '1'::double precision)
+                                                          Rows Removed by Filter: 500
+                                                          Buffers: shared hit=8
+                                                    ->  Hash  (cost=87.08..87.08 rows=358 width=29) (never executed)
+                                                          ->  HashAggregate  (cost=83.50..87.08 rows=358 width=29) (never executed)
+                                                                Group Key: p.bucket_key
+                                                                ->  Seq Scan on harvest_start_throttle p  (cost=0.00..81.00 rows=1000 width=29) (never executed)
+                                        ->  WindowAgg  (cost=0.28..5.64 rows=1 width=32) (never executed)
+                                              Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                              ->  Subquery Scan on f  (cost=0.28..5.63 rows=1 width=24) (never executed)
+                                                    ->  Limit  (cost=0.28..5.63 rows=1 width=24) (never executed)
+                                                          ->  Index Scan using idx_harvest_start_throttle_bucket_deferred on harvest_start_throttle t_1  (cost=0.28..16.33 rows=3 width=24) (never executed)
+                                                                Index Cond: (bucket_key = (b.key)::text)
+                            ->  Subquery Scan on "*SELECT* 2"  (cost=16.53..16.56 rows=1 width=32) (actual time=0.008..0.009 rows=0 loops=1)
+                                  Buffers: shared hit=1
+                                  ->  WindowAgg  (cost=16.53..16.55 rows=1 width=61) (actual time=0.008..0.008 rows=0 loops=1)
+                                        Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                        Buffers: shared hit=1
+                                        ->  Sort  (cost=16.53..16.53 rows=1 width=53) (actual time=0.008..0.008 rows=0 loops=1)
+                                              Sort Key: t_2.bucket_key, t_2.deferred_at
+                                              Sort Method: quicksort  Memory: 25kB
+                                              Buffers: shared hit=1
+                                              ->  Nested Loop Left Join  (cost=0.42..16.52 rows=1 width=53) (actual time=0.004..0.005 rows=0 loops=1)
+                                                    Filter: ((LEAST(COALESCE(CASE WHEN (b_1.override_expires_at > now()) THEN b_1.override_burst ELSE NULL::double precision END, b_1.burst), ((b_1.tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), now()) - b_1.last_refilled_at))))::double precision * COALESCE(b_1.override_refill_rate, b_1.refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), b_1.last_refilled_at)))))::double precision * b_1.refill_rate))) >= '1'::double precision) IS NOT TRUE)
+                                                    Buffers: shared hit=1
+                                                    ->  Index Scan using idx_harvest_start_throttle_expires_at on harvest_start_throttle t_2  (cost=0.15..8.17 rows=1 width=53) (actual time=0.004..0.004 rows=0 loops=1)
+                                                          Index Cond: (expires_at < now())
+                                                          Buffers: shared hit=1
+                                                    ->  Index Scan using harvest_rate_limit_buckets_pkey on harvest_rate_limit_buckets b_1  (cost=0.27..8.29 rows=1 width=85) (never executed)
+                                                          Index Cond: ((key)::text = t_2.bucket_key)
+  ->  Sort  (cost=55.96..55.98 rows=10 width=519) (actual time=0.359..0.359 rows=0 loops=1)
+        Sort Key: t.deferred_at
+        Sort Method: quicksort  Memory: 25kB
+        Buffers: shared hit=9
+        ->  Bitmap Heap Scan on harvest_start_throttle t  (cost=26.83..55.79 rows=10 width=519) (actual time=0.356..0.357 rows=0 loops=1)
+              Recheck Cond: (id = ANY ($3))
+              Buffers: shared hit=9
+              ->  Bitmap Index Scan on harvest_start_throttle_pkey  (cost=0.00..26.82 rows=10 width=0) (actual time=0.355..0.355 rows=0 loops=1)
+                    Index Cond: (id = ANY ($3))
+                    Buffers: shared hit=9
+Planning:
+  Buffers: shared hit=24
+Planning Time: 0.741 ms
+Execution Time: 0.451 ms
+
+-- waiting, 10000 rows, 500 buckets --
+LockRows  (cost=1978.23..1978.35 rows=10 width=521) (actual time=0.260..0.262 rows=0 loops=1)
+  Buffers: shared hit=10
+  InitPlan 1 (returns $4)
+    ->  Subquery Scan on selected  (cost=1897.24..1898.49 rows=100 width=16) (actual time=0.253..0.254 rows=0 loops=1)
+          Buffers: shared hit=10
+          ->  Limit  (cost=1897.24..1897.49 rows=100 width=32) (actual time=0.252..0.254 rows=0 loops=1)
+                Buffers: shared hit=10
+                ->  Sort  (cost=1897.24..1898.08 rows=335 width=32) (actual time=0.252..0.253 rows=0 loops=1)
+                      Sort Key: "*SELECT* 1".rn, "*SELECT* 1".deferred_at
+                      Sort Method: quicksort  Memory: 25kB
+                      Buffers: shared hit=10
+                      ->  Append  (cost=0.57..1884.44 rows=335 width=32) (actual time=0.250..0.251 rows=0 loops=1)
+                            Buffers: shared hit=10
+                            ->  Subquery Scan on "*SELECT* 1"  (cost=0.57..1866.07 rows=334 width=32) (actual time=0.241..0.242 rows=0 loops=1)
+                                  Buffers: shared hit=8
+                                  ->  Nested Loop  (cost=0.57..1862.73 rows=334 width=32) (actual time=0.241..0.241 rows=0 loops=1)
+                                        Buffers: shared hit=8
+                                        ->  WindowAgg  (cost=0.29..398.14 rows=167 width=37) (actual time=0.241..0.241 rows=0 loops=1)
+                                              Buffers: shared hit=8
+                                              ->  Nested Loop Semi Join  (cost=0.29..396.06 rows=167 width=29) (actual time=0.239..0.240 rows=0 loops=1)
+                                                    Buffers: shared hit=8
+                                                    ->  Seq Scan on harvest_rate_limit_buckets b  (cost=0.00..38.00 rows=167 width=29) (actual time=0.239..0.239 rows=0 loops=1)
+                                                          Filter: (LEAST(COALESCE(CASE WHEN (override_expires_at > now()) THEN override_burst ELSE NULL::double precision END, burst), ((tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(override_expires_at, last_refilled_at), now()) - last_refilled_at))))::double precision * COALESCE(override_refill_rate, refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(override_expires_at, last_refilled_at), last_refilled_at)))))::double precision * refill_rate))) >= '1'::double precision)
+                                                          Rows Removed by Filter: 500
+                                                          Buffers: shared hit=8
+                                                    ->  Index Only Scan using idx_harvest_start_throttle_bucket_deferred on harvest_start_throttle p  (cost=0.29..19.61 rows=20 width=29) (never executed)
+                                                          Index Cond: (bucket_key = (b.key)::text)
+                                                          Heap Fetches: 0
+                                        ->  WindowAgg  (cost=0.29..8.75 rows=2 width=32) (never executed)
+                                              Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                              ->  Subquery Scan on f  (cost=0.29..8.72 rows=2 width=24) (never executed)
+                                                    ->  Limit  (cost=0.29..8.72 rows=2 width=24) (never executed)
+                                                          ->  Index Scan using idx_harvest_start_throttle_bucket_deferred on harvest_start_throttle t_1  (cost=0.29..84.63 rows=20 width=24) (never executed)
+                                                                Index Cond: (bucket_key = (b.key)::text)
+                            ->  Subquery Scan on "*SELECT* 2"  (cost=16.66..16.69 rows=1 width=32) (actual time=0.008..0.009 rows=0 loops=1)
+                                  Buffers: shared hit=2
+                                  ->  WindowAgg  (cost=16.66..16.68 rows=1 width=61) (actual time=0.008..0.008 rows=0 loops=1)
+                                        Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                        Buffers: shared hit=2
+                                        ->  Sort  (cost=16.66..16.66 rows=1 width=53) (actual time=0.008..0.008 rows=0 loops=1)
+                                              Sort Key: t_2.bucket_key, t_2.deferred_at
+                                              Sort Method: quicksort  Memory: 25kB
+                                              Buffers: shared hit=2
+                                              ->  Nested Loop Left Join  (cost=0.55..16.65 rows=1 width=53) (actual time=0.006..0.006 rows=0 loops=1)
+                                                    Filter: ((LEAST(COALESCE(CASE WHEN (b_1.override_expires_at > now()) THEN b_1.override_burst ELSE NULL::double precision END, b_1.burst), ((b_1.tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), now()) - b_1.last_refilled_at))))::double precision * COALESCE(b_1.override_refill_rate, b_1.refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), b_1.last_refilled_at)))))::double precision * b_1.refill_rate))) >= '1'::double precision) IS NOT TRUE)
+                                                    Buffers: shared hit=2
+                                                    ->  Index Scan using idx_harvest_start_throttle_expires_at on harvest_start_throttle t_2  (cost=0.28..8.30 rows=1 width=53) (actual time=0.006..0.006 rows=0 loops=1)
+                                                          Index Cond: (expires_at < now())
+                                                          Buffers: shared hit=2
+                                                    ->  Index Scan using harvest_rate_limit_buckets_pkey on harvest_rate_limit_buckets b_1  (cost=0.27..8.29 rows=1 width=85) (never executed)
+                                                          Index Cond: ((key)::text = t_2.bucket_key)
+  ->  Sort  (cost=79.74..79.76 rows=10 width=521) (actual time=0.260..0.260 rows=0 loops=1)
+        Sort Key: t.deferred_at
+        Sort Method: quicksort  Memory: 25kB
+        Buffers: shared hit=10
+        ->  Bitmap Heap Scan on harvest_start_throttle t  (cost=42.93..79.57 rows=10 width=521) (actual time=0.258..0.258 rows=0 loops=1)
+              Recheck Cond: (id = ANY ($4))
+              Buffers: shared hit=10
+              ->  Bitmap Index Scan on harvest_start_throttle_pkey  (cost=0.00..42.93 rows=10 width=0) (actual time=0.256..0.256 rows=0 loops=1)
+                    Index Cond: (id = ANY ($4))
+                    Buffers: shared hit=10
+Planning:
+  Buffers: shared hit=24
+Planning Time: 0.557 ms
+Execution Time: 0.389 ms
+
+-- waiting, 100000 rows, 500 buckets --
+LockRows  (cost=14327.12..14327.25 rows=10 width=523) (actual time=0.243..0.245 rows=0 loops=1)
+  Buffers: shared hit=10
+  InitPlan 1 (returns $4)
+    ->  Subquery Scan on selected  (cost=14242.36..14243.61 rows=100 width=16) (actual time=0.237..0.239 rows=0 loops=1)
+          Buffers: shared hit=10
+          ->  Limit  (cost=14242.36..14242.61 rows=100 width=32) (actual time=0.237..0.238 rows=0 loops=1)
+                Buffers: shared hit=10
+                ->  Sort  (cost=14242.36..14250.71 rows=3341 width=32) (actual time=0.236..0.238 rows=0 loops=1)
+                      Sort Key: "*SELECT* 1".rn, "*SELECT* 1".deferred_at
+                      Sort Method: quicksort  Memory: 25kB
+                      Buffers: shared hit=10
+                      ->  Append  (cost=0.83..14114.67 rows=3341 width=32) (actual time=0.235..0.236 rows=0 loops=1)
+                            Buffers: shared hit=10
+                            ->  Subquery Scan on "*SELECT* 1"  (cost=0.83..14085.26 rows=3340 width=32) (actual time=0.228..0.229 rows=0 loops=1)
+                                  Buffers: shared hit=8
+                                  ->  Nested Loop  (cost=0.83..14051.86 rows=3340 width=32) (actual time=0.228..0.228 rows=0 loops=1)
+                                        Buffers: shared hit=8
+                                        ->  WindowAgg  (cost=0.42..415.44 rows=167 width=37) (actual time=0.228..0.228 rows=0 loops=1)
+                                              Buffers: shared hit=8
+                                              ->  Nested Loop Semi Join  (cost=0.42..413.35 rows=167 width=29) (actual time=0.227..0.227 rows=0 loops=1)
+                                                    Buffers: shared hit=8
+                                                    ->  Seq Scan on harvest_rate_limit_buckets b  (cost=0.00..38.00 rows=167 width=29) (actual time=0.226..0.227 rows=0 loops=1)
+                                                          Filter: (LEAST(COALESCE(CASE WHEN (override_expires_at > now()) THEN override_burst ELSE NULL::double precision END, burst), ((tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(override_expires_at, last_refilled_at), now()) - last_refilled_at))))::double precision * COALESCE(override_refill_rate, refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(override_expires_at, last_refilled_at), last_refilled_at)))))::double precision * refill_rate))) >= '1'::double precision)
+                                                          Rows Removed by Filter: 500
+                                                          Buffers: shared hit=8
+                                                    ->  Index Only Scan using idx_harvest_start_throttle_bucket_deferred on harvest_start_throttle p  (cost=0.42..182.34 rows=200 width=29) (never executed)
+                                                          Index Cond: (bucket_key = (b.key)::text)
+                                                          Heap Fetches: 0
+                                        ->  WindowAgg  (cost=0.42..81.46 rows=20 width=32) (never executed)
+                                              Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                              ->  Subquery Scan on f  (cost=0.42..81.16 rows=20 width=24) (never executed)
+                                                    ->  Limit  (cost=0.42..81.16 rows=20 width=24) (never executed)
+                                                          ->  Index Scan using idx_harvest_start_throttle_bucket_deferred on harvest_start_throttle t_1  (cost=0.42..807.80 rows=200 width=24) (never executed)
+                                                                Index Cond: (bucket_key = (b.key)::text)
+                            ->  Subquery Scan on "*SELECT* 2"  (cost=12.67..12.70 rows=1 width=32) (actual time=0.006..0.007 rows=0 loops=1)
+                                  Buffers: shared hit=2
+                                  ->  WindowAgg  (cost=12.67..12.69 rows=1 width=61) (actual time=0.006..0.007 rows=0 loops=1)
+                                        Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                        Buffers: shared hit=2
+                                        ->  Sort  (cost=12.67..12.67 rows=1 width=53) (actual time=0.006..0.006 rows=0 loops=1)
+                                              Sort Key: t_2.bucket_key, t_2.deferred_at
+                                              Sort Method: quicksort  Memory: 25kB
+                                              Buffers: shared hit=2
+                                              ->  Nested Loop Left Join  (cost=0.56..12.66 rows=1 width=53) (actual time=0.004..0.004 rows=0 loops=1)
+                                                    Filter: ((LEAST(COALESCE(CASE WHEN (b_1.override_expires_at > now()) THEN b_1.override_burst ELSE NULL::double precision END, b_1.burst), ((b_1.tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), now()) - b_1.last_refilled_at))))::double precision * COALESCE(b_1.override_refill_rate, b_1.refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), b_1.last_refilled_at)))))::double precision * b_1.refill_rate))) >= '1'::double precision) IS NOT TRUE)
+                                                    Buffers: shared hit=2
+                                                    ->  Index Scan using idx_harvest_start_throttle_expires_at on harvest_start_throttle t_2  (cost=0.29..4.31 rows=1 width=53) (actual time=0.004..0.004 rows=0 loops=1)
+                                                          Index Cond: (expires_at < now())
+                                                          Buffers: shared hit=2
+                                                    ->  Index Scan using harvest_rate_limit_buckets_pkey on harvest_rate_limit_buckets b_1  (cost=0.27..8.29 rows=1 width=85) (never executed)
+                                                          Index Cond: ((key)::text = t_2.bucket_key)
+  ->  Sort  (cost=83.51..83.54 rows=10 width=523) (actual time=0.243..0.243 rows=0 loops=1)
+        Sort Key: t.deferred_at
+        Sort Method: quicksort  Memory: 25kB
+        Buffers: shared hit=10
+        ->  Bitmap Heap Scan on harvest_start_throttle t  (cost=44.25..83.35 rows=10 width=523) (actual time=0.241..0.241 rows=0 loops=1)
+              Recheck Cond: (id = ANY ($4))
+              Buffers: shared hit=10
+              ->  Bitmap Index Scan on harvest_start_throttle_pkey  (cost=0.00..44.25 rows=10 width=0) (actual time=0.240..0.240 rows=0 loops=1)
+                    Index Cond: (id = ANY ($4))
+                    Buffers: shared hit=10
+Planning:
+  Buffers: shared hit=28
+Planning Time: 0.578 ms
+Execution Time: 0.301 ms
+
+-- draining, 1000 rows, 500 buckets --
+LockRows  (cost=904.99..905.11 rows=10 width=519) (actual time=1.289..1.339 rows=100 loops=1)
+  Buffers: shared hit=663
+  InitPlan 1 (returns $2)
+    ->  Subquery Scan on selected  (cost=847.78..849.03 rows=100 width=16) (actual time=1.101..1.124 rows=100 loops=1)
+          Buffers: shared hit=321
+          ->  Limit  (cost=847.78..848.03 rows=100 width=32) (actual time=1.100..1.115 rows=100 loops=1)
+                Buffers: shared hit=321
+                ->  Sort  (cost=847.78..848.09 rows=126 width=32) (actual time=1.100..1.107 rows=100 loops=1)
+                      Sort Key: "*SELECT* 1".rn, "*SELECT* 1".deferred_at
+                      Sort Method: quicksort  Memory: 38kB
+                      Buffers: shared hit=321
+                      ->  Append  (cost=91.83..843.38 rows=126 width=32) (actual time=0.664..1.053 rows=197 loops=1)
+                            Buffers: shared hit=321
+                            ->  Subquery Scan on "*SELECT* 1"  (cost=91.83..812.05 rows=120 width=32) (actual time=0.664..0.884 rows=191 loops=1)
+                                  Buffers: shared hit=303
+                                  ->  Nested Loop  (cost=91.83..810.85 rows=120 width=32) (actual time=0.664..0.868 rows=191 loops=1)
+                                        Buffers: shared hit=303
+                                        ->  WindowAgg  (cost=91.55..132.83 rows=120 width=37) (actual time=0.646..0.650 rows=25 loops=1)
+                                              Buffers: shared hit=79
+                                              ->  Hash Join  (cost=91.55..131.33 rows=120 width=29) (actual time=0.387..0.640 rows=25 loops=1)
+                                                    Hash Cond: ((b.key)::text = p.bucket_key)
+                                                    Buffers: shared hit=79
+                                                    ->  Seq Scan on harvest_rate_limit_buckets b  (cost=0.00..38.00 rows=167 width=29) (actual time=0.011..0.260 rows=25 loops=1)
+                                                          Filter: (LEAST(COALESCE(CASE WHEN (override_expires_at > now()) THEN override_burst ELSE NULL::double precision END, burst), ((tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(override_expires_at, last_refilled_at), now()) - last_refilled_at))))::double precision * COALESCE(override_refill_rate, refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(override_expires_at, last_refilled_at), last_refilled_at)))))::double precision * refill_rate))) >= '1'::double precision)
+                                                          Rows Removed by Filter: 475
+                                                          Buffers: shared hit=8
+                                                    ->  Hash  (cost=87.08..87.08 rows=358 width=29) (actual time=0.367..0.368 rows=358 loops=1)
+                                                          Buckets: 1024  Batches: 1  Memory Usage: 30kB
+                                                          Buffers: shared hit=71
+                                                          ->  HashAggregate  (cost=83.50..87.08 rows=358 width=29) (actual time=0.304..0.328 rows=358 loops=1)
+                                                                Group Key: p.bucket_key
+                                                                Batches: 1  Memory Usage: 61kB
+                                                                Buffers: shared hit=71
+                                                                ->  Seq Scan on harvest_start_throttle p  (cost=0.00..81.00 rows=1000 width=29) (actual time=0.002..0.151 rows=1000 loops=1)
+                                                                      Buffers: shared hit=71
+                                        ->  WindowAgg  (cost=0.28..5.64 rows=1 width=32) (actual time=0.003..0.008 rows=8 loops=25)
+                                              Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                              Buffers: shared hit=224
+                                              ->  Subquery Scan on f  (cost=0.28..5.63 rows=1 width=24) (actual time=0.003..0.006 rows=8 loops=25)
+                                                    Buffers: shared hit=224
+                                                    ->  Limit  (cost=0.28..5.63 rows=1 width=24) (actual time=0.002..0.005 rows=8 loops=25)
+                                                          Buffers: shared hit=224
+                                                          ->  Index Scan using idx_harvest_start_throttle_bucket_deferred on harvest_start_throttle t_1  (cost=0.28..16.33 rows=3 width=24) (actual time=0.002..0.004 rows=8 loops=25)
+                                                                Index Cond: (bucket_key = (b.key)::text)
+                                                                Buffers: shared hit=224
+                            ->  Subquery Scan on "*SELECT* 2"  (cost=30.52..30.70 rows=6 width=32) (actual time=0.149..0.153 rows=6 loops=1)
+                                  Buffers: shared hit=18
+                                  ->  WindowAgg  (cost=30.52..30.64 rows=6 width=61) (actual time=0.148..0.152 rows=6 loops=1)
+                                        Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                        Buffers: shared hit=18
+                                        ->  Sort  (cost=30.52..30.54 rows=6 width=53) (actual time=0.147..0.147 rows=6 loops=1)
+                                              Sort Key: t_2.bucket_key, t_2.deferred_at
+                                              Sort Method: quicksort  Memory: 25kB
+                                              Buffers: shared hit=18
+                                              ->  Hash Left Join  (cost=19.40..30.45 rows=6 width=53) (actual time=0.132..0.141 rows=6 loops=1)
+                                                    Hash Cond: (t_2.bucket_key = (b_1.key)::text)
+                                                    Filter: ((LEAST(COALESCE(CASE WHEN (b_1.override_expires_at > now()) THEN b_1.override_burst ELSE NULL::double precision END, b_1.burst), ((b_1.tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), now()) - b_1.last_refilled_at))))::double precision * COALESCE(b_1.override_refill_rate, b_1.refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), b_1.last_refilled_at)))))::double precision * b_1.refill_rate))) >= '1'::double precision) IS NOT TRUE)
+                                                    Rows Removed by Filter: 3
+                                                    Buffers: shared hit=18
+                                                    ->  Index Scan using idx_harvest_start_throttle_expires_at on harvest_start_throttle t_2  (cost=0.15..11.17 rows=9 width=53) (actual time=0.003..0.005 rows=9 loops=1)
+                                                          Index Cond: (expires_at < now())
+                                                          Buffers: shared hit=10
+                                                    ->  Hash  (cost=13.00..13.00 rows=500 width=85) (actual time=0.122..0.122 rows=500 loops=1)
+                                                          Buckets: 1024  Batches: 1  Memory Usage: 54kB
+                                                          Buffers: shared hit=8
+                                                          ->  Seq Scan on harvest_rate_limit_buckets b_1  (cost=0.00..13.00 rows=500 width=85) (actual time=0.003..0.055 rows=500 loops=1)
+                                                                Buffers: shared hit=8
+  ->  Sort  (cost=55.96..55.98 rows=10 width=519) (actual time=1.282..1.286 rows=100 loops=1)
+        Sort Key: t.deferred_at
+        Sort Method: quicksort  Memory: 78kB
+        Buffers: shared hit=563
+        ->  Bitmap Heap Scan on harvest_start_throttle t  (cost=26.83..55.79 rows=10 width=519) (actual time=1.215..1.242 rows=100 loops=1)
+              Recheck Cond: (id = ANY ($2))
+              Heap Blocks: exact=42
+              Buffers: shared hit=563
+              ->  Bitmap Index Scan on harvest_start_throttle_pkey  (cost=0.00..26.82 rows=10 width=0) (actual time=1.207..1.207 rows=100 loops=1)
+                    Index Cond: (id = ANY ($2))
+                    Buffers: shared hit=521
+Planning:
+  Buffers: shared hit=24
+Planning Time: 0.567 ms
+Execution Time: 1.479 ms
+
+-- draining, 10000 rows, 500 buckets --
+LockRows  (cost=2080.00..2080.12 rows=10 width=521) (actual time=1.471..1.515 rows=100 loops=1)
+  Buffers: shared hit=847
+  InitPlan 1 (returns $3)
+    ->  Subquery Scan on selected  (cost=1999.01..2000.26 rows=100 width=16) (actual time=1.245..1.268 rows=100 loops=1)
+          Buffers: shared hit=474
+          ->  Limit  (cost=1999.01..1999.26 rows=100 width=32) (actual time=1.245..1.259 rows=100 loops=1)
+                Buffers: shared hit=474
+                ->  Sort  (cost=1999.01..2000.02 rows=402 width=32) (actual time=1.244..1.252 rows=100 loops=1)
+                      Sort Key: "*SELECT* 1".rn, "*SELECT* 1".deferred_at
+                      Sort Method: top-N heapsort  Memory: 36kB
+                      Buffers: shared hit=474
+                      ->  Append  (cost=0.57..1983.65 rows=402 width=32) (actual time=0.435..1.171 rows=310 loops=1)
+                            Buffers: shared hit=474
+                            ->  Subquery Scan on "*SELECT* 1"  (cost=0.57..1866.07 rows=334 width=32) (actual time=0.434..0.795 rows=250 loops=1)
+                                  Buffers: shared hit=366
+                                  ->  Nested Loop  (cost=0.57..1862.73 rows=334 width=32) (actual time=0.434..0.773 rows=250 loops=1)
+                                        Buffers: shared hit=366
+                                        ->  WindowAgg  (cost=0.29..398.14 rows=167 width=37) (actual time=0.423..0.428 rows=25 loops=1)
+                                              Buffers: shared hit=83
+                                              ->  Nested Loop Semi Join  (cost=0.29..396.06 rows=167 width=29) (actual time=0.020..0.415 rows=25 loops=1)
+                                                    Buffers: shared hit=83
+                                                    ->  Seq Scan on harvest_rate_limit_buckets b  (cost=0.00..38.00 rows=167 width=29) (actual time=0.010..0.248 rows=25 loops=1)
+                                                          Filter: (LEAST(COALESCE(CASE WHEN (override_expires_at > now()) THEN override_burst ELSE NULL::double precision END, burst), ((tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(override_expires_at, last_refilled_at), now()) - last_refilled_at))))::double precision * COALESCE(override_refill_rate, refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(override_expires_at, last_refilled_at), last_refilled_at)))))::double precision * refill_rate))) >= '1'::double precision)
+                                                          Rows Removed by Filter: 475
+                                                          Buffers: shared hit=8
+                                                    ->  Index Only Scan using idx_harvest_start_throttle_bucket_deferred on harvest_start_throttle p  (cost=0.29..19.61 rows=20 width=29) (actual time=0.005..0.005 rows=1 loops=25)
+                                                          Index Cond: (bucket_key = (b.key)::text)
+                                                          Heap Fetches: 25
+                                                          Buffers: shared hit=75
+                                        ->  WindowAgg  (cost=0.29..8.75 rows=2 width=32) (actual time=0.003..0.013 rows=10 loops=25)
+                                              Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                              Buffers: shared hit=283
+                                              ->  Subquery Scan on f  (cost=0.29..8.72 rows=2 width=24) (actual time=0.003..0.010 rows=10 loops=25)
+                                                    Buffers: shared hit=283
+                                                    ->  Limit  (cost=0.29..8.72 rows=2 width=24) (actual time=0.003..0.009 rows=10 loops=25)
+                                                          Buffers: shared hit=283
+                                                          ->  Index Scan using idx_harvest_start_throttle_bucket_deferred on harvest_start_throttle t_1  (cost=0.29..84.63 rows=20 width=24) (actual time=0.002..0.008 rows=10 loops=25)
+                                                                Index Cond: (bucket_key = (b.key)::text)
+                                                                Buffers: shared hit=283
+                            ->  Subquery Scan on "*SELECT* 2"  (cost=113.52..115.56 rows=68 width=32) (actual time=0.324..0.353 rows=60 loops=1)
+                                  Buffers: shared hit=108
+                                  ->  WindowAgg  (cost=113.52..114.88 rows=68 width=61) (actual time=0.324..0.347 rows=60 loops=1)
+                                        Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                        Buffers: shared hit=108
+                                        ->  Sort  (cost=113.52..113.69 rows=68 width=53) (actual time=0.322..0.325 rows=60 loops=1)
+                                              Sort Key: t_2.bucket_key, t_2.deferred_at
+                                              Sort Method: quicksort  Memory: 29kB
+                                              Buffers: shared hit=108
+                                              ->  Hash Left Join  (cost=19.53..111.45 rows=68 width=53) (actual time=0.135..0.295 rows=60 loops=1)
+                                                    Hash Cond: (t_2.bucket_key = (b_1.key)::text)
+                                                    Filter: ((LEAST(COALESCE(CASE WHEN (b_1.override_expires_at > now()) THEN b_1.override_burst ELSE NULL::double precision END, b_1.burst), ((b_1.tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), now()) - b_1.last_refilled_at))))::double precision * COALESCE(b_1.override_refill_rate, b_1.refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), b_1.last_refilled_at)))))::double precision * b_1.refill_rate))) >= '1'::double precision) IS NOT TRUE)
+                                                    Rows Removed by Filter: 42
+                                                    Buffers: shared hit=108
+                                                    ->  Index Scan using idx_harvest_start_throttle_expires_at on harvest_start_throttle t_2  (cost=0.28..91.94 rows=102 width=53) (actual time=0.004..0.065 rows=102 loops=1)
+                                                          Index Cond: (expires_at < now())
+                                                          Buffers: shared hit=100
+                                                    ->  Hash  (cost=13.00..13.00 rows=500 width=85) (actual time=0.124..0.124 rows=500 loops=1)
+                                                          Buckets: 1024  Batches: 1  Memory Usage: 54kB
+                                                          Buffers: shared hit=8
+                                                          ->  Seq Scan on harvest_rate_limit_buckets b_1  (cost=0.00..13.00 rows=500 width=85) (actual time=0.003..0.058 rows=500 loops=1)
+                                                                Buffers: shared hit=8
+  ->  Sort  (cost=79.74..79.76 rows=10 width=521) (actual time=1.463..1.468 rows=100 loops=1)
+        Sort Key: t.deferred_at
+        Sort Method: quicksort  Memory: 78kB
+        Buffers: shared hit=747
+        ->  Bitmap Heap Scan on harvest_start_throttle t  (cost=42.93..79.57 rows=10 width=521) (actual time=1.393..1.428 rows=100 loops=1)
+              Recheck Cond: (id = ANY ($3))
+              Heap Blocks: exact=73
+              Buffers: shared hit=747
+              ->  Bitmap Index Scan on harvest_start_throttle_pkey  (cost=0.00..42.93 rows=10 width=0) (actual time=1.383..1.383 rows=100 loops=1)
+                    Index Cond: (id = ANY ($3))
+                    Buffers: shared hit=674
+Planning:
+  Buffers: shared hit=24
+Planning Time: 0.578 ms
+Execution Time: 1.583 ms
+
+-- draining, 100000 rows, 500 buckets --
+LockRows  (cost=15011.80..15011.93 rows=10 width=523) (actual time=3.842..3.888 rows=100 loops=1)
+  Buffers: shared hit=1820
+  InitPlan 1 (returns $3)
+    ->  Subquery Scan on selected  (cost=14927.04..14928.29 rows=100 width=16) (actual time=3.469..3.493 rows=100 loops=1)
+          Buffers: shared hit=1336
+          ->  Limit  (cost=14927.04..14927.29 rows=100 width=32) (actual time=3.469..3.485 rows=100 loops=1)
+                Buffers: shared hit=1336
+                ->  Sort  (cost=14927.04..14936.86 rows=3929 width=32) (actual time=3.468..3.477 rows=100 loops=1)
+                      Sort Key: "*SELECT* 1".rn, "*SELECT* 1".deferred_at
+                      Sort Method: top-N heapsort  Memory: 36kB
+                      Buffers: shared hit=1336
+                      ->  Append  (cost=0.83..14776.87 rows=3929 width=32) (actual time=0.466..3.313 rows=887 loops=1)
+                            Buffers: shared hit=1336
+                            ->  Subquery Scan on "*SELECT* 1"  (cost=0.83..14082.85 rows=3340 width=32) (actual time=0.465..0.901 rows=250 loops=1)
+                                  Buffers: shared hit=416
+                                  ->  Nested Loop  (cost=0.83..14049.45 rows=3340 width=32) (actual time=0.465..0.880 rows=250 loops=1)
+                                        Buffers: shared hit=416
+                                        ->  WindowAgg  (cost=0.42..415.40 rows=167 width=37) (actual time=0.455..0.459 rows=25 loops=1)
+                                              Buffers: shared hit=108
+                                              ->  Nested Loop Semi Join  (cost=0.42..413.31 rows=167 width=29) (actual time=0.022..0.447 rows=25 loops=1)
+                                                    Buffers: shared hit=108
+                                                    ->  Seq Scan on harvest_rate_limit_buckets b  (cost=0.00..38.00 rows=167 width=29) (actual time=0.011..0.271 rows=25 loops=1)
+                                                          Filter: (LEAST(COALESCE(CASE WHEN (override_expires_at > now()) THEN override_burst ELSE NULL::double precision END, burst), ((tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(override_expires_at, last_refilled_at), now()) - last_refilled_at))))::double precision * COALESCE(override_refill_rate, refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(override_expires_at, last_refilled_at), last_refilled_at)))))::double precision * refill_rate))) >= '1'::double precision)
+                                                          Rows Removed by Filter: 475
+                                                          Buffers: shared hit=8
+                                                    ->  Index Only Scan using idx_harvest_start_throttle_bucket_deferred on harvest_start_throttle p  (cost=0.42..182.32 rows=200 width=29) (actual time=0.007..0.007 rows=1 loops=25)
+                                                          Index Cond: (bucket_key = (b.key)::text)
+                                                          Heap Fetches: 25
+                                                          Buffers: shared hit=100
+                                        ->  WindowAgg  (cost=0.42..81.44 rows=20 width=32) (actual time=0.003..0.016 rows=10 loops=25)
+                                              Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                              Buffers: shared hit=308
+                                              ->  Subquery Scan on f  (cost=0.42..81.14 rows=20 width=24) (actual time=0.003..0.013 rows=10 loops=25)
+                                                    Buffers: shared hit=308
+                                                    ->  Limit  (cost=0.42..81.14 rows=20 width=24) (actual time=0.003..0.012 rows=10 loops=25)
+                                                          Buffers: shared hit=308
+                                                          ->  Index Scan using idx_harvest_start_throttle_bucket_deferred on harvest_start_throttle t_1  (cost=0.42..807.65 rows=200 width=24) (actual time=0.003..0.011 rows=10 loops=25)
+                                                                Index Cond: (bucket_key = (b.key)::text)
+                                                                Buffers: shared hit=308
+                            ->  Subquery Scan on "*SELECT* 2"  (cost=656.71..674.38 rows=589 width=32) (actual time=2.101..2.352 rows=637 loops=1)
+                                  Buffers: shared hit=920
+                                  ->  WindowAgg  (cost=656.71..668.49 rows=589 width=61) (actual time=2.101..2.285 rows=637 loops=1)
+                                        Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                        Buffers: shared hit=920
+                                        ->  Sort  (cost=656.71..658.19 rows=589 width=53) (actual time=2.098..2.126 rows=637 loops=1)
+                                              Sort Key: t_2.bucket_key, t_2.deferred_at
+                                              Sort Method: quicksort  Memory: 74kB
+                                              Buffers: shared hit=920
+                                              ->  Hash Left Join  (cost=19.54..629.61 rows=589 width=53) (actual time=0.136..1.793 rows=637 loops=1)
+                                                    Hash Cond: (t_2.bucket_key = (b_1.key)::text)
+                                                    Filter: ((LEAST(COALESCE(CASE WHEN (b_1.override_expires_at > now()) THEN b_1.override_burst ELSE NULL::double precision END, b_1.burst), ((b_1.tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), now()) - b_1.last_refilled_at))))::double precision * COALESCE(b_1.override_refill_rate, b_1.refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), b_1.last_refilled_at)))))::double precision * b_1.refill_rate))) >= '1'::double precision) IS NOT TRUE)
+                                                    Rows Removed by Filter: 346
+                                                    Buffers: shared hit=920
+                                                    ->  Index Scan using idx_harvest_start_throttle_expires_at on harvest_start_throttle t_2  (cost=0.29..607.92 rows=883 width=53) (actual time=0.008..0.910 rows=983 loops=1)
+                                                          Index Cond: (expires_at < now())
+                                                          Buffers: shared hit=912
+                                                    ->  Hash  (cost=13.00..13.00 rows=500 width=85) (actual time=0.121..0.121 rows=500 loops=1)
+                                                          Buckets: 1024  Batches: 1  Memory Usage: 54kB
+                                                          Buffers: shared hit=8
+                                                          ->  Seq Scan on harvest_rate_limit_buckets b_1  (cost=0.00..13.00 rows=500 width=85) (actual time=0.003..0.057 rows=500 loops=1)
+                                                                Buffers: shared hit=8
+  ->  Sort  (cost=83.51..83.54 rows=10 width=523) (actual time=3.833..3.837 rows=100 loops=1)
+        Sort Key: t.deferred_at
+        Sort Method: quicksort  Memory: 78kB
+        Buffers: shared hit=1720
+        ->  Bitmap Heap Scan on harvest_start_throttle t  (cost=44.25..83.35 rows=10 width=523) (actual time=3.735..3.785 rows=100 loops=1)
+              Recheck Cond: (id = ANY ($3))
+              Heap Blocks: exact=84
+              Buffers: shared hit=1720
+              ->  Bitmap Index Scan on harvest_start_throttle_pkey  (cost=0.00..44.25 rows=10 width=0) (actual time=3.724..3.724 rows=100 loops=1)
+                    Index Cond: (id = ANY ($3))
+                    Buffers: shared hit=1636
+Planning:
+  Buffers: shared hit=28
+Planning Time: 0.551 ms
+Execution Time: 3.959 ms
+
+-- a fifth expired, 100000 rows, 500 buckets --
+LockRows  (cost=18116.05..18116.17 rows=10 width=523) (actual time=43.819..43.864 rows=100 loops=1)
+  Buffers: shared hit=7221
+  InitPlan 1 (returns $3)
+    ->  Subquery Scan on selected  (cost=18031.28..18032.53 rows=100 width=16) (actual time=43.330..43.358 rows=100 loops=1)
+          Buffers: shared hit=6782
+          ->  Limit  (cost=18031.28..18031.53 rows=100 width=32) (actual time=43.329..43.349 rows=100 loops=1)
+                Buffers: shared hit=6782
+                ->  Sort  (cost=18031.28..18073.01 rows=16689 width=32) (actual time=43.327..43.340 rows=100 loops=1)
+                      Sort Key: "*SELECT* 1".rn, "*SELECT* 1".deferred_at
+                      Sort Method: top-N heapsort  Memory: 36kB
+                      Buffers: shared hit=6782
+                      ->  Append  (cost=0.83..17393.44 rows=16689 width=32) (actual time=38.759..42.805 rows=4975 loops=1)
+                            Buffers: shared hit=6782
+                            ->  Subquery Scan on "*SELECT* 1"  (cost=0.83..14084.88 rows=3340 width=32) (actual time=0.219..0.224 rows=0 loops=1)
+                                  Buffers: shared hit=8
+                                  ->  Nested Loop  (cost=0.83..14051.48 rows=3340 width=32) (actual time=0.219..0.223 rows=0 loops=1)
+                                        Buffers: shared hit=8
+                                        ->  WindowAgg  (cost=0.42..415.43 rows=167 width=37) (actual time=0.219..0.220 rows=0 loops=1)
+                                              Buffers: shared hit=8
+                                              ->  Nested Loop Semi Join  (cost=0.42..413.34 rows=167 width=29) (actual time=0.217..0.218 rows=0 loops=1)
+                                                    Buffers: shared hit=8
+                                                    ->  Seq Scan on harvest_rate_limit_buckets b  (cost=0.00..38.00 rows=167 width=29) (actual time=0.217..0.217 rows=0 loops=1)
+                                                          Filter: (LEAST(COALESCE(CASE WHEN (override_expires_at > now()) THEN override_burst ELSE NULL::double precision END, burst), ((tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(override_expires_at, last_refilled_at), now()) - last_refilled_at))))::double precision * COALESCE(override_refill_rate, refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(override_expires_at, last_refilled_at), last_refilled_at)))))::double precision * refill_rate))) >= '1'::double precision)
+                                                          Rows Removed by Filter: 500
+                                                          Buffers: shared hit=8
+                                                    ->  Index Only Scan using idx_harvest_start_throttle_bucket_deferred on harvest_start_throttle p  (cost=0.42..182.34 rows=200 width=29) (never executed)
+                                                          Index Cond: (bucket_key = (b.key)::text)
+                                                          Heap Fetches: 0
+                                        ->  WindowAgg  (cost=0.42..81.45 rows=20 width=32) (never executed)
+                                              Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                              ->  Subquery Scan on f  (cost=0.42..81.15 rows=20 width=24) (never executed)
+                                                    ->  Limit  (cost=0.42..81.15 rows=20 width=24) (never executed)
+                                                          ->  Index Scan using idx_harvest_start_throttle_bucket_deferred on harvest_start_throttle t_1  (cost=0.42..807.77 rows=200 width=24) (never executed)
+                                                                Index Cond: (bucket_key = (b.key)::text)
+                            ->  Subquery Scan on "*SELECT* 2"  (cost=2824.65..3225.12 rows=13349 width=32) (actual time=38.538..42.307 rows=4975 loops=1)
+                                  Buffers: shared hit=6774
+                                  ->  WindowAgg  (cost=2824.65..3091.63 rows=13349 width=61) (actual time=38.537..41.989 rows=4975 loops=1)
+                                        Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                        Buffers: shared hit=6774
+                                        ->  Sort  (cost=2824.65..2858.02 rows=13349 width=53) (actual time=38.523..39.821 rows=20117 loops=1)
+                                              Sort Key: t_2.bucket_key, t_2.deferred_at
+                                              Sort Method: quicksort  Memory: 2340kB
+                                              Buffers: shared hit=6774
+                                              ->  Hash Left Join  (cost=19.54..1909.95 rows=13349 width=53) (actual time=0.116..26.421 rows=20117 loops=1)
+                                                    Hash Cond: (t_2.bucket_key = (b_1.key)::text)
+                                                    Filter: ((LEAST(COALESCE(CASE WHEN (b_1.override_expires_at > now()) THEN b_1.override_burst ELSE NULL::double precision END, b_1.burst), ((b_1.tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), now()) - b_1.last_refilled_at))))::double precision * COALESCE(b_1.override_refill_rate, b_1.refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), b_1.last_refilled_at)))))::double precision * b_1.refill_rate))) >= '1'::double precision) IS NOT TRUE)
+                                                    Buffers: shared hit=6774
+                                                    ->  Index Scan using idx_harvest_start_throttle_expires_at on harvest_start_throttle t_2  (cost=0.29..1835.69 rows=20023 width=53) (actual time=0.010..10.424 rows=20117 loops=1)
+                                                          Index Cond: (expires_at < now())
+                                                          Buffers: shared hit=6766
+                                                    ->  Hash  (cost=13.00..13.00 rows=500 width=85) (actual time=0.098..0.099 rows=500 loops=1)
+                                                          Buckets: 1024  Batches: 1  Memory Usage: 54kB
+                                                          Buffers: shared hit=8
+                                                          ->  Seq Scan on harvest_rate_limit_buckets b_1  (cost=0.00..13.00 rows=500 width=85) (actual time=0.001..0.043 rows=500 loops=1)
+                                                                Buffers: shared hit=8
+  ->  Sort  (cost=83.51..83.54 rows=10 width=523) (actual time=43.804..43.808 rows=100 loops=1)
+        Sort Key: t.deferred_at
+        Sort Method: quicksort  Memory: 79kB
+        Buffers: shared hit=7121
+        ->  Bitmap Heap Scan on harvest_start_throttle t  (cost=44.25..83.35 rows=10 width=523) (actual time=43.688..43.756 rows=100 loops=1)
+              Recheck Cond: (id = ANY ($3))
+              Heap Blocks: exact=39
+              Buffers: shared hit=7121
+              ->  Bitmap Index Scan on harvest_start_throttle_pkey  (cost=0.00..44.25 rows=10 width=0) (actual time=43.676..43.676 rows=100 loops=1)
+                    Index Cond: (id = ANY ($3))
+                    Buffers: shared hit=7082
+Planning:
+  Buffers: shared hit=28
+Planning Time: 0.649 ms
+Execution Time: 43.972 ms
+
+-- every bucket ready, 100000 rows, 500 buckets --
+LockRows  (cost=14326.47..14326.60 rows=10 width=523) (actual time=8.475..8.543 rows=100 loops=1)
+  Buffers: shared hit=4420
+  InitPlan 1 (returns $4)
+    ->  Subquery Scan on selected  (cost=14241.71..14242.96 rows=100 width=16) (actual time=7.977..8.034 rows=100 loops=1)
+          Buffers: shared hit=4010
+          ->  Limit  (cost=14241.71..14241.96 rows=100 width=32) (actual time=7.976..7.996 rows=100 loops=1)
+                Buffers: shared hit=4010
+                ->  Sort  (cost=14241.71..14250.06 rows=3341 width=32) (actual time=7.975..7.985 rows=100 loops=1)
+                      Sort Key: "*SELECT* 1".rn, "*SELECT* 1".deferred_at
+                      Sort Method: top-N heapsort  Memory: 35kB
+                      Buffers: shared hit=4010
+                      ->  Append  (cost=0.83..14114.02 rows=3341 width=32) (actual time=3.811..7.817 rows=500 loops=1)
+                            Buffers: shared hit=4010
+                            ->  Subquery Scan on "*SELECT* 1"  (cost=0.83..14084.62 rows=3340 width=32) (actual time=3.810..7.738 rows=500 loops=1)
+                                  Buffers: shared hit=4008
+                                  ->  Nested Loop  (cost=0.83..14051.22 rows=3340 width=32) (actual time=3.809..7.666 rows=500 loops=1)
+                                        Buffers: shared hit=4008
+                                        ->  WindowAgg  (cost=0.42..415.43 rows=167 width=37) (actual time=3.788..3.885 rows=500 loops=1)
+                                              Buffers: shared hit=2008
+                                              ->  Nested Loop Semi Join  (cost=0.42..413.34 rows=167 width=29) (actual time=0.089..3.673 rows=500 loops=1)
+                                                    Buffers: shared hit=2008
+                                                    ->  Seq Scan on harvest_rate_limit_buckets b  (cost=0.00..38.00 rows=167 width=29) (actual time=0.072..0.553 rows=500 loops=1)
+                                                          Filter: (LEAST(COALESCE(CASE WHEN (override_expires_at > now()) THEN override_burst ELSE NULL::double precision END, burst), ((tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(override_expires_at, last_refilled_at), now()) - last_refilled_at))))::double precision * COALESCE(override_refill_rate, refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(override_expires_at, last_refilled_at), last_refilled_at)))))::double precision * refill_rate))) >= '1'::double precision)
+                                                          Buffers: shared hit=8
+                                                    ->  Index Only Scan using idx_harvest_start_throttle_bucket_deferred on harvest_start_throttle p  (cost=0.42..182.34 rows=200 width=29) (actual time=0.006..0.006 rows=1 loops=500)
+                                                          Index Cond: (bucket_key = (b.key)::text)
+                                                          Heap Fetches: 500
+                                                          Buffers: shared hit=2000
+                                        ->  WindowAgg  (cost=0.42..81.45 rows=20 width=32) (actual time=0.007..0.007 rows=1 loops=500)
+                                              Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                              Buffers: shared hit=2000
+                                              ->  Subquery Scan on f  (cost=0.42..81.15 rows=20 width=24) (actual time=0.006..0.006 rows=1 loops=500)
+                                                    Buffers: shared hit=2000
+                                                    ->  Limit  (cost=0.42..81.15 rows=20 width=24) (actual time=0.006..0.006 rows=1 loops=500)
+                                                          Buffers: shared hit=2000
+                                                          ->  Index Scan using idx_harvest_start_throttle_bucket_deferred on harvest_start_throttle t_1  (cost=0.42..807.76 rows=200 width=24) (actual time=0.006..0.006 rows=1 loops=500)
+                                                                Index Cond: (bucket_key = (b.key)::text)
+                                                                Buffers: shared hit=2000
+                            ->  Subquery Scan on "*SELECT* 2"  (cost=12.67..12.70 rows=1 width=32) (actual time=0.018..0.019 rows=0 loops=1)
+                                  Buffers: shared hit=2
+                                  ->  WindowAgg  (cost=12.67..12.69 rows=1 width=61) (actual time=0.017..0.019 rows=0 loops=1)
+                                        Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                        Buffers: shared hit=2
+                                        ->  Sort  (cost=12.67..12.67 rows=1 width=53) (actual time=0.017..0.017 rows=0 loops=1)
+                                              Sort Key: t_2.bucket_key, t_2.deferred_at
+                                              Sort Method: quicksort  Memory: 25kB
+                                              Buffers: shared hit=2
+                                              ->  Nested Loop Left Join  (cost=0.56..12.66 rows=1 width=53) (actual time=0.008..0.009 rows=0 loops=1)
+                                                    Filter: ((LEAST(COALESCE(CASE WHEN (b_1.override_expires_at > now()) THEN b_1.override_burst ELSE NULL::double precision END, b_1.burst), ((b_1.tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), now()) - b_1.last_refilled_at))))::double precision * COALESCE(b_1.override_refill_rate, b_1.refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), b_1.last_refilled_at)))))::double precision * b_1.refill_rate))) >= '1'::double precision) IS NOT TRUE)
+                                                    Buffers: shared hit=2
+                                                    ->  Index Scan using idx_harvest_start_throttle_expires_at on harvest_start_throttle t_2  (cost=0.29..4.31 rows=1 width=53) (actual time=0.007..0.008 rows=0 loops=1)
+                                                          Index Cond: (expires_at < now())
+                                                          Buffers: shared hit=2
+                                                    ->  Index Scan using harvest_rate_limit_buckets_pkey on harvest_rate_limit_buckets b_1  (cost=0.27..8.29 rows=1 width=85) (never executed)
+                                                          Index Cond: ((key)::text = t_2.bucket_key)
+  ->  Sort  (cost=83.51..83.54 rows=10 width=523) (actual time=8.462..8.469 rows=100 loops=1)
+        Sort Key: t.deferred_at
+        Sort Method: quicksort  Memory: 79kB
+        Buffers: shared hit=4320
+        ->  Bitmap Heap Scan on harvest_start_throttle t  (cost=44.25..83.35 rows=10 width=523) (actual time=8.375..8.407 rows=100 loops=1)
+              Recheck Cond: (id = ANY ($4))
+              Heap Blocks: exact=10
+              Buffers: shared hit=4320
+              ->  Bitmap Index Scan on harvest_start_throttle_pkey  (cost=0.00..44.25 rows=10 width=0) (actual time=8.367..8.367 rows=100 loops=1)
+                    Index Cond: (id = ANY ($4))
+                    Buffers: shared hit=4310
+Planning:
+  Buffers: shared hit=28
+Planning Time: 0.827 ms
+Execution Time: 8.654 ms
+
+-- 100,000 buckets, all ready, 100000 rows, 100000 buckets --
+LockRows  (cost=80349.16..80349.29 rows=10 width=527) (actual time=338.263..338.314 rows=100 loops=1)
+  Buffers: shared hit=200958
+  InitPlan 1 (returns $3)
+    ->  Subquery Scan on selected  (cost=80264.39..80265.64 rows=100 width=16) (actual time=337.871..337.901 rows=100 loops=1)
+          Buffers: shared hit=200550
+          ->  Limit  (cost=80264.39..80264.64 rows=100 width=32) (actual time=337.870..337.891 rows=100 loops=1)
+                Buffers: shared hit=200550
+                ->  Sort  (cost=80264.39..80291.51 rows=10845 width=32) (actual time=337.869..337.882 rows=100 loops=1)
+                      Sort Key: "*SELECT* 1".rn, "*SELECT* 1".deferred_at
+                      Sort Method: top-N heapsort  Memory: 35kB
+                      Buffers: shared hit=200550
+                      ->  Append  (cost=9077.39..79849.91 rows=10845 width=32) (actual time=150.721..332.082 rows=48006 loops=1)
+                            Buffers: shared hit=200550
+                            ->  Subquery Scan on "*SELECT* 1"  (cost=9077.39..79778.84 rows=10844 width=32) (actual time=150.720..328.268 rows=48006 loops=1)
+                                  Buffers: shared hit=200548
+                                  ->  Nested Loop  (cost=9077.39..79670.40 rows=10844 width=32) (actual time=150.719..323.556 rows=48006 loops=1)
+                                        Buffers: shared hit=200548
+                                        ->  WindowAgg  (cost=9076.97..16849.66 rows=10844 width=39) (actual time=150.675..157.386 rows=48006 loops=1)
+                                              Buffers: shared hit=8524
+                                              ->  Hash Join  (cost=9076.97..16714.11 rows=10844 width=31) (actual time=67.739..144.160 rows=48006 loops=1)
+                                                    Hash Cond: ((b.key)::text = p.bucket_key)
+                                                    Buffers: shared hit=8524
+                                                    ->  Seq Scan on harvest_rate_limit_buckets b  (cost=0.00..7429.00 rows=33333 width=31) (actual time=0.018..53.542 rows=100000 loops=1)
+                                                          Filter: (LEAST(COALESCE(CASE WHEN (override_expires_at > now()) THEN override_burst ELSE NULL::double precision END, burst), ((tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(override_expires_at, last_refilled_at), now()) - last_refilled_at))))::double precision * COALESCE(override_refill_rate, refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(override_expires_at, last_refilled_at), last_refilled_at)))))::double precision * refill_rate))) >= '1'::double precision)
+                                                          Buffers: shared hit=1429
+                                                    ->  Hash  (cost=8670.32..8670.32 rows=32532 width=31) (actual time=67.679..67.681 rows=48006 loops=1)
+                                                          Buckets: 65536 (originally 32768)  Batches: 1 (originally 1)  Memory Usage: 3503kB
+                                                          Buffers: shared hit=7095
+                                                          ->  HashAggregate  (cost=8345.00..8670.32 rows=32532 width=31) (actual time=51.623..56.958 rows=48006 loops=1)
+                                                                Group Key: p.bucket_key
+                                                                Batches: 1  Memory Usage: 5137kB
+                                                                Buffers: shared hit=7095
+                                                                ->  Seq Scan on harvest_start_throttle p  (cost=0.00..8095.00 rows=100000 width=31) (actual time=0.002..22.459 rows=100000 loops=1)
+                                                                      Buffers: shared hit=7095
+                                        ->  WindowAgg  (cost=0.42..5.78 rows=1 width=32) (actual time=0.003..0.003 rows=1 loops=48006)
+                                              Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                              Buffers: shared hit=192024
+                                              ->  Subquery Scan on f  (cost=0.42..5.77 rows=1 width=24) (actual time=0.003..0.003 rows=1 loops=48006)
+                                                    Buffers: shared hit=192024
+                                                    ->  Limit  (cost=0.42..5.77 rows=1 width=24) (actual time=0.003..0.003 rows=1 loops=48006)
+                                                          Buffers: shared hit=192024
+                                                          ->  Index Scan using idx_harvest_start_throttle_bucket_deferred on harvest_start_throttle t_1  (cost=0.42..16.47 rows=3 width=24) (actual time=0.002..0.002 rows=1 loops=48006)
+                                                                Index Cond: (bucket_key = (b.key)::text)
+                                                                Buffers: shared hit=192024
+                            ->  Subquery Scan on "*SELECT* 2"  (cost=16.81..16.85 rows=1 width=32) (actual time=0.026..0.027 rows=0 loops=1)
+                                  Buffers: shared hit=2
+                                  ->  WindowAgg  (cost=16.81..16.84 rows=1 width=63) (actual time=0.025..0.026 rows=0 loops=1)
+                                        Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                        Buffers: shared hit=2
+                                        ->  Sort  (cost=16.81..16.82 rows=1 width=55) (actual time=0.023..0.024 rows=0 loops=1)
+                                              Sort Key: t_2.bucket_key, t_2.deferred_at
+                                              Sort Method: quicksort  Memory: 25kB
+                                              Buffers: shared hit=2
+                                              ->  Nested Loop Left Join  (cost=0.71..16.80 rows=1 width=55) (actual time=0.009..0.010 rows=0 loops=1)
+                                                    Filter: ((LEAST(COALESCE(CASE WHEN (b_1.override_expires_at > now()) THEN b_1.override_burst ELSE NULL::double precision END, b_1.burst), ((b_1.tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), now()) - b_1.last_refilled_at))))::double precision * COALESCE(b_1.override_refill_rate, b_1.refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), b_1.last_refilled_at)))))::double precision * b_1.refill_rate))) >= '1'::double precision) IS NOT TRUE)
+                                                    Buffers: shared hit=2
+                                                    ->  Index Scan using idx_harvest_start_throttle_expires_at on harvest_start_throttle t_2  (cost=0.29..8.31 rows=1 width=55) (actual time=0.008..0.009 rows=0 loops=1)
+                                                          Index Cond: (expires_at < now())
+                                                          Buffers: shared hit=2
+                                                    ->  Index Scan using harvest_rate_limit_buckets_pkey on harvest_rate_limit_buckets b_1  (cost=0.42..8.44 rows=1 width=87) (never executed)
+                                                          Index Cond: ((key)::text = t_2.bucket_key)
+  ->  Sort  (cost=83.52..83.54 rows=10 width=527) (actual time=338.248..338.253 rows=100 loops=1)
+        Sort Key: t.deferred_at
+        Sort Method: quicksort  Memory: 79kB
+        Buffers: shared hit=200858
+        ->  Bitmap Heap Scan on harvest_start_throttle t  (cost=44.25..83.35 rows=10 width=527) (actual time=338.159..338.202 rows=100 loops=1)
+              Recheck Cond: (id = ANY ($3))
+              Heap Blocks: exact=8
+              Buffers: shared hit=200858
+              ->  Bitmap Index Scan on harvest_start_throttle_pkey  (cost=0.00..44.25 rows=10 width=0) (actual time=338.150..338.150 rows=100 loops=1)
+                    Index Cond: (id = ANY ($3))
+                    Buffers: shared hit=200850
+Planning:
+  Buffers: shared hit=32
+Planning Time: 0.668 ms
+Execution Time: 338.622 ms
+
+-- 100,000 buckets, none ready, 100000 rows, 100000 buckets --
+LockRows  (cost=80768.87..80769.00 rows=10 width=527) (actual time=44.348..44.355 rows=0 loops=1)
+  Buffers: shared hit=1431
+  InitPlan 1 (returns $3)
+    ->  Subquery Scan on selected  (cost=80684.11..80685.36 rows=100 width=16) (actual time=44.333..44.339 rows=0 loops=1)
+          Buffers: shared hit=1431
+          ->  Limit  (cost=80684.11..80684.36 rows=100 width=32) (actual time=44.333..44.338 rows=0 loops=1)
+                Buffers: shared hit=1431
+                ->  Sort  (cost=80684.11..80711.40 rows=10916 width=32) (actual time=44.331..44.337 rows=0 loops=1)
+                      Sort Key: "*SELECT* 1".rn, "*SELECT* 1".deferred_at
+                      Sort Method: quicksort  Memory: 25kB
+                      Buffers: shared hit=1431
+                      ->  Append  (cost=9082.20..80266.91 rows=10916 width=32) (actual time=44.329..44.334 rows=0 loops=1)
+                            Buffers: shared hit=1431
+                            ->  Subquery Scan on "*SELECT* 1"  (cost=9082.20..80199.48 rows=10915 width=32) (actual time=44.296..44.299 rows=0 loops=1)
+                                  Buffers: shared hit=1429
+                                  ->  Nested Loop  (cost=9082.20..80090.33 rows=10915 width=32) (actual time=44.295..44.299 rows=0 loops=1)
+                                        Buffers: shared hit=1429
+                                        ->  WindowAgg  (cost=9081.78..16856.15 rows=10915 width=39) (actual time=44.294..44.296 rows=0 loops=1)
+                                              Buffers: shared hit=1429
+                                              ->  Hash Join  (cost=9081.78..16719.71 rows=10915 width=31) (actual time=44.292..44.294 rows=0 loops=1)
+                                                    Hash Cond: ((b.key)::text = p.bucket_key)
+                                                    Buffers: shared hit=1429
+                                                    ->  Seq Scan on harvest_rate_limit_buckets b  (cost=0.00..7429.00 rows=33333 width=31) (actual time=44.290..44.290 rows=0 loops=1)
+                                                          Filter: (LEAST(COALESCE(CASE WHEN (override_expires_at > now()) THEN override_burst ELSE NULL::double precision END, burst), ((tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(override_expires_at, last_refilled_at), now()) - last_refilled_at))))::double precision * COALESCE(override_refill_rate, refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(override_expires_at, last_refilled_at), last_refilled_at)))))::double precision * refill_rate))) >= '1'::double precision)
+                                                          Rows Removed by Filter: 100000
+                                                          Buffers: shared hit=1429
+                                                    ->  Hash  (cost=8672.46..8672.46 rows=32746 width=31) (never executed)
+                                                          ->  HashAggregate  (cost=8345.00..8672.46 rows=32746 width=31) (never executed)
+                                                                Group Key: p.bucket_key
+                                                                ->  Seq Scan on harvest_start_throttle p  (cost=0.00..8095.00 rows=100000 width=31) (never executed)
+                                        ->  WindowAgg  (cost=0.42..5.78 rows=1 width=32) (never executed)
+                                              Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                              ->  Subquery Scan on f  (cost=0.42..5.77 rows=1 width=24) (never executed)
+                                                    ->  Limit  (cost=0.42..5.77 rows=1 width=24) (never executed)
+                                                          ->  Index Scan using idx_harvest_start_throttle_bucket_deferred on harvest_start_throttle t_1  (cost=0.42..16.47 rows=3 width=24) (never executed)
+                                                                Index Cond: (bucket_key = (b.key)::text)
+                            ->  Subquery Scan on "*SELECT* 2"  (cost=12.81..12.85 rows=1 width=32) (actual time=0.031..0.032 rows=0 loops=1)
+                                  Buffers: shared hit=2
+                                  ->  WindowAgg  (cost=12.81..12.84 rows=1 width=63) (actual time=0.029..0.030 rows=0 loops=1)
+                                        Run Condition: (row_number() OVER (?) <= '10'::bigint)
+                                        Buffers: shared hit=2
+                                        ->  Sort  (cost=12.81..12.82 rows=1 width=55) (actual time=0.028..0.028 rows=0 loops=1)
+                                              Sort Key: t_2.bucket_key, t_2.deferred_at
+                                              Sort Method: quicksort  Memory: 25kB
+                                              Buffers: shared hit=2
+                                              ->  Nested Loop Left Join  (cost=0.71..12.80 rows=1 width=55) (actual time=0.017..0.017 rows=0 loops=1)
+                                                    Filter: ((LEAST(COALESCE(CASE WHEN (b_1.override_expires_at > now()) THEN b_1.override_burst ELSE NULL::double precision END, b_1.burst), ((b_1.tokens + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (LEAST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), now()) - b_1.last_refilled_at))))::double precision * COALESCE(b_1.override_refill_rate, b_1.refill_rate))) + ((GREATEST('0'::numeric, EXTRACT(epoch FROM (now() - GREATEST(COALESCE(b_1.override_expires_at, b_1.last_refilled_at), b_1.last_refilled_at)))))::double precision * b_1.refill_rate))) >= '1'::double precision) IS NOT TRUE)
+                                                    Buffers: shared hit=2
+                                                    ->  Index Scan using idx_harvest_start_throttle_expires_at on harvest_start_throttle t_2  (cost=0.29..4.31 rows=1 width=55) (actual time=0.016..0.016 rows=0 loops=1)
+                                                          Index Cond: (expires_at < now())
+                                                          Buffers: shared hit=2
+                                                    ->  Index Scan using harvest_rate_limit_buckets_pkey on harvest_rate_limit_buckets b_1  (cost=0.42..8.44 rows=1 width=87) (never executed)
+                                                          Index Cond: ((key)::text = t_2.bucket_key)
+  ->  Sort  (cost=83.52..83.54 rows=10 width=527) (actual time=44.347..44.347 rows=0 loops=1)
+        Sort Key: t.deferred_at
+        Sort Method: quicksort  Memory: 25kB
+        Buffers: shared hit=1431
+        ->  Bitmap Heap Scan on harvest_start_throttle t  (cost=44.25..83.35 rows=10 width=527) (actual time=44.344..44.344 rows=0 loops=1)
+              Recheck Cond: (id = ANY ($3))
+              Buffers: shared hit=1431
+              ->  Bitmap Index Scan on harvest_start_throttle_pkey  (cost=0.00..44.25 rows=10 width=0) (actual time=44.342..44.342 rows=0 loops=1)
+                    Index Cond: (id = ANY ($3))
+                    Buffers: shared hit=1431
+Planning:
+  Buffers: shared hit=32
+Planning Time: 0.656 ms
+Execution Time: 44.621 ms
+

@@ -376,7 +376,7 @@ impl Probe {
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
         // Let the run finish, so no task stays claimed in a shared database.
-        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let state: String = harvest_workflow_executions::table
                     .find(self.exec_id.as_uuid())
@@ -390,7 +390,8 @@ impl Probe {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
-        .await;
+        .await
+        .expect("the run completes after its probe");
         runner.shutdown();
         let _ = handle.await;
         assert_eq!(seen.len(), 1, "the probe must run once: {seen:?}");

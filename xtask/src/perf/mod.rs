@@ -27,6 +27,7 @@ pub mod queue_pause_claim;
 pub mod quota_history_bytes;
 pub mod quota_reconcile_candidate_scan;
 pub mod schedule_to_close_claim;
+pub mod start_throttle_due_scan;
 pub mod sticky_routing_claim;
 /// Helpers that several commands of this group share.
 pub mod support;
@@ -78,6 +79,8 @@ pub enum Command {
     QuotaReconcileCandidateScan(quota_reconcile_candidate_scan::Args),
     /// Port of `autumn-harvest/scripts/schedule_to_close_claim_perf_repro.sh`.
     ScheduleToCloseClaim(schedule_to_close_claim::Args),
+    /// The Ledger harness of the start-throttle due read.
+    StartThrottleDueScan(start_throttle_due_scan::Args),
     /// Port of `autumn-harvest/scripts/sticky_routing_claim_perf_repro.sh`.
     StickyRoutingClaim(sticky_routing_claim::Args),
     /// Port of `autumn-harvest/scripts/usage_report_activity_lookback_perf_repro.sh`.
@@ -116,6 +119,7 @@ pub fn run(command: Command) -> Result<ExitCode> {
         Command::QuotaHistoryBytes(args) => quota_history_bytes::run(args),
         Command::QuotaReconcileCandidateScan(args) => quota_reconcile_candidate_scan::run(args),
         Command::ScheduleToCloseClaim(args) => schedule_to_close_claim::run(args),
+        Command::StartThrottleDueScan(args) => start_throttle_due_scan::run(args),
         Command::StickyRoutingClaim(args) => sticky_routing_claim::run(args),
         Command::UsageReportActivityLookback(args) => usage_report_activity_lookback::run(args),
         Command::WorkerSessionClaim(args) => worker_session_claim::run(args),

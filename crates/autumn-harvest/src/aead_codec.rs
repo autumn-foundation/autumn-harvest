@@ -1248,6 +1248,7 @@ mod tests {
                     redriven_at: now(),
                     dead_letter_id: uuid::Uuid::new_v4(),
                     reason: Some(msg()),
+                    activity_quarantine: false,
                 },
                 false,
             ),

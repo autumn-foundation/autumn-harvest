@@ -222,6 +222,11 @@ pub fn guarded_statements() -> Vec<GuardedStatement> {
             &["uuid[]"],
         ),
         GuardedStatement::raw(
+            "carry_starts",
+            queue::carry_starts_query(),
+            &["uuid", "integer"],
+        ),
+        GuardedStatement::raw(
             "requeue_orphan",
             crate::poison_pill::requeue_orphan_stmt(),
             &[

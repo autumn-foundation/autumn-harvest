@@ -368,6 +368,7 @@ mod rate_limit_bucket_gc_tests;
 mod rate_limit_key_tests;
 #[cfg(feature = "db")]
 mod rebalance_markers_db_tests;
+mod redrive_activity_resume_db_tests;
 mod redrive_tests;
 mod redundant_prefix_index_tests;
 mod release_pr_ci;
@@ -511,6 +512,8 @@ mod terminal_write_ownership_tests;
 mod test_postgres;
 #[cfg(feature = "db")]
 mod throttle_bucket_prelock_batch_perf;
+#[cfg(feature = "db")]
+mod throttle_due_scan_perf;
 #[cfg(feature = "db")]
 mod throttle_tests;
 #[cfg(feature = "db")]

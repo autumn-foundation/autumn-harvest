@@ -801,7 +801,7 @@ CREATE TABLE IF NOT EXISTS harvest_tasks (
     name         TEXT NOT NULL,
     input_json   TEXT NOT NULL,
     queue        TEXT NOT NULL,
-    state        TEXT NOT NULL,            -- PENDING | RUNNING | DONE
+    state        TEXT NOT NULL,            -- PENDING | RUNNING | DONE | FAILED
     attempt      INTEGER NOT NULL,         -- attempts consumed so far
     run_at       INTEGER NOT NULL,         -- earliest epoch-millisecond this may run
     seq          INTEGER NOT NULL,         -- FIFO ordering within the queue
@@ -974,7 +974,9 @@ CREATE TABLE IF NOT EXISTS harvest_timers (
     fire_at  INTEGER NOT NULL,            -- absolute epoch-millisecond (issue #1069 P2:
                                           -- sub-second precision so a timer never fires
                                           -- before its true deadline)
-    fired    INTEGER NOT NULL DEFAULT 0,
+    fired    INTEGER NOT NULL DEFAULT 0,  -- 1 = fired. 2 = held: the run failed with a
+                                          -- dead letter, and its redrive sets 0 again
+                                          -- (issue #3095)
     arm_seq  INTEGER NOT NULL DEFAULT 0,  -- monotonic arm order (issue #1069 P2);
                                           -- the deterministic tie-breaker for equal
                                           -- fire_at deadlines, so multiple timers armed
@@ -1376,6 +1378,9 @@ CREATE INDEX IF NOT EXISTS idx_harvest_start_throttle_bucket
     ON harvest_start_throttle (bucket_key, deferred_at, id);
 CREATE INDEX IF NOT EXISTS idx_harvest_start_throttle_id
     ON harvest_start_throttle (workflow_name, workflow_id);
+-- Each fire pass drops the expired rows (issue #2835).
+CREATE INDEX IF NOT EXISTS idx_harvest_start_throttle_expires
+    ON harvest_start_throttle (expires_at) WHERE expires_at IS NOT NULL;
 
 -- The token buckets of the activity rate limits, as on Postgres. The first
 -- schedule of a key adds its row with a full bucket. A claim takes one token.
