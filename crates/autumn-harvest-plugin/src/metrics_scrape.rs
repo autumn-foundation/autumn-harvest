@@ -793,6 +793,17 @@ fn push_histogram_rows(
     });
 }
 
+/// The outcomes of the eager activity start.
+fn push_eager_start_metric(families: &mut Vec<MetricFamily>, inner: &Inner) {
+    push_counter(
+        families,
+        "harvest_activity_eager_start_total",
+        "Total number of activity rows that could start with their decision, by outcome",
+        &[METRIC_LABEL_OUTCOME],
+        inner.activity_eager_start.snapshot(),
+    );
+}
+
 /// The nine ADR-0001 §7 catalogue metrics named in issue #355.
 fn push_catalogue_metrics(families: &mut Vec<MetricFamily>, inner: &Inner) {
     push_counter(
@@ -808,13 +819,6 @@ fn push_catalogue_metrics(families: &mut Vec<MetricFamily>, inner: &Inner) {
         "Total number of workflow executions that breached their SLA",
         &[METRIC_LABEL_WORKFLOW, METRIC_LABEL_QUEUE],
         inner.workflow_sla_breached.snapshot(),
-    );
-    push_counter(
-        families,
-        "harvest_activity_eager_start_total",
-        "Total number of activity rows that could start with their decision, by outcome",
-        &[METRIC_LABEL_OUTCOME],
-        inner.activity_eager_start.snapshot(),
     );
     push_histogram(
         families,
@@ -1140,6 +1144,7 @@ impl MetricsSource for HarvestMetricsRecorder {
     fn collect(&self) -> Vec<MetricFamily> {
         let mut families = Vec::new();
         push_catalogue_metrics(&mut families, &self.0);
+        push_eager_start_metric(&mut families, &self.0);
         push_sampler_adjacent_metrics(&mut families, &self.0);
         push_saturation_metrics(&mut families, &self.0);
         push_connector_metrics(&mut families, &self.0);
