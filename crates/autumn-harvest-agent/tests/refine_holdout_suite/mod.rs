@@ -4,6 +4,9 @@
 //! answers each held-out item from the system prompt. So a test picks the
 //! overlay, and the model gives the two held-out scores.
 
+// Each test file uses a part of this module.
+#![allow(dead_code)]
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 

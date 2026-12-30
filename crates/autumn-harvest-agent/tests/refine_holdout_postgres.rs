@@ -183,7 +183,7 @@ impl Fixture {
         loop {
             let open: Vec<RunId> = diesel::sql_query(
                 "SELECT id::text AS id FROM harvest_workflow_executions
-                 WHERE id = $1 AND search_attributes ->> 'refine_status' = 'waiting_approval'",
+                 WHERE id = $1 AND search_attrs ->> 'refine_status' = 'waiting_approval'",
             )
             .bind::<SqlUuid, _>(exec.as_uuid())
             .load(&mut conn)
@@ -282,6 +282,8 @@ async fn a_better_overlay_is_adopted_and_one_with_no_gain_is_held_back() {
     assert_eq!(active.version(), trial.version);
     assert_eq!(f.store.list(&f.kind).await.unwrap().len(), 1);
 
+    // Both fixtures can share one database, so the first worker stops here.
+    drop(f);
     let f = fixture(LONGER).await;
     let run = f.source().await;
     let report = f.refine(&held(&f.kind, run)).await;

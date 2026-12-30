@@ -162,9 +162,9 @@ impl AgentHarness {
     /// Returns a non-retryable activity error when the overlay does not
     /// apply. That error names the version. A kind with no harness profile,
     /// a named version that the kind does not have, and a corrupt row also
-    /// give a non-retryable error. A store failure
-    /// gives a retryable error. So does a worker with no store, because the
-    /// run read found one. Another worker can then take the retry.
+    /// give a non-retryable error. A store failure gives a retryable error.
+    /// So does a worker with no store, because the run read found one.
+    /// Another worker can then take the retry.
     pub async fn overlaid_profile(&self, request: &OverlayRead) -> Result<ProfileRead, String> {
         let kind = request.kind.as_str();
         let kind_name = truncate(kind, MAX_NAME_LEN);

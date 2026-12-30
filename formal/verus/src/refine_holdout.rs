@@ -3,8 +3,8 @@
 //! `holdout_keeps` decides if a run keeps the overlay that its loop chose.
 //! It reads the order keys of two mean scores and the bytes of two prompts.
 //! The theorems show that a kept overlay never lowers the score. They also
-//! show that a chain of kept overlays never comes back to an earlier one, so
-//! repeated refines cannot cycle or grow a prompt for no gain.
+//! show that a chain of kept overlays never comes back to an earlier one. So
+//! repeated refines cannot cycle.
 //!
 //! `agent_select.rs` proves the order of the keys.
 

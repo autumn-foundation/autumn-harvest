@@ -1329,6 +1329,34 @@ impl Refine<'_> {
 }
 
 impl Refine<'_> {
+    /// How the loop ended: the status and the chosen overlay.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RefineError`] payload when a whole plan breaks the ledger
+    /// identity.
+    fn loop_end(
+        &self,
+        start: &RefineStart,
+    ) -> Result<(RefineStatus, Option<ProfileOverlay>), String> {
+        // The last step can spend past the cap, so check once more. A spend
+        // at the cap after the whole plan passes. Only a spend above it
+        // fails.
+        let budget = self.input.budget.as_ref();
+        if self.exhausted || budget.is_some_and(|budget| over(budget, &self.ledger.spent())) {
+            return Ok((RefineStatus::BudgetExhausted, None));
+        }
+        let sources = u32::try_from(start.sources.len()).unwrap_or(u32::MAX);
+        self.ledger
+            .check(self.input.k, sources)
+            .map_err(|err| failure(&err))?;
+        Ok(if self.current == start.current {
+            (RefineStatus::Unchanged, None)
+        } else {
+            (RefineStatus::Chosen, Some(self.current.clone()))
+        })
+    }
+
     /// Run the held-out check of a run that chose `chosen`. Returns the
     /// status, the chosen overlay and the check. A run with no held-out set
     /// and a run that chose nothing keep their status.
@@ -1427,26 +1455,7 @@ pub async fn agent_refine(
             break;
         }
     }
-    // The last step can spend past the cap, so check once more. A spend at
-    // the cap after the whole plan passes. Only a spend above it fails.
-    let exhausted = run.exhausted
-        || input
-            .budget
-            .as_ref()
-            .is_some_and(|budget| over(budget, &run.ledger.spent()));
-    let (status, chosen) = if exhausted {
-        (RefineStatus::BudgetExhausted, None)
-    } else {
-        let sources = u32::try_from(start.sources.len()).unwrap_or(u32::MAX);
-        run.ledger
-            .check(input.k, sources)
-            .map_err(|err| failure(&err))?;
-        if run.current == start.current {
-            (RefineStatus::Unchanged, None)
-        } else {
-            (RefineStatus::Chosen, Some(run.current.clone()))
-        }
-    };
+    let (status, chosen) = run.loop_end(&start)?;
     let (status, chosen, holdout) = Box::pin(run.hold_out(&start, status, chosen))
         .await
         .inspect_err(|_| set_failed(ctx, &input.kind))?;
@@ -1599,9 +1608,9 @@ struct Choice<'a> {
     trial: Option<OverlayVersion>,
 }
 
-/// Run the adoption gate of `choice`. A dry run, a run that chose nothing,
-/// a run whose check held the overlay back and a start record of an older release keep
-/// their status, with no gate.
+/// Run the adoption gate of `choice`. A dry run and a run that chose nothing
+/// keep their status, with no gate. So do a run whose check held the overlay
+/// back and a start record of an older release.
 ///
 /// # Errors
 ///

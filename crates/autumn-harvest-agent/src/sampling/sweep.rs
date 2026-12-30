@@ -500,7 +500,7 @@ struct Plan {
 ///
 /// Returns the first [`Refusal`] that the sweep would give.
 #[cfg(feature = "eval")]
-pub(crate) fn admit_sweep(policy: &SamplingPolicy, input: &SweepInput) -> Result<(), Refusal> {
+pub fn admit_sweep(policy: &SamplingPolicy, input: &SweepInput) -> Result<(), Refusal> {
     let total = check_items(&input.items)?;
     plan(policy, input, total).map(|_| ())
 }

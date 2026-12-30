@@ -396,9 +396,9 @@ pub(crate) async fn head_of(
         .map_err(|err| store_failure(&err))
 }
 
-/// Run [`adopt_over`](super::adopt::adopt_over) for the chosen overlay of a refine run, over the
-/// version that was active at refine start. Then read the head of the
-/// activation log.
+/// Run [`adopt_over`](super::adopt::adopt_over) for the chosen overlay of a
+/// refine run, over the version that was active at refine start. Then read
+/// the head of the activation log.
 ///
 /// # Errors
 ///
