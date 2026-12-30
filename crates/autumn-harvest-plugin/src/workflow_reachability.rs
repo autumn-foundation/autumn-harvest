@@ -464,7 +464,10 @@ pub(crate) fn build_report_from_observations(
         .into_iter()
         .map(|workflow_type| {
             let acc = accumulators.get(&workflow_type);
-            let is_registered = registered.contains(&workflow_type);
+            // A stored DAG type is served by the `harvest_stored_dag` handler.
+            let is_registered = registered.contains(&workflow_type)
+                || registered
+                    .contains(autumn_harvest::workflow_table::handler_name(&workflow_type));
             let non_terminal_count = acc.map_or(0, ReachabilityAccumulator::non_terminal_count);
             let oldest_non_terminal_age_secs = acc
                 .and_then(ReachabilityAccumulator::oldest_started_at)
@@ -915,6 +918,24 @@ mod tests {
         );
         assert!(report.orphaned);
         assert_eq!(report.total_orphaned_executions, 3);
+    }
+
+    #[test]
+    fn a_stored_dag_type_is_served_by_the_trampoline() {
+        let report = build_report_from_observations(
+            at(1000),
+            None,
+            &registered(&["harvest_stored_dag"]),
+            vec![obs(0, vec![row("harvest_stored_dag@nightly", 2, 0)], None)],
+        );
+        assert!(!report.orphaned, "{report:?}");
+        let alone = build_report_from_observations(
+            at(1000),
+            None,
+            &registered(&[]),
+            vec![obs(0, vec![row("harvest_stored_dag@nightly", 2, 0)], None)],
+        );
+        assert!(alone.orphaned, "no trampoline means an orphan: {alone:?}");
     }
 
     #[test]

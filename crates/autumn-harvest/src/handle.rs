@@ -3,7 +3,7 @@
 //! `WorkflowHandle` serves code that starts a workflow behind an HTTP route.
 //! It awaits the terminal result without polling the full event history.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -178,7 +178,7 @@ struct WorkflowHandleClientInner {
     /// (issue #763). [`WorkflowHandleClient::start_workflow_transactional`]
     /// resolves `WorkflowInfo` defaults from it, like the HTTP start route.
     /// Empty by default. Set it with [`WorkflowHandleClient::with_workflows`].
-    workflows: HashMap<String, crate::info::WorkflowInfo>,
+    workflows: crate::workflow_table::WorkflowTable<crate::info::WorkflowInfo>,
     /// The owning runtime's configured task queues, in priority order (issue
     /// #763). [`WorkflowHandleClient::start_workflow_transactional`] takes the
     /// default queue from it when no
@@ -330,7 +330,7 @@ impl WorkflowHandleClient {
                 shared_state: crate::context::empty_shared_state(),
                 update_handlers: Vec::new(),
                 query_handlers: Vec::new(),
-                workflows: HashMap::new(),
+                workflows: crate::workflow_table::WorkflowTable::new(),
                 queues: Vec::new(),
                 max_workflow_input_bytes: crate::builder::DEFAULT_MAX_WORKFLOW_INPUT_BYTES,
                 max_workflow_execution_timeout: None,
@@ -2780,6 +2780,38 @@ mod tests {
             router,
             [(ShardId::new(0), "postgres://unused@127.0.0.1:1/unused")],
         )
+    }
+
+    /// A client with the `harvest_stored_dag` handler accepts a transactional
+    /// start of a stored DAG type. The check fails later, on the shard, and
+    /// not on the registration.
+    #[cfg(feature = "stored-dags")]
+    #[test]
+    fn a_transactional_start_accepts_a_stored_dag_type() {
+        let client = residency_client().with_workflows([crate::stored_dag::workflow_info()]);
+        let options = TransactionalStartOptions::default();
+        let named = client
+            .validate_transactional_start_request(
+                "harvest_stored_dag@nightly",
+                "w-1",
+                &serde_json::json!({}),
+                &options,
+            )
+            .map(|info| info.name);
+        assert!(
+            !matches!(&named, Err(HarvestError::Config(m)) if m.contains("not registered")),
+            "{named:?}"
+        );
+        let other = client.validate_transactional_start_request(
+            "orders",
+            "w-2",
+            &serde_json::json!({}),
+            &options,
+        );
+        assert!(
+            matches!(&other, Err(HarvestError::Config(m)) if m.contains("not registered")),
+            "{other:?}"
+        );
     }
 
     /// Issues #2387 and #2406: a client that shares the cache applies each
