@@ -374,6 +374,8 @@ impl HarvestPlugin {
             Some(cfg) => crate::canary::register_canary(builder, &cfg),
             None => builder,
         };
+        // Issue #3269: stored DAGs, after the last activity registration.
+        let builder = crate::stored_dag_api::wire(builder, &api_state);
 
         // Autumn places each Harvest runtime by role. The tasks read the
         // explicit switches and the declared queues of this build.

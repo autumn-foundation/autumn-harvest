@@ -1264,7 +1264,7 @@ pub use crate::stalled::{StalledQuery, StalledRun};
 pub use crate::statement_trace::StatementTrace;
 pub use crate::store::ActivityAttempt;
 #[cfg(feature = "stored-dags")]
-pub use crate::stored_dag::SqliteDagStore;
+pub use crate::stored_dag::{BlockingDagStore, SqliteDagStore};
 pub use crate::summaries::SummaryRow;
 #[doc(hidden)]
 pub use crate::swarm_board::SqliteSwarmBoard;

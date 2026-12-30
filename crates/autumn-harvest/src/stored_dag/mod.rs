@@ -46,6 +46,7 @@
 //! # }
 //! ```
 
+mod catalog;
 mod check;
 mod compile;
 mod document;
@@ -57,6 +58,7 @@ mod workflow;
 mod tests;
 
 pub use crate::workflow_table::{stored_dag_name, stored_dag_workflow_type};
+pub use catalog::{DagVersionStore, ExpectedActive, StoreFuture, rollback_target};
 pub use check::{ActivityCatalog, CheckedDag, check_document, default_linter};
 pub use document::{
     DEFAULT_BACKOFF, DEFAULT_MAX_INTERVAL, DocDuration, MAX_DOCUMENT_BYTES, MAX_NAME_BYTES,

@@ -59,6 +59,21 @@ impl CompletionCallbackDeliverer for Held {
     }
 }
 
+/// A deliverer whose attempt never ends. A claimed row stays in flight, so
+/// the pump never fails it and never dead-letters it again.
+struct Parked;
+
+impl CompletionCallbackDeliverer for Parked {
+    fn deliver<'a>(
+        &'a self,
+        _target_url: &'a str,
+        _body: &'a [u8],
+        _headers: &'a [(&'static str, String)],
+    ) -> DeliverFuture<'a> {
+        Box::pin(std::future::pending())
+    }
+}
+
 fn callbacks() -> CompletionCallbackBuilderConfig {
     CompletionCallbackBuilderConfig {
         allowlist: HostAllowlist::new().with_pattern(HOST),
@@ -1144,7 +1159,13 @@ async fn the_list_of_an_unknown_run_is_an_empty_200() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_redrive_resets_a_failed_row_and_clears_its_dead_letter() {
     let dir = tempfile::tempdir().unwrap();
-    let client = plain_app(dir.path());
+    // The pump can claim the redriven row at once. A parked attempt keeps it
+    // in flight, so no second failure writes a new dead letter.
+    let parked = CompletionCallbackBuilderConfig {
+        deliverer: Some(std::sync::Arc::new(Parked)),
+        ..callbacks()
+    };
+    let client = app_with(dir.path(), parked);
     let exec = completed(&client, &json!({ "input": {} })).await;
     let delivery = seed_failed_delivery(dir.path(), &exec);
     assert_eq!(callback_dead_letters(dir.path(), &delivery), 1);
@@ -1155,8 +1176,10 @@ async fn a_redrive_resets_a_failed_row_and_clears_its_dead_letter() {
     let listed = get(&client, &deliveries_path(&exec)).await;
     let row = &listed.body[0];
     wire_contract::completion_delivery_shape(row);
-    assert_eq!(row["state"], "PENDING", "{row}");
-    assert_eq!(row["attempt"], 1, "{row}");
+    // `PENDING` with attempt 1, or claimed by the pump with attempt 2.
+    let claimed = row["state"] == "INFLIGHT";
+    assert!(claimed || row["state"] == "PENDING", "{row}");
+    assert_eq!(row["attempt"], if claimed { 2 } else { 1 }, "{row}");
     assert_eq!(row["max_attempts"], 2, "{row}");
     assert!(row.get("last_status").is_none(), "{row}");
     assert!(row.get("last_error").is_none(), "{row}");

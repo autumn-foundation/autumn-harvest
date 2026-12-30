@@ -429,3 +429,169 @@ impl autumn_harvest::stored_dag::ActiveDagSource for SqliteDagStore {
         Box::pin(std::future::ready(row))
     }
 }
+
+/// The version store of the stored DAG routes.
+///
+/// Each call runs its short statements on the calling thread, as
+/// [`SqliteDagStore::active`] does.
+impl autumn_harvest::stored_dag::DagVersionStore for SqliteDagStore {
+    fn publish<'a>(
+        &'a self,
+        checked: &'a CheckedDag,
+        published_by: &'a str,
+    ) -> autumn_harvest::stored_dag::StoreFuture<'a, PublishOutcome> {
+        let outcome = Self::publish(self, checked, published_by).map_err(|e| e.to_string());
+        Box::pin(std::future::ready(outcome))
+    }
+
+    fn activate<'a>(
+        &'a self,
+        name: &'a str,
+        hash: &'a str,
+        expected: &'a autumn_harvest::stored_dag::ExpectedActive,
+        actor: &'a str,
+    ) -> autumn_harvest::stored_dag::StoreFuture<'a, ActivateOutcome> {
+        let outcome = Self::activate(self, name, hash, expected.as_expected(), actor)
+            .map_err(|e| e.to_string());
+        Box::pin(std::future::ready(outcome))
+    }
+
+    fn active_all(&self) -> autumn_harvest::stored_dag::StoreFuture<'_, Vec<StoredDagRow>> {
+        Box::pin(std::future::ready(
+            Self::active_all(self).map_err(|e| e.to_string()),
+        ))
+    }
+
+    fn get<'a>(
+        &'a self,
+        name: &'a str,
+        hash: &'a str,
+    ) -> autumn_harvest::stored_dag::StoreFuture<'a, Option<StoredDagRow>> {
+        Box::pin(std::future::ready(
+            Self::get(self, name, hash).map_err(|e| e.to_string()),
+        ))
+    }
+
+    fn list<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> autumn_harvest::stored_dag::StoreFuture<'a, Vec<StoredDagRow>> {
+        Box::pin(std::future::ready(
+            Self::list(self, name).map_err(|e| e.to_string()),
+        ))
+    }
+
+    fn activations<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> autumn_harvest::stored_dag::StoreFuture<'a, Vec<ActivationRow>> {
+        Box::pin(std::future::ready(
+            Self::activations(self, name).map_err(|e| e.to_string()),
+        ))
+    }
+}
+
+/// A shared [`SqliteDagStore`] whose calls run on the Tokio blocking pool.
+///
+/// A store call can wait for the busy timeout of the file and for the store
+/// mutex. This adapter keeps that wait off the async executor. The stored
+/// DAG routes and the resolve activity of the plugin use it. Each call must
+/// run inside a Tokio runtime.
+#[derive(Clone)]
+pub struct BlockingDagStore(std::sync::Arc<SqliteDagStore>);
+
+impl BlockingDagStore {
+    /// Wrap a shared store.
+    #[must_use]
+    pub const fn new(store: std::sync::Arc<SqliteDagStore>) -> Self {
+        Self(store)
+    }
+
+    /// The wrapped store.
+    #[must_use]
+    pub const fn store(&self) -> &std::sync::Arc<SqliteDagStore> {
+        &self.0
+    }
+
+    /// Run `call` on the blocking pool with the store.
+    fn run<'a, T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&SqliteDagStore) -> SqliteResult<T> + Send + 'static,
+    ) -> autumn_harvest::stored_dag::StoreFuture<'a, T> {
+        let store = std::sync::Arc::clone(&self.0);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || call(&store).map_err(|e| e.to_string()))
+                .await
+                .map_err(|e| format!("the stored DAG store task failed: {e}"))?
+        })
+    }
+}
+
+impl std::fmt::Debug for BlockingDagStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockingDagStore").finish_non_exhaustive()
+    }
+}
+
+impl autumn_harvest::stored_dag::ActiveDagSource for BlockingDagStore {
+    fn active<'a>(&'a self, name: &'a str) -> autumn_harvest::stored_dag::ActiveFuture<'a> {
+        let name = name.to_owned();
+        self.run(move |store| store.active(&name))
+    }
+}
+
+impl autumn_harvest::stored_dag::DagVersionStore for BlockingDagStore {
+    fn publish<'a>(
+        &'a self,
+        checked: &'a CheckedDag,
+        published_by: &'a str,
+    ) -> autumn_harvest::stored_dag::StoreFuture<'a, PublishOutcome> {
+        let (checked, by) = (checked.clone(), published_by.to_owned());
+        self.run(move |store| store.publish(&checked, &by))
+    }
+
+    fn activate<'a>(
+        &'a self,
+        name: &'a str,
+        hash: &'a str,
+        expected: &'a autumn_harvest::stored_dag::ExpectedActive,
+        actor: &'a str,
+    ) -> autumn_harvest::stored_dag::StoreFuture<'a, ActivateOutcome> {
+        let (name, hash, expected, actor) = (
+            name.to_owned(),
+            hash.to_owned(),
+            expected.clone(),
+            actor.to_owned(),
+        );
+        self.run(move |store| store.activate(&name, &hash, expected.as_expected(), &actor))
+    }
+
+    fn active_all(&self) -> autumn_harvest::stored_dag::StoreFuture<'_, Vec<StoredDagRow>> {
+        self.run(SqliteDagStore::active_all)
+    }
+
+    fn get<'a>(
+        &'a self,
+        name: &'a str,
+        hash: &'a str,
+    ) -> autumn_harvest::stored_dag::StoreFuture<'a, Option<StoredDagRow>> {
+        let (name, hash) = (name.to_owned(), hash.to_owned());
+        self.run(move |store| store.get(&name, &hash))
+    }
+
+    fn list<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> autumn_harvest::stored_dag::StoreFuture<'a, Vec<StoredDagRow>> {
+        let name = name.to_owned();
+        self.run(move |store| store.list(&name))
+    }
+
+    fn activations<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> autumn_harvest::stored_dag::StoreFuture<'a, Vec<ActivationRow>> {
+        let name = name.to_owned();
+        self.run(move |store| store.activations(&name))
+    }
+}

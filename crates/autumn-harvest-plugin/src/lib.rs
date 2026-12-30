@@ -102,6 +102,8 @@ pub mod shard_health;
 pub mod sqlite;
 pub mod state;
 pub mod status_summary;
+/// The stored DAG routes (issue #3269).
+pub mod stored_dag_api;
 /// Stream frames and producer loops that both backends share.
 mod stream_core;
 /// Strict percent-decoding for raw HTTP query strings.

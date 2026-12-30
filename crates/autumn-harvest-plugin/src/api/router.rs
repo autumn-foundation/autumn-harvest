@@ -573,6 +573,8 @@ pub fn harvest_api_router(api_state: HarvestApiState) -> Router<()> {
         )
         // The agent profile, refine policy and sampling policy routes.
         .merge(agent_routes(&api_state))
+        // The stored DAG versions (issue #3269).
+        .merge(stored_dag_routes(&api_state))
         .route(
             // The TLS key exchange policy of the fleet (issue #2920).
             "/admin/tls/key-exchange-policy",
@@ -1003,6 +1005,47 @@ pub fn agent_routes(api_state: &HarvestApiState) -> Router<()> {
                 .put(crate::sampling_policy_api::put_sampling_policy)
                 .delete(crate::sampling_policy_api::delete_sampling_policy)
                 .route_layer(require_admin),
+        )
+}
+
+/// The stored DAG routes (issue #3269), behind the admin gate.
+///
+/// The Postgres router and the SQLite control router both mount them. The
+/// three writes are in `ADMIN_SCOPE_ROUTES`, so only an `admin` token
+/// reaches them.
+pub fn stored_dag_routes(api_state: &HarvestApiState) -> Router<()> {
+    use crate::stored_dag_api as dags;
+    let require_admin = middleware::from_fn_with_state(api_state.clone(), require_harvest_admin);
+    Router::new()
+        .route(
+            "/stored-dags",
+            get(dags::list_active)
+                .post(dags::publish)
+                .route_layer(require_admin.clone()),
+        )
+        .route(
+            "/stored-dags/check",
+            post(dags::check).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/stored-dags/{name}",
+            get(dags::versions).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/stored-dags/{name}/versions/{hash}",
+            get(dags::version).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/stored-dags/{name}/activations",
+            get(dags::activations).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/stored-dags/{name}/activate",
+            post(dags::activate).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/stored-dags/{name}/rollback",
+            post(dags::rollback).route_layer(require_admin),
         )
 }
 
