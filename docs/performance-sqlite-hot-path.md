@@ -1,9 +1,12 @@
 # `SqliteRuntime` hot path: compiled statements, warm history, fewer syncs
 
-**Outcome: six changes shipped.** A short run costs 65% fewer
+**Outcome: seven changes shipped.** A short run costs 65% fewer
 instructions. A long run costs 76% fewer. A run on a file syncs 27% less
 often. No stored format or public signature changed. One index of the task
 table changed, and the core crate has one new entry point.
+
+The table compares the first six. [Finding 7](#finding-7-a-claim-and-a-start-need-no-transaction-of-their-own)
+has the figures of the seventh, on a later tree.
 
 | Shape | Measure | Before | After | Change |
 |---|---|---:|---:|---:|
@@ -250,6 +253,35 @@ Postgres worker lends its history too. It can keep a workflow resident, and
 that workflow shares the one history of its run.
 [`performance-cold-decision-lent-history.md`](performance-cold-decision-lent-history.md)
 measures it.
+
+## Finding 7: a claim and a start need no transaction of their own
+
+An activity of a sequential run opened five transactions: the cycle, the
+claim, the start, the result, and a last claim that found nothing. The
+[eager activity start](sqlite-backend.md#the-eager-activity-start) keeps the
+cycle and the result. `SQLITE_THROUGHPUT_EAGER=0` turns it off, so one binary
+measures both forms. `k` is the count of activities of a run.
+
+| Run on a file | Off | On | Change |
+|---|---:|---:|---:|
+| Write transactions per activity | 5 | 2 | −60% |
+| Instructions, `k = 1` | 1,877,176 | 1,807,585 | −3.7% |
+| Instructions, `k = 3` | 4,085,093 | 3,854,085 | −5.7% |
+| Instructions, `k = 10` | 11,829,917 | 11,056,585 | −6.5% |
+| `pwrite64` calls, `k = 3` | 210 | 168 | −20.0% |
+| `fsync` calls, `k = 3` | 9.3 | 9.2 | none |
+
+In memory, the change is −2.4%, −3.2% and −3.8%.
+
+The gain is smaller than the share of the claim and the start, which is 26%
+of a run at `k = 10`. Most of that work stays. The cycle still appends
+`ActivityStarted` (11%), reads the task with the claim statement (6%) and
+writes `RUNNING` (2%). Only the transactions go, with their WAL frames and
+their changes of the sync level. The claim was not synced before, so the sync
+count stays the same.
+
+The wall clock is context only. Ten alternating pairs on a busy machine gave
+a median of 190 runs per second off and 213 on, and 7 pairs were faster.
 
 ## What is left
 

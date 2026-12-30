@@ -6,6 +6,7 @@ use autumn_harvest::{ActivityExecId, ExecutionId, TimerId, WorkflowCommand, Work
 use rusqlite::Connection;
 use serde_json::Value;
 
+use crate::eager_start::EagerTask;
 use crate::error::{SqliteError, SqliteResult};
 use crate::history_cap::HistoryCapReason;
 use crate::{mutex, queue, session, store, worker};
@@ -17,9 +18,11 @@ use super::spec::ActivitySpec;
 pub(super) enum Applied {
     /// The batch committed. `produced` is `true` when a durable row changed.
     /// `local` is a local activity to run after the commit (issue #2029).
+    /// `eager` is the task that the batch started. The drain runs its body.
     Committed {
         produced: bool,
         local: Option<worker::LocalRun>,
+        eager: Option<Box<EagerTask>>,
     },
     /// The batch reached a history cap and rolled back (issue #2023).
     CapReached(HistoryCapReason),

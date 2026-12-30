@@ -198,6 +198,9 @@ pub struct Registry {
     /// decision with it, as the Postgres worker does. `Duration::ZERO`
     /// turns the budget off.
     pub workflow_task_timeout: Duration,
+    /// `WorkerConfig::eager_activity_start`. Each runtime starts the first
+    /// activity of a cycle at once, as the Postgres worker does.
+    pub eager_activity_start: bool,
     /// `WorkerConfig::poison_pill_threshold`. The cut decisions in a row
     /// that fail a run, as on Postgres.
     pub poison_pill_threshold: i32,
@@ -337,6 +340,7 @@ impl Registry {
                 autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_PAUSE_DURATION,
             workflow_task_timeout:
                 autumn_harvest::workflow_task_timeout::DEFAULT_WORKFLOW_TASK_TIMEOUT,
+            eager_activity_start: true,
             poison_pill_threshold:
                 autumn_harvest::workflow_task_timeout::DEFAULT_POISON_PILL_THRESHOLD,
             run_ceilings: autumn_harvest_sqlite::RunCeilings::default(),
@@ -1317,6 +1321,7 @@ impl Driver {
         runtime.set_write_ledger(registry.write_ledger.clone());
         runtime.set_max_workflow_pause_duration(registry.max_workflow_pause_duration);
         runtime.set_workflow_task_timeout(registry.workflow_task_timeout);
+        runtime.set_eager_activity_start(registry.eager_activity_start);
         runtime.set_poison_pill_threshold(registry.poison_pill_threshold);
         runtime.set_run_ceilings(registry.run_ceilings);
         runtime.set_start_idempotency_window(registry.start_idempotency_window);
@@ -2556,6 +2561,26 @@ mod tests {
         let runtime = Driver::open(&dir.path().join("h.db"), &registry).expect("open");
         assert_eq!(runtime.workflow_task_timeout(), Duration::ZERO);
         assert_eq!(runtime.poison_pill_threshold(), 0);
+    }
+
+    /// The eager start switch of the worker configuration reaches the runtime.
+    /// The default is the Postgres default.
+    #[test]
+    fn the_open_sets_the_eager_activity_start() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            eager_activity_start: false,
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert!(!runtime.eager_activity_start());
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert_eq!(
+            runtime.eager_activity_start(),
+            autumn_harvest::builder::WorkerConfig::default().eager_activity_start
+        );
     }
 
     /// The open passes the start key window of the registry to the runtime.

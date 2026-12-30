@@ -53,9 +53,20 @@ queue in the same transaction.
 
 ### SQLite
 
-One file runs one body at a time. So a decision starts at most one row: the
-row that the drain would take next. It starts only when the run has no other
-ready row.
+One file runs one body at a time. So a decision starts at most one row. The
+cycle transaction reads the next ready task with the statement of the claim,
+as its last write. It starts that task only when this cycle scheduled it. So
+a new task never passes an older ready task, and holds, served queues and
+builds apply as they do in a claim.
+
+A fork, a decision of another process and a run that the cycle seals start
+nothing. There is no permit reserve and no hand-off bound, because the drain
+of the same drive runs the body next.
+
+A crash or a dropped drive before the body leaves a `RUNNING` row. The next
+open or the next drive puts it back, as it does after a claim. A reclaim on
+SQLite spends no attempt. So the next claim keeps the attempt number, records
+a second `ActivityStarted`, and counts one earlier start.
 
 ## The permit reserve
 

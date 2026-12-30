@@ -153,6 +153,8 @@ use crate::worker::ClaimSync;
 /// makes large poll frames there (issue #2752). Box a large child future of
 /// your own workflow with [`autumn_harvest::frame::boxed`]. The guide
 /// `docs/sqlite-backend.md` gives the stack need.
+// Each flag is an independent switch of the runtime.
+#[allow(clippy::struct_excessive_bools)]
 pub struct SqliteRuntime {
     conn: Connection,
     workflows: autumn_harvest::workflow_table::WorkflowTable<WorkflowHandlerFn>,
@@ -262,6 +264,9 @@ pub struct SqliteRuntime {
     /// The stream id of the ledger export of this file (issue #3074). It is
     /// `LEDGER_STREAM` unless a fleet gives each tenant file its own.
     write_ledger_stream: autumn_harvest::write_ledger::LedgerCode,
+    /// Whether a cycle can start its first task in its own transaction. See
+    /// [`set_eager_activity_start`](Self::set_eager_activity_start).
+    eager_activity_start: bool,
     /// The cost hold of this worker. While its signal is high, a claim
     /// skips each task of a held activity type.
     cost_hold: Option<autumn_harvest::cost_hold::CostHold>,
