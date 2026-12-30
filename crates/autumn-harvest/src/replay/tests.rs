@@ -17,6 +17,28 @@ fn update_done(update_id: UpdateId, n: u64) -> WorkflowEvent {
     }
 }
 
+#[test]
+fn match_update_once_uses_first_terminal_for_requested_id() {
+    let id = UpdateId::new();
+    let mut events = vec![update_done(UpdateId::new(), 0)];
+    let lookup = |events: &[WorkflowEvent]| HistoryMatcher::match_update_once(events, id);
+    assert_eq!(lookup(&events), HistoryMatch::NoMatch);
+
+    events.push(WorkflowEvent::UpdateFailed {
+        update_id: id,
+        error: "boom".into(),
+    });
+    events.push(update_done(id, 42));
+    assert!(matches!(lookup(&events), HistoryMatch::Failed { error, .. } if error == "boom"));
+    events.swap(1, 2);
+    assert_eq!(
+        lookup(&events),
+        HistoryMatch::Matched {
+            output: serde_json::json!(42)
+        }
+    );
+}
+
 /// the index answers like a scan, before and after it builds.
 #[test]
 fn match_update_indexed_lookup_equals_the_scan() {
