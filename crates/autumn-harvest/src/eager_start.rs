@@ -236,10 +236,7 @@ const fn permits_to_keep(claim_targets: usize, total: usize, backlog: bool) -> u
 ///
 /// `formal/verus/src/eager_start.rs` proves that the grants of any run of
 /// decisions leave `keep` permits free.
-#[allow(
-    clippy::implicit_saturating_sub,
-    reason = "the text is the text of its Verus mirror"
-)]
+#[allow(clippy::implicit_saturating_sub)] // The text of the Verus mirror.
 const fn permits_to_grant(free: usize, keep: usize, wanted: usize) -> usize {
     let spare = if free > keep { free - keep } else { 0 };
     let capped = if wanted < MAX_EAGER_ROWS {

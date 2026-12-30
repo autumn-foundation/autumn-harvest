@@ -1,0 +1,12 @@
+20x50:1 off 1 rate=7.3 inflight=0.8
+20x50:1 on 1 rate=8.5 inflight=0.8
+20x50:1 on 2 rate=8.8 inflight=0.8
+20x50:1 off 2 rate=7.4 inflight=0.8
+20x50:1 off 3 rate=7.4 inflight=0.8
+20x50:1 on 3 rate=8.7 inflight=0.8
+20x50:1 on 4 rate=8.7 inflight=0.8
+20x50:1 off 4 rate=7.2 inflight=0.8
+20x50:1 off 5 rate=7.3 inflight=0.8
+20x50:1 on 5 rate=8.7 inflight=0.8
+20x50:1 on 6 rate=8.8 inflight=0.8
+20x50:1 off 6 rate=7.3 inflight=0.8
