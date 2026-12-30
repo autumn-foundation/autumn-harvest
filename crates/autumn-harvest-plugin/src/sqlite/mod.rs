@@ -1298,15 +1298,33 @@ fn sibling_harvest_file(app_file: &Path) -> PathBuf {
 /// The control Harvest of this process.
 ///
 /// A shared control file moves between hosts. So this process can drive it,
-/// let it go, and drive it again, and the cell changes with it.
+/// let it go, and drive it again, and the cell changes with it. While
+/// another host drives the file, the cell gives its front handle.
 #[derive(Default)]
-pub(crate) struct ControlCell(std::sync::RwLock<Option<HarvestSqlite>>);
+pub(crate) struct ControlCell {
+    /// The handle of the driver of this process.
+    driver: std::sync::RwLock<Option<HarvestSqlite>>,
+    /// The front handle of a shared control file that another host drives.
+    front: std::sync::RwLock<Option<HarvestSqlite>>,
+}
 
 impl ControlCell {
-    /// The control Harvest, or `None` while this process does not drive
-    /// the control file.
+    /// The control Harvest: the driver of this process, or else the front
+    /// handle of the shared control file. `None` before the boot fills
+    /// either.
     pub(crate) fn get(&self) -> Option<HarvestSqlite> {
-        self.0
+        self.driver().or_else(|| {
+            self.front
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        })
+    }
+
+    /// The handle of the driver of this process, or `None` while this
+    /// process does not drive the control file.
+    pub(crate) fn driver(&self) -> Option<HarvestSqlite> {
+        self.driver
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -1314,13 +1332,29 @@ impl ControlCell {
 
     /// Install the control Harvest of a driver that this process started.
     pub(crate) fn set(&self, handle: HarvestSqlite) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(handle);
+        *self.driver.write().unwrap_or_else(PoisonError::into_inner) = Some(handle);
     }
 
-    /// Remove the control Harvest when this process stops its driver.
-    pub(crate) fn clear(&self) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = None;
+    /// Install the front handle of a shared control file that another
+    /// host drives. The driver of this process, when it has one, wins.
+    pub(crate) fn set_front(&self, handle: HarvestSqlite) {
+        *self.front.write().unwrap_or_else(PoisonError::into_inner) = Some(handle);
     }
+
+    /// Remove the control Harvest when this process stops its driver. The
+    /// front handle stays.
+    pub(crate) fn clear(&self) {
+        *self.driver.write().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+/// The follower copy of the shared control file at `path`, beside it.
+///
+/// A host that does not drive the shared control file reads this copy.
+fn follower_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".follower");
+    PathBuf::from(name)
 }
 
 /// The control cell of a host that shares the control file, as an app
@@ -1760,7 +1794,7 @@ async fn start(
         &queues,
         control.as_ref(),
     );
-    let inbox = control_inbox(state, control.as_ref(), &path, &registry.codecs).await?;
+    let inbox = control_inbox(state, control.as_ref(), &path, &registry.codecs, shared).await?;
     handles.keep_inbox(inbox.as_ref());
     // Slot mode gives its relay the inbox when its fleet starts. The market
     // of a single file wakes at each commit of the inbox from the boot.
@@ -2612,6 +2646,7 @@ async fn control_inbox(
     pool: Option<&ControlPool>,
     control_file: &std::path::Path,
     codecs: &autumn_harvest::payload_codec::PayloadCodecs,
+    shared: bool,
 ) -> autumn_web::AutumnResult<Option<Arc<inbox::Inbox>>> {
     let Some(pool) = pool else {
         return Ok(None);
@@ -2632,6 +2667,13 @@ async fn control_inbox(
         .await
         .map_err(AutumnError::service_unavailable_msg)?
         .with_codecs(codecs.clone());
+    // One shared control file has one key on every host. Only its driver
+    // drains it, and each other host sends its writes there.
+    if shared {
+        return Ok(Some(Arc::new(
+            inbox.for_control(front::CONTROL_KEY.to_owned()),
+        )));
+    }
     let key = control_file.to_path_buf();
     let key = tokio::task::spawn_blocking(move || front::control_key_of(&key))
         .await
@@ -3227,17 +3269,39 @@ impl ControlBoot {
     /// Its retention runs no pass. It keeps the archiver of the app, so the
     /// archived-history read of a front reads the same archive.
     fn front_handle(&self) -> Option<HarvestSqlite> {
+        self.front_handle_at(self.path.clone())
+    }
+
+    /// A front handle of the control file that reads the file at `path`.
+    fn front_handle_at(&self, path: PathBuf) -> Option<HarvestSqlite> {
         let inbox = self.inbox.as_ref()?;
         let registry = &self.registry;
         let front = front::Front::new(Arc::clone(inbox), inbox.control_key().to_owned(), -1);
         Some(HarvestSqlite::front(
-            self.path.clone(),
+            path,
             Arc::clone(&self.catalog),
             registry.codecs.clone(),
             registry.payload_offloader.clone(),
             Arc::new(Retention::new(&registry.retention).with_archiver(registry)),
             front,
         ))
+    }
+
+    /// Give this process the front handle of the shared control file that
+    /// another host drives. Its writes go through the inbox, and the
+    /// fan-out sends its reads there too. A read with a closure reads the
+    /// follower copy at [`follower_path`]. Until a copy exists, such a read
+    /// fails, so no read sees a stale local file.
+    fn share_front(&self) {
+        let Some(front) = self.front_handle_at(follower_path(&self.path)) else {
+            return;
+        };
+        let front = front.of_another_host();
+        if let Some(relay) = &self.registry.relay {
+            relay.set_control_front(front.clone());
+        }
+        self.api_state.set_sqlite_front(front.clone());
+        self.handles.control.set_front(front);
     }
 
     /// Stand by while a sibling process drives the control file. Each tick
@@ -3259,11 +3323,9 @@ impl ControlBoot {
                 "a sibling process drives the control Harvest file: this process stands by"
             );
         }
-        // The local copy of a shared control file is not the file that the
-        // owner drives, so no read goes to it.
-        if let (false, Some(relay), Some(front)) =
-            (self.shared, &self.registry.relay, self.front_handle())
-        {
+        if self.shared {
+            self.share_front();
+        } else if let (Some(relay), Some(front)) = (&self.registry.relay, self.front_handle()) {
             relay.set_control_front(front);
         }
         let stop = CancellationToken::new();
