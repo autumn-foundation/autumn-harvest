@@ -170,6 +170,7 @@ async fn fixture(conn: &mut AsyncPgConnection) -> Fixture {
                 name: ACTIVITY.to_string(),
                 input: serde_json::json!({}),
                 queue: queue.clone(),
+                result_cap: None,
             },
         ],
         0,
