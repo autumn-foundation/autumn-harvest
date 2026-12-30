@@ -41,11 +41,13 @@ const TERMINAL_TASK_CURSOR: &str = "AND (t.completed_at, t.id) > ($3, $4) ";
 ///   it stays.
 /// - **Live execution.** A terminal `workflow` row stays while its execution
 ///   is not terminal. The concurrency supersede scan finds a live execution
-///   through that row, in any row state. No engine path reads an old
-///   activity row.
+///   through that row, in any row state.
 /// - **Dead letter.** A terminal `workflow` row also stays while a dead
 ///   letter exists for its execution. A DLQ redrive can move a `FAILED`
 ///   execution back to `RUNNING`, and the supersede scan then needs the row.
+///   A `FAILED` `activity` row stays for the same time. The redrive opens
+///   the closed rows of the run again (issue #3095). No other engine path
+///   reads an old activity row.
 /// - **Timeout record.** A row stays while `timed_out_claims` holds an entry
 ///   (issue #1809). Its owner takes the entry after its cancellation grace,
 ///   which can outlast the shortest window. Without it, the owner misses a
@@ -71,16 +73,14 @@ pub(super) fn terminal_task_predicates() -> String {
               WHERE e.id = t.workflow_exec_id \
                 AND e.state NOT IN ({execution_terminal}) \
          )) \
-         AND (t.task_type = 'activity' OR ( \
-             NOT EXISTS ( \
-                 SELECT 1 FROM harvest_workflow_executions e \
-                  WHERE e.id = t.workflow_exec_id \
-                    AND e.state NOT IN ({execution_terminal}) \
-             ) \
-             AND NOT EXISTS ( \
-                 SELECT 1 FROM harvest_dead_letters dl \
-                  WHERE dl.workflow_exec_id = t.workflow_exec_id \
-             ) \
+         AND (t.task_type = 'activity' OR NOT EXISTS ( \
+             SELECT 1 FROM harvest_workflow_executions e \
+              WHERE e.id = t.workflow_exec_id \
+                AND e.state NOT IN ({execution_terminal}) \
+         )) \
+         AND ((t.task_type = 'activity' AND t.state <> 'FAILED') OR NOT EXISTS ( \
+             SELECT 1 FROM harvest_dead_letters dl \
+              WHERE dl.workflow_exec_id = t.workflow_exec_id \
          ))"
     )
 }

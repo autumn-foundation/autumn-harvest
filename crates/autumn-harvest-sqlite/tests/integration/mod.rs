@@ -95,6 +95,7 @@ mod queues;
 mod race_activities;
 mod race_buffered_signal;
 mod race_fairness;
+mod redrive_activity_resume;
 mod relay_docs;
 mod remote_attempt_parity;
 mod remote_build_routing;

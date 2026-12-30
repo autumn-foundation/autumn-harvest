@@ -1,0 +1,22 @@
+# Ledger profiles for `crates/autumn-harvest/src/queue/redrive.rs`. See `docs/ledger/README.md`.
+
+["carry_starts"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_task_queue"]
+measured = "unmeasured"
+
+["closed_activity_tasks"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_task_queue"]
+measured = "unmeasured"
+
+["reopen_closed_tasks"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_task_queue"]
+measured = "unmeasured"

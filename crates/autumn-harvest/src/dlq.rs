@@ -24,6 +24,7 @@ use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::error::{HarvestError, HarvestResult};
+use crate::event::WorkflowEvent;
 use crate::models::{DeadLetter, NewDeadLetter};
 use crate::payload_codec::PayloadCodecs;
 use crate::queue::{EnqueueParams, TaskType};
@@ -1044,6 +1045,10 @@ async fn query_dead_letters_for_redrive(
 /// from existing history append-only. The whole operation is one
 /// transaction.
 ///
+/// The quarantine closed each open task row of the run. The redrive opens
+/// the rows that the run still waits for: its workflow task and each pending
+/// sibling activity (issue #3095).
+///
 /// Outcomes:
 /// - Missing DLQ row → `Ok(Skipped)` (idempotent: a second redrive of the same
 ///   id is a no-op, since the row is deleted on the first redrive).
@@ -1064,6 +1069,80 @@ pub async fn redrive_dead_letter(
     reason: Option<&str>,
 ) -> HarvestResult<RedriveOutcome> {
     redrive_dead_letter_at(conn, dead_letter_id, registry, reason, None).await
+}
+
+/// The dead letter of a redrive, as its plan reads it.
+struct RedrivenLetter {
+    /// The id of the task that failed.
+    original_task_id: Uuid,
+    /// The error text of the dead letter.
+    error: String,
+}
+
+/// Reopen the `FAILED` run `exec_id`, and open its closed task rows again
+/// (issue #3095).
+///
+/// `params` is the new row of `letter`. The other rows get the same slot. A
+/// workflow dead letter enqueues its own workflow task, so only an activity
+/// one opens the closed workflow row.
+///
+/// The worker finds the activity of a row with no id by its name, and that
+/// name can fit another pending activity. Only then the new row gets the id
+/// that the original row records. The result is then the count of the
+/// earlier starts that the new row must carry. In each other case it is 0.
+async fn reopen_run(
+    conn: &mut AsyncPgConnection,
+    exec_id: crate::types::ExecutionId,
+    (dead_letter_id, letter): (Uuid, &RedrivenLetter),
+    reason: Option<&str>,
+    not_before: Option<Timestamp>,
+    params: &mut EnqueueParams,
+) -> HarvestResult<i32> {
+    // Undecoded: the plan reads ids, names and error text only.
+    let history = crate::store::load_history_undecoded(conn, exec_id)
+        .await?
+        .events;
+    let closed = crate::queue::closed_activity_tasks(conn, exec_id).await?;
+    let is_activity = params.task_type == TaskType::Activity;
+    let name = params.activity_name.clone().unwrap_or_default();
+    let plan = redrive_plan(
+        &history,
+        is_activity.then_some((letter.original_task_id, name.as_str())),
+        &closed,
+    );
+    // The window must start after the slot on both clocks.
+    let slot = deadline_slot(conn, not_before).await?;
+    crate::execution::reopen_failed_execution(
+        conn,
+        exec_id,
+        dead_letter_id,
+        reason,
+        slot,
+        is_activity_quarantine(&history, &plan, &letter.error),
+    )
+    .await?;
+    crate::queue::reopen_closed_tasks(
+        conn,
+        exec_id,
+        &plan.siblings,
+        is_activity,
+        params.scheduled_at,
+    )
+    .await?;
+    let Some(id) = plan.recorded else {
+        return Ok(0);
+    };
+    if replayed_activity(&history, &name) == ReplayedActivity::Pending(id) {
+        return Ok(0);
+    }
+    params.activity_id = Some(id.as_uuid());
+    let starts = history
+        .iter()
+        .filter(|event| {
+            matches!(event, WorkflowEvent::ActivityStarted { activity_id, .. } if *activity_id == id)
+        })
+        .count();
+    Ok(i32::try_from(starts).unwrap_or(i32::MAX))
 }
 
 /// [`redrive_dead_letter`] with a `scheduled_at` for the new task (issue #1832).
@@ -1124,9 +1203,14 @@ pub async fn redrive_dead_letter_at(
 
             let task_type = dead_letter_task_type(dead_letter_id, &entry.task_type)?;
 
+            let letter = RedrivenLetter {
+                original_task_id: entry.original_task_id,
+                error: entry.error.clone(),
+            };
             let codecs = replay_codecs(registry);
             let (mut params, decoded) = requeue_params(entry, task_type, not_before, codecs);
 
+            let mut starts = 0;
             if let Some(exec_uuid) = params.workflow_exec_id {
                 use crate::schema::harvest_workflow_executions::dsl as exec_dsl;
                 let row: Option<(Option<String>, String, String)> =
@@ -1162,14 +1246,13 @@ pub async fn redrive_dead_letter_at(
                     // sealed FAILED at quarantine time so it can resume.
                     "FAILED" => {
                         let exec_id = crate::types::ExecutionId::from_uuid(exec_uuid);
-                        // The window must start after the slot on both clocks.
-                        let slot = deadline_slot(conn, not_before).await?;
-                        crate::execution::reactivate_failed_execution_at(
+                        starts = reopen_run(
                             conn,
                             exec_id,
-                            dead_letter_id,
+                            (dead_letter_id, &letter),
                             reason,
-                            slot,
+                            not_before,
+                            &mut params,
                         )
                         .await?;
                     }
@@ -1197,6 +1280,9 @@ pub async fn redrive_dead_letter_at(
 
             seal_requeued_input(&mut params, decoded, codecs)?;
             let task_id = crate::queue::enqueue(conn, &params).await?;
+            if starts > 0 {
+                crate::queue::carry_starts(conn, task_id, starts).await?;
+            }
             diesel::delete(dsl::harvest_dead_letters.find(dead_letter_id))
                 .execute(conn)
                 .await

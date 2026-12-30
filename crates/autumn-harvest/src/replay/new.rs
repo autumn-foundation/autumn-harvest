@@ -102,10 +102,23 @@ impl HistoryMatcher {
             // dispatch compares against it positionally and reports
             // `Diverged` instead of appending live. Swallow the rest of
             // that same superseded cycle's tail too.
-            for i in
-                Self::superseded_cycle_tail_indices(&events[..redrive_idx], &transparent_events)
-            {
-                transparent_events.insert(i);
+            //
+            // The quarantine of an activity supersedes no cycle (issue
+            // #3095). A committed cycle wrote the tail, and the run goes on
+            // from it. To swallow it hides a timer that the run waits for.
+            let quarantined = matches!(
+                events[redrive_idx],
+                WorkflowEvent::WorkflowRedriven {
+                    activity_quarantine: true,
+                    ..
+                }
+            );
+            if !quarantined {
+                for i in
+                    Self::superseded_cycle_tail_indices(&events[..redrive_idx], &transparent_events)
+                {
+                    transparent_events.insert(i);
+                }
             }
         }
         // Terminal-failure tail (issue #952): a run sealed FAILED can never

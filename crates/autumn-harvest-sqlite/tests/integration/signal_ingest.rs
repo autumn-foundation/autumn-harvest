@@ -537,9 +537,10 @@ async fn a_panic_seal_records_the_signal_that_replay_saw() {
 }
 
 /// The cap room holds only a prefix of the backlog. The panic seal writes that
-/// prefix and removes the rest, as every other terminal seal does.
+/// prefix. The run has a dead letter, so the rest stays staged for a redrive,
+/// as on Postgres (issue #3095).
 #[tokio::test]
-async fn a_panic_seal_past_the_cap_leaves_no_staged_signal() {
+async fn a_panic_seal_past_the_cap_loses_no_signal() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("harvest.sqlite3");
     let mut rt = SqliteRuntime::open(&path).unwrap();
@@ -571,7 +572,9 @@ async fn a_panic_seal_past_the_cap_leaves_no_staged_signal() {
         received < 5,
         "the cap room holds only a prefix: {history:?}"
     );
-    assert_eq!(undelivered(&path, exec), 0, "no row stays on a sealed run");
+    assert_eq!(rt.list_dead_letters(10, None).unwrap().len(), 1);
+    let staged = usize::try_from(undelivered(&path, exec)).unwrap();
+    assert_eq!(received + staged, 5, "a redrive can read each signal");
 }
 
 /// Waits for a mutex beside a signal, a batch that this backend refuses,
