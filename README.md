@@ -389,6 +389,17 @@ instead, because they exist for the moments when no app is up to ask:
 before replicas roll) and `harvest backup verify` (a restore drill against
 scratch databases).
 
+Install it from crates.io, at the version of your `autumn-harvest` crate:
+
+```bash
+cargo install autumn-harvest-cli --locked
+```
+
+[Install the `harvest` CLI](docs/getting-started/10-operations.md#install-the-harvest-cli)
+says why the versions must match. In a clone of this repository, no install is
+needed. Each command below then runs as shown. With an installed CLI, type
+`harvest` in place of `cargo run -p autumn-harvest-cli --`.
+
 ```bash
 cargo run -p autumn-harvest-cli -- health
 cargo run -p autumn-harvest-cli -- preflight
@@ -467,7 +478,10 @@ harvest migrate run --dry-run   # print the plan, change nothing
 
 # Sets the binary does not embed — the plugin's connector dead-letter table,
 # or your application's own — ride along:
-harvest migrate run --include-dir crates/autumn-harvest-plugin/migrations/harvest
+# Run this in your app's directory. `cargo metadata` finds the plugin crate.
+PLUGIN_DIR=$(dirname "$(cargo metadata --format-version 1 \
+  | jq -r '.packages[] | select(.name == "autumn-harvest-plugin") | .manifest_path')")
+harvest migrate run --include-dir "$PLUGIN_DIR/migrations/harvest"
 
 # One invocation per shard database. Pass each DSN through the environment,
 # not `--database-url`: a command line is visible host-wide (`ps`, /proc) for

@@ -149,7 +149,10 @@ AUTUMN_MIGRATE=1 ./harvest-tutorial
 # split / external: the harvest database is a separate one. That run
 # does NOT apply this table there -- name the plugin's set explicitly.
 export HARVEST_DATABASE_URL=postgres://…   # == harvest.database.url
-harvest migrate run --include-dir crates/autumn-harvest-plugin/migrations/harvest
+# Run this in your app's directory. `cargo metadata` finds the plugin crate.
+PLUGIN_DIR=$(dirname "$(cargo metadata --format-version 1 \
+  | jq -r '.packages[] | select(.name == "autumn-harvest-plugin") | .manifest_path')")
+harvest migrate run --include-dir "$PLUGIN_DIR/migrations/harvest"
 ```
 
 The `--include-dir` set rides along with Harvest's own embedded migrations, so

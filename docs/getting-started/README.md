@@ -22,6 +22,9 @@ Stop at any chapter — each one ends in a runnable state.
 > - Stable Rust toolchain (`rustup default stable`)
 > - Docker (for Postgres via the example's `compose.yaml`)
 > - `jq` (optional, used in the curl examples)
+> - The `harvest` CLI (optional, used from Chapter 4 on):
+>   `cargo install autumn-harvest-cli --locked`. See
+>   [Install the `harvest` CLI](10-operations.md#install-the-harvest-cli).
 
 ## Chapters
 

@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use smop::prelude::*;
 
 pub mod build_typescript_client;
+pub mod clean_room_cli;
 pub mod clean_room_getting_started;
 pub mod clean_room_migrate;
 pub mod clean_room_upgrade;
@@ -33,6 +34,8 @@ pub enum Command {
     RunMixedVersionSmoke(run_mixed_version_smoke::Args),
     /// Port of `scripts/clean-room-getting-started.sh`.
     CleanRoomGettingStarted(clean_room_getting_started::Args),
+    /// Clean-room run of the documented `harvest` CLI steps.
+    CleanRoomCli(clean_room_cli::Args),
     /// Clean-room run of the documented production migration step.
     CleanRoomMigrate(clean_room_migrate::Args),
     /// Clean-room run of the upgrade journey from an older release tag.
@@ -53,6 +56,7 @@ pub fn run(command: Command) -> Result<ExitCode> {
         Command::RunStandaloneChapter(args) => run_standalone_chapter::run(args),
         Command::RunMixedVersionSmoke(args) => run_mixed_version_smoke::run(args),
         Command::CleanRoomGettingStarted(args) => clean_room_getting_started::run(args),
+        Command::CleanRoomCli(args) => clean_room_cli::run(args),
         Command::CleanRoomMigrate(args) => clean_room_migrate::run(args),
         Command::CleanRoomUpgrade(args) => clean_room_upgrade::run(args),
         Command::FormalTraces(args) => formal_traces::run(args),

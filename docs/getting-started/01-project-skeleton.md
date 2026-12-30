@@ -104,7 +104,9 @@ you provide, because that is what your own project will look like.
 
 ## Bring your own Postgres
 
-> **Shortcut:** `harvest new <name>` scaffolds this entire skeleton — a
+> **Shortcut:** `cargo install autumn-harvest-cli --locked`
+> ([details](10-operations.md#install-the-harvest-cli)), then
+> `harvest new <name>` scaffolds this entire skeleton — a
 > `Cargo.toml`, a runnable `#[workflow]`/`#[activity]` pair with `HarvestPlugin`
 > wiring, a `compose.yaml` Postgres, an `autumn.toml`, and a README whose
 > three-command path reaches one durable execution. It is pure local file
