@@ -440,7 +440,7 @@ impl WorkflowPolicy {
 /// then reloads it, as the plugin does from the control file.
 pub struct WorkflowPolicies {
     /// The declared policy of each type, by name.
-    declared: HashMap<String, WorkflowPolicy>,
+    declared: autumn_harvest::workflow_table::WorkflowTable<WorkflowPolicy>,
     /// The overrides of an operator. A cache that never loaded applies none.
     run_defaults: Arc<RunDefaultsCache>,
     /// Whether this runtime reloads `run_defaults` from its own file.
@@ -453,7 +453,7 @@ pub struct WorkflowPolicies {
 impl Default for WorkflowPolicies {
     fn default() -> Self {
         Self {
-            declared: HashMap::new(),
+            declared: autumn_harvest::workflow_table::WorkflowTable::new(),
             run_defaults: Arc::default(),
             owns_cache: true,
             store: None,

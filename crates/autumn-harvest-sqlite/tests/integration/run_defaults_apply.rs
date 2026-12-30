@@ -441,6 +441,20 @@ async fn an_override_sla_sets_the_deadline_of_a_new_start() {
     }
 }
 
+/// A stored DAG type takes the override of its own name. The policy of the
+/// `harvest_stored_dag` handler serves it, and the override key stays the
+/// whole type, so another name keeps no deadline.
+#[tokio::test]
+async fn a_stored_dag_type_takes_the_override_of_its_name() {
+    let mut f = Fixture::new();
+    f.rt.register_workflow(&autumn_harvest::stored_dag::workflow_info());
+    f.set("harvest_stored_dag@nightly", sla_patch(300));
+    let nightly = start(&mut f, "harvest_stored_dag@nightly");
+    assert_eq!(f.hard_and_soft(nightly), (None, secs(300)));
+    let other = start(&mut f, "harvest_stored_dag@weekly");
+    assert_eq!(f.hard_and_soft(other), (None, None));
+}
+
 /// A clear returns a new start to the code value.
 #[tokio::test]
 async fn clearing_the_override_restores_the_code_value() {

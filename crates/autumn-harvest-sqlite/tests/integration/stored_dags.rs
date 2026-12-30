@@ -837,7 +837,8 @@ fn runs_of(rt: &SqliteRuntime, workflow_type: &str) -> Vec<ExecutionId> {
 
 // A schedule of `harvest_stored_dag@nightly` fires the active version of
 // `nightly`. An activation between two fires changes the next run only, with
-// no restart, and each run replays from its own history.
+// no restart. Each run replays from its own history. A snapshot replay finds
+// the `harvest_stored_dag` handler for the named type.
 #[tokio::test]
 async fn a_schedule_runs_the_active_version_of_a_stored_dag_name() {
     use autumn_harvest::policy::{Schedule, WorkflowSchedule};
@@ -884,10 +885,16 @@ async fn a_schedule_runs_the_active_version_of_a_stored_dag_name() {
 
     for run in [first[0], second] {
         let info = workflow_info();
+        let snapshot = json!({
+            "workflow_name": ty,
+            "execution_id": run.to_string(),
+            "events": rt.load_history(run).unwrap(),
+        });
         let report = WorkflowReplayer::new()
-            .register_fn(&ty, info.handler)
-            .replay_from_events(rt.load_history(run).unwrap())
-            .await;
+            .register_fn(info.name, info.handler)
+            .replay_from_json(&snapshot.to_string())
+            .await
+            .unwrap();
         assert!(
             matches!(report.status, ReplayStatus::ReplaySucceeded),
             "a run by name replays from its history:\n{report}"
