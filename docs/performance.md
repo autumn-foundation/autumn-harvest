@@ -3397,6 +3397,11 @@ standalone note rather than part of the claim-path attribution table above:
   due row. An index on `fire_at` makes it one probe. At 100,000 open batches,
   the read takes 1,628 → 11 buffers per fire, and the workload takes 94.7%
   fewer buffers.
+* [`docs/performance-start-throttle-due-scan.md`](performance-start-throttle-due-scan.md)
+  — the start-throttle scanner filtered every deferred start on the tokens of
+  its bucket, so each tick read the whole backlog (issue #2835). The read now
+  starts at the ready buckets. At 100,000 deferred starts, a tick that fires
+  nothing takes 7,049 → 10 buffers.
 * [`docs/performance-shape-census.md`](performance-shape-census.md)
   — `ShapeCensus::judge` read the dominant shape through a call that copied
   and sorted the path of every shape. It now reads the first path only. The

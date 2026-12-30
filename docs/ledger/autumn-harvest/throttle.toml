@@ -21,7 +21,7 @@ driver = "per_tick"
 backend = ["postgres"]
 kind = ["read"]
 tables = ["harvest_rate_limit_buckets", "harvest_start_throttle"]
-measured = "unmeasured"
+measured = "docs/performance-start-throttle-due-scan.md"
 plan = "docs/ledger/plans/autumn-harvest/throttle.md"
 
 ["insert_pending_throttle_row"]

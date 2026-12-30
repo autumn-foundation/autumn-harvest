@@ -513,6 +513,8 @@ mod test_postgres;
 #[cfg(feature = "db")]
 mod throttle_bucket_prelock_batch_perf;
 #[cfg(feature = "db")]
+mod throttle_due_scan_perf;
+#[cfg(feature = "db")]
 mod throttle_tests;
 #[cfg(feature = "db")]
 mod throwaway_db;
