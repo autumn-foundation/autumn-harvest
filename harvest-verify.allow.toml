@@ -102,6 +102,16 @@ the same commands. Remove this entry if the engine gains a test hook between \
 the tenure pin and the commit."""
 
 [[allow]]
+workflow = "integration::eager_activity_start_db_tests::eager_slow_flow"
+justification = """\
+A test fixture for the eager activity start, which blocks on purpose. Each \
+decision sleeps, so `a_decision_that_lost_its_claim_starts_nothing` can take \
+the claim of the task while the decision runs. The sleep is unconditional, \
+reads no state and never changes a command, so a replay issues the same \
+commands. Remove this entry if the engine gains a test hook between replay \
+and persist."""
+
+[[allow]]
 workflow = "integration::fork_start_metric_tests::sm_stall"
 justification = """\
 A test fixture for the start metric of a dead-letter redrive, \

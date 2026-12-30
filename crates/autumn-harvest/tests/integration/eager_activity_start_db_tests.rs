@@ -61,8 +61,6 @@ struct Plan {
     activity: String,
     /// The activities of each decision, in run order.
     steps: Vec<u64>,
-    /// How long the first decision blocks before it returns.
-    hold_ms: u64,
     /// How long each body takes.
     body_ms: u64,
     /// The first decision also publishes a progress chunk.
@@ -78,7 +76,6 @@ impl Plan {
             queue: queue.to_owned(),
             activity: "eager_step".to_owned(),
             steps: steps.to_vec(),
-            hold_ms: 0,
             body_ms: 0,
             progress: false,
             signal: None,
@@ -194,16 +191,26 @@ fn step_infos() -> Vec<ActivityInfo> {
     infos
 }
 
-/// A slow decision. A peer can take its claim in this time.
-fn block_the_decision(ms: u64) {
-    std::thread::sleep(Duration::from_millis(ms));
+/// Makes a decision slow.
+fn block_the_decision() {
+    std::thread::sleep(Duration::from_millis(1_500));
+}
+
+/// Each decision is slow, so a peer can take its claim in this time. The
+/// sleep never changes a command. `harvest-verify.allow.toml` allows this
+/// workflow only, so [`eager_flow`] stays under the determinism gate.
+#[workflow]
+async fn eager_slow_flow(ctx: &WorkflowContext, plan: Plan) -> Result<String, String> {
+    block_the_decision();
+    let input = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
+    ctx.execute_activity_raw(&plan.activity, input, &plan.queue)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok("done".to_owned())
 }
 
 #[workflow]
 async fn eager_flow(ctx: &WorkflowContext, plan: Plan) -> Result<String, String> {
-    if plan.hold_ms > 0 && !ctx.is_replaying() {
-        block_the_decision(plan.hold_ms);
-    }
     if let Some(target) = plan.signal {
         let input = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
         let brief = Plan {
@@ -316,7 +323,7 @@ impl Bed {
         let outcomes = Outcomes::default();
         let second = format!("{queue}-b");
         let built = HarvestBuilder::new()
-            .workflows(workflows![eager_flow])
+            .workflows(workflows![eager_flow, eager_slow_flow])
             .activities(step_infos())
             .worker(WorkerConfig::default().with_queues([queue.as_str(), second.as_str()]))
             .telemetry(
@@ -852,9 +859,21 @@ async fn a_row_that_closed_in_its_hand_off_runs_no_body() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_decision_that_lost_its_claim_starts_nothing() {
     let bed = Bed::default().await;
-    let mut plan = Plan::new(&bed.queue, &[1]);
-    plan.hold_ms = 1_500;
-    let exec = bed.start(&plan).await;
+    let plan = Plan::new(&bed.queue, &[1]);
+    let client = WorkflowHandleClient::single(bed.pool.clone(), bed.db.url.clone());
+    let exec = EagerSlowFlowStub::start_with_options(
+        &mut bed.conn().await,
+        &client,
+        &plan.key,
+        plan.clone(),
+        TypedStartOptions {
+            queue_name: Some(bed.queue.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start")
+    .exec_id();
     let mut conn = bed.conn().await;
     let mut taken = 0;
     for _ in 0..400 {
