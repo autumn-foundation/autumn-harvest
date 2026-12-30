@@ -35,6 +35,7 @@ mod refine_rule;
 mod refine_holdout;
 mod notify_settle;
 mod claim_recheck;
+mod tx_pipeline;
 mod claim_window;
 mod claim_batch;
 mod restore_target;

@@ -1,9 +1,8 @@
 //! Final writes of failed tasks and of activity completions and failures.
 
 use super::activity_start::{
-    ActivityEpoch, PendingActivity, activity_epoch_check,
-    lock_workflow_execution_and_find_pending_activity, lock_workflow_execution_row_only,
-    log_lease_lost,
+    ActivityEpoch, PendingActivity, activity_epoch_check, begin_and_find_pending_activity,
+    lock_workflow_execution_row_only, log_lease_lost,
 };
 use super::persist_timing::PersistTimer;
 use super::retry_timing::task_attempt;
@@ -313,105 +312,108 @@ pub(super) async fn finalize_activity_completion_write(
         Some(queue::activity_row_output(codecs, &output, false)?)
     };
 
-    let result = Box::pin(
-        conn.transaction::<queue::ClaimWrite, HarvestError, _>(async |conn| {
-            // Issue #2125: the event and the wake stage once, with the stamp
-            // of the event insert.
-            crate::notify::coalesced(conn, async |conn| {
-                let mut output = output.clone();
-                let Some(PendingActivity { next_event_id, .. }) =
-                    lock_workflow_execution_and_find_pending_activity(
-                        conn,
-                        exec_id,
-                        task,
-                        activity_name,
-                        codecs,
-                    )
-                    .await?
-                else {
-                    return Ok(queue::ClaimWrite::LeaseLost);
-                };
-                // A lost lease is a no-op, not an error. The later claim owns the
-                // outcome of this activity.
-                let Some(claim) = queue::TaskClaim::of(task) else {
-                    log_lease_lost(task, "activity completion");
-                    return Ok(queue::ClaimWrite::LeaseLost);
-                };
-                let row_output = match (&encoded_row_output, stored) {
-                    (Some(encoded), _) => encoded.clone(),
-                    (None, Some(stored)) => stored.to_recorded_value(),
-                    (None, None) => output.clone(),
-                };
-                if queue::complete_claimed_task(conn, &claim, row_output).await?
-                    == queue::ClaimWrite::LeaseLost
-                {
-                    log_lease_lost(task, "activity completion");
-                    return Ok(queue::ClaimWrite::LeaseLost);
-                }
-                // The blob is already in the store (issue #1986). Its reference
-                // row commits with the event, so retention can delete the blob.
-                if let Some(stored) = stored {
-                    store::insert_payload_refs(
-                        conn,
-                        exec_id,
-                        &[crate::payload_store::OffloadedRef {
-                            blob_key: stored.key.clone(),
-                            store_id: stored.store_id.clone(),
-                            byte_len: stored.len,
-                        }],
-                    )
-                    .await?;
-                    output = stored.to_recorded_value();
-                }
-                let completion_event = WorkflowEvent::ActivityCompleted {
-                    activity_id,
-                    output: output.clone(),
-                };
-                // A stored reference is already out of line. Ordinary offload
-                // would upload it again under a low threshold.
-                let offloader = offloader.filter(|_| stored.is_none());
-                store::append_events_offloaded_with_codecs(
+    let result = finish_activity_task(
+        conn,
+        task,
+        exec_id,
+        activity_name,
+        codecs,
+        "activity completion",
+        async |conn, next_event_id, claim| {
+            let row_output = match (&encoded_row_output, stored) {
+                (Some(encoded), _) => encoded.clone(),
+                (None, Some(stored)) => stored.to_recorded_value(),
+                (None, None) => output.clone(),
+            };
+            // Each of these adds a write between the event and the wake, or
+            // replaces the plain event insert.
+            let plain = stored.is_none()
+                && offloader.is_none()
+                && llm_calls.is_empty()
+                && staged_writes.is_none()
+                && task.session_id.is_none();
+            let mut event = WorkflowEvent::ActivityCompleted {
+                activity_id,
+                output: output.clone(),
+            };
+            if plain
+                && let Some(append) = store::PreparedAppend::new(
                     conn,
                     exec_id,
-                    &[completion_event],
+                    std::slice::from_ref(&event),
                     next_event_id,
-                    offloader,
                     codecs,
-                )
-                .await?;
-                crate::llm_ledger::insert_ledger_rows(
+                )?
+            {
+                let write = TaskWrite::Complete(row_output);
+                return write_append_and_wake(conn, exec_id, claim, write, append).await;
+            }
+            if queue::complete_claimed_task(conn, claim, row_output).await?
+                == queue::ClaimWrite::LeaseLost
+            {
+                return Ok(queue::ClaimWrite::LeaseLost);
+            }
+            // The blob is already in the store (issue #1986). Its reference
+            // row commits with the event, so retention can delete the blob.
+            if let Some(stored) = stored {
+                store::insert_payload_refs(
                     conn,
                     exec_id,
-                    next_event_id,
-                    activity_name,
-                    llm_calls,
+                    &[crate::payload_store::OffloadedRef {
+                        blob_key: stored.key.clone(),
+                        store_id: stored.store_id.clone(),
+                        byte_len: stored.len,
+                    }],
                 )
                 .await?;
-                // Issue #3073: the write ledger rows commit with the event.
-                if let Some(staged) = staged_writes {
-                    crate::write_ledger::pg::insert_staged(conn, staged.clone()).await?;
-                }
-                // Worker sessions (issue #606): a session member activity's
-                // completion pushes the session's lease forward. So the
-                // broken-session scanner's `expires_at < NOW()` check does not
-                // reclaim a long-running but legitimate pipeline whose steps
-                // each outlast one sticky-timeout window. `task.session_id` is
-                // `None` for ordinary activities and for the reserved
-                // acquire/release activities themselves. Neither is dispatched
-                // through `Session::execute_activity`, so this is scoped to
-                // genuine members only.
-                if let Some(session_uuid) = task.session_id {
-                    crate::sessions::refresh_session_lease(
-                        conn,
-                        crate::types::SessionId::from_uuid(session_uuid),
-                    )
-                    .await?;
-                }
-                queue::wake_workflow_task(conn, exec_id).await?;
-                Ok(queue::ClaimWrite::Applied)
-            })
-            .await
-        }),
+                event = WorkflowEvent::ActivityCompleted {
+                    activity_id,
+                    output: stored.to_recorded_value(),
+                };
+            }
+            // A stored reference is already out of line. Ordinary offload
+            // would upload it again under a low threshold.
+            let offloader = offloader.filter(|_| stored.is_none());
+            store::append_events_offloaded_with_codecs(
+                conn,
+                exec_id,
+                &[event],
+                next_event_id,
+                offloader,
+                codecs,
+            )
+            .await?;
+            crate::llm_ledger::insert_ledger_rows(
+                conn,
+                exec_id,
+                next_event_id,
+                activity_name,
+                llm_calls,
+            )
+            .await?;
+            // Issue #3073: the write ledger rows commit with the event.
+            if let Some(staged) = staged_writes {
+                crate::write_ledger::pg::insert_staged(conn, staged.clone()).await?;
+            }
+            // Worker sessions (issue #606): a session member activity's
+            // completion pushes the session's lease forward. So the
+            // broken-session scanner's `expires_at < NOW()` check does not
+            // reclaim a long-running but legitimate pipeline whose steps
+            // each outlast one sticky-timeout window. `task.session_id` is
+            // `None` for ordinary activities and for the reserved
+            // acquire/release activities themselves. Neither is dispatched
+            // through `Session::execute_activity`, so this is scoped to
+            // genuine members only.
+            if let Some(session_uuid) = task.session_id {
+                crate::sessions::refresh_session_lease(
+                    conn,
+                    crate::types::SessionId::from_uuid(session_uuid),
+                )
+                .await?;
+            }
+            queue::wake_workflow_task(conn, exec_id).await?;
+            Ok(queue::ClaimWrite::Applied)
+        },
     )
     .await;
 
@@ -488,66 +490,172 @@ pub(super) async fn finalize_activity_failure_write(
     // via the `ActivityFailed` event (carrying `error_type`, `non_retryable`,
     // `details`). The `WorkflowFailed` event that follows when the workflow
     // propagates the error preserves it too.
-    let result = Box::pin(
-        conn.transaction::<queue::ClaimWrite, HarvestError, _>(async |conn| {
-            // Issue #2125: the event and the wake stage once, with the stamp
-            // of the event insert.
-            crate::notify::coalesced(conn, async |conn| {
-                let error = error.to_string();
-                let Some(PendingActivity { next_event_id, .. }) =
-                    lock_workflow_execution_and_find_pending_activity(
-                        conn,
-                        exec_id,
-                        task,
-                        activity_name,
-                        codecs,
-                    )
-                    .await?
-                else {
-                    return Ok(queue::ClaimWrite::LeaseLost);
-                };
-                // A lost lease is a no-op, not an error.
-                let Some(claim) = queue::TaskClaim::of(task) else {
-                    log_lease_lost(task, "activity failure");
-                    return Ok(queue::ClaimWrite::LeaseLost);
-                };
-                if queue::fail_claimed_task(conn, &claim, &error).await?
-                    == queue::ClaimWrite::LeaseLost
-                {
-                    log_lease_lost(task, "activity failure");
-                    // A handler that returns Err after run_transactional
-                    // committed loses its error: the workflow already saw
-                    // ActivityCompleted.
-                    let state = queue::task_status_for_claim(conn, &claim).await?;
-                    if state.is_some_and(|(state, _, _)| state == "COMPLETED") {
-                        tracing::warn!(
-                            task_id = %task.id,
-                            activity_name = %activity_name,
-                            "activity handler returned Err but task is already COMPLETED \
-                             (run_transactional committed it); the error is discarded and \
-                             the workflow observes ActivityCompleted — run_transactional \
-                             must be the final expression in the activity handler"
-                        );
-                    }
-                    return Ok(queue::ClaimWrite::LeaseLost);
+    let result = finish_activity_task(
+        conn,
+        task,
+        exec_id,
+        activity_name,
+        codecs,
+        "activity failure",
+        async |conn, next_event_id, claim| {
+            let events = [failed_event];
+            let write = if let Some(append) =
+                store::PreparedAppend::new(conn, exec_id, &events, next_event_id, codecs)?
+            {
+                let write = TaskWrite::Fail(error);
+                write_append_and_wake(conn, exec_id, claim, write, append).await?
+            } else {
+                let write = queue::fail_claimed_task(conn, claim, error).await?;
+                if write == queue::ClaimWrite::Applied {
+                    store::append_events_with_codecs(conn, exec_id, &events, next_event_id, codecs)
+                        .await?;
+                    queue::wake_workflow_task(conn, exec_id).await?;
                 }
-                store::append_events_with_codecs(
-                    conn,
-                    exec_id,
-                    &[failed_event],
-                    next_event_id,
-                    codecs,
-                )
-                .await?;
-                queue::wake_workflow_task(conn, exec_id).await?;
-                Ok(queue::ClaimWrite::Applied)
-            })
-            .await
-        }),
+                write
+            };
+            if write == queue::ClaimWrite::LeaseLost {
+                // A handler that returns Err after run_transactional
+                // committed loses its error: the workflow already saw
+                // ActivityCompleted.
+                //
+                // The read feeds only this warning, so its error does not
+                // replace the outcome. The event insert or the wake of the
+                // same pipeline can have aborted the transaction.
+                let state = queue::task_status_for_claim(conn, claim).await;
+                if matches!(state, Ok(Some((state, _, _))) if state == "COMPLETED") {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        activity_name = %activity_name,
+                        "activity handler returned Err but task is already COMPLETED \
+                         (run_transactional committed it); the error is discarded and \
+                         the workflow observes ActivityCompleted — run_transactional \
+                         must be the final expression in the activity handler"
+                    );
+                }
+            }
+            Ok(write)
+        },
     )
     .await;
 
     // Settle the dispatch hints this transaction raised (issue #1312), for the
     // same reason as `finalize_activity_completion`.
     crate::dispatch::settle_scope(result).await
+}
+
+/// Run `write` in the final transaction of an activity task.
+///
+/// The transaction opens with the execution row lock and the pending check.
+/// `write` gets the next event id and the claim. It must check the claim, and
+/// return [`queue::ClaimWrite::LeaseLost`] when the claim is stale.
+///
+/// A result of `LeaseLost` rolls the transaction back, because the event and
+/// the wake can be in the same pipeline as the claim check.
+///
+/// # Errors
+///
+/// Returns the error of the transaction. Nothing commits on an error.
+async fn finish_activity_task(
+    conn: &mut AsyncPgConnection,
+    task: &TaskQueueItem,
+    exec_id: ExecutionId,
+    activity_name: &str,
+    codecs: &crate::payload_codec::PayloadCodecs,
+    what: &'static str,
+    write: impl AsyncFnOnce(
+        &mut AsyncPgConnection,
+        i32,
+        &queue::TaskClaim,
+    ) -> HarvestResult<queue::ClaimWrite>,
+) -> HarvestResult<queue::ClaimWrite> {
+    let pending = Box::pin(begin_and_find_pending_activity(
+        conn,
+        exec_id,
+        task,
+        activity_name,
+        codecs,
+    ))
+    .await?;
+    let body = match pending {
+        Ok(Some(PendingActivity { next_event_id, .. })) => {
+            if let Some(claim) = queue::TaskClaim::of(task) {
+                // Issue #2125: the event and the wake stage once, with the
+                // stamp of the event insert.
+                let written = Box::pin(crate::notify::coalesced(conn, async |conn| {
+                    write(conn, next_event_id, &claim).await
+                }))
+                .await;
+                // A lost lease is a no-op, not an error. The later claim owns
+                // the outcome of this activity.
+                if matches!(written, Ok(queue::ClaimWrite::LeaseLost)) {
+                    log_lease_lost(task, what);
+                }
+                written
+            } else {
+                log_lease_lost(task, what);
+                Ok(queue::ClaimWrite::LeaseLost)
+            }
+        }
+        Ok(None) => Ok(queue::ClaimWrite::LeaseLost),
+        Err(error) => Err(error),
+    };
+    if matches!(body, Ok(queue::ClaimWrite::LeaseLost)) {
+        crate::tx_pipeline::discard(conn).await?;
+        return Ok(queue::ClaimWrite::LeaseLost);
+    }
+    crate::tx_pipeline::finish(conn, body).await
+}
+
+/// The terminal write of a claimed activity row.
+enum TaskWrite<'a> {
+    /// Complete the row with this output.
+    Complete(serde_json::Value),
+    /// Fail the row with this error.
+    Fail(&'a str),
+}
+
+impl TaskWrite<'_> {
+    async fn send(
+        self,
+        shared: &AsyncPgConnection,
+        claim: &queue::TaskClaim,
+    ) -> HarvestResult<queue::ClaimWrite> {
+        match self {
+            Self::Complete(output) => queue::complete_claimed_task(shared, claim, output).await,
+            Self::Fail(error) => queue::fail_claimed_task(shared, claim, error).await,
+        }
+    }
+}
+
+/// Write the task row, append the event and wake the workflow, in one
+/// pipeline.
+///
+/// The server runs them in that order, so the locks are taken in the order of
+/// the sequential form. A stale claim changes no task row, but the event and
+/// the wake are on the server by then. The caller must roll back on
+/// [`queue::ClaimWrite::LeaseLost`].
+///
+/// # Errors
+///
+/// Returns the first error in statement order.
+async fn write_append_and_wake(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+    claim: &queue::TaskClaim,
+    write: TaskWrite<'_>,
+    append: store::PreparedAppend<'_>,
+) -> HarvestResult<queue::ClaimWrite> {
+    let shared: &AsyncPgConnection = conn;
+    let (written, inserted, woken) = futures::future::join3(
+        write.send(shared, claim),
+        append.send(shared),
+        queue::send_wake(shared, exec_id),
+    )
+    .await;
+    if written? == queue::ClaimWrite::LeaseLost {
+        return Ok(queue::ClaimWrite::LeaseLost);
+    }
+    append.notify(conn, inserted?).await?;
+    queue::finish_wake(conn, exec_id, woken).await?;
+    Ok(queue::ClaimWrite::Applied)
 }

@@ -57,8 +57,10 @@ use super::suspended::{
 };
 use super::task_dispatch::CycleFailure;
 use super::terminal_persist::{
-    block_workflow_for_non_determinism, check_and_report_unfinished_handlers_for_worker,
-    check_paused_and_park, clear_nd_block, nd_search_attrs_clear_patch, repend_for_late_signals,
+    CompletionReads, block_workflow_for_non_determinism,
+    check_and_report_unfinished_handlers_for_worker, check_paused_and_park, clear_nd_block,
+    lock_execution_state, nd_search_attrs_clear_patch, park_if_locked_paused,
+    persist_plain_completion, repend_for_late_signals, send_completion_reads,
 };
 use super::timer_lifecycle::delete_local_activity_cancelled_timers;
 use super::wake_ingest::requeue_workflow_task_after_event_id_conflict;
@@ -140,6 +142,7 @@ pub(super) async fn process_workflow_task(
         registry.payload_codecs(),
         &registry.decision_owner(),
         owner_shard,
+        registry.history_policy().byte_hard_cap().is_some(),
     )
     .await?
     else {
@@ -248,6 +251,7 @@ pub(super) async fn process_workflow_task(
                 prepared.exec_id,
                 prepared.next_event_id,
                 prepared.cold_history_bytes,
+                prepared.warm_history_bytes.take(),
                 // A warm hit takes its mark together with the cache entry.
                 prepared.cached_history_bytes,
                 cap,
@@ -1705,57 +1709,38 @@ pub(super) async fn process_workflow_task(
     // resume_workflow_execution wakes it, and the deterministic handler
     // re-derives the same commands on replay.
     //
-    // This is a fast path only. A non-locking read in autocommit lets a
-    // decision paused well before persistence bail out *before* the metrics,
-    // history-cap and cache work below. It is NOT the authoritative guard.
-    // The persistence transaction further down opens with a `FOR UPDATE` row
-    // lock on the execution. That lock serializes with the lock that
-    // `pause_workflow_execution` takes, and PAUSED is re-checked under it.
-    // So a pause that commits between this read and the persist is still
-    // caught, and the decision is discarded. The claim-layer gate
-    // (`queue::claim_task`) keeps the task from being *claimed* while PAUSED
-    // at all. This read only avoids wasted work in the common case.
-    {
-        use crate::schema::harvest_workflow_executions::dsl as exec_dsl;
-        let current_state: Option<String> = exec_dsl::harvest_workflow_executions
-            .find(prepared.exec_id.as_uuid())
-            .select(exec_dsl::state)
-            .first::<String>(conn)
-            .await
-            .optional()
-            .map_err(crate::error::database_error)?;
-        if current_state.as_deref() == Some("PAUSED") {
-            // Issue #1347: the read above takes no lock and proves nothing
-            // about task ownership. A stale dispatcher's claim can already
-            // have moved to a new owner: a poison-pill reclaim, an operator
-            // requeue, or a concurrent claim race. This stale dispatcher
-            // must not park a row a new owner now drives.
-            //
-            // Route the park through `check_paused_and_park`, the same guard
-            // the persist-time check further down uses. It re-checks PAUSED
-            // under a `FOR UPDATE` lock on the execution row. It then
-            // re-derives the task claim under its own lock (issue #1184)
-            // before parking. A lost claim surfaces as
-            // `TerminalWriteClaimAmbiguous` instead of an unconditional park.
-            //
-            // The lock also closes the raced-wake gap of an unlocked park
-            // (PR #901). The execution row lock here serializes with
-            // `resume_workflow_execution`'s own lock. A concurrent resume
-            // therefore always commits its own wake after this park commits.
-            let still_paused = park_paused_decision(
-                conn,
-                registry,
-                prepared.exec_id,
-                (task, worker_id, build_id),
-                sticky_timeout,
-                (decision_start_event_id, next_event_id),
-            )
-            .await?;
-            if still_paused {
-                drop(execute_span);
-                return Ok(());
-            }
-        }
+    // This is a fast path only. It lets a decision that paused well before
+    // persistence bail out *before* the metrics, history-cap and cache work
+    // below. It is NOT the authoritative guard. The persistence transaction
+    // further down opens with a `FOR UPDATE` row lock on the execution. That
+    // lock serializes with the lock that `pause_workflow_execution` takes, and
+    // PAUSED is re-checked under it. So a pause that commits between this read
+    // and the persist is still caught, and the decision is discarded. The
+    // claim-layer gate (`queue::claim_task`) keeps the task from being
+    // *claimed* while PAUSED at all.
+    //
+    // A suspension or a completion skips the read, because the common case
+    // then pays a round trip for nothing. Each act of such a decision outside
+    // the persist transaction calls `park_if_paused` first. Those acts are the
+    // capability-miss return, the failed counting reads and the history caps.
+    // Every other outcome acts outside that transaction, so it reads here.
+    let pause_check = PauseCheck {
+        registry,
+        task,
+        worker_id,
+        build_id,
+        exec_id: prepared.exec_id,
+        sticky_timeout,
+        decision_start_event_id,
+        next_event_id,
+    };
+    let pause_read_is_lazy = matches!(
+        &outcome,
+        WorkflowOutcome::Suspended { .. } | WorkflowOutcome::Completed { .. }
+    );
+    if !pause_read_is_lazy && park_if_paused(conn, pause_check).await? {
+        drop(execute_span);
+        return Ok(());
     }
 
     // Issue #603: an engine-detected replay divergence must NOT terminally
@@ -2012,6 +1997,10 @@ pub(super) async fn process_workflow_task(
     )
     .or_else(|| continue_as_new_target_capability_miss(registry, &outcome))
     {
+        if pause_read_is_lazy && park_if_paused(conn, pause_check).await? {
+            drop(execute_span);
+            return Ok(());
+        }
         return Err(HarvestError::HandlerNotRegistered {
             kind,
             name,
@@ -2030,6 +2019,10 @@ pub(super) async fn process_workflow_task(
         {
             Ok(count) => count,
             Err(error) => {
+                if pause_read_is_lazy && park_if_paused(conn, pause_check).await? {
+                    drop(execute_span);
+                    return Ok(());
+                }
                 return fail_execution_on_error(
                     conn,
                     task,
@@ -2054,6 +2047,10 @@ pub(super) async fn process_workflow_task(
             match suspended_command_event_count(conn, task.workflow_exec_id, commands).await {
                 Ok(count) => count,
                 Err(error) => {
+                    if pause_read_is_lazy && park_if_paused(conn, pause_check).await? {
+                        drop(execute_span);
+                        return Ok(());
+                    }
                     return fail_execution_on_error(
                         conn,
                         task,
@@ -2181,6 +2178,10 @@ pub(super) async fn process_workflow_task(
             resolved_abandoned_dispatch_event_count,
         )
     {
+        if pause_read_is_lazy && park_if_paused(conn, pause_check).await? {
+            drop(execute_span);
+            return Ok(());
+        }
         let deferred = fail_workflow_for_history_cap(
             conn,
             registry,
@@ -2213,6 +2214,10 @@ pub(super) async fn process_workflow_task(
             resolved_abandoned_dispatch_event_count,
         )
     {
+        if pause_read_is_lazy && park_if_paused(conn, pause_check).await? {
+            drop(execute_span);
+            return Ok(());
+        }
         let deferred = fail_workflow_for_history_cap(
             conn,
             registry,
@@ -2519,12 +2524,26 @@ pub(super) async fn process_workflow_task(
     let execution_ref = &prepared.execution;
     let exec_uuid = prepared.exec_id.as_uuid();
 
+    // A run that ends with no other work. Nothing then runs between the lock
+    // and the claim check of its terminal write, so the reads of that write go
+    // out with the lock. An owned decision fences first. An offloader uploads
+    // the output inside the append.
+    let plain_completion = matches!(&outcome, WorkflowOutcome::Completed { .. })
+        && !is_terminal_with_commands
+        && deferred_cancel_ends_run.is_none()
+        && !was_nd_blocked
+        && (execution_ref.parent_id.is_none() || execution_ref.parent_close_policy.is_some())
+        && registry.payload_offloader().is_none();
+
     // Issue #1815: the `persist` op spans the whole transaction, COMMIT
     // included. The guard also records a transaction that a timeout cancels.
     let persist_timer = PersistTimer::start_decision();
     // Issue #1833: one merged wake per execution, also on the fallback path.
-    let persist_flow = Box::pin(conn.transaction::<WorkflowPersistFlow, HarvestError, _>(
-        async |conn| {
+    let persist_flow = Box::pin(persist_transaction(
+        conn,
+        prepared.exec_id,
+        plain_completion.then_some((task, worker_id)),
+        async |conn, start| {
             // Issue #2248: the body ends when this guard drops.
             let _body = PersistBodyEnd;
             // Issue #2251: in owner mode, the DR generation row and the owner
@@ -2536,9 +2555,13 @@ pub(super) async fn process_workflow_task(
             Box::pin(crate::decision_owner::fenced_scope(
                 fenced,
                 crate::notify::coalesced(conn, async |conn| {
-                    if check_paused_and_park(
+                    let (locked_state, mut completion_reads) = match start {
+                        Some(start) => (start.locked_state, start.completion),
+                        None => (lock_execution_state(conn, exec_uuid).await, None),
+                    };
+                    if park_if_locked_paused(
                         conn,
-                        exec_uuid,
+                        locked_state,
                         task.id,
                         worker_id,
                         task.crash_strikes,
@@ -2563,19 +2586,26 @@ pub(super) async fn process_workflow_task(
                     }
 
                     // Issue #2079: do not seal a run over a signal it never read.
-                    if matches!(
-                        &outcome,
-                        WorkflowOutcome::Completed { .. } | WorkflowOutcome::Failed { .. }
-                    ) && repend_for_late_signals(
-                        conn,
-                        prepared.exec_id,
-                        task.id,
-                        worker_id,
-                        task.crash_strikes,
-                        task.attempt,
-                        sticky_timeout,
-                    )
-                    .await?
+                    let signal_can_be_late = match completion_reads.as_mut() {
+                        // Report the error of the read itself. A second read
+                        // in this transaction gives only the aborted error.
+                        Some(reads) => std::mem::replace(&mut reads.signal_pending, Ok(false))?,
+                        None => matches!(
+                            &outcome,
+                            WorkflowOutcome::Completed { .. } | WorkflowOutcome::Failed { .. }
+                        ),
+                    };
+                    if signal_can_be_late
+                        && repend_for_late_signals(
+                            conn,
+                            prepared.exec_id,
+                            task.id,
+                            worker_id,
+                            task.crash_strikes,
+                            task.attempt,
+                            sticky_timeout,
+                        )
+                        .await?
                     {
                         record_decision_boundary(
                             conn,
@@ -2655,7 +2685,29 @@ pub(super) async fn process_workflow_task(
                     // see `persist_workflow_outcome`'s parameter doc.
                     let mut continue_as_new_redirected_to_failure = false;
                     let (retry_scheduled, mut deferred_checks, mut race_deferred_triggers) =
-                        if is_terminal_with_commands {
+                        if let Some(reads) = completion_reads
+                            && let WorkflowOutcome::Completed { output, .. } = outcome
+                        {
+                            persist_plain_completion(
+                                conn,
+                                task,
+                                prepared.exec_id,
+                                &execution_ref.workflow_name,
+                                persistence.next_event_id,
+                                worker_id,
+                                output,
+                                Some(registry.telemetry().metrics.as_ref()),
+                                registry.payload_codecs(),
+                                &mut pending_cancel_metrics,
+                                reads,
+                            )
+                            .await?;
+                            let check = crate::execution::DeferredCheck::new(
+                                prepared.exec_id,
+                                execution_ref.workflow_name.clone(),
+                            );
+                            (false, vec![check], Vec::new())
+                        } else if is_terminal_with_commands {
                             persist_terminal_outcome_commands(
                                 conn,
                                 registry,
@@ -2897,10 +2949,16 @@ pub(super) async fn process_workflow_task(
                 let metrics: Option<&(dyn crate::telemetry::MetricsRecorder + Send + Sync)> =
                     Some(registry.telemetry().metrics.as_ref());
                 check.emit_cascade_terminal(metrics);
+                // The name of this run is known, so it needs no read.
+                let name = if check.exec_id == prepared.exec_id {
+                    &prepared.execution.workflow_name
+                } else {
+                    &check.workflow_name
+                };
                 check_and_report_unfinished_handlers_for_worker(
                     conn,
                     check.exec_id,
-                    Some(&check.workflow_name),
+                    Some(name),
                     metrics,
                 )
                 .await;
@@ -3247,4 +3305,131 @@ mod cache_update_after_persist_tests {
     fn sticky_routing_off_never_touches_the_cache() {
         assert_eq!(cache_update_after_persist(None, true), None);
     }
+}
+
+/// What [`park_if_paused`] needs to know about a decision.
+#[derive(Clone, Copy)]
+struct PauseCheck<'a> {
+    registry: &'a HandlerRegistry,
+    task: &'a TaskQueueItem,
+    worker_id: &'a str,
+    build_id: &'a str,
+    exec_id: ExecutionId,
+    sticky_timeout: Duration,
+    decision_start_event_id: i32,
+    /// Above the start when inline steps have appended events already.
+    next_event_id: i32,
+}
+
+/// Park the task and return `true` when the run is `PAUSED`. The caller then
+/// discards its decision.
+///
+/// A read without a lock comes first, so a running run pays one round trip.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::TerminalWriteClaimAmbiguous`] when the run is
+/// paused and the claim moved. Returns the error of a failed fence or query.
+async fn park_if_paused(
+    conn: &mut AsyncPgConnection,
+    check: PauseCheck<'_>,
+) -> HarvestResult<bool> {
+    use crate::schema::harvest_workflow_executions::dsl as exec_dsl;
+    let current_state: Option<String> = exec_dsl::harvest_workflow_executions
+        .find(check.exec_id.as_uuid())
+        .select(exec_dsl::state)
+        .first::<String>(conn)
+        .await
+        .optional()
+        .map_err(crate::error::database_error)?;
+    if current_state.as_deref() != Some("PAUSED") {
+        return Ok(false);
+    }
+    // Issue #1347: the read above takes no lock and proves nothing
+    // about task ownership. A stale dispatcher's claim can already
+    // have moved to a new owner: a poison-pill reclaim, an operator
+    // requeue, or a concurrent claim race. This stale dispatcher
+    // must not park a row a new owner now drives.
+    //
+    // Route the park through `check_paused_and_park`, the same guard
+    // the persist-time check uses. It re-checks PAUSED
+    // under a `FOR UPDATE` lock on the execution row. It then
+    // re-derives the task claim under its own lock (issue #1184)
+    // before parking. A lost claim surfaces as
+    // `TerminalWriteClaimAmbiguous` instead of an unconditional park.
+    //
+    // The lock also closes the raced-wake gap of an unlocked park
+    // (PR #901). The execution row lock here serializes with
+    // `resume_workflow_execution`'s own lock. A concurrent resume
+    // therefore always commits its own wake after this park commits.
+    park_paused_decision(
+        conn,
+        check.registry,
+        check.exec_id,
+        (check.task, check.worker_id, check.build_id),
+        check.sticky_timeout,
+        (check.decision_start_event_id, check.next_event_id),
+    )
+    .await
+}
+
+/// The replies that came with the `BEGIN` of [`persist_transaction`].
+struct PersistStart {
+    /// The state of the locked execution row.
+    locked_state: HarvestResult<Option<String>>,
+    /// The reads of a plain completion.
+    completion: Option<CompletionReads>,
+}
+
+/// Run `body` in the persist transaction of a decision.
+///
+/// The first statement of that transaction locks the execution row and reads
+/// its state. It goes out in one pipeline with the `BEGIN`, and `body` gets
+/// its reply. For a plain completion, the reads of its terminal write follow
+/// in the same pipeline. `completion` names the task and the worker of one.
+///
+/// For an owned decision, `body` gets `None` and must take the lock itself.
+/// Such a decision fences its owner row before the execution row (ADR 0009
+/// decision 6).
+///
+/// # Errors
+///
+/// Returns the error of the `BEGIN`, of `body` or of the commit. Nothing
+/// commits on an error.
+async fn persist_transaction<T>(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+    completion: Option<(&TaskQueueItem, &str)>,
+    body: impl AsyncFnOnce(&mut AsyncPgConnection, Option<PersistStart>) -> HarvestResult<T>,
+) -> HarvestResult<T> {
+    let start = crate::tx_pipeline::TxStart::open(conn)?;
+    let (begin, replies) = if crate::decision_owner::pinned_decision().is_some() {
+        (start.send(conn).await, None)
+    } else {
+        let shared: &AsyncPgConnection = conn;
+        let completion = async {
+            match completion {
+                Some((task, worker_id)) => {
+                    Some(send_completion_reads(shared, exec_id, task, worker_id).await)
+                }
+                None => None,
+            }
+        };
+        let (begin, locked_state, completion) = futures::future::join3(
+            start.send(shared),
+            lock_execution_state(shared, exec_id.as_uuid()),
+            completion,
+        )
+        .await;
+        (
+            begin,
+            Some(PersistStart {
+                locked_state,
+                completion,
+            }),
+        )
+    };
+    start.check(conn, begin).await?;
+    let done = body(conn, replies).await;
+    crate::tx_pipeline::finish(conn, done).await
 }

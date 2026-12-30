@@ -440,10 +440,11 @@ pub async fn take_timed_out_claim(
 ///
 /// Returns [`crate::error::HarvestError::Database`] on update failure.
 pub async fn mark_claim_handler_started(
-    conn: &mut AsyncPgConnection,
+    conn: &AsyncPgConnection,
     claim: &TaskClaim,
 ) -> HarvestResult<ClaimWrite> {
     use crate::schema::harvest_task_queue::dsl;
+    let mut shared = conn;
 
     let update = diesel::update(dsl::harvest_task_queue.find(claim.task_id))
         .set((
@@ -459,7 +460,7 @@ pub async fn mark_claim_handler_started(
         .into_boxed();
     let updated = fence(update, Some(claim))
         .cache_prepared()
-        .execute(conn)
+        .execute(&mut shared)
         .await
         .map_err(crate::error::database_error)?;
     Ok(claim_write(updated == 1))

@@ -57,6 +57,7 @@ pub use cancel::cancel_workflow_execution_collect_now;
 pub(crate) use cancel::complete_deferred_cancel;
 pub(crate) use cancel::complete_refused_cancel;
 pub(crate) use cascade::apply_parent_close_cascade;
+pub(crate) use cascade::load_open_children;
 pub(crate) use cascade::parent_close_cascade_event_count;
 pub use counts::REACHABILITY_SAMPLE_CAP;
 pub use counts::WorkflowCountDimension;

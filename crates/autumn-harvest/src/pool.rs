@@ -423,10 +423,11 @@ pub fn with_engine_timeouts(
                     if !idle {
                         return Ok(());
                     }
-                    let ping =
-                        diesel_async::RunQueryDsl::execute(diesel::sql_query("SELECT 1"), conn);
+                    // `batch_execute` prepares nothing, so the ping is one
+                    // round trip on every connection.
+                    let ping = diesel_async::SimpleAsyncConnection::batch_execute(conn, "SELECT 1");
                     match tokio::time::timeout(ping_bound, ping).await {
-                        Ok(Ok(_)) => Ok(()),
+                        Ok(Ok(())) => Ok(()),
                         Ok(Err(e)) => Err(deadpool::managed::HookError::Message(
                             format!("idle connection failed its ping: {e}").into(),
                         )),

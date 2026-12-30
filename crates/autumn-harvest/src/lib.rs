@@ -598,6 +598,13 @@ pub mod shard_rules;
 pub mod shared_json;
 // The signal stash of the matcher (issue #2349).
 mod signal_stash;
+/// Sends `BEGIN` in one round trip with the first reads of a transaction.
+///
+/// Engine internal with no stability guarantee. It is `pub` for the
+/// integration tests only.
+#[cfg(feature = "db")]
+#[doc(hidden)]
+pub mod tx_pipeline;
 /// Retry a transaction after a deadlock or serialization abort (issue #1822).
 ///
 /// Engine internal with no stability guarantee. It is `pub` for the

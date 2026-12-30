@@ -239,6 +239,10 @@ pub(super) struct PreparedWorkflowTask {
     /// Stored history bytes from the cold full load (issue #1804). `None` on
     /// a cache hit, which sums only the new events instead.
     pub(super) cold_history_bytes: Option<u64>,
+    /// The byte mark of this decision, from the reads of a cache hit. `None`
+    /// when those reads did not cover the whole history. The error is raised
+    /// where the decision needs the mark.
+    pub(super) warm_history_bytes: Option<HarvestResult<crate::cache::HistoryBytesMark>>,
     /// The byte mark taken with a warm cache entry (issue #1804).
     pub(super) cached_history_bytes: Option<crate::cache::HistoryBytesMark>,
     /// The event count of a warm cache entry. The next insert counts only

@@ -913,10 +913,10 @@ const STALL: Duration = Duration::from_secs(3);
 const WINDOW: Duration = Duration::from_secs(1);
 /// The backlog at the start of each run. The run adds more if the rate needs it.
 const STALL_BACKLOG: usize = 6000;
-/// The factor over the need. It covers a rate rise and the claims during a seed.
+/// The factor over the need. It covers a rate rise after the sizing.
 const BACKLOG_HEADROOM: f64 = 1.5;
-/// The most top-up rounds before the run fails.
-const TOP_UP_ROUNDS: usize = 5;
+/// How long a new fleet runs before a rate counts.
+const WARM_UP: Duration = Duration::from_secs(1);
 
 /// The tasks to add so that the backlog lasts for `horizon` at `rate`.
 ///
@@ -967,14 +967,19 @@ async fn median_rate(sample: impl Fn() -> (Instant, usize)) -> (f64, Vec<f64>) {
 ///
 /// The run owns its database, so the stall blocks no other test. The rate
 /// before the stall is the median of three 1 s windows. The run takes them
-/// directly before the lock, after the top-up seed.
+/// directly before the lock.
+///
+/// One fleet sizes the backlog and stops. A second fleet starts after the
+/// top-up, and the stall hits that one. A fleet that claims during the seed
+/// can drain the backlog as fast as the seed fills it. So no top-up then
+/// outlasts a fast claim path.
 async fn stall_and_recover(cap: Option<NonZeroU16>) -> Recovery {
     let db = TestDb::new().await;
     let queue = format!("cs-stall-{}", Uuid::new_v4());
     seed(&db.url, &queue, STALL_BACKLOG, false, ShardId::new(0)).await;
     let counter = Arc::new(ClaimCounter::default());
     let metrics: Arc<dyn MetricsRecorder> = Arc::clone(&counter) as Arc<dyn MetricsRecorder>;
-    let fleet = start_fleet(&db.url, &queue, 3, 4, cap, &metrics);
+    let sizing_fleet = start_fleet(&db.url, &queue, 3, 4, cap, &metrics);
     // Fully qualified: diesel's `RunQueryDsl::load` shadows it.
     let sample = || {
         (
@@ -984,38 +989,33 @@ async fn stall_and_recover(cap: Option<NonZeroU16>) -> Recovery {
     };
 
     // Warm up, then take a first rate. It sizes the backlog only.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(WARM_UP).await;
     let (sizing, _) = median_rate(sample).await;
-
-    // The run tops up the backlog, so that it outlasts the stall and the longest recovery.
-    // The fleet keeps claiming while the seed runs, so each round re-reads the claims.
-    // A round refills to the headroom target but needs only the bare need to pass.
-    // The horizon also covers the three windows of the rate before the stall.
+    stop(sizing_fleet).await;
     assert!(
         sizing.is_finite() && sizing > 0.0,
         "the sizing rate is {sizing}; the fleet claimed nothing"
     );
+
+    // The run tops up the backlog, so that it outlasts the stall and the longest recovery.
+    // The horizon also covers the warm-up and the three windows of the rate before the stall.
     let horizon = RECOVERY_LIMIT + Duration::from_secs(2) + 3 * WINDOW;
-    let mut seeded = STALL_BACKLOG;
-    let mut covered = false;
-    for _ in 0..TOP_UP_ROUNDS {
-        let claimed = AtomicUsize::load(&counter.tasks, Ordering::Relaxed);
-        let left = seeded.saturating_sub(claimed);
-        if backlog_covers(left, sizing, horizon) {
-            covered = true;
-            break;
-        }
-        let add = backlog_shortfall(left, sizing, horizon);
-        seed(&db.url, &queue, add, false, ShardId::new(0)).await;
-        seeded += add;
-    }
+    let claimed = AtomicUsize::load(&counter.tasks, Ordering::Relaxed);
+    let left = STALL_BACKLOG.saturating_sub(claimed);
+    let add = backlog_shortfall(left, sizing, horizon + WARM_UP);
+    seed(&db.url, &queue, add, false, ShardId::new(0)).await;
+
+    let fleet = start_fleet(&db.url, &queue, 3, 4, cap, &metrics);
+    tokio::time::sleep(WARM_UP).await;
+    let claimed = AtomicUsize::load(&counter.tasks, Ordering::Relaxed);
+    let left = (STALL_BACKLOG + add).saturating_sub(claimed);
     assert!(
-        covered,
-        "{TOP_UP_ROUNDS} top-ups did not outlast the recovery at {sizing:.0}/s"
+        backlog_covers(left, sizing, horizon),
+        "{left} tasks do not outlast the recovery at {sizing:.0}/s"
     );
 
-    // The rate before the stall. A seed slows the claims and a run drifts.
-    // So the run takes this rate after the top-up, directly before the lock.
+    // The rate before the stall. A run drifts, so the run takes this rate
+    // directly before the lock.
     let (before, windows) = median_rate(sample).await;
     assert!(
         before.is_finite() && before > 0.0,
@@ -1130,9 +1130,9 @@ fn shortfall_is_zero_at_a_zero_horizon() {
     assert_eq!(backlog_shortfall(0, 400.0, Duration::ZERO), 0);
 }
 
-/// Claims during a seed leave the backlog above the need, so the run stops.
+/// Claims after a top-up leave the backlog above the need.
 #[test]
-fn coverage_holds_after_claims_during_a_seed() {
+fn coverage_holds_after_claims_that_follow_a_top_up() {
     let horizon = Duration::from_secs(12);
     let refilled = 4688 + backlog_shortfall(4688, 400.0, horizon);
     assert!(backlog_covers(refilled - 1, 400.0, horizon));

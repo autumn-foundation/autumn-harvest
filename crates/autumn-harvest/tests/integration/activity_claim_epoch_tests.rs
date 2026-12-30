@@ -519,7 +519,7 @@ async fn stale_claim_cannot_complete_the_row_directly() {
     let before = row(&mut conn, fx.task_id).await;
 
     let claim_a = TaskClaim::of(&a).expect("A held a claim");
-    let write = queue::complete_claimed_task(&mut conn, &claim_a, serde_json::json!("from A"))
+    let write = queue::complete_claimed_task(&conn, &claim_a, serde_json::json!("from A"))
         .await
         .expect("query runs");
 
@@ -595,7 +595,7 @@ async fn stale_claim_cannot_fail_requeue_or_defer_the_row() {
     let before = row(&mut conn, fx.task_id).await;
     let claim_a = TaskClaim::of(&a).expect("A held a claim");
 
-    let failed = queue::fail_claimed_task(&mut conn, &claim_a, "A failed")
+    let failed = queue::fail_claimed_task(&conn, &claim_a, "A failed")
         .await
         .expect("query runs");
     let requeued =
@@ -808,7 +808,7 @@ async fn heartbeat_flusher_cancels_the_token_when_the_row_is_terminal() {
     let fx = seed_activity(&mut conn).await;
     let (_a, b) = a_then_b(&mut conn, &fx).await;
     let claim_b = TaskClaim::of(&b).expect("B holds a claim");
-    let done = queue::complete_claimed_task(&mut conn, &claim_b, serde_json::json!("done"))
+    let done = queue::complete_claimed_task(&conn, &claim_b, serde_json::json!("done"))
         .await
         .expect("B completes");
     assert_eq!(done, ClaimWrite::Applied);

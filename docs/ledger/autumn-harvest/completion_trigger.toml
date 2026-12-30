@@ -8,12 +8,28 @@ tables = ["harvest_completion_trigger_fires", "harvest_completion_trigger_outbox
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/completion_trigger.md"
 
-["evaluate_triggers_for_execution_collecting_with_codecs"]
+["evaluate_triggers_with_reads"]
 driver = "per_task"
 backend = ["postgres"]
 kind = ["read", "write"]
-tables = ["harvest_completion_trigger_fires", "harvest_completion_trigger_outbox", "harvest_completion_triggers", "harvest_workflow_executions"]
-measured = "docs/performance-mutex-terminal-sweep-table-present.md"
+tables = ["harvest_completion_trigger_fires", "harvest_completion_trigger_outbox"]
+measured = "docs/performance-decision-round-trips.md"
+plan = "docs/ledger/plans/autumn-harvest/completion_trigger.md"
+
+["load_terminal_execution"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "docs/performance-decision-round-trips.md"
+plan = "docs/ledger/plans/autumn-harvest/completion_trigger.md"
+
+["load_triggers_for"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_completion_triggers"]
+measured = "docs/performance-decision-round-trips.md"
 plan = "docs/ledger/plans/autumn-harvest/completion_trigger.md"
 
 ["relay_gate_checked_start"]

@@ -18,16 +18,17 @@ use jiff_diesel::ToDiesel;
 /// Returns [`HarvestError::NotFound`] when no row has this id, and a database
 /// error when the query fails.
 pub(super) async fn load_workflow_execution(
-    conn: &mut AsyncPgConnection,
+    conn: &AsyncPgConnection,
     exec_id: ExecutionId,
 ) -> HarvestResult<WorkflowExecution> {
+    let mut shared = conn;
     harvest_workflow_executions::table
         .find(exec_id.as_uuid())
         .select(WorkflowExecution::as_select())
         // A load by primary key has one plan. `first` adds this limit.
         .limit(1)
         .cache_prepared()
-        .get_result(conn)
+        .get_result(&mut shared)
         .await
         .optional()
         .map_err(crate::error::database_error)?
@@ -152,23 +153,72 @@ pub(super) async fn update_workflow_execution_completed(
     worker_id: &str,
     output: &serde_json::Value,
 ) -> HarvestResult<()> {
-    use crate::schema::harvest_workflow_executions::dsl;
-
     // Issue #603: read the block state before the update, so the
     // `search_attrs` clear below can depend on it. The read takes no lock. A
     // race against a concurrent block is harmless. The block path stamps its
     // own diagnostic. The next terminal transition, or the guarded path of
     // `clear_nd_block`, catches a missed clear.
-    let was_nd_blocked = dsl::harvest_workflow_executions
+    let was_nd_blocked = read_nd_blocked(conn, exec_id).await?;
+
+    let updated = send_completed_update(conn, exec_id, worker_id, output).await?;
+
+    if updated == 0 {
+        return Err(workflow_execution_transition_error(conn, exec_id).await?);
+    }
+
+    // Issue #603: the column reset above clears only the marker. The
+    // `search_attrs` diagnostic needs its own clear. Otherwise a blocked
+    // execution that completes on a path around the `clear_nd_block` hook
+    // keeps a false `failure_cause=non_determinism`.
+    // Only a blocked row is cleared. An unconditional clear would delete user
+    // `search_attrs` of the same name. Rows from before these keys became
+    // reserved can hold them.
+    if was_nd_blocked {
+        crate::store::update_search_attrs(conn, exec_id, &nd_search_attrs_clear_patch()).await?;
+    }
+
+    Ok(())
+}
+
+/// Whether the row `exec_id` has a non-determinism block (issue #603). It
+/// takes no lock.
+///
+/// # Errors
+///
+/// Returns a database error when the query fails.
+pub(super) async fn read_nd_blocked(
+    shared: &AsyncPgConnection,
+    exec_id: ExecutionId,
+) -> HarvestResult<bool> {
+    use crate::schema::harvest_workflow_executions::dsl;
+    let mut shared = shared;
+    dsl::harvest_workflow_executions
         .find(exec_id.as_uuid())
         .select(dsl::nd_blocked_at.is_not_null())
-        .first::<bool>(conn)
+        .first::<bool>(&mut shared)
         .await
         .optional()
-        .map_err(crate::error::database_error)?
-        .unwrap_or(false);
+        .map_err(crate::error::database_error)
+        .map(|blocked| blocked.unwrap_or(false))
+}
 
-    let updated = diesel::update(
+/// Move the row `exec_id` from `RUNNING` to `COMPLETED`. Returns the number of
+/// changed rows, 0 or 1.
+///
+/// `output` is the stored form. See [`update_workflow_execution_completed`].
+///
+/// # Errors
+///
+/// Returns a database error when the update fails.
+pub(super) async fn send_completed_update(
+    shared: &AsyncPgConnection,
+    exec_id: ExecutionId,
+    worker_id: &str,
+    output: &serde_json::Value,
+) -> HarvestResult<usize> {
+    use crate::schema::harvest_workflow_executions::dsl;
+    let mut shared = shared;
+    diesel::update(
         dsl::harvest_workflow_executions
             .find(exec_id.as_uuid())
             .filter(dsl::state.eq("RUNNING")),
@@ -187,24 +237,7 @@ pub(super) async fn update_workflow_execution_completed(
         dsl::nd_block_count.eq(0),
     ))
     .cache_prepared()
-    .execute(conn)
+    .execute(&mut shared)
     .await
-    .map_err(crate::error::database_error)?;
-
-    if updated == 0 {
-        return Err(workflow_execution_transition_error(conn, exec_id).await?);
-    }
-
-    // Issue #603: the column reset above clears only the marker. The
-    // `search_attrs` diagnostic needs its own clear. Otherwise a blocked
-    // execution that completes on a path around the `clear_nd_block` hook
-    // keeps a false `failure_cause=non_determinism`.
-    // Only a blocked row is cleared. An unconditional clear would delete user
-    // `search_attrs` of the same name. Rows from before these keys became
-    // reserved can hold them.
-    if was_nd_blocked {
-        crate::store::update_search_attrs(conn, exec_id, &nd_search_attrs_clear_patch()).await?;
-    }
-
-    Ok(())
+    .map_err(crate::error::database_error)
 }

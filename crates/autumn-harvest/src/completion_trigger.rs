@@ -2204,7 +2204,6 @@ pub fn evaluate_triggers_for_execution_collecting<'a>(
 /// # Errors
 ///
 /// Same as [`evaluate_triggers_for_execution_collecting`].
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 #[cfg(feature = "db")]
 pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
     conn: &'a mut diesel_async::AsyncPgConnection,
@@ -2214,30 +2213,96 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
     pending: &'a mut Vec<crate::execution::StartCancelledRun>,
     codecs: &'a crate::payload_codec::PayloadCodecs,
 ) -> futures::future::BoxFuture<'a, crate::error::HarvestResult<Vec<DeferredTriggerStart>>> {
+    evaluate_triggers_with_reads(conn, exec_id, state, metrics, pending, codecs, None)
+}
+
+/// The reads of [`evaluate_triggers_for_execution_collecting_with_codecs`]
+/// that a caller already has.
+///
+/// The caller reads them after its terminal writes, in the same transaction.
+#[cfg(feature = "db")]
+pub(crate) struct TerminalReads {
+    /// The row of the run, in its terminal state.
+    pub(crate) execution: Option<crate::models::WorkflowExecution>,
+    /// The mutex keys of the run. `None` when the mutex tables are absent.
+    pub(crate) mutex_keys: Option<crate::mutex::TerminalKeys>,
+    /// The triggers on the workflow name of the run.
+    pub(crate) triggers: Vec<crate::models::CompletionTriggerDb>,
+}
+
+/// Read the row of a run by its primary key.
+#[cfg(feature = "db")]
+pub(crate) async fn load_terminal_execution(
+    shared: &diesel_async::AsyncPgConnection,
+    exec_id: crate::types::ExecutionId,
+) -> crate::error::HarvestResult<Option<crate::models::WorkflowExecution>> {
+    use crate::cached_stmt::CachePreparedDsl as _;
+    use crate::models::WorkflowExecution;
+    use crate::schema::harvest_workflow_executions::dsl as execs_dsl;
+    use diesel::prelude::*;
+    use diesel_async::RunQueryDsl;
+    let mut shared = shared;
+    execs_dsl::harvest_workflow_executions
+        .find(exec_id.as_uuid())
+        .select(WorkflowExecution::as_select())
+        // A load by primary key has one plan. `first` adds this limit.
+        .limit(1)
+        .cache_prepared()
+        .get_result::<WorkflowExecution>(&mut shared)
+        .await
+        .optional()
+        .map_err(crate::error::database_error)
+}
+
+/// Read the triggers on `workflow_name`.
+#[cfg(feature = "db")]
+pub(crate) async fn load_triggers_for(
+    shared: &diesel_async::AsyncPgConnection,
+    workflow_name: &str,
+) -> crate::error::HarvestResult<Vec<crate::models::CompletionTriggerDb>> {
+    use crate::schema::harvest_completion_triggers::dsl as triggers_dsl;
+    use diesel::prelude::*;
+    use diesel_async::RunQueryDsl;
+    let mut shared = shared;
+    triggers_dsl::harvest_completion_triggers
+        .filter(triggers_dsl::source_workflow_name.eq(workflow_name))
+        .load::<crate::models::CompletionTriggerDb>(&mut shared)
+        .await
+        .map_err(crate::error::database_error)
+}
+
+/// [`evaluate_triggers_for_execution_collecting_with_codecs`] with the reads
+/// of the caller, if any. The effects and their order are the same.
+///
+/// # Errors
+///
+/// Same as [`evaluate_triggers_for_execution_collecting`].
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[cfg(feature = "db")]
+pub(crate) fn evaluate_triggers_with_reads<'a>(
+    conn: &'a mut diesel_async::AsyncPgConnection,
+    exec_id: crate::types::ExecutionId,
+    state: TerminalState,
+    metrics: Option<&'a (dyn crate::telemetry::MetricsRecorder + Send + Sync)>,
+    pending: &'a mut Vec<crate::execution::StartCancelledRun>,
+    codecs: &'a crate::payload_codec::PayloadCodecs,
+    reads: Option<TerminalReads>,
+) -> futures::future::BoxFuture<'a, crate::error::HarvestResult<Vec<DeferredTriggerStart>>> {
     use futures::FutureExt;
     async move {
         use diesel::prelude::*;
-        use crate::cached_stmt::CachePreparedDsl as _;
         use diesel_async::RunQueryDsl;
-        use crate::schema::harvest_completion_triggers::dsl as triggers_dsl;
         use crate::schema::harvest_completion_trigger_fires::dsl as fires_dsl;
-        use crate::schema::harvest_workflow_executions::dsl as execs_dsl;
-        use crate::models::{CompletionTriggerDb, NewCompletionTriggerFireDb, WorkflowExecution, NewCompletionTriggerOutboxDb};
+        use crate::models::{NewCompletionTriggerFireDb, NewCompletionTriggerOutboxDb};
         use crate::execution::{StartWorkflowParams, start_or_load_workflow_execution_collect_with_codecs, check_and_report_unfinished_handlers_batch};
         use crate::types::Priority;
 
         let mut deferred_starts = Vec::new();
 
-        let execution = execs_dsl::harvest_workflow_executions
-            .find(exec_id.as_uuid())
-            .select(WorkflowExecution::as_select())
-            // A load by primary key has one plan. `first` adds this limit.
-            .limit(1)
-            .cache_prepared()
-            .get_result::<WorkflowExecution>(conn)
-            .await
-            .optional()
-            .map_err(crate::error::database_error)?;
+        let (execution, mutex_keys, triggers) = match reads {
+            Some(reads) => (reads.execution, Some(reads.mutex_keys), Some(reads.triggers)),
+            None => (load_terminal_execution(conn, exec_id).await?, None, None),
+        };
 
         let Some(execution) = execution else {
             return Ok(deferred_starts);
@@ -2268,16 +2333,19 @@ pub fn evaluate_triggers_for_execution_collecting_with_codecs<'a>(
         // whole sweep. A no-op when the mutex tables are absent (guarded). The
         // non-terminal nd-block path (issue #603) deliberately does NOT reach
         // this function, so a blocked holder keeps its locks.
-        crate::mutex::sweep_terminal_holder_and_wake(conn, exec_id).await?;
+        match mutex_keys {
+            Some(Some(keys)) => crate::mutex::free_terminal_keys(conn, exec_id, keys).await?,
+            Some(None) => {}
+            None => crate::mutex::sweep_terminal_holder_and_wake(conn, exec_id).await?,
+        }
         if quiet_fork {
             return Ok(deferred_starts);
         }
 
-        let triggers = triggers_dsl::harvest_completion_triggers
-            .filter(triggers_dsl::source_workflow_name.eq(&execution.workflow_name))
-            .load::<CompletionTriggerDb>(conn)
-            .await
-            .map_err(crate::error::database_error)?;
+        let triggers = match triggers {
+            Some(triggers) => triggers,
+            None => load_triggers_for(conn, &execution.workflow_name).await?,
+        };
 
         // Provenance ref for every completion-triggered target start is the
         // triggering (source) execution id (#740).

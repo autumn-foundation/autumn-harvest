@@ -225,14 +225,6 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT "harvest_events"."id", "harvest_events"."workflow_exec_id", "harvest_events"."event_id", "...` | `harvest_events`: Bitmap Heap Scan on `idx_harvest_events_history_page` |
 
-## `load_history_inflated_with_bytes`
-
-Statements: 1. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT "harvest_events"."id", "harvest_events"."workflow_exec_id", "harvest_events"."event_id", "...` | `harvest_events`: Bitmap Heap Scan on `idx_harvest_events_history_page` |
-
 ## `load_history_page`
 
 Statements: 4. Tables with no usable index: none.
@@ -315,6 +307,14 @@ Statements: 1. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT "harvest_events"."id", "harvest_events"."workflow_exec_id", "harvest_events"."event_id", "...` | `harvest_events`: Index Scan on `idx_harvest_events_exec` |
+
+## `load_sized_rows`
+
+Statements: 1. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT "harvest_events"."id", "harvest_events"."workflow_exec_id", "harvest_events"."event_id", "...` | `harvest_events`: Bitmap Heap Scan on `idx_harvest_events_history_page` |
 
 ## `load_stream_chunks`
 
@@ -436,4 +436,3 @@ Statements: 2. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT "harvest_workflow_executions"."search_attrs" FROM "harvest_workflow_executions" WHERE ("ha...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey` |
 | 2 | `UPDATE "harvest_workflow_executions" SET "search_attrs" = $1 WHERE ("harvest_workflow_executions"...` | `harvest_workflow_executions`: Index Scan on `harvest_workflow_executions_pkey`<br>`harvest_workflow_executions`: ModifyTable |
-
