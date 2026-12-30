@@ -97,6 +97,8 @@ pub struct HoldoutScore {
     /// profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_version: Option<OverlayVersion>,
+    /// The revision of the sampling policy that the sweep read.
+    pub revision: u64,
     /// The items that ran.
     pub items: u32,
     /// The items whose answer passed.
@@ -115,6 +117,7 @@ impl HoldoutScore {
     const fn of(report: &SweepReport) -> Self {
         Self {
             overlay_version: report.overlay_version,
+            revision: report.revision,
             items: report.totals.run,
             accepted: report.totals.accepted,
             mean_score: report.totals.mean_score,
@@ -438,6 +441,7 @@ impl Check<'_> {
             candidate: None,
             trial: None,
         };
+        let revision = report.base.as_ref().map(|score| score.revision);
         let base = match base.mean {
             Ok(mean) => mean,
             Err(verdict) => {
@@ -466,6 +470,11 @@ impl Check<'_> {
             .await?;
         report.candidate = candidate.score;
         report.verdict = match candidate.mean {
+            // The policy sets the tools and the scorer of a draw. So two
+            // revisions give two scores that do not compare.
+            Ok(_) if revision != report.candidate.as_ref().map(|score| score.revision) => {
+                HoldoutVerdict::incomplete("the sampling policy changed between the two sweeps")
+            }
             Ok(mean) => verdict_of(base, mean, &trial),
             Err(verdict) => verdict,
         };

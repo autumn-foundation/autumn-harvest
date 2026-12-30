@@ -4037,7 +4037,7 @@ the inactive version `refine:<run>`.
 | `improved` | The candidate has a higher mean score. | The run goes on to the gate. |
 | `shorter` | The scores are equal, and the candidate has a shorter prompt. | The run goes on to the gate. |
 | `not_improved` | Any other two scores. | `held_back` |
-| `incomplete` | A sweep has no fair score, for example after a provider outage. `reason` says why. | `held_back` |
+| `incomplete` | A sweep has no fair score, for example after a provider outage. Or the sampling policy changed between the sweeps. `reason` says why. | `held_back` |
 | `budget_exhausted` | The run spent its budget first. | `budget_exhausted` |
 
 - **Report.** `RefineReport::holdout` holds both scores, both token and

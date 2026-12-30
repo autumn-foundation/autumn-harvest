@@ -20,16 +20,18 @@ use autumn_harvest_agent::refine::{
     agent_refine_info,
 };
 use autumn_harvest_agent::sampling::{
-    SampleStrategy, ScorerRef, SweepInput, SweepItem, SweepItems, SweepReport,
+    InMemorySamplingPolicyStore, SampleStrategy, SamplingPolicy, SamplingPolicyStore, ScorerRef,
+    SweepInput, SweepItem, SweepItems, SweepReport,
 };
 use autumn_harvest_agent::{
     AgentHarness, AutoAdopt, InMemoryOverlayStore, MeshBudget, OverlayPart, OverlayVersion,
     ProfileOverlayStore, Provenance, RefineStatus, sqlite,
 };
 use autumn_harvest_sqlite::{ExecutionFilter, ExecutionId, RunState, SqliteRuntime};
+use futures::FutureExt as _;
 use refine_holdout_suite::{
-    BASE, BETTER, CALL_TOKENS, Editor, HELD, LONGER, Model, SHORTER, WORSE, assert_check, exact,
-    harness, held, items, plain, prompt, source_task,
+    BASE, BETTER, CALL_TOKENS, Editor, HELD, Hook, LONGER, Model, SHORTER, WORSE, assert_check,
+    exact, harness, held, items, plain, prompt, source_task,
 };
 use serde_json::json;
 
@@ -41,6 +43,7 @@ struct Fixture {
     rt: SqliteRuntime,
     harness: AgentHarness,
     store: Arc<InMemoryOverlayStore>,
+    policies: Arc<InMemorySamplingPolicyStore>,
     model: Arc<Model>,
     editor: Arc<Editor>,
 }
@@ -51,7 +54,9 @@ fn fixture(system: &str) -> Fixture {
     let db = dir.path().join("holdout.db");
     let model = Arc::new(Model::default());
     let editor = Editor::new(system);
-    let base = harness(KIND, &model, &editor);
+    let policies = Arc::new(InMemorySamplingPolicyStore::new());
+    let base = harness(KIND, &model, &editor)
+        .sampling_policies(Arc::clone(&policies) as Arc<dyn SamplingPolicyStore>);
     let store = Arc::new(InMemoryOverlayStore::new(Arc::new(base.clone())));
     let harness = base
         .refine_sources(Arc::new(sqlite::Sources::open(&db)))
@@ -63,6 +68,7 @@ fn fixture(system: &str) -> Fixture {
         rt,
         harness,
         store,
+        policies,
         model,
         editor,
     }
@@ -265,6 +271,28 @@ async fn a_provider_outage_is_no_score() {
     assert!(check.base.is_some() && check.trial.is_some());
     let events = f.rt.load_history(exec).unwrap();
     replay(f.harness.clone(), events, exec).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_change_between_the_sweeps_is_no_comparison() {
+    let mut f = fixture(BETTER);
+    let policies = Arc::clone(&f.policies);
+    *f.model.between.lock().unwrap() = Some(Hook(Box::new(move || {
+        policies
+            .set(KIND, &SamplingPolicy::default(), "ops@example.com")
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+    })));
+    let (_, report) = f.report().await;
+    assert_eq!(report.status, RefineStatus::HeldBack, "{report:?}");
+    let check = report.holdout.unwrap();
+    let HoldoutVerdict::Incomplete { reason } = &check.verdict else {
+        panic!("{check:?}");
+    };
+    assert!(reason.contains("policy changed"), "{reason}");
+    assert_eq!(check.base.unwrap().revision, 0);
+    assert_eq!(check.candidate.unwrap().revision, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

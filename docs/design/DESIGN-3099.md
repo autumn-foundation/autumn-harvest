@@ -119,6 +119,7 @@ How can the check pass a bad overlay, or do harm? Each failure has a guard.
 | The loop fits the overlay to the items. | No stage request holds an item. A test reads each context. |
 | An operator activates a version between the two sweeps. | Both sweeps pin a version. The gate then ends as `superseded`. |
 | An outage makes the base look bad. | A faulted row gives `incomplete`. |
+| The sampling policy changes between the two sweeps. | Both scores hold the policy revision. Two revisions give `incomplete`. |
 | The budget cuts one side short. | A sweep that used its whole cap gives `budget_exhausted`. |
 | A held-out draw writes with an overlay that nobody approved. | The draws keep only `probe_effects`. |
 | The check stores a version, and the gate stores it again. | `adopt_trial` uses the version of the check. |

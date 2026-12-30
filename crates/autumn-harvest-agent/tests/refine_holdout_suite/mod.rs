@@ -73,6 +73,15 @@ fn text_of(request: &ChatRequest, role: ChatRole) -> String {
         .collect()
 }
 
+/// A change that a test makes between the two sweeps.
+pub struct Hook(pub Box<dyn FnOnce() + Send>);
+
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
+    }
+}
+
 /// A model that answers each held-out item from the system prompt.
 #[derive(Debug, Default)]
 pub struct Model {
@@ -81,6 +90,8 @@ pub struct Model {
     pub down: AtomicBool,
     /// Ask for the write tool before the answer of each held-out item.
     pub pays: AtomicBool,
+    /// Called once, after the base answered each held-out item.
+    pub between: Mutex<Option<Hook>>,
     /// The runs of the write tool.
     pub paid: Arc<AtomicUsize>,
 }
@@ -108,6 +119,11 @@ impl AgentModel for Model {
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         self.requests.lock().unwrap().push(request.clone());
+        if self.held_out().len() == items().len()
+            && let Some(hook) = self.between.lock().unwrap().take()
+        {
+            (hook.0)();
+        }
         let system = text_of(request, ChatRole::System);
         let user = text_of(request, ChatRole::User);
         let answered = request
