@@ -334,6 +334,7 @@ impl SqliteRuntime {
                 worker_build: &self.worker_build,
                 task_outcomes: self.task_outcomes.as_deref(),
                 shard_label,
+                fairness_key: config.fairness_key.as_deref(),
                 write_ledger: self.write_ledger.as_ref(),
                 progress,
             };
@@ -346,6 +347,7 @@ impl SqliteRuntime {
                 &self.activities,
                 false,
                 self.claim_sync,
+                None,
             );
             match deadline {
                 Some((at, _)) => {

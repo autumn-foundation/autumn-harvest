@@ -83,6 +83,10 @@ Three cases keep the sync on a claim:
   a frame that the file can lose must not reach a replica.
 - A file that is not in WAL mode.
 
+The eager activity start writes `RUNNING` in the cycle transaction, which is
+synced. So it needs none of this argument. A task that goes to the queue
+still takes the claim above.
+
 **The task index.** It holds the same rows as the index that it replaces,
 and its first column is the same. So each statement that the old index
 served still has an index. The schema builds it with
@@ -174,6 +178,8 @@ again.
   same result as the cache with more code.
 - **Skip the claim transaction.** A task would never show `RUNNING`. An
   operator reads that state, and a dropped drive is reclaimed through it.
+  The eager activity start keeps that state. It moves the write into the
+  cycle transaction, so only the extra commits go.
 - **`synchronous = NORMAL` for every commit.** A power loss could then
   drop a committed result. That breaks the durability claim.
 - **Check the cache with a row count.** The count reads each index entry
@@ -194,6 +200,10 @@ again.
   restores `FULL`.
 - `a_cached_statement_is_not_compiled_again_on_a_bind` guards the plan
   guarantee.
+- `a_sequential_run_opens_no_claim_and_no_start_transaction` counts the
+  transactions of an eager run, and
+  `a_crash_before_the_body_runs_it_again_after_the_reopen` opens its file
+  as a crash leaves it.
 - `the_claim_seeks_the_first_pending_task_and_sorts_nothing` guards the
   plan of the claim.
 - `a_lent_matcher_returns_its_events_unchanged` and

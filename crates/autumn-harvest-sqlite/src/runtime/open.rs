@@ -418,6 +418,7 @@ impl SqliteRuntime {
             worker_labels: std::sync::Arc::default(),
             write_ledger: None,
             write_ledger_stream: autumn_harvest::write_ledger::LEDGER_STREAM,
+            eager_activity_start: true,
             cost_hold: None,
             breaker_policies: HashMap::new(),
             breakers: std::sync::Arc::default(),
@@ -806,6 +807,29 @@ impl SqliteRuntime {
             self.history_cache.drop_residents();
         }
         self.resident_workflows = enabled;
+    }
+
+    /// Whether a cycle can start its first task in its own transaction.
+    #[must_use]
+    pub const fn eager_activity_start(&self) -> bool {
+        self.eager_activity_start
+    }
+
+    /// Start the first task of a cycle in the transaction of the cycle, or
+    /// not. `WorkerConfig::with_eager_activity_start` sets it on Postgres.
+    ///
+    /// On by default. The cycle writes the task `RUNNING` and appends its
+    /// `ActivityStarted`. The drain of the same drive then runs the body with
+    /// no claim and no start transaction. The history is the same either way.
+    ///
+    /// A cycle starts at most one task, and only the one that the next claim
+    /// would take. A task that needs a gate of the claim goes to the queue.
+    /// `autumn_harvest::eager_start` names those gates. They are a
+    /// concurrency key, a rate limit, a fairness key, a session, `requires`,
+    /// a circuit breaker and an attempt timeout under one second. A held
+    /// task, a fork and a decision of another process use the queue too.
+    pub const fn set_eager_activity_start(&mut self, on: bool) {
+        self.eager_activity_start = on;
     }
 
     /// Set the stored-history byte cap per run (issue #2023). `None` removes

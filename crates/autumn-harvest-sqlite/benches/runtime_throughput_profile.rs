@@ -24,6 +24,8 @@
 //! - `SQLITE_THROUGHPUT_MODE` (default `blocked`): `blocked` starts a run and
 //!   drives it with `run_until_blocked`. `idle` starts every run, then drives
 //!   the fleet with `run_until_idle`.
+//! - `SQLITE_THROUGHPUT_EAGER` (default `1`): `0` turns the eager activity
+//!   start off, so each activity costs a claim and a start transaction.
 //!
 //! See `docs/performance-sqlite-hot-path.md` for the measured results.
 
@@ -98,12 +100,15 @@ fn main() {
     let db = std::env::var("SQLITE_THROUGHPUT_DB").unwrap_or_else(|_| "memory".to_string());
     let mode = std::env::var("SQLITE_THROUGHPUT_MODE").unwrap_or_else(|_| "blocked".to_string());
 
+    let eager = env_usize("SQLITE_THROUGHPUT_EAGER", 1) != 0;
+
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .expect("current-thread runtime");
 
     let (mut engine, path) = open_engine(&db);
+    engine.set_eager_activity_start(eager);
     engine.register_workflow(&order_workflow_info());
     for name in ACTIVITY_NAMES {
         engine.register_activity_raw(name, ActivitySpec::new(1, |input: Value| Ok(input)));
@@ -158,7 +163,7 @@ fn main() {
     let rate = runs / elapsed.as_secs_f64().max(f64::EPSILON);
     println!(
         "sqlite_runtime_throughput_profile: db={} mode={mode} workflows={workflows} \
-         activities={activities}",
+         activities={activities} eager={eager}",
         if db == "memory" { "memory" } else { "file" },
     );
     println!(

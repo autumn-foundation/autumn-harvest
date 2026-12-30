@@ -4100,7 +4100,8 @@ This backend assumes **one writer process** against **one** SQLite file:
 - **`BEGIN IMMEDIATE` replaces `SELECT … FOR UPDATE SKIP LOCKED`.** A task claim
   takes SQLite's database-level write lock up front, selects the oldest ready
   task, and flips it to `RUNNING`. Under the single-writer assumption this is
-  exactly-once by construction — no two claimers race.
+  exactly-once by construction — no two claimers race. Most activities need no
+  claim at all, as [the next section](#the-eager-activity-start) describes.
 - **Polling replaces `LISTEN`/`NOTIFY`** (see [§7](#7-the-drive-model)).
   The progress streams, the execution event stream and the change stream
   of the plugin use an in-process hub instead. It reaches the readers of the writer process only
@@ -4119,6 +4120,44 @@ returns a `RUNNING` task to `PENDING`, so the file after a reopen is the same
 with that commit or without it. The next synced commit also syncs the claim.
 A file opened with `open_replicated` syncs each claim too.
 [ADR 0019](adr/0019-sqlite-drive-path.md) gives the argument.
+
+### The eager activity start
+
+A decision cycle can start its first activity in its own transaction. The
+cycle writes the task `RUNNING` and appends `ActivityStarted` after
+`ActivityScheduled`. The drain of the same drive then runs the body at once.
+There is no claim transaction and no start transaction. One activity of a
+sequential run costs two transactions, the cycle and the result. Both are
+synced.
+
+```text
+queue form   cycle ─► claim ─► start ─► body ─► result ─► empty claim
+eager form   cycle ────────────────────► body ─► result
+```
+
+- **At most one task of a cycle starts.** It is the task that the next claim
+  would take. An older ready task of the run goes first. The other tasks of a
+  fan-out stay `PENDING`, and the claim takes them in order.
+- **A task that needs a gate goes to the queue.** The gates are a
+  concurrency key, a rate limit, a fairness key, a session, `requires`, a
+  circuit breaker and an attempt timeout under one second. The rule is
+  `autumn_harvest::eager_start`, which Postgres uses too.
+- **These also use the queue:** a paused activity type or queue, a cost hold,
+  a queue that this runtime does not serve, an activity with no registered
+  body, a fork, and a decision that another process made.
+- **The history is the same.** Each event and its order match the queue form,
+  so a run can change between the two forms at any cycle.
+- **A crash before the body** leaves a `RUNNING` task with a start, as a crash
+  after a start does in the queue form. The next open puts it back. The body
+  then runs with a second `ActivityStarted` and the same attempt number, and
+  `ctx.earlier_starts()` reads 1. A drive that ends early leaves the task to
+  the next drive of the run in the same way.
+
+It is on by default. `rt.set_eager_activity_start(false)` turns it off. The
+plugin sets it from `WorkerConfig::with_eager_activity_start`, so one setting
+drives both backends.
+[`performance-sqlite-hot-path.md`](performance-sqlite-hot-path.md) has the
+measured costs.
 
 ### What the runtime keeps in memory
 
