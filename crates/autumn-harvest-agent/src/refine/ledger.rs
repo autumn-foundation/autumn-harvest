@@ -186,6 +186,12 @@ pub enum RefineError {
         /// Why.
         reason: String,
     },
+    /// The held-out check cannot run (issue #3099).
+    #[error("the held-out check cannot run: {reason}")]
+    HoldoutRefused {
+        /// Why.
+        reason: String,
+    },
     /// A count does not match the identity.
     #[error(
         "the refine ledger breaks its identity: {sessions} sessions of {expected_sessions}, {probes} probes of {expected_probes}"
@@ -218,6 +224,7 @@ impl RefineError {
             Self::SourceOtherKind { .. } => "RefineSourceOtherKind",
             Self::SourceNotReplayable { .. } => "RefineSourceNotReplayable",
             Self::SourceOverCeilings { .. } => "RefineSourceOverCeilings",
+            Self::HoldoutRefused { .. } => "RefineHoldoutRefused",
             Self::BudgetIdentity { .. } => "RefineBudgetIdentity",
             Self::Stage(_) => "RefineStageFailed",
         }

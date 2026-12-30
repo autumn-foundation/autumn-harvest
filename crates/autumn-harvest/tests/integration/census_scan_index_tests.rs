@@ -571,7 +571,7 @@ async fn pending_signal_reads_keep_the_partial_index() {
 
     let log = record_statements(&mut conn);
     let exec_id = ExecutionId::new();
-    autumn_harvest::signal::has_pending_signals(&mut conn, exec_id)
+    autumn_harvest::signal::has_pending_signals(&conn, exec_id)
         .await
         .expect("has_pending_signals");
     let exists = take_statement(&log, "SELECT EXISTS");

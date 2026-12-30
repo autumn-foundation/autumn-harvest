@@ -58,6 +58,10 @@ pub struct OverlayRead {
     pub kind: String,
     /// The profile that the run read recorded.
     pub profile: AgentProfile,
+    /// The stored version to apply in place of the active one (issue
+    /// #3099). `None` reads the active version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<OverlayVersion>,
 }
 
 /// The profile of one op: `base` with no version, or the applied profile
@@ -139,6 +143,9 @@ impl AgentHarness {
     /// The op read of `request`: the run profile with the active overlay
     /// applied, and its version (issue #2372).
     ///
+    /// A request that names a version reads that version, active or not
+    /// (issue #3099). It applies under the same checks.
+    ///
     /// With no active version, it returns the run profile and no version.
     /// The version must validate under the harness profile of the kind, as
     /// [`OverlayValidator`](super::overlay_store::OverlayValidator) checks
@@ -153,10 +160,11 @@ impl AgentHarness {
     /// # Errors
     ///
     /// Returns a non-retryable activity error when the overlay does not
-    /// apply. That error names the version. A kind with no harness profile
-    /// and a corrupt row also give a non-retryable error. A store failure
-    /// gives a retryable error. So does a worker with no store, because the
-    /// run read found one. Another worker can then take the retry.
+    /// apply. That error names the version. A kind with no harness profile,
+    /// a named version that the kind does not have, and a corrupt row also
+    /// give a non-retryable error. A store failure gives a retryable error.
+    /// So does a worker with no store, because the run read found one.
+    /// Another worker can then take the retry.
     pub async fn overlaid_profile(&self, request: &OverlayRead) -> Result<ProfileRead, String> {
         let kind = request.kind.as_str();
         let kind_name = truncate(kind, MAX_NAME_LEN);
@@ -177,7 +185,16 @@ impl AgentHarness {
             }
             err => refused("OverlayReadFailed", err.to_string()),
         };
-        let active = store.active(kind).await.map_err(read)?;
+        let active = match request.version {
+            None => store.active(kind).await.map_err(read)?,
+            Some(version) => Some(
+                store
+                    .get(kind, version)
+                    .await
+                    .map_err(read)?
+                    .ok_or_else(|| read(OverlayStoreError::UnknownVersion { version }))?,
+            ),
+        };
         let policy = match active {
             Some(_) => store.policy(kind).await.map_err(read)?.policy,
             None => crate::refine::policy::RefinePolicy::default(),
@@ -354,6 +371,7 @@ mod tests {
         OverlayRead {
             kind: "support".to_owned(),
             profile,
+            version: None,
         }
     }
 
@@ -425,6 +443,52 @@ mod tests {
         let harness = deployed(AgentProfile::new("support"), &writable).await;
         let err = harness.overlaid_profile(&request(run)).await.unwrap_err();
         assert!(err.contains("v1") && err.contains("read_only"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_named_version_applies_in_place_of_the_active_one() {
+        let guarded = |text: &str| ProfileOverlay {
+            guardrails: Some(text.to_owned()),
+            ..ProfileOverlay::default()
+        };
+        let harness = deployed(AgentProfile::new("support"), &guarded("Active.")).await;
+        let store = harness.overlays().unwrap();
+        let candidate = store
+            .put(
+                "support",
+                &guarded("Candidate."),
+                crate::Provenance::operator("ops"),
+            )
+            .await
+            .unwrap();
+        let named = |version| OverlayRead {
+            version,
+            ..request(AgentProfile::new("support"))
+        };
+        let read = harness
+            .overlaid_profile(&named(Some(candidate)))
+            .await
+            .unwrap();
+        assert_eq!(read.overlay_version, Some(candidate));
+        assert!(read.profile.system.unwrap().contains("Candidate."));
+        let missing = named(OverlayVersion::new(9));
+        let err = harness.overlaid_profile(&missing).await.unwrap_err();
+        assert!(err.contains("no overlay version v9"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_named_version_applies_under_the_ceilings() {
+        let steps = ProfileOverlay {
+            max_steps: Some(40),
+            ..ProfileOverlay::default()
+        };
+        let harness = deployed(AgentProfile::new("support").max_steps(20), &steps).await;
+        let named = OverlayRead {
+            version: OverlayVersion::new(1),
+            ..request(AgentProfile::new("support").max_steps(20))
+        };
+        let err = harness.overlaid_profile(&named).await.unwrap_err();
+        assert!(err.contains("v1") && err.contains("max_steps"), "{err}");
     }
 
     #[tokio::test]

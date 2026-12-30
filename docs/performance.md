@@ -76,6 +76,11 @@ saturated-activity gate.
   of 10,153 claim statements, and the `throughput` cell gains 1.17 times.
   See [the lean claim tier](performance-claim-lean-tier.md) and
   [Lean claim](operations/claim-lean.md).
+* **Each transaction of a task takes three round trips.** `BEGIN` goes out
+  with the reads, the writes share one pipeline, and `COMMIT` goes out alone.
+  A terminal decision took 16, an activity completion 9. A default worker
+  gains 1.55 times at 1 ms of round trip and 1.20 times on loopback. See
+  [three round trips](performance-decision-round-trips.md).
 * **One claim takes every free slot, up to eight, and a second claim loop
   runs on demand.** Two loops used to split one batch into two statements. A
   short read of new events also keeps its cached plan now. A default
@@ -3319,6 +3324,12 @@ standalone note rather than part of the claim-path attribution table above:
   sends in one statement, and the low-risk poll-tick scanners stay
   prepared (`throughput` 71.8 to 78.5 workflows/s, the median of six
   alternating pairs, `pg_stat_statements`).
+* [`docs/performance-decision-round-trips.md`](performance-decision-round-trips.md)
+  — each statement of a task transaction waited for the reply of the one
+  before. The reads now go out with `BEGIN`, and the writes share one
+  pipeline (round trips of a terminal decision 16 to 3, an activity
+  completion 9 to 3, an activity start 7 to 3, a scheduling decision 6 to 3,
+  statement log behind a delay proxy).
 * [`docs/performance-worker-task-stats-prune.md`](performance-worker-task-stats-prune.md)
   — each worker heartbeat ran `prune_worker_task_stats` as a sequential scan
   that parsed every cohort key. The prune now states the retention bound that

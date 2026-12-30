@@ -72,6 +72,7 @@ below it.
 | `cargo xtask dev flake-rerun` | `xtask/src/dev/flake_rerun.rs` | `scripts/flake-rerun.sh` |
 | `cargo xtask dev run-standalone-chapter` | `xtask/src/dev/run_standalone_chapter.rs` | `scripts/run-standalone-chapter.sh` |
 | `cargo xtask dev run-mixed-version-smoke` | `xtask/src/dev/run_mixed_version_smoke.rs` | `scripts/run-mixed-version-smoke.sh` |
+| `cargo xtask dev clean-room-cli` | `xtask/src/dev/clean_room_cli.rs` | — (new) |
 | `cargo xtask dev clean-room-getting-started` | `xtask/src/dev/clean_room_getting_started.rs` | `scripts/clean-room-getting-started.sh` |
 | `cargo xtask dev clean-room-migrate` | `xtask/src/dev/clean_room_migrate.rs` | — (new) |
 | `cargo xtask dev clean-room-upgrade` | `xtask/src/dev/clean_room_upgrade.rs` | — (new) |

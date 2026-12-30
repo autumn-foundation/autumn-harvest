@@ -39,7 +39,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use autumn_harvest_sqlite::SqliteReader;
@@ -461,10 +461,7 @@ impl ChangeFeed {
     /// control file. A standby process polls the control file until its
     /// takeover. The handler awaits the first read of each file, so a
     /// change after the answer counts.
-    pub(crate) async fn of_fleet(
-        control: Arc<OnceLock<HarvestSqlite>>,
-        fleet: HarvestFleet,
-    ) -> Self {
+    pub(crate) async fn of_fleet(control: Arc<super::ControlCell>, fleet: HarvestFleet) -> Self {
         let signal = Arc::new(WorkflowChangeSignal::default());
         let hub = control
             .get()
@@ -522,7 +519,7 @@ impl Drop for ChangeFeed {
 /// The poll loop of one unscoped stream.
 struct Watch {
     signal: Arc<WorkflowChangeSignal>,
-    control: Arc<OnceLock<HarvestSqlite>>,
+    control: Arc<super::ControlCell>,
     control_hub: Arc<Mutex<Option<ChangeSubscription>>>,
     files: Weak<FeedFiles>,
     fleet: HarvestFleet,

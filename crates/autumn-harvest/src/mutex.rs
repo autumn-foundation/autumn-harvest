@@ -543,11 +543,13 @@ mod db_ops {
     ///
     /// # Errors
     /// Returns `HarvestError` if the database query fails.
-    pub async fn table_present(conn: &mut AsyncPgConnection) -> HarvestResult<bool> {
+    pub async fn table_present(conn: &AsyncPgConnection) -> HarvestResult<bool> {
+        // A shared reference lets a completion pipeline this read.
+        let mut shared = conn;
         let exists: TableExists =
             diesel::sql_query("SELECT to_regclass('harvest_mutex_locks') IS NOT NULL AS present")
                 .cache_prepared()
-                .get_result(conn)
+                .get_result(&mut shared)
                 .await
                 .map_err(database_error)?;
         Ok(exists.present)
@@ -934,12 +936,42 @@ mod db_ops {
         if !table_present(conn).await? {
             return Ok(());
         }
-        let rows: Vec<PartKeyRow> = diesel::sql_query(terminal_keys_for_holder_stmt())
+        let keys = load_terminal_keys(conn, exec_id).await?;
+        free_terminal_keys(conn, exec_id, keys).await
+    }
+
+    /// The locks and the waiter rows of a run that ends.
+    pub struct TerminalKeys(Vec<PartKeyRow>);
+
+    /// The key read of [`sweep_terminal_holder_and_wake`]. The mutex tables
+    /// must exist, see [`table_present`].
+    ///
+    /// # Errors
+    /// Returns `HarvestError` if the database query fails.
+    pub async fn load_terminal_keys(
+        shared: &AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<TerminalKeys> {
+        let mut shared = shared;
+        diesel::sql_query(terminal_keys_for_holder_stmt())
             .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
             .cache_prepared()
-            .load(conn)
+            .load(&mut shared)
             .await
-            .map_err(database_error)?;
+            .map(TerminalKeys)
+            .map_err(database_error)
+    }
+
+    /// The writes of [`sweep_terminal_holder_and_wake`]. With no key it sends
+    /// nothing.
+    ///
+    /// # Errors
+    /// Returns `HarvestError` if a database query fails.
+    pub async fn free_terminal_keys(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+        TerminalKeys(rows): TerminalKeys,
+    ) -> HarvestResult<()> {
         let (held, waits): (Vec<PartKeyRow>, Vec<PartKeyRow>) =
             rows.into_iter().partition(|row| row.part == 0);
         let freed = free_held_keys(conn, exec_id, held.into_iter().map(|r| r.lock_key)).await?;
@@ -973,6 +1005,8 @@ mod db_ops {
     }
 }
 
+#[cfg(feature = "db")]
+pub(crate) use db_ops::{TerminalKeys, free_terminal_keys, load_terminal_keys};
 #[cfg(feature = "db")]
 pub use db_ops::{
     delete_waiters_for_holder, holder_holds_any_mutex, is_grantable_head,

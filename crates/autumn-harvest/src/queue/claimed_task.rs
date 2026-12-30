@@ -53,7 +53,7 @@ pub fn activity_row_output(
 ///
 /// Returns [`crate::error::HarvestError::Database`] on update failure.
 pub async fn complete_claimed_task(
-    conn: &mut AsyncPgConnection,
+    conn: &AsyncPgConnection,
     claim: &TaskClaim,
     output: serde_json::Value,
 ) -> HarvestResult<ClaimWrite> {
@@ -68,7 +68,7 @@ pub async fn complete_claimed_task(
 ///
 /// Returns [`crate::error::HarvestError::Database`] on update failure.
 pub async fn fail_claimed_task(
-    conn: &mut AsyncPgConnection,
+    conn: &AsyncPgConnection,
     claim: &TaskClaim,
     error: &str,
 ) -> HarvestResult<ClaimWrite> {

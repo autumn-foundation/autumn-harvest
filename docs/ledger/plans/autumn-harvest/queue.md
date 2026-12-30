@@ -258,6 +258,14 @@ Statements: 2. Tables with no usable index: none.
 | 1 | `WITH fence AS MATERIALIZED ( SELECT 1 AS ok FROM harvest_shard_generation g LEFT JOIN unnest($13:...` | `harvest_activity_pauses`: Bitmap Heap Scan on `harvest_activity_pauses_pkey`<br>`harvest_build_compat`: Bitmap Heap Scan on `harvest_build_compat_build_id_compatible_with_key`<br>`harvest_queue_pauses`: Bitmap Heap Scan on `harvest_queue_pauses_pkey`<br>`harvest_rate_limit_buckets`: Index Scan on `harvest_rate_limit_buckets_pkey`<br>`harvest_shard_generation`: full scan of index `harvest_shard_generation_pkey`<br>`harvest_task_queue`: Index Scan on `idx_harvest_tq_claim_seek`<br>`harvest_workers`: Index Scan on `harvest_workers_pkey`<br>`harvest_workflow_executions`: full scan of partial index `idx_harvest_we_canary_order`<br>`harvest_workflow_executions`: full scan of partial index `idx_harvest_we_paused` |
 | 2 | `WITH worker_info AS ( SELECT COALESCE((SELECT labels FROM harvest_workers WHERE worker_id = $1), ...` | `harvest_activity_pauses`: Bitmap Heap Scan on `harvest_activity_pauses_pkey`<br>`harvest_build_compat`: Bitmap Heap Scan on `harvest_build_compat_build_id_compatible_with_key`<br>`harvest_queue_pauses`: Bitmap Heap Scan on `harvest_queue_pauses_pkey`<br>`harvest_rate_limit_buckets`: Index Scan on `harvest_rate_limit_buckets_pkey`<br>`harvest_task_queue`: Index Scan on `idx_harvest_tq_claim_seek`<br>`harvest_workers`: Index Scan on `harvest_workers_pkey`<br>`harvest_workflow_executions`: full scan of partial index `idx_harvest_we_canary_order`<br>`harvest_workflow_executions`: full scan of partial index `idx_harvest_we_paused` |
 
+## `finish_wake`
+
+Statements: 1. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `UPDATE harvest_task_queue SET wake_requested = TRUE WHERE workflow_exec_id = $1 AND task_type = '...` | `harvest_task_queue`: ModifyTable<br>`harvest_task_queue`: full scan of partial index `idx_harvest_tq_running_started` |
+
 ## `force_retry_activity_now`
 
 Statements: 2. Tables with no usable index: none.
@@ -266,112 +274,6 @@ Statements: 2. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT "harvest_task_queue"."id", "harvest_task_queue"."queue_name", "harvest_task_queue"."task_t...` | `harvest_task_queue`: Index Scan on `idx_harvest_tq_workflow` |
 | 2 | `UPDATE "harvest_task_queue" SET "scheduled_at" = clock_timestamp() WHERE ((("harvest_task_queue"....` | `harvest_task_queue`: ModifyTable<br>`harvest_task_queue`: full scan of partial index `idx_harvest_tq_claim_seek` |
-
-## `insert_task_rows`
-
-Statements: 99. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 2 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 3 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 4 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 5 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 6 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 7 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 8 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 9 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 10 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 11 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 12 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 13 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 14 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 15 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 16 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 17 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 18 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 19 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 20 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 21 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 22 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 23 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 24 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 25 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 26 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 27 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 28 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 29 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 30 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 31 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 32 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 33 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 34 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 35 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 36 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 37 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 38 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 39 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 40 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 41 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 42 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 43 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 44 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 45 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 46 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 47 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 48 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 49 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 50 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 51 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 52 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 53 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 54 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 55 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 56 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 57 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 58 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 59 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 60 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 61 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 62 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 63 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 64 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 65 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 66 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 67 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 68 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 69 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 70 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 71 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 72 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 73 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 74 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 75 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 76 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 77 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 78 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 79 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 80 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 81 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 82 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 83 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 84 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 85 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 86 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 87 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 88 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 89 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 90 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 91 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 92 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 93 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 94 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 95 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 96 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 97 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 98 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
-| 99 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
 
 ## `invalidate_capability_miss_evidence_for_worker`
 
@@ -388,6 +290,14 @@ Statements: 1. Tables with no usable index: none.
 | # | Statement | Access |
 |---|---|---|
 | 1 | `SELECT "harvest_task_queue"."id" FROM "harvest_task_queue" WHERE ((((("harvest_task_queue"."id" =...` | `harvest_task_queue`: full scan of partial index `idx_harvest_tq_running_started` |
+
+## `load_already_due`
+
+Statements: 1. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `SELECT id, queue_name, scheduled_at, priority, task_type FROM harvest_task_queue WHERE workflow_e...` | `harvest_task_queue`: Index Scan on `idx_harvest_tq_owner_order` |
 
 ## `lock_claim_for_update`
 
@@ -429,7 +339,7 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `WITH paused AS MATERIALIZED ( SELECT COALESCE(array_agg(queue_name), ARRAY[]::text[]) AS names FR...` | `harvest_queue_pauses`: Bitmap Heap Scan on `harvest_queue_pauses_pkey`<br>`harvest_task_queue`: Index Scan on `idx_harvest_tq_owner_order`<br>`harvest_task_queue`: Index Scan on `idx_harvest_tq_owner_scan`<br>`harvest_workflow_executions`: full scan of partial index `idx_harvest_we_paused` |
 
-## `park_workflow_task_inner`
+## `park_statement`
 
 Statements: 3. Tables with no usable index: none.
 
@@ -607,6 +517,112 @@ Statements: 1. Tables with no usable index: `harvest_rate_limit_buckets`.
 |---|---|---|
 | 1 | `SELECT key, COALESCE(CASE WHEN harvest_rate_limit_buckets.override_expires_at > NOW() THEN harves...` | `harvest_rate_limit_buckets`: no usable index |
 
+## `send_task_rows`
+
+Statements: 99. Tables with no usable index: none.
+
+| # | Statement | Access |
+|---|---|---|
+| 1 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 2 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 3 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 4 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 5 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 6 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 7 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 8 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 9 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 10 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 11 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 12 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 13 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 14 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 15 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 16 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 17 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 18 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 19 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 20 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 21 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 22 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 23 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 24 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 25 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 26 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 27 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 28 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 29 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 30 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 31 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 32 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 33 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 34 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 35 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 36 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 37 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 38 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 39 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 40 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 41 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 42 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 43 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 44 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 45 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 46 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 47 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 48 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 49 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 50 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 51 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 52 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 53 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 54 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 55 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 56 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 57 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 58 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 59 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 60 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 61 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 62 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 63 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 64 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 65 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 66 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 67 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 68 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 69 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 70 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 71 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 72 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 73 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 74 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 75 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 76 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 77 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 78 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 79 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 80 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 81 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 82 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 83 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 84 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 85 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 86 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 87 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 88 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 89 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 90 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 91 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 92 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 93 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 94 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 95 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 96 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 97 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 98 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+| 99 | `INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "activity_...` | `harvest_task_queue`: ModifyTable |
+
 ## `session_has_other_live_tasks`
 
 Statements: 1. Tables with no usable index: none.
@@ -692,15 +708,6 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `WITH debited AS ( UPDATE harvest_rate_limit_buckets SET tokens = LEAST(COALESCE(CASE WHEN harvest...` | `harvest_rate_limit_buckets`: Index Scan on `harvest_rate_limit_buckets_pkey`<br>`harvest_rate_limit_buckets`: ModifyTable |
 
-## `wake_workflow_task`
-
-Statements: 2. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT id, queue_name, scheduled_at, priority, task_type FROM harvest_task_queue WHERE workflow_e...` | `harvest_task_queue`: Index Scan on `idx_harvest_tq_owner_order` |
-| 2 | `UPDATE harvest_task_queue SET wake_requested = TRUE WHERE workflow_exec_id = $1 AND task_type = '...` | `harvest_task_queue`: ModifyTable<br>`harvest_task_queue`: full scan of partial index `idx_harvest_tq_running_started` |
-
 ## `write_heartbeat`
 
 Statements: 2. Tables with no usable index: none.
@@ -709,4 +716,3 @@ Statements: 2. Tables with no usable index: none.
 |---|---|---|
 | 1 | `UPDATE "harvest_task_queue" SET "last_heartbeat_at" = clock_timestamp() - make_interval(secs => $...` | `harvest_task_queue`: ModifyTable<br>`harvest_task_queue`: full scan of partial index `idx_harvest_tq_running_started` |
 | 2 | `UPDATE "harvest_task_queue" SET "last_heartbeat_at" = clock_timestamp() - make_interval(secs => $...` | `harvest_task_queue`: ModifyTable<br>`harvest_task_queue`: full scan of partial index `idx_harvest_tq_running_started` |
-

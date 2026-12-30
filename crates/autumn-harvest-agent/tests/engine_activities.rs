@@ -446,6 +446,7 @@ fn the_engine_registration_builds() {
         "agent_refine_select",
         "agent_refine_adopt",
         "agent_refine_decide",
+        "agent_refine_trial",
     ];
     let (core, steps) = names.split_at(names.len() - refine_steps.len() * refine);
     assert_eq!(steps, &refine_steps[..refine_steps.len() * refine]);

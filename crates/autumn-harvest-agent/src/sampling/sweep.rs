@@ -7,6 +7,8 @@
 //! - The sweep reads the profile and the policy, and admits the strategy
 //!   and the scorer before the first model call. Each child reads them
 //!   again. A child that reads another configuration stops the sweep.
+//! - An [`OverlayPin`] fixes the overlay of the sweep and of each child. So
+//!   a sweep can score a stored version that is not active.
 //! - [`sweep_plan`](super::sweep_plan) splits the policy cap between the
 //!   items and their draws.
 //! - The items share one token budget. Each wave splits the rest with
@@ -32,7 +34,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::admit::{Refusal, SampleStep, SweepPlan, sample_step, sweep_plan};
-use super::draws::{read_policy, read_profile_versioned};
+use super::draws::{OverlayPin, read_policy, read_profile_versioned};
 use super::policy::{SamplingPolicy, ScorerRef};
 use super::sample::{
     OpSample, SAMPLE_WORKFLOW_NAME, SampleInput, SampleOutcome, SampleReport, SampleStop,
@@ -197,6 +199,11 @@ pub struct SweepInput {
     /// rule. `None` keeps the bytes of a caller with no opt-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reversibility: Option<crate::reversibility::RevMode>,
+    /// The overlay to apply in place of the active one (issue #3099).
+    /// `None` applies the active version. Each item gets the same pin, so an
+    /// activation during the sweep does not stop it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<OverlayPin>,
 }
 
 impl SweepInput {
@@ -219,6 +226,7 @@ impl SweepInput {
             read_only: false,
             allowed_effects: None,
             reversibility: None,
+            overlay: None,
         }
     }
 
@@ -235,6 +243,22 @@ impl SweepInput {
     #[must_use]
     pub const fn max_total_tokens(mut self, max: u32) -> Self {
         self.max_total_tokens = Some(max);
+        self
+    }
+
+    /// Apply the stored overlay `version` in place of the active one (issue
+    /// #3099). The version need not be active. It applies under the ceilings
+    /// of the refine policy of the kind.
+    #[must_use]
+    pub const fn overlay(mut self, version: OverlayVersion) -> Self {
+        self.overlay = Some(OverlayPin::Version(version));
+        self
+    }
+
+    /// Apply no overlay, also when a version is active (issue #3099).
+    #[must_use]
+    pub const fn bare_profile(mut self) -> Self {
+        self.overlay = Some(OverlayPin::Bare);
         self
     }
 }
@@ -291,6 +315,11 @@ pub struct SweepRow {
     /// child. `None` is the bare profile, or no child report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_version: Option<OverlayVersion>,
+    /// Whether a draw or its score failed, or no scorer could read an answer
+    /// (issue #3099). The verdict then says nothing about the answer. A provider outage gives a reject,
+    /// as a wrong answer does.
+    #[serde(default, skip_serializing_if = "crate::types::is_false")]
+    pub faulted: bool,
     /// The flow labels that the draws of the item exercised (issue #2716).
     /// A caller takes them, so the taint of an answer follows it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -312,6 +341,7 @@ impl SweepRow {
             error: None,
             revision: None,
             overlay_version: None,
+            faulted: false,
             flow_labels: std::collections::BTreeSet::new(),
         }
     }
@@ -407,7 +437,9 @@ pub async fn agent_sweep(ctx: &WorkflowContext, input: SweepInput) -> Result<Swe
         return Err(Refusal::InvalidKind.error_text());
     }
     let total = check_items(&input.items).map_err(|refusal| refusal.error_text())?;
-    let Some((_, overlay_version)) = read_profile_versioned(ctx, &input.kind).await? else {
+    let Some((_, overlay_version)) =
+        read_profile_versioned(ctx, &input.kind, input.overlay).await?
+    else {
         return Err(Refusal::UnknownKind.error_text());
     };
     let read = read_policy(ctx, &input.kind).await?;
@@ -458,6 +490,19 @@ impl Admitted {
 struct Plan {
     items: u32,
     draws: u32,
+}
+
+/// Admit `input` under `policy` with no model call: the item list, the
+/// concurrency, the strategy and the scorer. A stored list is checked by its
+/// reference only.
+///
+/// # Errors
+///
+/// Returns the first [`Refusal`] that the sweep would give.
+#[cfg(feature = "eval")]
+pub fn admit_sweep(policy: &SamplingPolicy, input: &SweepInput) -> Result<(), Refusal> {
+    let total = check_items(&input.items)?;
+    plan(policy, input, total).map(|_| ())
 }
 
 /// Refuse an empty list, a list over [`MAX_SWEEP_ITEMS`], and an inline
@@ -542,6 +587,7 @@ fn item_input(input: &SweepInput, item: &SweepItem, draws: u32) -> SampleInput {
     sample.read_only = input.read_only;
     sample.allowed_effects.clone_from(&input.allowed_effects);
     sample.reversibility = input.reversibility;
+    sample.overlay = input.overlay;
     sample
 }
 
@@ -718,6 +764,11 @@ fn row_of(item: u32, result: Result<Value, String>) -> (SweepRow, bool) {
         error: None,
         revision: Some(report.revision),
         overlay_version: report.overlay_version,
+        faulted: report.stopped == SampleStop::ScoreFailed
+            || report
+                .draws
+                .iter()
+                .any(|draw| draw.stop == AgentStop::Failed || draw.unscored),
         flow_labels: report.flow_labels.clone(),
     };
     (row, report.refused)
@@ -1033,6 +1084,24 @@ mod tests {
             row_verdict(&report(value)).map(|v| v.is_reject()),
             Some(false)
         );
+    }
+
+    #[test]
+    fn a_failed_draw_or_score_marks_its_row() {
+        let rejected = draw(0, &serde_json::json!({"reject": "no"}));
+        let none = serde_json::json!("no_accepted_draw");
+        let row = |stopped, draw: &Value| {
+            let draws = serde_json::json!([draw]);
+            row_of(0, Ok(sample(stopped, &none, &draws))).0
+        };
+        assert!(!row("completed", &rejected).faulted, "a wrong answer");
+        assert!(row("score_failed", &rejected).faulted);
+        let mut unscored = rejected.clone();
+        unscored["unscored"] = serde_json::json!(true);
+        assert!(row("completed", &unscored).faulted);
+        let mut failed = rejected;
+        failed["stop"] = serde_json::json!("failed");
+        assert!(row("completed", &failed).faulted);
     }
 
     #[test]

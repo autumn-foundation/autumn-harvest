@@ -2809,6 +2809,11 @@ jobs:
         # and local-activity blocks. Nothing compiled them.
         # See xtask/src/check/activities_examples.rs.
         run: cargo xtask check activities-examples
+      - name: Check that documented harvest commands parse (also on docs-only PRs)
+        # The runbooks named CLI subcommands and flags that do not exist. The
+        # test parses each documented `harvest` command and never runs it.
+        # See crates/autumn-harvest-cli/tests/integration/doc_commands.rs.
+        run: "cargo test -p autumn-harvest-cli --test integration doc_commands::"
       - name: "Run agent guide snippet guards (issue #2482)"
         # The guards refuse a Rust fence that rustdoc skips in the two agent
         # guides. They also check the harness and the step below.

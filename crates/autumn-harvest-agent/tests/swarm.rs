@@ -337,6 +337,148 @@ async fn the_conflict_hint_leads_to_a_merge() {
     assert_eq!(shared.main().await.unwrap().unwrap().version, 3);
 }
 
+/// Issue #2918: a board read refuses a malformed cursor or filter. A
+/// silent default sent every post again to a member that passed its cursor
+/// as a string.
+#[tokio::test]
+async fn the_board_refuses_a_malformed_field() {
+    let tools = SwarmTools::new(swarm(SwarmPolicy::default()).await);
+    let board = tool(&tools, BOARD_TOOL);
+    let me = Some("coder/c1");
+    for (field, value) in [
+        ("after_post", json!(-1)),
+        ("after_post", json!("2")),
+        ("after_post", json!(1.5)),
+        ("limit", json!("10")),
+        ("limit", json!(-1)),
+        ("mine", json!("true")),
+        ("status", json!("weird")),
+        ("status", json!(1)),
+        ("lane", json!(1)),
+        ("after_item", json!(["one"])),
+        ("item", json!(1)),
+        ("channel", json!(false)),
+    ] {
+        let err = board
+            .execute(json!({ field: value.clone() }), &ctx(me, "m1", None))
+            .await
+            .expect_err(&format!("{field}: {value} is refused"));
+        assert!(
+            err.message().contains(&format!("{field:?}")),
+            "{field}: {value} gives {err}"
+        );
+    }
+    let err = board
+        .execute(json!({"status": "weird"}), &ctx(me, "m2", None))
+        .await
+        .unwrap_err();
+    for status in ["open", "claimed", "merged", "dropped"] {
+        assert!(
+            err.message().contains(status),
+            "the error names {status}: {err}"
+        );
+    }
+}
+
+/// Issue #2918: the strict board read keeps each valid input. A null field
+/// counts as a missing one, and a `limit` of 0 counts as 1. A cursor past
+/// the last post comes back as it went in.
+#[tokio::test]
+async fn the_board_keeps_each_valid_field() {
+    let shared = swarm(SwarmPolicy::default()).await;
+    let tools = SwarmTools::new(shared.clone());
+    for n in 1..=3 {
+        shared
+            .post(
+                "coder/c1",
+                "general",
+                &format!("post {n}"),
+                &format!("p{n}"),
+            )
+            .await
+            .unwrap();
+    }
+    let board = tool(&tools, BOARD_TOOL);
+    let read = async |input: Value| {
+        let out = board
+            .execute(input, &ctx(Some("coder/c1"), "v1", None))
+            .await
+            .unwrap();
+        (
+            out["items"].as_array().unwrap().len(),
+            out["posts"].as_array().unwrap().len(),
+            out["next_post"].as_u64().unwrap(),
+        )
+    };
+    let nulls = json!({
+        "lane": null, "status": null, "mine": null, "after_item": null,
+        "item": null, "channel": null, "after_post": null, "limit": null,
+    });
+    assert_eq!(read(json!({})).await, (2, 3, 3));
+    assert_eq!(read(nulls).await, (2, 3, 3));
+    assert_eq!(read(json!({"after_post": 2})).await, (2, 1, 3));
+    assert_eq!(read(json!({"after_post": 9})).await, (2, 0, 9));
+    assert_eq!(read(json!({"limit": 0})).await, (1, 1, 1));
+    assert_eq!(read(json!({"limit": u64::MAX})).await, (2, 3, 3));
+    for (status, items) in [("open", 2), ("claimed", 0), ("merged", 0), ("dropped", 0)] {
+        assert_eq!(read(json!({"status": status})).await, (items, 3, 3));
+    }
+}
+
+/// Issue #2918: `stale_epoch` covers every epoch that is not the current
+/// one, a future one included. Its hint sends the holder to the board, and
+/// the board gives the epoch that passes the fence.
+#[tokio::test]
+async fn a_wrong_epoch_hint_leads_to_the_current_epoch() {
+    let tools = SwarmTools::new(swarm(SwarmPolicy::default()).await);
+    let handle = WorkspaceHandle::new(Workspace::default());
+    let me = Some("coder/c1");
+    tool(&tools, CLAIM_TOOL)
+        .execute(json!({"item": "one"}), &ctx(me, "e1", Some(&handle)))
+        .await
+        .unwrap();
+    for (n, epoch) in [0, 2, u64::MAX].into_iter().enumerate() {
+        for name in [RENEW_TOOL, RELEASE_TOOL, SUBMIT_TOOL] {
+            let refused = tool(&tools, name)
+                .execute(
+                    json!({"item": "one", "epoch": epoch}),
+                    &ctx(me, &format!("e2-{n}-{name}"), Some(&handle)),
+                )
+                .await
+                .unwrap();
+            let refusal = if name == SUBMIT_TOOL {
+                assert_eq!(refused["verdict"], "fenced");
+                &refused["detail"]
+            } else {
+                &refused["verdict"]
+            };
+            assert_eq!(refusal, "stale_epoch", "{name} at {epoch}");
+            let hint = refused["hint"].as_str().unwrap_or_default();
+            assert!(hint.contains(BOARD_TOOL), "{name} at {epoch}: {refused}");
+        }
+    }
+    let board = tool(&tools, BOARD_TOOL)
+        .execute(json!({"mine": true}), &ctx(me, "e3", None))
+        .await
+        .unwrap();
+    let renewed = tool(&tools, RENEW_TOOL)
+        .execute(
+            json!({"item": "one", "epoch": board["items"][0]["epoch"]}),
+            &ctx(me, "e4", None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(renewed["verdict"], "renewed");
+    let other = tool(&tools, RENEW_TOOL)
+        .execute(
+            json!({"item": "one", "epoch": 1}),
+            &ctx(Some("coder/c2"), "e5", None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other, json!({"verdict": "not_holder"}));
+}
+
 fn fresh_db() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let path = dir.path().join("agent.db");

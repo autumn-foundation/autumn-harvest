@@ -54,6 +54,9 @@ pub enum RefineStatus {
     /// The active version moved after refine start, so the approval
     /// activated nothing.
     Superseded,
+    /// The chosen overlay did not improve the held-out score, or the check
+    /// has no fair score (issue #3099). It never reached the gate.
+    HeldBack,
 }
 
 impl RefineStatus {
@@ -71,6 +74,7 @@ impl RefineStatus {
             Self::Adopted => "adopted",
             Self::Rejected => "rejected",
             Self::Superseded => "superseded",
+            Self::HeldBack => "held_back",
         }
     }
 }
@@ -185,6 +189,33 @@ pub async fn adopt_over(
     expected: Option<OverlayVersion>,
     policy: &RefinePolicy,
 ) -> Result<Adoption, OverlayStoreError> {
+    adopt_trial(store, kind, candidate, run, expected, policy, None).await
+}
+
+/// As [`adopt_over`], for a run that already stored `candidate` as `trial`
+/// for its held-out check (issue #3099).
+///
+/// The trial is a `refine:<run>` version of the same overlay. Without its
+/// name, it would look like the wait of an earlier attempt, and no
+/// candidate would go live by policy. A candidate that waits is the trial
+/// itself, so the store gets no second copy.
+///
+/// A retry with a trial decides again. A new day or a wider policy can then
+/// adopt a candidate that the lost attempt left to wait. No one saw that
+/// attempt, and the store still enforces the stricter policy and the cap.
+///
+/// # Errors
+///
+/// The errors of [`adopt_over`].
+pub(crate) async fn adopt_trial(
+    store: &dyn ProfileOverlayStore,
+    kind: &str,
+    candidate: &ProfileOverlay,
+    run: ExecutionId,
+    expected: Option<OverlayVersion>,
+    policy: &RefinePolicy,
+    trial: Option<OverlayVersion>,
+) -> Result<Adoption, OverlayStoreError> {
     let own = Provenance::auto(run);
     let versions = store.list(kind).await?;
     if let Some(done) = versions.iter().find(|stored| stored.provenance() == &own) {
@@ -196,10 +227,11 @@ pub async fn adopt_over(
         });
     }
     let waits = Provenance::refine(run);
-    if let Some(earlier) = versions
-        .iter()
-        .find(|stored| stored.provenance() == &waits && stored.overlay() == candidate)
-    {
+    if let Some(earlier) = versions.iter().find(|stored| {
+        stored.provenance() == &waits
+            && stored.overlay() == candidate
+            && Some(stored.version()) != trial
+    }) {
         // A retry keeps the outcome of its first attempt.
         return Ok(Adoption {
             refine_status: RefineStatus::AwaitingApproval,
@@ -253,7 +285,10 @@ pub async fn adopt_over(
             "a refined overlay waits: the auto adoption cap is reached"
         );
     }
-    let version = store.put(kind, candidate, waits).await?;
+    let version = match trial {
+        Some(version) => version,
+        None => store.put(kind, candidate, waits).await?,
+    };
     Ok(Adoption {
         refine_status: RefineStatus::AwaitingApproval,
         version: Some(version),

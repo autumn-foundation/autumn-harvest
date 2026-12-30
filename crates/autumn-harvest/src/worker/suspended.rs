@@ -7,7 +7,6 @@ use super::commands::{
     should_handle_mutex_acquire, should_requeue_signal_wait, suspended_workflow_error,
 };
 use super::escalation::{TerminalWriteOutcome, commit_terminal_failure_if_still_claimed};
-use super::execution_state::load_workflow_execution;
 use super::external_activity::{
     persist_bookkeeping_and_requeue_workflow, persist_scheduled_external_activity,
 };
@@ -869,7 +868,7 @@ pub(super) async fn fail_workflow_execution_clearing_strikes<T>(
     fail_execution_on_error(conn, task, worker_id, result, codecs).await
 }
 
-/// Load the run of a task. A failed load fails the task.
+/// Take the loaded run of a task. A failed load fails the task.
 ///
 /// Issue #2251: with owner mode on, a failed load can only re-pend the task.
 /// See [`load_failure_fails_task`]. `Ok(None)` is that re-pend.
@@ -882,10 +881,10 @@ pub(super) async fn fail_workflow_execution_clearing_strikes<T>(
 pub(super) async fn load_task_execution(
     conn: &mut AsyncPgConnection,
     task: &TaskQueueItem,
-    exec_id: ExecutionId,
+    loaded: HarvestResult<WorkflowExecution>,
     owner_mode: bool,
 ) -> HarvestResult<Option<WorkflowExecution>> {
-    let error = match load_workflow_execution(conn, exec_id).await {
+    let error = match loaded {
         Ok(val) => return Ok(Some(val)),
         Err(e) => e,
     };

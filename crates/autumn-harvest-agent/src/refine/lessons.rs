@@ -171,6 +171,7 @@ pub const fn writes_lesson(status: RefineStatus) -> bool {
         RefineStatus::Adopted => true,
         RefineStatus::Rejected => false,
         RefineStatus::Superseded => false,
+        RefineStatus::HeldBack => false,
     }
 }
 

@@ -11,7 +11,7 @@ use crate::schema::harvest_workflow_executions;
 use crate::types::{ActivityExecId, ExecutionId, WorkerId};
 use crate::{queue, store};
 use diesel::{OptionalExtension, QueryDsl, SelectableHelper};
-use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use std::collections::HashSet;
 
 /// Returns the one `ActivityScheduled` id named `activity_name` that has no
@@ -224,9 +224,10 @@ pub(super) async fn lock_workflow_execution_row_and_load_history(
 /// Returns [`HarvestError::NotFound`] when the execution row is gone, and a
 /// database error when the lock fails.
 async fn lock_workflow_execution_row(
-    conn: &mut AsyncPgConnection,
+    conn: &AsyncPgConnection,
     exec_id: ExecutionId,
 ) -> HarvestResult<WorkflowExecution> {
+    let mut shared = conn;
     harvest_workflow_executions::table
         .find(exec_id.as_uuid())
         .for_update()
@@ -234,7 +235,7 @@ async fn lock_workflow_execution_row(
         // A load by primary key has one plan. `first` adds this limit.
         .limit(1)
         .cache_prepared()
-        .get_result(conn)
+        .get_result(&mut shared)
         .await
         .optional()
         .map_err(crate::error::database_error)?
@@ -293,13 +294,14 @@ pub(super) type ActivityEventRow = (String, Option<String>);
 ///
 /// Returns a database error when the read fails.
 async fn load_activity_events(
-    conn: &mut AsyncPgConnection,
+    conn: &AsyncPgConnection,
     exec_id: ExecutionId,
     activity_id: ActivityExecId,
 ) -> HarvestResult<Vec<ActivityEventRow>> {
+    let mut shared = conn;
     activity_events_query(exec_id.as_uuid(), activity_id.as_uuid().to_string())
         .cache_prepared()
-        .load(conn)
+        .load(&mut shared)
         .await
         .map_err(crate::error::database_error)
 }
@@ -352,17 +354,18 @@ pub fn activity_events_sql_for_test() -> String {
 ///
 /// Returns a database error when the read fails.
 pub(super) async fn load_next_event_id(
-    conn: &mut AsyncPgConnection,
+    conn: &AsyncPgConnection,
     exec_id: ExecutionId,
 ) -> HarvestResult<i32> {
     use crate::schema::harvest_events;
     use diesel::{ExpressionMethods as _, QueryDsl as _};
+    let mut shared = conn;
 
     let max_id: Option<i32> = harvest_events::table
         .filter(harvest_events::workflow_exec_id.eq(exec_id.as_uuid()))
         .select(diesel::dsl::max(harvest_events::event_id))
         .cache_prepared()
-        .get_result(conn)
+        .get_result(&mut shared)
         .await
         .map_err(crate::error::database_error)?;
     Ok(max_id.map_or(0, |id| id.saturating_add(1)))
@@ -466,19 +469,109 @@ pub(super) async fn lock_workflow_execution_and_find_pending_activity(
             ),
         );
     };
-    let execution = lock_workflow_execution_row(conn, exec_id).await?;
-    let events = load_activity_events(conn, exec_id, activity_id).await?;
-    let Some(activity_id) = pending_activity_from_events(&events, activity_id, activity_name)?
-    else {
-        return Ok(None);
-    };
-    let next_event_id = load_next_event_id(conn, exec_id).await?;
-    Ok(Some(PendingActivity {
+    send_pending_reads(conn, exec_id, activity_id)
+        .await
+        .judge(activity_id, activity_name)
+}
+
+/// The replies of [`send_pending_reads`].
+struct PendingReads {
+    execution: HarvestResult<WorkflowExecution>,
+    events: HarvestResult<Vec<ActivityEventRow>>,
+    next_event_id: HarvestResult<i32>,
+}
+
+/// Lock the execution row, read the events of `activity_id` and read the next
+/// event id, in one pipeline.
+///
+/// The server runs them in this order. Each takes its own `READ COMMITTED`
+/// snapshot, so both reads see every write that committed before the lock.
+/// One statement for all three would read a snapshot from before the lock.
+async fn send_pending_reads(
+    shared: &AsyncPgConnection,
+    exec_id: ExecutionId,
+    activity_id: ActivityExecId,
+) -> PendingReads {
+    let (execution, events, next_event_id) = futures::future::join3(
+        lock_workflow_execution_row(shared, exec_id),
+        load_activity_events(shared, exec_id, activity_id),
+        load_next_event_id(shared, exec_id),
+    )
+    .await;
+    PendingReads {
         execution,
-        activity_id,
+        events,
         next_event_id,
-        earlier_starts: 0,
-    }))
+    }
+}
+
+impl PendingReads {
+    /// The pending activity, or `None` when it already has a terminal event.
+    ///
+    /// It reads the replies in the order of the statements. After a server
+    /// error, each later reply is only the aborted-transaction error. So the
+    /// first error is the cause.
+    fn judge(
+        self,
+        activity_id: ActivityExecId,
+        activity_name: &str,
+    ) -> HarvestResult<Option<PendingActivity>> {
+        let execution = self.execution?;
+        let Some(activity_id) =
+            pending_activity_from_events(&self.events?, activity_id, activity_name)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(PendingActivity {
+            execution,
+            activity_id,
+            next_event_id: self.next_event_id?,
+            earlier_starts: 0,
+        }))
+    }
+}
+
+/// Open a transaction on `conn` and run
+/// [`lock_workflow_execution_and_find_pending_activity`] in it.
+///
+/// A task row with an activity id sends the `BEGIN` and the reads in one
+/// pipeline. End the transaction with [`crate::tx_pipeline::finish`] or
+/// [`crate::tx_pipeline::discard`].
+///
+/// The outer error means that no transaction is open. The inner result is
+/// the result of the reads.
+///
+/// # Errors
+///
+/// Returns the error of the `BEGIN`.
+pub(super) async fn begin_and_find_pending_activity(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+    task: &TaskQueueItem,
+    activity_name: &str,
+    codecs: &crate::payload_codec::PayloadCodecs,
+) -> HarvestResult<HarvestResult<Option<PendingActivity>>> {
+    let start = crate::tx_pipeline::TxStart::open(conn)?;
+    let Some(activity_id) = task.activity_id.map(ActivityExecId::from_uuid) else {
+        let begin = start.send(conn).await;
+        start.check(conn, begin).await?;
+        return Ok(lock_workflow_execution_and_find_pending_activity(
+            conn,
+            exec_id,
+            task,
+            activity_name,
+            codecs,
+        )
+        .await);
+    };
+    let shared: &AsyncPgConnection = conn;
+    let (begin, reads) = futures::future::join(
+        start.send(shared),
+        send_pending_reads(shared, exec_id, activity_id),
+    )
+    .await;
+    start.check(conn, begin).await?;
+    Ok(reads.judge(activity_id, activity_name))
 }
 
 /// The `ActivityStarted` events of `activity_id` in `history` (issue #3015).
@@ -873,7 +966,7 @@ async fn read_lost_start(
     if !queue::claim_is_current(&mut conn, &claim).await? {
         return Ok(None);
     }
-    let execution = load_workflow_execution(&mut conn, exec_id).await?;
+    let execution = load_workflow_execution(&conn, exec_id).await?;
     // The history holds the start of this claim too, so it does not count.
     // A row with an activity id counts none, as the start transaction does.
     let earlier_starts = if task.activity_id.is_none() {
@@ -1016,60 +1109,105 @@ async fn append_activity_started_if_pending(
     // short circuit appends `ActivityStarted` but calls no handler.
     handler_runs: bool,
 ) -> HarvestResult<Option<StartedActivity>> {
-    Box::pin(
-        conn.transaction::<Option<StartedActivity>, HarvestError, _>(async |conn| {
-            let Some(PendingActivity {
-                execution,
-                activity_id,
-                next_event_id,
-                earlier_starts,
-            }) = lock_workflow_execution_and_find_pending_activity(
+    let pending = Box::pin(begin_and_find_pending_activity(
+        conn,
+        exec_id,
+        task,
+        activity_name,
+        codecs,
+    ))
+    .await?;
+    let body = match pending {
+        Ok(Some(pending)) => {
+            write_activity_started(
                 conn,
-                exec_id,
                 task,
-                activity_name,
-                codecs,
-            )
-            .await?
-            else {
-                return Ok(None);
-            };
-            // A fail-fast short circuit runs no handler, so it sets no marker.
-            // Only a marked attempt's timeout feeds the circuit breaker.
-            if handler_runs {
-                let Some(claim) = queue::TaskClaim::of(task) else {
-                    return Ok(None);
-                };
-                if queue::mark_claim_handler_started(conn, &claim).await?
-                    == queue::ClaimWrite::LeaseLost
-                {
-                    return Ok(None);
-                }
-            } else if lock_activity_claim(conn, task).await? != queue::ClaimLock::Held {
-                return Ok(None);
-            }
-
-            let started_event = WorkflowEvent::ActivityStarted {
-                activity_id,
-                worker_id: WorkerId::new(worker_id),
-            };
-            store::append_events_with_codecs(
-                conn,
                 exec_id,
-                &[started_event],
-                next_event_id,
+                worker_id,
                 codecs,
+                handler_runs,
+                pending,
             )
+            .await
+        }
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    };
+    // A lost claim can have sent its event insert already. So a start that
+    // does not apply rolls back.
+    if matches!(body, Ok(None)) {
+        crate::tx_pipeline::discard(conn).await?;
+        return Ok(None);
+    }
+    crate::tx_pipeline::finish(conn, body).await
+}
+
+/// The writes of [`append_activity_started_if_pending`]: the claim check and
+/// the `ActivityStarted` event.
+///
+/// `None` means that the claim is lost. The caller must then roll back.
+///
+/// # Errors
+///
+/// Returns a codec error or a database error.
+async fn write_activity_started(
+    conn: &mut AsyncPgConnection,
+    task: &TaskQueueItem,
+    exec_id: ExecutionId,
+    worker_id: &str,
+    codecs: &crate::payload_codec::PayloadCodecs,
+    handler_runs: bool,
+    pending: PendingActivity,
+) -> HarvestResult<Option<StartedActivity>> {
+    let PendingActivity {
+        execution,
+        activity_id,
+        next_event_id,
+        earlier_starts,
+    } = pending;
+    let Some(claim) = queue::TaskClaim::of(task) else {
+        return Ok(None);
+    };
+    let started_event = [WorkflowEvent::ActivityStarted {
+        activity_id,
+        worker_id: WorkerId::new(worker_id),
+    }];
+    // A fail-fast short circuit runs no handler, so it sets no marker.
+    // Only a marked attempt's timeout feeds the circuit breaker.
+    let append = if handler_runs {
+        store::PreparedAppend::new(conn, exec_id, &started_event, next_event_id, codecs)?
+    } else {
+        None
+    };
+    if let Some(append) = append {
+        let shared: &AsyncPgConnection = conn;
+        let (marked, inserted) = futures::future::join(
+            queue::mark_claim_handler_started(shared, &claim),
+            append.send(shared),
+        )
+        .await;
+        if marked? == queue::ClaimWrite::LeaseLost {
+            return Ok(None);
+        }
+        append.notify(conn, inserted?).await?;
+    } else {
+        let held = if handler_runs {
+            queue::mark_claim_handler_started(conn, &claim).await? == queue::ClaimWrite::Applied
+        } else {
+            lock_activity_claim(conn, task).await? == queue::ClaimLock::Held
+        };
+        if !held {
+            return Ok(None);
+        }
+        store::append_events_with_codecs(conn, exec_id, &started_event, next_event_id, codecs)
             .await?;
-            Ok(Some(StartedActivity {
-                activity_id,
-                workflow_id: execution.workflow_id,
-                workflow_name: execution.workflow_name,
-                earlier_starts,
-            }))
-        }),
-    )
-    .await
+    }
+    Ok(Some(StartedActivity {
+        activity_id,
+        workflow_id: execution.workflow_id,
+        workflow_name: execution.workflow_name,
+        earlier_starts,
+    }))
 }
 
 /// Test seam for the activity start fence (issue #1789).

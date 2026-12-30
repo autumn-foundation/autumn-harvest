@@ -165,6 +165,11 @@ const APPROVAL_NOTICE_PATCH: &str = "agent_approval_notice";
 /// deadline. So the gate cannot come after the wait.
 const REPLY_VERDICT_PATCH: &str = "agent_peer_reply_verdict";
 
+/// The gate of the verdict on each row of a `sweep` result (issue #3100).
+/// The rows are part of the next model input, which history records. A
+/// history from before the gate replays with rows that hold no verdict.
+const SWEEP_ROW_VERDICT_PATCH: &str = "agent_sweep_row_verdict";
+
 /// A signal name that no client sends. A probe of it claims nothing.
 ///
 /// The probe moves each signal that waits at the end of history into the
@@ -5127,7 +5132,8 @@ async fn sweep(
     }
     progress.usage = progress.usage.saturating_add(report.totals.usage);
     progress.add_cost(report.totals.cost_usd_micros);
-    let result = sweep_tool::result_of(&planned.labels, &report, ceiling);
+    let verdicts = ctx.patched(SWEEP_ROW_VERDICT_PATCH);
+    let result = sweep_tool::result_of(&planned.labels, &report, ceiling, verdicts);
     let content = serde_json::to_string(&result).map_err(|err| err.to_string())?;
     Ok((
         made::mark(mode, ToolOutcome::ok(content), Made::Acted),
@@ -6734,6 +6740,7 @@ pub fn activities() -> Vec<ActivityInfo> {
         crate::refine::agent_refine_select_info(),
         crate::refine::agent_refine_adopt_info(),
         crate::refine::agent_refine_decide_info(),
+        crate::refine::agent_refine_trial_info(),
     ]);
     list
 }

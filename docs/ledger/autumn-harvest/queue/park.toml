@@ -1,11 +1,27 @@
 # Ledger profiles for `crates/autumn-harvest/src/queue/park.rs`. See `docs/ledger/README.md`.
 
-["park_workflow_task_inner"]
+["finish_wake"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_task_queue"]
+measured = "docs/performance-decision-round-trips.md"
+plan = "docs/ledger/plans/autumn-harvest/queue.md"
+
+["load_already_due"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_task_queue"]
+measured = "docs/performance-decision-round-trips.md"
+plan = "docs/ledger/plans/autumn-harvest/queue.md"
+
+["park_statement"]
 driver = "per_task"
 backend = ["postgres"]
 kind = ["read", "write"]
 tables = ["harvest_task_queue"]
-measured = "docs/performance-claim-release-guard.md"
+measured = "docs/performance-decision-round-trips.md"
 plan = "docs/ledger/plans/autumn-harvest/queue.md"
 
 ["primary_repend_workflow_task"]
@@ -22,12 +38,4 @@ backend = ["postgres"]
 kind = ["read", "write"]
 tables = ["harvest_task_queue"]
 measured = "unmeasured"
-plan = "docs/ledger/plans/autumn-harvest/queue.md"
-
-["wake_workflow_task"]
-driver = "per_task"
-backend = ["postgres"]
-kind = ["read", "write"]
-tables = ["harvest_task_queue"]
-measured = "docs/performance-mutex-lease-reclaim.md"
 plan = "docs/ledger/plans/autumn-harvest/queue.md"

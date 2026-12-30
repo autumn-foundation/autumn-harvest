@@ -95,6 +95,8 @@ mod chaos_watchdog;
 mod child_fanout_batch_perf;
 mod child_fanout_tests;
 mod child_policy_tests;
+#[cfg(all(feature = "db", feature = "testing"))]
+mod child_quota_cancel_db_tests;
 #[cfg(feature = "db")]
 mod child_timeout_tests;
 mod ci_nextest_archive;
@@ -404,6 +406,8 @@ mod retry_now_tests;
 #[cfg(feature = "db")]
 mod retry_override_db_tests;
 mod retry_override_guard;
+#[cfg(feature = "db")]
+mod round_trip_pipeline_db_tests;
 #[cfg(feature = "db")]
 mod row_guard_plan_db_tests;
 mod run_defaults_chain_guard;

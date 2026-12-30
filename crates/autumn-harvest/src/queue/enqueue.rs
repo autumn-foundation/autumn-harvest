@@ -212,7 +212,21 @@ pub(super) async fn insert_task_rows(
     conn: &mut AsyncPgConnection,
     rows: &[NewTaskQueueItem<'_>],
 ) -> HarvestResult<Option<crate::notify::Stamp>> {
+    let stamped = crate::notify::stamp_wanted(conn);
+    send_task_rows(conn, rows, stamped).await
+}
+
+/// The statement of [`insert_task_rows`].
+///
+/// With `stamped`, it returns the stamp of its transaction. A shared
+/// reference lets a caller send it in a pipeline.
+pub(super) async fn send_task_rows(
+    shared: &AsyncPgConnection,
+    rows: &[NewTaskQueueItem<'_>],
+    stamped: bool,
+) -> HarvestResult<Option<crate::notify::Stamp>> {
     use crate::schema::harvest_task_queue;
+    let mut shared = shared;
 
     let _phase = crate::worker::PersistPhaseTimer::start(crate::telemetry::PersistPhase::Tasks);
     // Each `None` of a row renders `DEFAULT`, so the text of the insert
@@ -225,10 +239,10 @@ pub(super) async fn insert_task_rows(
     // is cached (issue #2651).
     let cache = rows.len() == 1;
     let insert = diesel::insert_into(harvest_task_queue::table).values(rows);
-    if !crate::notify::stamp_wanted(conn) {
+    if !stamped {
         insert
             .cache_prepared_if(cache)
-            .execute(conn)
+            .execute(&mut shared)
             .await
             .map_err(crate::error::database_error)?;
         return Ok(None);
@@ -236,7 +250,7 @@ pub(super) async fn insert_task_rows(
     let stamps = insert
         .returning(crate::notify::stamp_returning())
         .cache_prepared_if(cache)
-        .get_results::<crate::notify::Stamp>(conn)
+        .get_results::<crate::notify::Stamp>(&mut shared)
         .await
         .map_err(crate::error::database_error)?;
     Ok(stamps.into_iter().next())

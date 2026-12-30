@@ -11,12 +11,14 @@ mod common;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use autumn_harvest::event::WorkflowEvent;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
-use autumn_harvest_agent::sampling::{SweepItemStatus, SweepStop};
+use autumn_harvest_agent::sampling::{MAX_SWEEP_REASON_BYTES, SweepItemStatus, SweepStop};
 use autumn_harvest_agent::workflow::agent_loop_info;
 use autumn_harvest_agent::{
-    AgentHarness, AgentProfile, AgentReport, AgentStop, AgentTask, Answered, ChatRequest,
-    ContentPart, LoopGuard, SWEEP_TOOL, SweepTool, SweepToolResult, sqlite,
+    AgentError, AgentHarness, AgentProfile, AgentReport, AgentStop, AgentTask, Answered, BoxFuture,
+    ChatRequest, ContentPart, LoopGuard, SWEEP_TOOL, ScoreContext, ScoreInput, Scorer, SweepTool,
+    SweepToolResult, Verdict, sqlite,
 };
 use common::{TryFnModel, answer, calls, report, runtime, tool_results};
 use serde_json::{Value, json};
@@ -332,7 +334,6 @@ fn child_inputs(
     exec: autumn_harvest_sqlite::ExecutionId,
     workflow: &str,
 ) -> Vec<(autumn_harvest_sqlite::ExecutionId, Value)> {
-    use autumn_harvest::event::WorkflowEvent;
     rt.load_history(exec)
         .unwrap()
         .into_iter()
@@ -434,6 +435,140 @@ async fn the_labels_that_an_item_exercised_join_the_parent() {
         "{:?}",
         ended.flow_labels
     );
+}
+
+/// A scorer that grades each source. Alpha passes in part. Beta fails with
+/// a short reason. Gamma fails with a reason over the bound of a row.
+#[derive(Debug)]
+struct Graded;
+
+impl Graded {
+    const ID: &'static str = "graded";
+}
+
+impl Scorer for Graded {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn score<'a>(
+        &'a self,
+        input: &'a ScoreInput,
+        _cx: &'a ScoreContext<'_>,
+    ) -> BoxFuture<'a, Result<Verdict, AgentError>> {
+        Box::pin(async move {
+            if input.answer.contains("a.example") {
+                Verdict::score(0.5)
+            } else if input.answer.contains("b.example") {
+                Ok(Verdict::reject("the quote is not in the source"))
+            } else {
+                Ok(Verdict::reject("x".repeat(4 * MAX_SWEEP_REASON_BYTES)))
+            }
+        })
+    }
+}
+
+/// Run a parent whose sweep uses the scorer [`Graded`]. Return its history
+/// and its one sweep result.
+async fn graded_run() -> (
+    autumn_harvest_sqlite::ExecutionId,
+    Vec<WorkflowEvent>,
+    SweepToolResult,
+) {
+    let model = model(three_items());
+    let scorer = autumn_harvest_agent::sampling::ScorerRef::deterministic(Graded::ID).unwrap();
+    let setting = SweepTool::new(KIND, NonZeroU32::new(1_000).unwrap(), scorer);
+    let (_dir, db) = fresh_db();
+    let mut rt = runtime(&db, harness(model).scorer(Arc::new(Graded)));
+    let exec = sqlite::start(&mut rt, &task(Some(setting))).unwrap();
+    let ended = report(rt.run_until_blocked(exec).await.unwrap());
+    assert_eq!(ended.stop, AgentStop::Completed);
+    let result = serde_json::from_str(&tool_results(&ended)[0]).unwrap();
+    (exec, rt.load_history(exec).unwrap(), result)
+}
+
+async fn replay(
+    exec: autumn_harvest_sqlite::ExecutionId,
+    history: Vec<WorkflowEvent>,
+) -> autumn_harvest::testing::ReplayReport {
+    WorkflowReplayer::new()
+        .register(vec![agent_loop_info()])
+        .with_execution_id(exec)
+        .replay_from_events(history)
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_row_tells_the_model_the_verdict_of_its_scorer() {
+    let (_, _, result) = graded_run().await;
+    let [alpha, beta, gamma] = result.items.as_slice() else {
+        panic!("three rows: {:?}", result.items);
+    };
+    assert!(alpha.ok);
+    assert_eq!(alpha.verdict, Some(Verdict::score(0.5).unwrap()));
+    assert!(!beta.ok);
+    assert_eq!(
+        beta.verdict,
+        Some(Verdict::reject("the quote is not in the source"))
+    );
+    assert!(!gamma.ok);
+    let Some(Verdict::Reject(reason)) = &gamma.verdict else {
+        panic!("a reject: {gamma:?}");
+    };
+    assert!(reason.starts_with("xxx"), "{reason}");
+    assert!(reason.len() <= MAX_SWEEP_REASON_BYTES, "{}", reason.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_that_did_not_run_has_no_verdict() {
+    let model = model(three_items());
+    let (_, results) = run(&model, &task(Some(setting(10).concurrency(1)))).await;
+    let row = &results[0]["items"][2];
+    assert_eq!(row["status"], json!("not_run"), "{row}");
+    assert!(row.get("verdict").is_none(), "{row}");
+}
+
+/// Remove the verdict of each row from each sweep result in `value`. That
+/// is the shape that a worker from before issue #3100 recorded.
+fn strip_verdicts(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if let Ok(mut result) = serde_json::from_str::<SweepToolResult>(text) {
+                for row in &mut result.items {
+                    row.verdict = None;
+                }
+                *text = serde_json::to_string(&result).unwrap();
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(strip_verdicts),
+        Value::Object(map) => map.values_mut().for_each(strip_verdicts),
+        _ => {}
+    }
+}
+
+/// The rows of a sweep are part of the next model input, which history
+/// records. A run from before the field must still replay to that input.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_from_before_the_verdict_still_replays() {
+    const MARKER: &str = "patch:agent_sweep_row_verdict";
+    let is_marker = |event: &WorkflowEvent| matches!(event, WorkflowEvent::MarkerRecorded { name, .. } if name == MARKER);
+    let (exec, history, _) = graded_run().await;
+    assert_eq!(history.iter().filter(|event| is_marker(event)).count(), 1);
+    let new = replay(exec, history.clone()).await;
+    assert!(matches!(new.status, ReplayStatus::ReplaySucceeded), "{new}");
+
+    let mut old = serde_json::to_value(
+        history
+            .into_iter()
+            .filter(|event| !is_marker(event))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let before = old.clone();
+    strip_verdicts(&mut old);
+    assert_ne!(before, old, "the history holds the sweep rows");
+    let old = replay(exec, serde_json::from_value(old).unwrap()).await;
+    assert!(matches!(old.status, ReplayStatus::ReplaySucceeded), "{old}");
 }
 
 /// A sweep of an opted-in run (issue #3008, the `sweep` rows of section 5.4

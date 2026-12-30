@@ -935,6 +935,7 @@ struct PartialHarvestSqliteConfig {
     #[serde(default)]
     slots: Option<PartialHarvestSqliteSlotsConfig>,
     ship_before_ack: Option<bool>,
+    shared_control: Option<bool>,
 }
 
 /// `[harvest.sqlite.slots]` is a new section, so it refuses an unknown key.
@@ -1045,6 +1046,11 @@ pub struct HarvestSqliteConfig {
     /// no acknowledged write. Each write waits for one upload. Off by
     /// default: a takeover can then lose up to `rpo_secs` of writes.
     pub ship_before_ack: bool,
+    /// Share one control Harvest file between the hosts of a slot fleet.
+    /// The host of the control slot drives it, and it ships to the replica.
+    /// A new owner of that slot restores it and drives it. Off by default:
+    /// each host then drives the control file of its own volume.
+    pub shared_control: bool,
 }
 
 impl Default for HarvestSqliteConfig {
@@ -1054,6 +1060,7 @@ impl Default for HarvestSqliteConfig {
             tick_ms: DEFAULT_SQLITE_TICK_MS,
             slots: HarvestSqliteSlotsConfig::default(),
             ship_before_ack: false,
+            shared_control: false,
         }
     }
 }
@@ -1108,8 +1115,9 @@ impl HarvestSqliteConfig {
     /// Load `[harvest.sqlite]` with an explicit environment provider.
     ///
     /// The sources are `autumn.toml`, then `autumn-{profile}.toml`, then
-    /// `AUTUMN_HARVEST_SQLITE__PATH`, `AUTUMN_HARVEST_SQLITE__TICK_MS` and
-    /// `AUTUMN_HARVEST_SQLITE__SHIP_BEFORE_ACK`.
+    /// `AUTUMN_HARVEST_SQLITE__PATH`, `AUTUMN_HARVEST_SQLITE__TICK_MS`,
+    /// `AUTUMN_HARVEST_SQLITE__SHIP_BEFORE_ACK` and
+    /// `AUTUMN_HARVEST_SQLITE__SHARED_CONTROL`.
     ///
     /// # Errors
     ///
@@ -1131,6 +1139,9 @@ impl HarvestSqliteConfig {
             if let Some(on) = partial.ship_before_ack {
                 config.ship_before_ack = on;
             }
+            if let Some(on) = partial.shared_control {
+                config.shared_control = on;
+            }
         }
         if let Ok(path) = env.var("AUTUMN_HARVEST_SQLITE__PATH") {
             config.path = (!path.is_empty()).then_some(path);
@@ -1140,6 +1151,9 @@ impl HarvestSqliteConfig {
         }
         if let Ok(on) = env.var("AUTUMN_HARVEST_SQLITE__SHIP_BEFORE_ACK") {
             config.ship_before_ack = parse_bool("AUTUMN_HARVEST_SQLITE__SHIP_BEFORE_ACK", &on)?;
+        }
+        if let Ok(on) = env.var("AUTUMN_HARVEST_SQLITE__SHARED_CONTROL") {
+            config.shared_control = parse_bool("AUTUMN_HARVEST_SQLITE__SHARED_CONTROL", &on)?;
         }
         config.validate()?;
         Ok(config)
@@ -2785,6 +2799,30 @@ orphaned_workflows = "fail"
         assert!(!config.ship_before_ack, "the env beats the file");
 
         let env = MockEnv::new().with("AUTUMN_HARVEST_SQLITE__SHIP_BEFORE_ACK", "maybe");
+        assert!(HarvestSqliteConfig::load_with_env(&env).is_err());
+    }
+
+    /// `shared_control` is off by default. A file and the env turn it on,
+    /// and the env beats the file.
+    #[test]
+    fn sqlite_shared_control_is_off_by_default_and_set_by_file_or_env() {
+        let config = HarvestSqliteConfig::load_with_env(&MockEnv::new()).expect("loads");
+        assert!(!config.shared_control);
+
+        let dir = unique_temp_dir("harvest-config-shared-control");
+        write_file(
+            &dir.join("autumn.toml"),
+            "[harvest.sqlite]\nshared_control = true\n",
+        );
+        let env = MockEnv::new().with("AUTUMN_MANIFEST_DIR", dir.to_string_lossy().as_ref());
+        let config = HarvestSqliteConfig::load_with_env(&env).expect("loads");
+        assert!(config.shared_control);
+
+        let env = env.with("AUTUMN_HARVEST_SQLITE__SHARED_CONTROL", "false");
+        let config = HarvestSqliteConfig::load_with_env(&env).expect("loads");
+        assert!(!config.shared_control, "the env beats the file");
+
+        let env = MockEnv::new().with("AUTUMN_HARVEST_SQLITE__SHARED_CONTROL", "maybe");
         assert!(HarvestSqliteConfig::load_with_env(&env).is_err());
     }
 }

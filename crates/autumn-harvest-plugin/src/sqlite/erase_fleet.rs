@@ -287,11 +287,7 @@ where
 {
     let handle = match home {
         Home::Request => state.handle().map_err(|error| error.to_string())?,
-        Home::Control => state
-            .handle
-            .get()
-            .cloned()
-            .ok_or_else(|| NO_CONTROL.to_owned())?,
+        Home::Control => state.handle.get().ok_or_else(|| NO_CONTROL.to_owned())?,
         Home::Slot(key) => return forward_in_slot(fleet, key, write).await,
     };
     handle
@@ -574,7 +570,7 @@ mod tests {
         let installed = OnceLock::new();
         let _ = installed.set(inbox);
         let state = ApiState {
-            handle: Arc::new(OnceLock::new()),
+            handle: Arc::new(crate::sqlite::ControlCell::default()),
             fleet: Arc::new(OnceLock::new()),
             workers: Arc::new(OnceLock::new()),
             inbox: Arc::new(installed),

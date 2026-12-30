@@ -21,6 +21,7 @@ pub enum RefineStatus {
     Adopted,
     Rejected,
     Superseded,
+    HeldBack,
 }
 
 /// `evictions` as a spec.
@@ -89,6 +90,7 @@ pub fn writes_lesson(status: RefineStatus) -> (r: bool)
         RefineStatus::Adopted => true,
         RefineStatus::Rejected => false,
         RefineStatus::Superseded => false,
+        RefineStatus::HeldBack => false,
     }
 }
 
@@ -102,6 +104,7 @@ pub proof fn theorem_an_end_with_no_adoption_writes_no_lesson()
         !spec_writes_lesson(RefineStatus::BudgetExhausted),
         !spec_writes_lesson(RefineStatus::Chosen),
         !spec_writes_lesson(RefineStatus::AwaitingApproval),
+        !spec_writes_lesson(RefineStatus::HeldBack),
 {
 }
 

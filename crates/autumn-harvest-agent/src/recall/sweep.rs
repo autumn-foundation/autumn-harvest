@@ -163,6 +163,7 @@ async fn agent_name(
         let request = OverlayRead {
             kind: config.to_owned(),
             profile: bare,
+            version: None,
         };
         harness.overlaid_profile(&request).await?.profile
     } else {

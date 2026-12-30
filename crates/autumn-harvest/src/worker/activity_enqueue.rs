@@ -512,6 +512,13 @@ pub(super) async fn persist_scheduled_activities(
     )?;
 
     let offloader = registry.payload_offloader();
+    // None of these is in the batch, so nothing runs between the event
+    // insert, the task insert and the park.
+    let plain = !is_fork
+        && offloader.is_none()
+        && dynamic_rate_buckets.is_empty()
+        && scheduled_activities.iter().all(|a| a.session_id.is_none())
+        && !commands.iter().any(command_needs_its_own_step);
     // `had_wake_requested` closes a race that no other check in this function
     // covers (PR #901). A signal or admitted update can land while this
     // transaction still appends events or enqueues activities, before the
@@ -544,6 +551,20 @@ pub(super) async fn persist_scheduled_activities(
                 None
             }
         });
+        if plain
+            && let Some(append) = store::PreparedAppend::new(
+                conn,
+                exec_id,
+                &events,
+                next_event_id,
+                registry.payload_codecs(),
+            )?
+            && let Some(batch) = queue::PreparedBatch::new(conn, &enqueued)?
+        {
+            let had_wake_requested =
+                append_enqueue_and_park(conn, task_id, sticky, append, batch).await?;
+            return Ok((Vec::new(), had_wake_requested, false));
+        }
         let events_len = i32::try_from(events.len()).unwrap_or(i32::MAX);
         store::append_events_offloaded_with_codecs(
             conn,
@@ -641,6 +662,66 @@ pub(super) async fn persist_scheduled_activities(
     }
 
     Ok(())
+}
+
+/// Whether `command` runs a statement of its own in the suspension body of
+/// [`persist_scheduled_activities`], or can change a later one.
+const fn command_needs_its_own_step(command: &WorkflowCommand) -> bool {
+    matches!(
+        command,
+        WorkflowCommand::ArmTimer { .. }
+            | WorkflowCommand::CancelTimer { .. }
+            | WorkflowCommand::CancelRaceLosers { .. }
+            | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
+    )
+}
+
+/// Append the events, insert the task rows and park the workflow task, in one
+/// pipeline. Returns the wake flag of the park.
+///
+/// The server runs them in that order, so the locks are taken in the order of
+/// the sequential form. Every check that can fail in the client is done
+/// before the first send. Each error rolls back the transaction of the
+/// caller, so no statement needs the reply of an earlier one.
+///
+/// # Errors
+///
+/// Returns the first error in statement order. A later one is only the
+/// aborted-transaction error, which hides a conflict that a retry can solve.
+async fn append_enqueue_and_park(
+    conn: &mut AsyncPgConnection,
+    task_id: uuid::Uuid,
+    sticky: Option<queue::StickyHint<'_>>,
+    append: store::PreparedAppend<'_>,
+    batch: queue::PreparedBatch<'_>,
+) -> HarvestResult<bool> {
+    let shared: &AsyncPgConnection = conn;
+    // One phase runs at a time. So the `tasks` phase starts when the event
+    // insert replies, and it ends when the task insert replies.
+    let tasks_phase = std::sync::Mutex::new(None);
+    let set_phase = |timer| {
+        *tasks_phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = timer;
+    };
+    let events = async {
+        let inserted = append.send(shared).await;
+        set_phase(crate::worker::PersistPhaseTimer::start(
+            crate::telemetry::PersistPhase::Tasks,
+        ));
+        inserted
+    };
+    let tasks = async {
+        let stamp = batch.send(shared).await;
+        set_phase(None);
+        stamp
+    };
+    let (inserted, stamp, parked) =
+        futures::future::join3(events, tasks, queue::send_park(shared, task_id, sticky)).await;
+    let (inserted, stamp, had_wake_requested) = (inserted?, stamp?, parked?);
+    append.notify(conn, inserted).await?;
+    batch.announce(conn, stamp).await?;
+    Ok(had_wake_requested)
 }
 
 /// Whether the suspension body of [`persist_scheduled_activities`] needs a

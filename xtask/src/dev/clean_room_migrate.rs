@@ -104,10 +104,10 @@ pub fn documented_command(chapter: &str) -> Result<String> {
         .with_context(|| format!("the \"Every other profile\" item of {CH10} names no command"))
 }
 
-/// Returns each table of [`TABLES`] that `url` does not hold.
-fn missing_tables(url: &str) -> Result<Vec<&'static str>> {
+/// Returns each table of `tables` that `url` does not hold.
+pub fn missing_tables(url: &str, tables: &[&'static str]) -> Result<Vec<&'static str>> {
     let mut missing = Vec::new();
-    for table in TABLES {
+    for &table in tables {
         let output = Command::new("psql")
             .env("PGCONNECT_TIMEOUT", "10")
             .args(["-XtAc", &format!("SELECT to_regclass('{table}') IS NULL")])
@@ -141,7 +141,7 @@ fn paste_app(repo: &Path, krate: &Path) -> Result<()> {
 /// Runs `cargo xtask dev clean-room-migrate`.
 pub fn run(args: Args) -> Result<ExitCode> {
     let repo = repo_root();
-    let missing = missing_tables(&args.database_url)?;
+    let missing = missing_tables(&args.database_url, &TABLES)?;
     if missing.len() != TABLES.len() {
         eprintln!("--database-url must name a database with no Harvest table");
         return Ok(ExitCode::from(2));
@@ -205,7 +205,7 @@ pub fn run(args: Args) -> Result<ExitCode> {
         )?;
         ok = ok
             && steps.record("verify", &format!("find {}", TABLES.join(" ")), |_| {
-                let missing = missing_tables(&args.database_url)?;
+                let missing = missing_tables(&args.database_url, &TABLES)?;
                 ensure!(
                     missing.is_empty(),
                     "the documented command exited 0, but these tables do not exist: {}",

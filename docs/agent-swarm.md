@@ -164,6 +164,17 @@ names are `taken`, `closed`, `at_cap` and `epoch_full` for a claim, and
 `not_claimed`, `not_holder` and `stale_epoch` for the fence. A `fenced`
 submit can also name `stale_base` (see section 6).
 
+`stale_epoch` means that the member holds the item, but the call names an
+epoch that is not the current one. An epoch that is too high gets the same
+refusal. The result carries a hint: read the current epoch with
+`swarm_board`, then call again with it.
+
+A malformed input is a tool error that names the field. Each field of
+`swarm_board` is optional, and a null field counts as a missing one. But a
+field of the wrong type, a negative number or an unknown `status` is an
+error. A silent default would hide the mistake: a member that passes its
+cursor as a string would read every post again.
+
 A second `swarm_claim` of an item that the member holds keeps its epoch. It
 renews the lease, checks out the **current main**, and records it as the new
 base. It drops the changes of the member. So after each claim, the files
