@@ -92,7 +92,7 @@ pub async fn reactivate_failed_execution_at(
 /// # Errors
 ///
 /// The same as [`reactivate_failed_execution`].
-pub(crate) async fn reopen_failed_execution(
+pub async fn reopen_failed_execution(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
     dead_letter_id: Uuid,

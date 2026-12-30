@@ -19,7 +19,7 @@ use uuid::Uuid;
 /// # Errors
 ///
 /// Returns [`crate::error::HarvestError::Database`] on query failure.
-pub(crate) async fn closed_activity_tasks(
+pub async fn closed_activity_tasks(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
 ) -> HarvestResult<Vec<ClosedActivityTask>> {
@@ -108,7 +108,7 @@ pub const fn reopen_closed_tasks_query() -> &'static str {
 /// # Errors
 ///
 /// Returns [`crate::error::HarvestError::Database`] on query failure.
-pub(crate) async fn reopen_closed_tasks(
+pub async fn reopen_closed_tasks(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
     activities: &[Uuid],
@@ -154,7 +154,7 @@ pub const fn carry_starts_query() -> &'static str {
 /// # Errors
 ///
 /// Returns [`crate::error::HarvestError::Database`] on query failure.
-pub(crate) async fn carry_starts(
+pub async fn carry_starts(
     conn: &mut AsyncPgConnection,
     task_id: Uuid,
     starts: i32,

@@ -196,7 +196,6 @@ fn registry() -> Arc<HandlerRegistry> {
     ))
 }
 
-#[allow(clippy::too_many_lines)] // one literal worker config
 fn worker(worker_id: &str, queues: Vec<String>, registry: Arc<HandlerRegistry>) -> Arc<Worker> {
     let config = WorkerRuntimeConfig {
         gauge_sample_interval: autumn_harvest::worker::DEFAULT_GAUGE_SAMPLE_INTERVAL,
@@ -261,7 +260,7 @@ impl RunningWorker {
         let handle = tokio::spawn({
             let (worker, pool) = (Arc::clone(&worker), pool.clone());
             async move {
-                let _ = worker.run(&pool).await;
+                worker.run(&pool).await;
             }
         });
         Self { worker, handle }
@@ -483,7 +482,6 @@ fn count(history: &[WorkflowEvent], kind: &str) -> usize {
 }
 
 /// Seeds a `RUNNING` run with its first workflow task on `queue`.
-#[allow(clippy::too_many_lines)] // one literal row of the execution table
 async fn seed_run(
     conn: &mut AsyncPgConnection,
     workflow: &str,

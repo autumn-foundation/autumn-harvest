@@ -343,7 +343,7 @@ async fn a_redriven_write_does_not_run_again() {
     assert_eq!(redriven.attempt, 0, "a redriven row starts again");
 
     // The redriven call sees the earlier start, so the write never runs.
-    let last = ScriptedModel::new(vec![answer("The send is unknown.", 1)]);
+    let last = ScriptedModel::new(vec![common::answer("The send is unknown.", 1)]);
     let worker = run_worker(
         &url,
         &[&queue, ACTIVITY_QUEUE],
