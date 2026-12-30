@@ -690,3 +690,184 @@ async fn the_sql_step_query_mode_is_read_only_on_postgres() {
         "a failed connect sent nothing, so it retries"
     );
 }
+
+#[autumn_harvest::prelude::activity]
+#[allow(clippy::unused_async, reason = "an activity must be async")]
+async fn sdn_v1(_ctx: &autumn_harvest::ActivityContext) -> Result<serde_json::Value, String> {
+    Ok(json!("v1"))
+}
+
+#[autumn_harvest::prelude::activity]
+#[allow(clippy::unused_async, reason = "an activity must be async")]
+async fn sdn_v2(_ctx: &autumn_harvest::ActivityContext) -> Result<serde_json::Value, String> {
+    Ok(json!("v2"))
+}
+
+/// Make the schedule of `workflow_name` due now, and run one scheduler tick.
+async fn fire_now(
+    url: &str,
+    registry: &std::sync::Arc<autumn_harvest::worker::HandlerRegistry>,
+    schedule: &autumn_harvest::policy::WorkflowSchedule,
+) {
+    use autumn_harvest::scheduler::{
+        SchedulerMonitor, compile_dag_catalog, register_workflow_schedules, tick_once,
+    };
+    use autumn_harvest::schema::harvest_schedules;
+    use diesel::{ExpressionMethods, QueryDsl};
+    use jiff_diesel::ToDiesel;
+
+    let mut conn = connect(url).await;
+    register_workflow_schedules(&mut conn, std::slice::from_ref(schedule))
+        .await
+        .expect("register schedule");
+    diesel::update(
+        harvest_schedules::table
+            .filter(harvest_schedules::workflow_name.eq(&schedule.workflow_name)),
+    )
+    .set(
+        harvest_schedules::next_run_at
+            .eq(Some(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1)).to_diesel()),
+    )
+    .execute(&mut conn)
+    .await
+    .expect("make the schedule due");
+    tick_once(
+        crate::integration_e2e::build_test_pool(url),
+        std::sync::Arc::clone(registry),
+        std::sync::Arc::new(compile_dag_catalog(vec![]).expect("empty catalog")),
+        std::sync::Arc::new(vec![schedule.clone()]),
+        SchedulerMonitor::offline(),
+    )
+    .await
+    .expect("scheduler tick");
+}
+
+/// The runs of `workflow_name` and their last activity output, oldest first.
+async fn finished_runs(url: &str, workflow_name: &str, count: usize) -> Vec<serde_json::Value> {
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::schema::harvest_workflow_executions as runs;
+    use diesel::{ExpressionMethods, QueryDsl};
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let mut conn = connect(url).await;
+        let rows: Vec<(uuid::Uuid, String)> = runs::table
+            .filter(runs::workflow_name.eq(workflow_name))
+            .order(runs::created_at.asc())
+            .select((runs::id, runs::state))
+            .load(&mut conn)
+            .await
+            .expect("read runs");
+        if rows.len() == count && rows.iter().all(|(_, state)| state == "COMPLETED") {
+            let mut outputs = Vec::new();
+            for (id, _) in rows {
+                let history = crate::integration_e2e::load_history_from_url(
+                    url,
+                    autumn_harvest::ExecutionId::from_uuid(id),
+                )
+                .await;
+                outputs.push(
+                    history
+                        .events
+                        .iter()
+                        .rev()
+                        .find_map(|event| match event {
+                            WorkflowEvent::ActivityCompleted { output, .. } => Some(output.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                );
+            }
+            return outputs;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the runs did not complete: {rows:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+// A schedule of `harvest_stored_dag@<name>` fires the active version of the
+// name. An activation between two fires changes the next run only, with no
+// restart of the worker or the scheduler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schedule_runs_the_active_version_of_a_stored_dag_name() {
+    use std::any::{Any, TypeId};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use autumn_harvest::policy::{Schedule, WorkflowSchedule};
+    use autumn_harvest::stored_dag::{
+        PgDagSource, StoredDagSource, resolve_activity_info, stored_dag_workflow_type,
+        workflow_info,
+    };
+    use autumn_harvest::worker::{HandlerRegistry, Worker};
+
+    use crate::integration_e2e::{build_test_pool, runtime_config, spawn_test_worker};
+
+    let (url, _container) = setup_db().await;
+    let name = unique("nightly");
+    let queue = format!("sdn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let catalog = ActivityCatalog::from_activity_infos(&[sdn_v1_info(), sdn_v2_info()]);
+    let doc = |activity: &str| {
+        let text = json!({"harvest_dag": 1, "name": name, "default_queue": queue,
+                          "tasks": [{"activity": activity}]});
+        check_document(&text.to_string(), &catalog).expect("valid document")
+    };
+    let (v1, v2) = (doc("sdn_v1"), doc("sdn_v2"));
+    let mut conn = connect(&url).await;
+    publish_dag_definition(&mut conn, &v1, "ops")
+        .await
+        .expect("publish v1");
+    publish_dag_definition(&mut conn, &v2, "ops")
+        .await
+        .expect("publish v2");
+    activate_dag_definition(&mut conn, &name, v1.hash(), Expected::Empty, "ops")
+        .await
+        .expect("activate v1");
+
+    let mut state: HashMap<TypeId, Box<dyn Any + Send + Sync>> = HashMap::new();
+    state.insert(
+        TypeId::of::<StoredDagSource>(),
+        Box::new(StoredDagSource::new(PgDagSource::new(build_test_pool(
+            &url,
+        )))),
+    );
+    let registry = Arc::new(HandlerRegistry::with_state(
+        vec![workflow_info()],
+        vec![resolve_activity_info(), sdn_v1_info(), sdn_v2_info()],
+        Arc::new(state),
+    ));
+    let mut config = runtime_config("w-sdn", 2, 4, Duration::from_secs(10));
+    config.queues = vec![queue.clone()];
+    let handle = spawn_test_worker(
+        Arc::new(Worker::new(config, Arc::clone(&registry)).expect("worker")),
+        build_test_pool(&url),
+    );
+
+    let ty = stored_dag_workflow_type(&name);
+    let schedule = WorkflowSchedule::new(ty.clone(), Schedule::Interval(Duration::from_secs(3600)))
+        .with_input(json!({"day": 1}))
+        .with_queue_name(queue);
+    fire_now(&url, &registry, &schedule).await;
+    assert_eq!(finished_runs(&url, &ty, 1).await, [json!("v1")]);
+
+    activate_dag_definition(
+        &mut conn,
+        &name,
+        v2.hash(),
+        Expected::Hash(v1.hash()),
+        "ops",
+    )
+    .await
+    .expect("activate v2");
+    fire_now(&url, &registry, &schedule).await;
+    assert_eq!(
+        finished_runs(&url, &ty, 2).await,
+        [json!("v1"), json!("v2")],
+        "the second fire runs the new version, and the first run keeps its own"
+    );
+    handle.abort();
+}

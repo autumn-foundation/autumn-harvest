@@ -1094,6 +1094,46 @@ async fn a_terminal_prior_run_of_the_target_type_blocks_the_transition() {
     );
 }
 
+/// A stored DAG name resolves to the `harvest_stored_dag` handler, but the
+/// successor row keeps the full type. So the slot check reads the full type.
+/// A prior run of that name blocks the transition with a clear failure.
+#[tokio::test]
+async fn a_prior_run_of_a_stored_dag_name_blocks_the_transition() {
+    let (url, _c) = setup_test_database_url_or_env().await;
+    let mut conn = connect(&url).await;
+
+    let phase1 = leaked("stored_dag_feeder");
+    let target = format!("harvest_stored_dag@nightly_{}", Uuid::new_v4().simple());
+    let workflow_id = format!("sd-{}", Uuid::new_v4().simple());
+
+    let occupant = park_occupant(&mut conn, &target, &workflow_id, "COMPLETED").await;
+    let predecessor = start_root(
+        &mut conn,
+        phase1,
+        &workflow_id,
+        serde_json::json!({"next_type": target}),
+    )
+    .await;
+
+    let reg = registry(vec![
+        wf(phase1, phase_one),
+        wf("harvest_stored_dag", phase_two),
+    ]);
+    let worker = build_runtime_worker("w-stored-dag-slot", 2, 1, reg);
+    let handle = spawn_test_worker(Arc::clone(&worker), build_test_pool(&url));
+    let failed = wait_for_execution_state(&url, predecessor, "FAILED").await;
+    worker.shutdown();
+    handle.await.expect("worker join");
+
+    let error = failed
+        .error
+        .expect("a terminal failure must carry an error");
+    assert!(
+        error.contains(&occupant.to_string()) && error.contains(&target),
+        "the failure must name the blocking run and the stored DAG type, got {error}"
+    );
+}
+
 /// A reconciled `MIGRATED` seal of the target type must free the successor
 /// slot (issue #1317 review). `resolve_successor_slot` used to order a
 /// released seal behind a live occupant rather than excluding it. A *sole*

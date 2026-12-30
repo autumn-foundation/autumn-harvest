@@ -436,7 +436,7 @@ pub struct HistorySnapshot {
 /// all side-effect commands suppressed. It only compares the commands the
 /// code issues against what the recorded history expects.
 pub struct WorkflowReplayer {
-    handlers: HashMap<String, WorkflowHandlerFn>,
+    handlers: crate::workflow_table::WorkflowTable<WorkflowHandlerFn>,
     state: SharedState,
     context_headers: HashMap<String, String>,
     /// Optional offloader for inflating offloaded payloads in the fixture
@@ -647,7 +647,7 @@ impl WorkflowReplayer {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            handlers: HashMap::new(),
+            handlers: crate::workflow_table::WorkflowTable::new(),
             state: empty_shared_state(),
             context_headers: HashMap::new(),
             payload_offloader: None,
@@ -3894,7 +3894,7 @@ impl std::fmt::Display for ReplayDriftReport {
 /// # }
 /// ```
 pub struct ReplayVerifier {
-    handlers: HashMap<String, WorkflowHandlerFn>,
+    handlers: crate::workflow_table::WorkflowTable<WorkflowHandlerFn>,
     state: SharedState,
     concurrency: usize,
     timeout: std::time::Duration,
@@ -3989,7 +3989,7 @@ impl ReplayVerifier {
         let concurrency =
             std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
         Self {
-            handlers: HashMap::new(),
+            handlers: crate::workflow_table::WorkflowTable::new(),
             state: crate::context::empty_shared_state(),
             concurrency,
             timeout: std::time::Duration::from_secs(60),
@@ -4892,7 +4892,7 @@ enum FixtureReplayMode {
 /// reported drift for a workflow that never drifted. The issue #614
 /// history-policy carry-through had already fixed the same bug class.
 fn fixture_replayer(
-    handlers: &HashMap<String, WorkflowHandlerFn>,
+    handlers: &crate::workflow_table::WorkflowTable<WorkflowHandlerFn>,
     state: SharedState,
     defaults: &FixtureReplayDefaults,
 ) -> WorkflowReplayer {
@@ -4950,7 +4950,7 @@ fn fixture_replayer(
 }
 
 async fn replay_fixture_file(
-    handlers: &HashMap<String, WorkflowHandlerFn>,
+    handlers: &crate::workflow_table::WorkflowTable<WorkflowHandlerFn>,
     state: SharedState,
     path: &std::path::Path,
     timeout: std::time::Duration,
@@ -7959,7 +7959,11 @@ mod tests {
             start_provenance: provenance,
             ..FixtureReplayDefaults::default()
         };
-        let replayer = fixture_replayer(&HashMap::new(), empty_shared_state(), &defaults);
+        let replayer = fixture_replayer(
+            &crate::workflow_table::WorkflowTable::new(),
+            empty_shared_state(),
+            &defaults,
+        );
         assert_eq!(replayer.start_provenance, provenance);
     }
 

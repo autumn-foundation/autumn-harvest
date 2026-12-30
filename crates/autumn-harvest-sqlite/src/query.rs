@@ -306,7 +306,7 @@ impl QueryReplay {
     /// a persistence error if a row cannot be read.
     pub fn load(
         conn: &Connection,
-        workflows: &HashMap<String, WorkflowHandlerFn>,
+        workflows: &autumn_harvest::workflow_table::WorkflowTable<WorkflowHandlerFn>,
         queries: &HashMap<String, Vec<QueryHandlerInfo>>,
         history_policy: WorkflowHistoryPolicy,
         shared_state: SharedState,
