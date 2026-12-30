@@ -1572,9 +1572,9 @@ fn collect_distinct_bucket_keys(due_rows: &[FireDueRow]) -> std::collections::BT
 ///
 /// - Its bucket is ready: the *effective* token level is at least 1.0
 ///   (`effective_available_tokens_expr`, issue #945). That level honors a live
-///   TTL'd rate-limit override. A baseline-only formula would silently defeat
-///   an operator who raises the rate to unstick a backlog, because the debit
-///   is override-aware and would fire those rows.
+///   TTL'd rate-limit override. An operator raises the rate to unstick a
+///   backlog, and a baseline-only formula would silently defeat that. The
+///   debit is override-aware and would fire those rows.
 /// - It is past its `schedule_to_start` deadline, so that AC-c can time it
 ///   out. In a bucket that is not ready, only the expired rows are ranked.
 ///

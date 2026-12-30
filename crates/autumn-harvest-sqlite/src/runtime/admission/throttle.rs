@@ -462,11 +462,20 @@ mod tests {
         conn
     }
 
-    /// `keys` keys that cycle through the states of the Postgres twin,
-    /// `the_due_read_picks_the_rows_of_the_old_read`: ready, empty, an
-    /// override that refills, an override that caps, an override that ended,
-    /// no bucket, a refill since the last write, and no held row. Some rows
-    /// wait for a later `deferred_at`, and some have a type that is not
+    /// Seed `keys` keys that cycle through eight bucket states. They are the
+    /// states of the Postgres twin, also named
+    /// `the_due_read_picks_the_rows_of_the_old_read`:
+    ///
+    /// - 0: tokens in the bucket.
+    /// - 1: an empty bucket.
+    /// - 2: an empty bucket that a live override refills.
+    /// - 3: a full bucket that a live override caps below one token.
+    /// - 4: an empty bucket with an override that ended.
+    /// - 5: no bucket at all.
+    /// - 6: an empty bucket that refilled since its last write.
+    /// - 7: a full bucket with no held row.
+    ///
+    /// Some rows wait for a later `deferred_at`. Some have a type that is not
     /// registered.
     fn seed_states(conn: &Connection, keys: i64) {
         for n in 1..=keys {
