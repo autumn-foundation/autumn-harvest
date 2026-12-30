@@ -1123,6 +1123,9 @@ impl SlotCell {
     /// The file of a start of `workflow_name` on `control` or a slot. See
     /// [`start_file`].
     ///
+    /// A slot of another host gets a front handle. The owner applies the
+    /// start from the inbox. See [`HarvestFleet::forward_to_owner`].
+    ///
     /// # Errors
     ///
     /// Returns the refusal of the open, or the refusal of
@@ -1134,7 +1137,9 @@ impl SlotCell {
         route: StartRoute<'_>,
     ) -> Result<HarvestSqlite, HarvestSqliteError> {
         match self.fleet()? {
-            Some(fleet) => start_file(&fleet, control, workflow_name, route).await,
+            Some(fleet) => start_file(&fleet, control, workflow_name, route)
+                .await
+                .or_else(|refusal| fleet.forward_to_owner(refusal)),
             None => Ok(control.clone()),
         }
     }

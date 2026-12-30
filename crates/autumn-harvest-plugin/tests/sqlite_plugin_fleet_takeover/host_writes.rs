@@ -686,3 +686,53 @@ async fn a_fan_out_over_two_down_hosts_waits_one_deadline() {
     );
     a.close_all().await;
 }
+
+/// An outbox start on host `a` for the slot of host `b` reaches host `b`.
+/// The relay sends the start through the inbox, as an HTTP start does, and
+/// marks the row delivered. On Postgres any process starts a run on any
+/// shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outbox_start_reaches_the_slot_of_another_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_hosts(dir.path());
+    let (slot, key) = slot_key();
+    let router = router();
+    let workflow_id = (0..10_000)
+        .map(|n| format!("outbox-{n}"))
+        .find(|id| router.pick_for_new_workflow("host_sla_flow", id) == slot)
+        .expect("an id on the slot of host b");
+    {
+        let state = a.client.state();
+        let pool = state.pool().expect("the control database");
+        let mut conn = pool.get().await.unwrap();
+        autumn_harvest_plugin::sqlite::enqueue_workflow_start_outbox(
+            &mut conn,
+            &autumn_harvest_plugin::WorkflowStartRequest {
+                workflow_name: "host_sla_flow".to_owned(),
+                workflow_id: workflow_id.clone(),
+                queue_name: "default".to_owned(),
+                input: Value::Null,
+                memo: None,
+                search_attrs: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let delivered = autumn_harvest_plugin::flush_workflow_start_outbox(a.client.state())
+        .await
+        .expect("a flush");
+
+    assert_eq!(delivered, 1, "the row of the slot of host b");
+    let runs: i64 = open(&b.slot_file(&key))
+        .query_row(
+            "SELECT COUNT(*) FROM harvest_executions WHERE workflow_id = ?1",
+            [&workflow_id],
+            |row| row.get(0),
+        )
+        .expect("the run count");
+    assert_eq!(runs, 1, "the run in the slot file of host b");
+    a.close_all().await;
+    b.close_all().await;
+}
