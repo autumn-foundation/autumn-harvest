@@ -1,5 +1,7 @@
 //! The terminal drain of a cycle.
 
+use std::collections::HashSet;
+
 use autumn_harvest::context::WorkflowContext;
 use autumn_harvest::context::{LoserCancelReason, WorkflowLogPolicy};
 use autumn_harvest::executor::{QueryReplayOutcome, drive_query_replay_async};
@@ -139,15 +141,16 @@ pub(super) fn persist_terminal_pending_commands<'c>(
     exec: ExecutionId,
     pending: impl IntoIterator<Item = &'c WorkflowCommand>,
 ) -> SqliteResult<RaceLosers> {
-    let mut losers = RaceLosers::default();
     // A drop release in the last cycle records nothing, as on Postgres. The
     // terminal write breaks the session instead.
     let pending: Vec<&WorkflowCommand> = pending
         .into_iter()
         .filter(|cmd| !session::is_drop_release_command(cmd))
         .collect();
+    let mut losers = RaceLosers::of_batch(pending.iter().copied());
     let mut starts = composition::RecordedStarts::new(drain.history);
     for cmd in pending.iter().copied() {
+        losers.before(cmd);
         match cmd {
             // A detached spawn in the terminal cycle starts its child before the
             // parent's terminal event, as on Postgres (issue #2026). The close
@@ -429,7 +432,10 @@ pub(super) fn apply_cancel_race_losers(
         }
     }
     for timer_id in timers {
-        if queue::delete_pending_timer(conn, exec, &timer_id.to_string())? {
+        let timer_id = timer_id.as_str();
+        if losers.deadlines.may_have_row(conn, exec, timer_id)?
+            && queue::delete_pending_timer(conn, exec, timer_id)?
+        {
             changed = true;
         }
     }
@@ -470,9 +476,81 @@ pub(super) struct RaceLosers {
     children: Vec<(String, String)>,
     /// The activity name and the queue of each cancelled activity.
     activities: Vec<(String, String)>,
+    /// The timer rows that the teardown of this batch still has to delete.
+    deadlines: Deadlines,
+}
+
+/// Tells which losing timers of one batch can still have a row.
+///
+/// A cold replay tears down the timer of every past race again (issue #476).
+/// Almost none of them has a row, and each delete costs one statement. So the
+/// first teardown reads the timer ids of the run once, and a timer with no
+/// row needs no delete.
+#[derive(Debug, Default)]
+enum Deadlines {
+    /// Delete each timer by its id, with no read before it.
+    #[default]
+    ById,
+    /// The batch names this many losing timers. No read ran yet.
+    Unread(usize),
+    /// The timer ids that had a row at the read.
+    Rows(HashSet<String>),
+}
+
+impl Deadlines {
+    /// False when `timer_id` has no row, so its delete would change nothing.
+    fn may_have_row(
+        &mut self,
+        conn: &Connection,
+        exec: ExecutionId,
+        timer_id: &str,
+    ) -> SqliteResult<bool> {
+        if let Self::Unread(named) = *self {
+            // A run with more rows than the batch has losers is cheaper to
+            // serve by id. The limit bounds the read at one row per loser.
+            *self = queue::timer_ids_up_to(conn, exec, named)?.map_or(Self::ById, Self::Rows);
+        }
+        Ok(match self {
+            Self::Rows(rows) => rows.contains(timer_id),
+            Self::ById | Self::Unread(_) => true,
+        })
+    }
 }
 
 impl RaceLosers {
+    /// The empty record of one command batch.
+    pub(super) fn of_batch<'c>(commands: impl IntoIterator<Item = &'c WorkflowCommand>) -> Self {
+        let named = commands
+            .into_iter()
+            .map(|cmd| match cmd {
+                WorkflowCommand::CancelRaceLosers { timers, .. } => timers.len(),
+                _ => 0,
+            })
+            .sum();
+        Self {
+            // One loser costs one delete, and a read before it saves nothing.
+            deadlines: if named > 1 {
+                Deadlines::Unread(named)
+            } else {
+                Deadlines::ById
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Call this before the batch applies `cmd`.
+    ///
+    /// Another command can arm a timer, and a read before it does not have
+    /// that row. So the read serves only the teardowns that follow each other.
+    /// A replay emits the teardowns of its past races first, in one group.
+    pub(super) fn before(&mut self, cmd: &WorkflowCommand) {
+        if matches!(self.deadlines, Deadlines::Rows(_))
+            && !matches!(cmd, WorkflowCommand::CancelRaceLosers { .. })
+        {
+            self.deadlines = Deadlines::ById;
+        }
+    }
+
     /// Record the metrics of each loser on `metrics`.
     pub(super) fn record(&self, metrics: &dyn autumn_harvest::telemetry::MetricsRecorder) {
         autumn_harvest::telemetry::emit_race_loser_metrics(

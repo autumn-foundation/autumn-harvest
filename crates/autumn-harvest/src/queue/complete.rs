@@ -284,6 +284,40 @@ pub async fn cancel_activity_task_with_reason(
     Ok(cancelled.map(|(name, queue_name)| (name.unwrap_or_default(), queue_name)))
 }
 
+/// Delete the still-pending durable timer rows of a run that `timer_ids` names.
+///
+/// One statement serves every timer, and an empty list sends none. A replay
+/// tears down the deadline of each past race again, so a decision of a long
+/// run can name hundreds. An id with no pending row is a no-op, as in
+/// [`delete_pending_timer`].
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Database`](crate::error::HarvestError::Database) on
+/// delete failure.
+pub async fn delete_pending_timers(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+    timer_ids: &[&str],
+) -> HarvestResult<()> {
+    use crate::schema::harvest_timers::dsl;
+
+    if timer_ids.is_empty() {
+        return Ok(());
+    }
+    diesel::delete(
+        dsl::harvest_timers
+            .filter(dsl::workflow_exec_id.eq(exec_id.as_uuid()))
+            .filter(dsl::timer_id.eq_any(timer_ids))
+            .filter(dsl::fired.eq(false)),
+    )
+    .execute(conn)
+    .await
+    .map_err(crate::error::database_error)?;
+
+    Ok(())
+}
+
 /// Delete a single still-pending durable timer row by its `timer_id`.
 ///
 /// The loser-cancellation primitive for a losing timer branch of `ctx.race()`

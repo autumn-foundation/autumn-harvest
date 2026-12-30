@@ -45,6 +45,115 @@ fn a_race_loser_child_with_no_row_is_skipped() {
     assert!(store::load_history(&conn, parent).unwrap().is_empty());
 }
 
+fn insert_run(conn: &Connection) -> ExecutionId {
+    let exec = ExecutionId::new();
+    store::insert_execution(conn, exec, "wf", &exec.to_string(), &serde_json::json!(0)).unwrap();
+    exec
+}
+
+/// The teardown of one race that lost its deadline timer `id`.
+fn teardown(id: &str) -> WorkflowCommand {
+    WorkflowCommand::CancelRaceLosers {
+        reason: autumn_harvest::context::LoserCancelReason::RaceLoser,
+        activities: vec![],
+        children: vec![],
+        timers: vec![TimerId::new(id)],
+    }
+}
+
+/// Applies each teardown of `batch`, and arms each `StartTimer` of it.
+/// Returns whether each teardown changed a row.
+fn apply_batch(conn: &Connection, exec: ExecutionId, batch: &[WorkflowCommand]) -> Vec<bool> {
+    let mut losers = crate::runtime::terminal::RaceLosers::of_batch(batch);
+    let mut changed = Vec::new();
+    for cmd in batch {
+        losers.before(cmd);
+        match cmd {
+            WorkflowCommand::CancelRaceLosers { reason, timers, .. } => changed.push(
+                crate::runtime::terminal::apply_cancel_race_losers(
+                    conn,
+                    exec,
+                    *reason,
+                    (&[], &[], timers.as_slice()),
+                    (0, crate::runtime::Fire::Off),
+                    &mut losers,
+                )
+                .unwrap(),
+            ),
+            WorkflowCommand::StartTimer { timer_id, .. } => {
+                queue::enqueue_timer(conn, exec, timer_id.as_str(), 1).unwrap();
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+    }
+    changed
+}
+
+fn timer_rows(conn: &Connection, exec: ExecutionId) -> Vec<String> {
+    let mut ids: Vec<String> = queue::timer_ids_up_to(conn, exec, 100)
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .collect();
+    ids.sort();
+    ids
+}
+
+// A group of teardowns deletes each pending timer that it names, once. A
+// fired timer, a timer that no race names and the timers of another run stay.
+#[test]
+fn a_group_of_race_teardowns_deletes_only_its_pending_timers() {
+    let conn = open();
+    let (exec, other) = (insert_run(&conn), insert_run(&conn));
+    for id in ["a", "fired", "kept"] {
+        queue::enqueue_timer(&conn, exec, id, 1).unwrap();
+    }
+    queue::enqueue_timer(&conn, other, "a", 1).unwrap();
+    queue::mark_timer_fired(&conn, exec, "fired").unwrap();
+    let batch = ["gone", "a", "fired", "a"].map(teardown);
+    assert_eq!(
+        apply_batch(&conn, exec, &batch),
+        [false, true, false, false]
+    );
+    assert_eq!(timer_rows(&conn, exec), ["fired", "kept"]);
+    assert_eq!(timer_rows(&conn, other), ["a"]);
+}
+
+// A run can hold more timer rows than the batch names. The teardown then
+// deletes by id, and still finds its row.
+#[test]
+fn a_race_teardown_finds_its_timer_among_many_rows() {
+    let conn = open();
+    let exec = insert_run(&conn);
+    for i in 0..9 {
+        queue::enqueue_timer(&conn, exec, &format!("t{i}"), 1).unwrap();
+    }
+    let batch = ["t8", "gone"].map(teardown);
+    assert_eq!(apply_batch(&conn, exec, &batch), [true, false]);
+    assert_eq!(timer_rows(&conn, exec).len(), 8);
+}
+
+// A command between two teardowns can arm the timer that the second one
+// names. The read of the first teardown does not have that row.
+#[test]
+fn a_race_teardown_deletes_a_timer_that_its_own_batch_armed() {
+    let conn = open();
+    let exec = insert_run(&conn);
+    let (result_tx, _rx) = tokio::sync::oneshot::channel();
+    let batch = [
+        teardown("x"),
+        teardown("y"),
+        WorkflowCommand::StartTimer {
+            timer_id: TimerId::new("late"),
+            duration_secs: 1,
+            result_tx,
+        },
+        teardown("late"),
+    ];
+    assert_eq!(apply_batch(&conn, exec, &batch), [false, false, true]);
+    assert_eq!(timer_rows(&conn, exec), Vec::<String>::new());
+}
+
 // Issue #2026: a dropped drive can leave an activity task `RUNNING`. A
 // hard cancel from another run ends the run, so no drive reclaims that
 // row later. The seal removes it with the pending ones.

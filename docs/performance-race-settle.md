@@ -139,6 +139,8 @@ N=200. One index per kind has neither cost.
 - Each cold replay tears down the deadline of every past race again.
   `queue::delete_pending_timer` is 15.95% of `signals_timeout` at N=400
   after the change, one SQL `DELETE` per past race per decision.
+  [`performance-race-timer-teardown.md`](performance-race-timer-teardown.md)
+  takes this cost away.
 - `run_until_blocked` drives a parent once for each child that ends. The
   `children` shape at N=400 costs 5,929,832,067 `Ir`, and the same tree under
   `run_until_idle` costs 654,836,755. The first is quadratic in the number of

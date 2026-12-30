@@ -22,6 +22,7 @@ use std::sync::Arc;
 use autumn_harvest::WorkflowContext;
 use autumn_harvest::event::WorkflowEvent;
 use autumn_harvest::info::WorkflowInfo;
+use autumn_harvest::schema::harvest_timers;
 use autumn_harvest::time::sql::SqlTimestamp;
 use autumn_harvest::types::{ExecutionId, TimerId};
 use autumn_harvest::worker::HandlerRegistry;
@@ -33,8 +34,8 @@ use serde_json::Value;
 use crate::integration_e2e::{
     build_runtime_worker, build_test_pool, enqueue_started_workflow_task,
     insert_workflow_execution, insert_workflow_execution_with_id, load_child_executions_from_url,
-    load_history_from_url, load_timers_for_execution_from_url, setup_test_database_url_or_env,
-    spawn_test_worker, wait_for_execution_state,
+    load_history_from_url, load_timers_for_execution_from_url, seed_pending_timer_row,
+    setup_test_database_url_or_env, spawn_test_worker, wait_for_execution_state,
 };
 
 type WfFuture<'a> = Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>>;
@@ -426,6 +427,83 @@ async fn many_sequential_child_timeouts_leave_no_deadline_behind() {
         timers.is_empty(),
         "each won race drops its deadline: {timers:?}"
     );
+}
+
+/// Records each statement on `harvest_timers` that `conn` sends.
+fn record_timer_statements(conn: &mut AsyncPgConnection) -> Arc<std::sync::Mutex<Vec<String>>> {
+    use diesel::connection::InstrumentationEvent;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    conn.set_instrumentation(move |event: InstrumentationEvent<'_>| {
+        if let InstrumentationEvent::StartQuery { query, .. } = event {
+            let query = query.to_string();
+            if query.contains("harvest_timers") {
+                sink.lock().expect("statement log").push(query);
+            }
+        }
+    });
+    log
+}
+
+/// A decision with many past races sends one timer delete, not one per race.
+/// A fired timer, an unnamed timer and the timers of another run stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_of_many_races_deletes_its_timers_in_one_statement() {
+    use autumn_harvest::WorkflowCommand;
+    use diesel::{ExpressionMethods, QueryDsl};
+
+    let (database_url, _guard) = setup_test_database_url_or_env().await;
+    let mut conn = <AsyncPgConnection as AsyncConnection>::establish(&database_url)
+        .await
+        .expect("connect");
+    let exec_id = insert_workflow_execution(&mut conn).await;
+    let other = insert_workflow_execution(&mut conn).await;
+    let later = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
+    for (run, id) in [
+        (exec_id, "race-7"),
+        (exec_id, "race-8"),
+        (exec_id, "kept"),
+        (other, "race-7"),
+    ] {
+        seed_pending_timer_row(&mut conn, run, id, later).await;
+    }
+    diesel::update(
+        harvest_timers::table
+            .filter(harvest_timers::workflow_exec_id.eq(exec_id.as_uuid()))
+            .filter(harvest_timers::timer_id.eq("race-8")),
+    )
+    .set(harvest_timers::fired.eq(true))
+    .execute(&mut conn)
+    .await
+    .expect("fire a timer");
+
+    let commands: Vec<WorkflowCommand> = (0..50)
+        .map(|i| WorkflowCommand::CancelRaceLosers {
+            reason: autumn_harvest::context::LoserCancelReason::RaceLoser,
+            activities: vec![],
+            children: vec![],
+            timers: vec![TimerId::new(format!("race-{i}"))],
+        })
+        .collect();
+    let registry = HandlerRegistry::new(vec![], vec![]);
+    let statements = record_timer_statements(&mut conn);
+    autumn_harvest::worker::apply_race_loser_cancellations(
+        &mut conn, exec_id, &commands, &mut 0, &registry,
+    )
+    .await
+    .expect("tear the races down");
+
+    let statements = statements.lock().expect("statement log").clone();
+    assert_eq!(statements.len(), 1, "{statements:?}");
+    let mut left: Vec<String> = load_timers_for_execution_from_url(&database_url, exec_id)
+        .await
+        .into_iter()
+        .map(|timer| timer.timer_id)
+        .collect();
+    left.sort();
+    assert_eq!(left, ["kept", "race-8"]);
+    let others = load_timers_for_execution_from_url(&database_url, other).await;
+    assert_eq!(others.len(), 1, "another run keeps its timer");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

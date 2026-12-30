@@ -42,6 +42,8 @@
 //! set `remote_at`. Its process is not this one, so the open reclaim and the
 //! drop reclaim leave it alone. The market returns it.
 
+use std::collections::HashSet;
+
 use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::{ActivityExecId, ExecutionId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -1358,6 +1360,23 @@ pub fn delete_pending_timer(
         )?
         .execute(params![exec_id.to_string(), timer_id])?;
     Ok(n > 0)
+}
+
+/// The timer ids of a run, fired or not, or `None` when it has more than `max`.
+///
+/// The primary key index alone answers this read. A race teardown uses it to
+/// skip the delete of each timer that has no row.
+pub fn timer_ids_up_to(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    max: usize,
+) -> SqliteResult<Option<HashSet<String>>> {
+    let limit = i64::try_from(max).unwrap_or(i64::MAX).saturating_add(1);
+    let ids = conn
+        .prepare_cached("SELECT timer_id FROM harvest_timers WHERE exec_id = ?1 LIMIT ?2")?
+        .query_map(params![exec_id.to_string(), limit], |row| row.get(0))?
+        .collect::<Result<HashSet<String>, _>>()?;
+    Ok((ids.len() <= max).then_some(ids))
 }
 
 /// Delete every PENDING task row for an execution (issue #1068).

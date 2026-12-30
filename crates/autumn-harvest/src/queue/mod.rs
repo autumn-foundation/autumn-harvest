@@ -150,6 +150,7 @@ pub use complete::cancel_activity_task_with_reason;
 pub use complete::cancel_open_tasks_for_execution;
 pub use complete::complete_task;
 pub use complete::delete_pending_timer;
+pub use complete::delete_pending_timers;
 pub use complete::fail_open_tasks_for_execution;
 pub use complete::fail_task;
 pub(crate) use complete::send_complete_task;

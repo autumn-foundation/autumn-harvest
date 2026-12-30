@@ -3217,6 +3217,8 @@ standalone note rather than part of the claim-path attribution table above:
   — the same runs, and the deadline timers of their past races. Each decision
   deleted each of them again, one statement per race: 16.34% of all `Ir` of
   the signal inbox at N=400, and one round trip per race on Postgres.
+  One statement per decision answers it now: -15.32% `Ir` for the inbox,
+  and 465 to 30 deletes for 30 races on Postgres.
 * [`docs/performance-child-fan-out-drive.md`](performance-child-fan-out-drive.md)
   — a parent that starts N child runs and joins them, on `SqliteRuntime`.
   Each parent cycle checked each open child again, and wrote nothing: up to

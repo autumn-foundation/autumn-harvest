@@ -85,13 +85,14 @@ impl SqliteRuntime {
         let mut armed_secs = Vec::new();
         // The race losers that this batch cancels. The recorder reads them
         // after the commit too.
-        let mut losers = RaceLosers::default();
+        let mut losers = RaceLosers::of_batch(commands);
         let mut starts = composition::RecordedStarts::new(history);
         // True after a check found the run `RUNNING`, until a command that
         // can write follows.
         let mut running = false;
         for cmd in commands {
             let was_running = std::mem::take(&mut running);
+            losers.before(cmd);
             if dedicated && session::is_drop_release_command(cmd) {
                 continue;
             }
