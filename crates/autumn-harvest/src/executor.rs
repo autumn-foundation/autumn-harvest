@@ -1423,7 +1423,7 @@ async fn run_strict_with_ctx(
                             handler_panic: false,
                             unhandled_signals: std::collections::BTreeMap::new(),
                         }
-                    } else if ctx.at_terminal_failure_frontier() {
+                    } else if ctx.at_terminal_failure_frontier() || ctx.at_cancel_seal_frontier() {
                         // Issue #952: a terminal `WorkflowFailed` seals the
                         // recorded history. It stops at the failure point and
                         // has nothing to compare a post-failure command against.
@@ -1435,6 +1435,12 @@ async fn run_strict_with_ctx(
                         // code REACHED was matched positionally above. This arm
                         // runs only after `history_has_unconsumed_events()` came
                         // back false, so nothing recorded was skipped either.
+                        //
+                        // Issue #3098: a `WorkflowCancelled` seal stops the
+                        // history the same way. A cancel can end a run whose
+                        // last cycle returned, but rolled back over the quota
+                        // of its detached child. The replay emits that child
+                        // start again, with no recorded event to compare.
                         WorkflowOutcome::Completed {
                             output,
                             unhandled_signals: std::collections::BTreeMap::new(),

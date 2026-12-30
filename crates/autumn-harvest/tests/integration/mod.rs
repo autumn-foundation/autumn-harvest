@@ -95,6 +95,8 @@ mod chaos_watchdog;
 mod child_fanout_batch_perf;
 mod child_fanout_tests;
 mod child_policy_tests;
+#[cfg(all(feature = "db", feature = "testing"))]
+mod child_quota_cancel_db_tests;
 #[cfg(feature = "db")]
 mod child_timeout_tests;
 mod ci_nextest_archive;

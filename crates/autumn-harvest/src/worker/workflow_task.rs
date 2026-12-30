@@ -983,6 +983,8 @@ pub(super) async fn process_workflow_task(
                     parent_fairness_key: task.fairness_key.as_deref(),
                     resolved_router: resolved_router.as_ref(),
                 };
+                // Issue #3098: a refused batch rolls its block markers back.
+                let block_markers = crate::cancellation_scope::block_marker_commands(&commands);
                 let local_batch = extract_run_local_activity(commands);
                 let local_context_headers = std::sync::Arc::new(exec_context_headers.clone());
                 let inline_outcome = match run_local_activity_inline(
@@ -1053,6 +1055,13 @@ pub(super) async fn process_workflow_task(
                         if recover_from_child_quota_exceeded(conn, task.id, prepared.exec_id, &e)
                             .await?
                         {
+                            crate::execution::complete_refused_cancel(
+                                conn,
+                                prepared.exec_id,
+                                &block_markers,
+                                telemetry.metrics.as_ref(),
+                            )
+                            .await?;
                             return Ok(());
                         }
                         return fail_workflow_execution_clearing_strikes(
@@ -2422,6 +2431,16 @@ pub(super) async fn process_workflow_task(
     // A run that stays running completes the cancel once no block is open.
     let check_deferred_cancel =
         deferred_cancel_reason.is_some() && matches!(&outcome, WorkflowOutcome::Suspended { .. });
+    let cancel_deferred = deferred_cancel_reason.is_some();
+    // Issue #3098: a child start over its quota rolls the block markers of
+    // this cycle back. The deferred cancel reads them from here instead.
+    let block_markers = match &outcome {
+        WorkflowOutcome::Suspended { commands } if cancel_deferred => {
+            crate::cancellation_scope::block_marker_commands(commands)
+        }
+        _ if cancel_deferred => crate::cancellation_scope::block_marker_commands(&pending_cmds),
+        _ => Vec::new(),
+    };
     // A run that would fail or continue as new is cancelled instead, so a
     // retry or a successor run cannot drop the cancel.
     let deferred_cancel_ends_run = deferred_cancel_reason.filter(|_| {
@@ -2695,6 +2714,7 @@ pub(super) async fn process_workflow_task(
                             crate::execution::complete_deferred_cancel(
                                 conn,
                                 prepared.exec_id,
+                                &block_markers,
                                 Some(telemetry.metrics.as_ref()),
                             )
                             .await?
@@ -3014,6 +3034,17 @@ pub(super) async fn process_workflow_task(
                 if recover_from_child_quota_exceeded(conn, task.id, prepared.exec_id, &error)
                     .await?
                 {
+                    // Issue #3098: a deferred cancel does not wait for the
+                    // quota of a detached child.
+                    if cancel_deferred {
+                        crate::execution::complete_refused_cancel(
+                            conn,
+                            prepared.exec_id,
+                            &block_markers,
+                            telemetry.metrics.as_ref(),
+                        )
+                        .await?;
+                    }
                     return Ok(());
                 }
                 return fail_execution_on_error(

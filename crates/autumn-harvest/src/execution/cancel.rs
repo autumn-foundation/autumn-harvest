@@ -18,7 +18,9 @@ use super::params::CancelledWorkflowExecution;
 use super::params::DeferredCancelState;
 use super::resume::shift_sla_for_pause;
 use super::unfinished_handlers::check_and_report_unfinished_handlers_batch;
+use crate::cancellation_scope::open_non_cancellable_blocks_after;
 use crate::completion_trigger::DeferredTriggerStart;
+use crate::context::WorkflowCommand;
 use crate::error::HarvestError;
 use crate::error::HarvestResult;
 use crate::error::database_error;
@@ -258,24 +260,56 @@ pub async fn cancel_workflow_execution_collect_now(
 /// The worker calls this inside a decision transaction that closed a block.
 /// Returns `None` when no cancel is pending or a block is still open.
 ///
+/// `commands` are the commands of that decision. A child start over its quota
+/// rolls them back (issue #3098). The stored history then misses the close of
+/// a block whose work is done. So they count on top of the stored markers.
+///
 /// # Errors
 ///
 /// Same as [`cancel_workflow_execution`].
 pub async fn complete_deferred_cancel(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
+    commands: &[WorkflowCommand],
     metrics: Option<&(dyn crate::telemetry::MetricsRecorder + Send + Sync)>,
 ) -> HarvestResult<Option<CancelCollected>> {
     let history = store::load_history_undecoded(conn, exec_id).await?;
-    let state = DeferredCancelState::of(&history.events);
-    match state.requested {
-        Some(reason) if state.open_blocks == 0 => {
-            cancel_workflow_execution_collect_mode(conn, exec_id, &reason, metrics, true)
-                .await
-                .map(Some)
-        }
-        _ => Ok(None),
+    let Some(reason) = DeferredCancelState::of(&history.events).requested else {
+        return Ok(None);
+    };
+    if open_non_cancellable_blocks_after(&history.events, commands) > 0 {
+        return Ok(None);
     }
+    // The check above holds for this decision. The stored history alone can
+    // still show an open block, so this cancel must not defer again.
+    cancel_workflow_execution_collect_now(conn, exec_id, &reason, metrics)
+        .await
+        .map(Some)
+}
+
+/// Complete a deferred cancel in place of a decision that a child quota
+/// refused (issue #3098).
+///
+/// The worker calls this after it rolled the decision back and requeued its
+/// task. Without it, the run retries the refused start until the quota frees.
+/// `commands` are the commands of the refused decision. The call changes
+/// nothing when no cancel is pending or a non-cancellable block is open.
+///
+/// # Errors
+///
+/// Same as [`cancel_workflow_execution`].
+pub async fn complete_refused_cancel(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+    commands: &[WorkflowCommand],
+    metrics: &(dyn crate::telemetry::MetricsRecorder + Send + Sync),
+) -> HarvestResult<()> {
+    if let Some(collected) =
+        complete_deferred_cancel(conn, exec_id, commands, Some(metrics)).await?
+    {
+        finish_cancel(conn, collected, metrics).await;
+    }
+    Ok(())
 }
 
 /// Defer a cancel while the run has an open non-cancellable block
@@ -587,9 +621,17 @@ pub async fn cancel_workflow_execution(
     reason: &str,
     metrics: &(dyn crate::telemetry::MetricsRecorder + Send + Sync),
 ) -> HarvestResult<CancelledWorkflowExecution> {
-    let (cancel_result, deferred_starts, deferred_checks, deferred_terminal) =
-        cancel_workflow_execution_collect(conn, exec_id, reason, Some(metrics)).await?;
+    let collected = cancel_workflow_execution_collect(conn, exec_id, reason, Some(metrics)).await?;
+    Ok(finish_cancel(conn, collected, metrics).await)
+}
 
+/// Run the follow-up work of a committed cancel: the handler checks, the
+/// terminal metric and the deferred starts.
+async fn finish_cancel(
+    conn: &mut AsyncPgConnection,
+    (cancel_result, deferred_starts, deferred_checks, deferred_terminal): CancelCollected,
+    metrics: &(dyn crate::telemetry::MetricsRecorder + Send + Sync),
+) -> CancelledWorkflowExecution {
     let _ = check_and_report_unfinished_handlers_batch(conn, &deferred_checks, Some(metrics)).await;
     if let Some((workflow_name, queue_name)) = deferred_terminal {
         crate::telemetry::emit_workflow_terminal(
@@ -604,5 +646,5 @@ pub async fn cancel_workflow_execution(
         start.spawn();
     }
 
-    Ok(cancel_result)
+    cancel_result
 }
