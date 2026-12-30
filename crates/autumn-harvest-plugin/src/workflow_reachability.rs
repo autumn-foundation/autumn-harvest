@@ -415,10 +415,22 @@ async fn observe_shard(
         Ok(conn) => conn,
         Err(observation) => return observation,
     };
-    shard_fanout::observe_shard_result(
-        shard_id,
-        non_terminal_counts_by_workflow_name(&mut conn, Some(shard_id), filter.as_deref()).await,
-    )
+    // The trampoline also serves each `harvest_stored_dag@<name>` type. So a
+    // filter on it reads every type and keeps the types that it serves.
+    let trampoline = autumn_harvest::workflow_table::STORED_DAG_WORKFLOW;
+    let served_by = filter.as_deref().filter(|name| *name == trampoline);
+    let query_filter = filter.as_deref().filter(|name| *name != trampoline);
+    let rows = non_terminal_counts_by_workflow_name(&mut conn, Some(shard_id), query_filter)
+        .await
+        .map(|mut rows| {
+            if let Some(handler) = served_by {
+                rows.retain(|row| {
+                    autumn_harvest::workflow_table::handler_name(&row.workflow_name) == handler
+                });
+            }
+            rows
+        });
+    shard_fanout::observe_shard_result(shard_id, rows)
 }
 
 pub(crate) fn build_report_from_observations(
@@ -469,6 +481,7 @@ pub(crate) fn build_report_from_observations(
                 || registered
                     .contains(autumn_harvest::workflow_table::handler_name(&workflow_type));
             let non_terminal_count = acc.map_or(0, ReachabilityAccumulator::non_terminal_count);
+            let served_count = served_non_terminal_count(&accumulators, &workflow_type);
             let oldest_non_terminal_age_secs = acc
                 .and_then(ReachabilityAccumulator::oldest_started_at)
                 .map(|started_at| shard_fanout::age_secs(observed_at, started_at));
@@ -493,7 +506,7 @@ pub(crate) fn build_report_from_observations(
                 registered: is_registered,
                 non_terminal_count,
                 oldest_non_terminal_age_secs,
-                verdict: compute_verdict(non_terminal_count, is_registered),
+                verdict: compute_verdict(non_terminal_count + served_count, is_registered),
                 sample_execution_ids,
                 shard_breakdown,
             }
@@ -535,6 +548,23 @@ pub(crate) fn build_report_from_observations(
         items,
         shards,
     }
+}
+
+/// The non-terminal runs of the other types that `handler` serves. A stored
+/// DAG type runs on the trampoline handler, so its runs keep the trampoline
+/// out of `safe_to_remove`.
+fn served_non_terminal_count(
+    accumulators: &BTreeMap<String, ReachabilityAccumulator>,
+    handler: &str,
+) -> i64 {
+    accumulators
+        .iter()
+        .filter(|(name, _)| {
+            name.as_str() != handler
+                && autumn_harvest::workflow_table::handler_name(name) == handler
+        })
+        .map(|(_, served)| served.non_terminal_count())
+        .sum()
 }
 
 const fn compute_verdict(non_terminal_count: i64, registered: bool) -> ReachabilityVerdict {
@@ -678,6 +708,24 @@ mod tests {
         assert_eq!(onboarding.oldest_non_terminal_age_secs, None);
         assert_eq!(onboarding.verdict, ReachabilityVerdict::SafeToRemove);
         assert!(onboarding.shard_breakdown.is_empty());
+    }
+
+    #[test]
+    fn named_stored_dag_runs_keep_the_trampoline_in_use() {
+        let trampoline = autumn_harvest::workflow_table::STORED_DAG_WORKFLOW;
+        let named = autumn_harvest::workflow_table::stored_dag_workflow_type("nightly");
+        for filter in [None, Some(trampoline.to_owned())] {
+            let report = build_report_from_observations(
+                at(1000),
+                filter,
+                &registered(&[trampoline]),
+                vec![obs(0, vec![row(&named, 2, 400)], None)],
+            );
+            let handler = item(&report, trampoline);
+            assert_eq!(handler.non_terminal_count, 0);
+            assert_eq!(handler.verdict, ReachabilityVerdict::InUse);
+            assert!(!report.orphaned);
+        }
     }
 
     #[test]
