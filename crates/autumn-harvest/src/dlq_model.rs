@@ -1548,7 +1548,7 @@ mod replayed_activity_tests {
         let rows = [closed(None, "poison"), closed(Some(poison), "poison")];
         let plan = redrive_plan(&history, Some((rows[0].task_id, "poison")), &rows);
         assert_eq!(plan.activity, ReplayedActivity::Pending(poison));
-        assert_eq!(plan.siblings, []);
+        assert!(plan.siblings.is_empty());
     }
 
     #[test]

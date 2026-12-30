@@ -95,7 +95,7 @@ pub const fn reopen_closed_tasks_query() -> &'static str {
 /// `due`. With `workflow`, open its workflow row too.
 ///
 /// The seal of a failed run closes each open row. A redrive that leaves them
-/// closed stalls the run: no wake finds a workflow row, and nothing runs a
+/// closed stalls the run. No wake finds a workflow row. Nothing runs a
 /// sibling activity that the workflow still waits for.
 ///
 /// The workflow row runs at once rather than parks. Its replay finds what
