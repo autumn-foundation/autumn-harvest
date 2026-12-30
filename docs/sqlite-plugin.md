@@ -1139,18 +1139,30 @@ cannot share the control file yet, so its boot stops too.
   host that lost the slot commits nothing more to it.
 - A host that loses the control slot lets the control file go. It stops
   the driver of the file and each loop that works through it, such as the
-  outbox relay and the audit export. It ships nothing more, and its control
-  routes answer `503`. It drives the file again when it gets the slot back.
+  outbox relay and the audit export. It ships nothing more. Its control
+  routes then go to the host of the control slot, as below. It drives the
+  file again when it gets the slot back.
   Its connector consumers do not start again until the process restarts.
 - A host that does not hold the control slot drives no control file.
 - Only the host of the control slot runs the outbox relay. An outbox start
   to a slot of another host goes through the inbox, and the owner of the
   slot applies it.
 
-A host that does not hold the control slot has no control Harvest. Its
-control routes answer `503`, and a fan-out over the files reports the
-control file as not inspected. So send control routes to the host of the
-control slot. The code schedules of a control file
+A host that does not hold the control slot has a front handle of the
+control file:
+
+- A write to the control file, such as a signal of one of its runs, goes
+  through the inbox with the key `control`. The driver of the control
+  file applies it, and the client gets its answer.
+- A read that fans out over the files, such as the run list, reads the
+  control file through its driver.
+- Each other read of the control file, such as the describe of one run,
+  answers `503`. The host does not read its own copy, because that copy is
+  not the file that the driver writes. Send these reads to the host of the
+  control slot.
+
+The `HarvestSqlite` extractor gives only the control Harvest of a driver.
+On a host without the control slot it answers `503`. The code schedules of a control file
 from before slot mode keep no pause state when this setting is on.
 
 

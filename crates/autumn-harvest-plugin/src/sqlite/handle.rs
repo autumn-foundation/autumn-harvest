@@ -2269,7 +2269,7 @@ impl axum::extract::FromRequestParts<AppState> for HarvestSqlite {
         // extension of a stopped driver stays in the app state.
         let handle = state.extension::<super::SharedControl>().map_or_else(
             || state.extension::<Self>().map(|handle| (*handle).clone()),
-            |shared| shared.0.get(),
+            |shared| shared.0.driver(),
         );
         std::future::ready(handle.ok_or_else(|| {
             AutumnError::service_unavailable_msg("the Harvest SQLite backend is not running yet")

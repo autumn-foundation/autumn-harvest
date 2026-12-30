@@ -1406,6 +1406,13 @@ impl HarvestApiState {
         self.sqlite_backend.handle.set(handle);
     }
 
+    /// Install the front handle of a shared control file that another host
+    /// drives. The handle of a driver of this process wins.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn set_sqlite_front(&self, handle: crate::sqlite::HarvestSqlite) {
+        self.sqlite_backend.handle.set_front(handle);
+    }
+
     /// Remove the control Harvest when this process stops driving it.
     #[cfg(feature = "sqlite")]
     pub(crate) fn clear_sqlite_handle(&self) {

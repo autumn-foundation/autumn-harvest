@@ -703,6 +703,57 @@ async fn a_shared_control_file_moves_to_the_new_owner_of_its_slot() {
     b.close_all().await;
 }
 
+/// A host that does not hold the control slot reads and writes the shared
+/// control file through the inbox. Host `a` drives the file. The run list
+/// of host `b` shows a run of it, and its signal lands in the file of host
+/// `a`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_host_reaches_the_shared_control_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(
+        dir.path(),
+        &Options::replicated("host-a")
+            .owning("0-8191")
+            .sharing_control(),
+    );
+    let control = a.control().await;
+    let started = control
+        .start(
+            "takeover_flow",
+            json!({ "token": "standby-reach", "wait": true }),
+            StartOptions::default(),
+        )
+        .await
+        .expect("a starts a run in the control file");
+    let exec = started.exec_id.to_string();
+    wait_for_event(&control, &exec, "ActivityCompleted").await;
+    let b = boot(
+        dir.path(),
+        &Options::replicated("host-b")
+            .owning("8192-16383")
+            .sharing_control(),
+    );
+
+    let list = b.client.get("/harvest/workflows").send().await;
+    list.assert_ok();
+    let text = list.text();
+    assert!(
+        text.contains(&exec) && !text.contains("\"partial\""),
+        "the run list of host b shows the run of the control file: {text}"
+    );
+    b.client
+        .post(&format!("/harvest/workflows/{exec}/signal/go"))
+        .json(&json!(null))
+        .send()
+        .await
+        .assert_status(202);
+
+    wait_for_event(&control, &exec, "WorkflowCompleted").await;
+    drop(control);
+    a.close_all().await;
+    b.close_all().await;
+}
+
 /// The fleet key of the control slot: the first slot of the set.
 fn control_key() -> FleetDbKey {
     let slot = fleet_slot_shards(SHARDS).expect("a slot count")[0];
@@ -852,8 +903,8 @@ async fn a_shared_control_write_waits_for_the_replica() {
 }
 
 /// A host that loses the control slot lets the shared control file go. It
-/// stops the driver, so its old handle commits nothing. Its control routes
-/// answer `503`, and it ships nothing more.
+/// stops the driver, so its old handle commits nothing. A run read of its
+/// routes no longer reads its local copy, and it ships nothing more.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_that_loses_the_control_slot_lets_the_control_file_go() {
     let dir = tempfile::tempdir().unwrap();
@@ -873,6 +924,8 @@ async fn a_host_that_loses_the_control_slot_lets_the_control_file_go() {
     a.ship().await;
     let defaults = "/harvest/admin/workflow-types/takeover_flow/run-defaults";
     a.client.get(defaults).send().await.assert_ok();
+    let run = format!("/harvest/workflows/{exec}");
+    a.client.get(&run).send().await.assert_ok();
 
     let b = boot(
         dir.path(),
@@ -889,7 +942,7 @@ async fn a_host_that_loses_the_control_slot_lets_the_control_file_go() {
     let epoch = b.ownership().held()[0].1;
     assert!(a.ownership().lose(control_key().routing_slot(), epoch));
     let deadline = Instant::now() + Duration::from_secs(20);
-    while a.client.get(defaults).send().await.status != 503 {
+    while a.client.get(&run).send().await.status != 503 {
         assert!(Instant::now() < deadline, "a never let the control file go");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

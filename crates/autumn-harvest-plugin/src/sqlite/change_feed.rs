@@ -558,8 +558,10 @@ impl Watch {
             .control_hub
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // Only a driver of this process takes the file over. A front
+        // handle of a shared control file is not a takeover.
         if hub.is_none()
-            && let Some(handle) = self.control.get()
+            && let Some(handle) = self.control.driver()
         {
             *hub = Some(handle.subscribe_changes_into(Arc::clone(&self.signal), ChangeEnd::Stream));
         }
