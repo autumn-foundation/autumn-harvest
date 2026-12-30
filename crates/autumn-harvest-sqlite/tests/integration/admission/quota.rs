@@ -425,3 +425,226 @@ async fn an_exempt_successor_does_not_count_on_the_quota_metric() {
     rt.run_until_blocked(next).await.unwrap();
     assert_eq!(metrics.take(), Vec::new());
 }
+
+/// Runs a child in a non-cancellable block, then waits for `go`.
+#[workflow]
+async fn shields_a_child(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.non_cancellable(
+        ctx.spawn_child_workflow_raw("quota_child", json!({ "tenant": input["tenant"] })),
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())
+}
+
+/// Runs a cleanup child in a non-cancellable block once it is cancelled.
+#[workflow]
+async fn shields_a_cleanup_child(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    if !ctx.is_cancelled() {
+        return ctx.wait_for_signal("go").await.map_err(|e| e.to_string());
+    }
+    ctx.non_cancellable(
+        ctx.spawn_child_workflow_raw("quota_child", json!({ "tenant": input["tenant"] })),
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// Waits for `go` in a non-cancellable block, then starts a child after it.
+#[workflow]
+async fn shields_then_parent(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _: Value = ctx
+        .non_cancellable(ctx.wait_for_signal("go"))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    ctx.spawn_child_workflow_raw("quota_child", json!({ "tenant": input["tenant"] }))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Starts a detached `quota_child` after a closed block, next to an inline
+/// local activity.
+#[workflow]
+async fn shields_then_detaches(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _: Value = ctx
+        .non_cancellable(ctx.wait_for_signal("go"))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    ctx.spawn_child_workflow_detached_raw(
+        "quota_child",
+        json!({ "tenant": input["tenant"] }),
+        autumn_harvest::ParentClosePolicy::Abandon,
+    )
+    .map_err(|e| e.to_string())?;
+    ctx.execute_local_activity_raw("local_noop", json!(null), None, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(input)
+}
+
+/// Starts a detached `quota_child`, then returns.
+#[workflow]
+async fn detaches_then_returns(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    ctx.spawn_child_workflow_detached_raw(
+        "quota_child",
+        json!({ "tenant": input["tenant"] }),
+        autumn_harvest::ParentClosePolicy::Abandon,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(input)
+}
+
+/// Starts a `quota_child` for `acme` that waits, so the quota is full.
+fn occupy(rt: &mut SqliteRuntime) -> autumn_harvest::ExecutionId {
+    rt.start_workflow("quota_child", json!({ "tenant": "acme", "wait": true }))
+        .unwrap()
+}
+
+/// The number of `quota_child` runs.
+fn quota_children(rt: &SqliteRuntime) -> usize {
+    rt.list_executions(&ExecutionFilter {
+        workflow_name: Some("quota_child".to_string()),
+        ..ExecutionFilter::default()
+    })
+    .unwrap()
+    .executions
+    .len()
+}
+
+/// Asserts that the last drive ended `exec` with `stop` as its last event.
+fn assert_cancelled(rt: &SqliteRuntime, exec: autumn_harvest::ExecutionId, state: &RunState) {
+    assert!(
+        matches!(state, RunState::Cancelled(reason) if reason == "stop"),
+        "the cancel ends the run: {state:?}"
+    );
+    assert!(matches!(
+        rt.outcome(exec).unwrap(),
+        ExecutionOutcome::Terminated(state) if state == "CANCELLED"
+    ));
+    let history = rt.load_history(exec).unwrap();
+    assert!(
+        matches!(history.last(), Some(WorkflowEvent::WorkflowCancelled { reason }) if reason == "stop"),
+        "{history:?}"
+    );
+}
+
+/// A cancel ends a parent whose child start waits for a quota (issue #3098).
+/// The quota stays full. The Postgres twin is
+/// `a_cancel_ends_a_parent_blocked_on_a_child_quota`.
+#[tokio::test]
+async fn a_cancel_ends_a_parent_blocked_on_a_child_quota() {
+    for name in ["parent", "detaches_then_returns"] {
+        let infos = [
+            parent_info(),
+            detaches_then_returns_info(),
+            quota_child_info(),
+        ];
+        let (mut rt, _clock) = runtime(&infos);
+        let occupant = occupy(&mut rt);
+        let blocked = start(&mut rt, name, "acme").unwrap();
+        let state = rt.run_until_blocked(blocked).await.unwrap();
+        assert!(matches!(state, RunState::WaitingTimer), "{name}: {state:?}");
+
+        rt.send_signal(blocked, "stray", json!(1)).unwrap();
+        rt.cancel(blocked, "stop").unwrap();
+        let state = rt.run_until_blocked(blocked).await.unwrap();
+
+        assert_cancelled(&rt, blocked, &state);
+        assert_eq!(quota_children(&rt), 1, "{name}: only the occupant");
+        assert!(matches!(
+            rt.outcome(occupant).unwrap(),
+            ExecutionOutcome::Running
+        ));
+        assert_replays(&rt, blocked, &infos).await;
+    }
+}
+
+/// Cancels a run of `name` and asserts that its shielded child start waits
+/// for the quota. Then frees the quota and drives the run to its end.
+async fn cancel_a_shielded_child_start(
+    name: &str,
+    infos: &[WorkflowInfo],
+) -> (SqliteRuntime, autumn_harvest::ExecutionId) {
+    let (mut rt, clock) = runtime(infos);
+    let occupant = occupy(&mut rt);
+    let parent = start(&mut rt, name, "acme").unwrap();
+    rt.run_until_blocked(parent).await.unwrap();
+    rt.cancel(parent, "stop").unwrap();
+    for pass in 1..=5 {
+        clock.set(pass * 60_000);
+        let state = rt.run_until_blocked(parent).await.unwrap();
+        assert!(matches!(state, RunState::WaitingTimer), "{state:?}");
+    }
+    assert_eq!(quota_children(&rt), 1, "only the occupant");
+
+    rt.send_signal(occupant, "go", json!(null)).unwrap();
+    rt.run_until_blocked(occupant).await.unwrap();
+    clock.set(600_000);
+    let state = rt.run_until_blocked(parent).await.unwrap();
+    assert_cancelled(&rt, parent, &state);
+    assert_eq!(quota_children(&rt), 2, "the shielded child starts");
+    (rt, parent)
+}
+
+/// A child start in a non-cancellable block waits for its quota, also under
+/// a pending cancel (issue #3098).
+#[tokio::test]
+async fn a_shielded_child_start_waits_for_its_quota_under_a_cancel() {
+    let infos = [shields_a_child_info(), quota_child_info()];
+    let (rt, parent) = cancel_a_shielded_child_start("shields_a_child", &infos).await;
+    let history = rt.load_history(parent).unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|e| matches!(e, WorkflowEvent::ChildWorkflowCompleted { .. })),
+        "the child completes before the seal: {history:?}"
+    );
+    assert_replays(&rt, parent, &infos).await;
+}
+
+/// The same for a block that the cancel cleanup itself opens.
+#[tokio::test]
+async fn a_shielded_cleanup_child_start_waits_for_its_quota() {
+    let infos = [shields_a_cleanup_child_info(), quota_child_info()];
+    cancel_a_shielded_child_start("shields_a_cleanup_child", &infos).await;
+}
+
+/// A refused cycle rolls back the close of its block too. The stored block
+/// looks open, but its work is done, so the cancel ends the run (issue
+/// #3098).
+#[tokio::test]
+async fn a_cancel_ends_a_parent_whose_refused_cycle_closed_its_block() {
+    for name in ["shields_then_parent", "shields_then_detaches"] {
+        let infos = [
+            shields_then_parent_info(),
+            shields_then_detaches_info(),
+            quota_child_info(),
+        ];
+        let (mut rt, _clock) = runtime(&infos);
+        rt.register_activity_raw(
+            "local_noop",
+            ActivitySpec::new(1, |_: Value| Ok(json!(null))),
+        );
+        occupy(&mut rt);
+        let parent = start(&mut rt, name, "acme").unwrap();
+        let state = rt.run_until_blocked(parent).await.unwrap();
+        assert!(
+            matches!(state, RunState::WaitingSignal(_)),
+            "{name}: {state:?}"
+        );
+        rt.send_signal(parent, "go", json!(1)).unwrap();
+        let state = rt.run_until_blocked(parent).await.unwrap();
+        assert!(matches!(state, RunState::WaitingTimer), "{name}: {state:?}");
+
+        rt.cancel(parent, "stop").unwrap();
+        let state = rt.run_until_blocked(parent).await.unwrap();
+
+        assert_cancelled(&rt, parent, &state);
+        assert_eq!(quota_children(&rt), 1, "{name}: only the occupant");
+        assert_replays(&rt, parent, &infos).await;
+    }
+}

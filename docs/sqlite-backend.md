@@ -814,6 +814,10 @@ The run ends `CANCELLED` when one of these occurs:
 - The body blocks on a signal, a timer or another run (issue #2026), and no
   activity task is left to run. A parked await cannot see the request.
 - The cycle diverges or deadlocks. The driver discards that cycle.
+- A child start is refused, because the child is over its quota or its slot
+  file is out of reach. The driver discards that cycle and does not wait for
+  the quota. A child start in an open non-cancellable block still waits. A
+  block that the refused cycle closed counts as closed (issue #3098).
 - The drive meets an error that repeats on every drive: an unregistered
   activity or workflow, or a stuck cycle.
 - The run has added 1,000 events since the request. A body that ignores the
