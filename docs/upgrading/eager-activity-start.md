@@ -27,9 +27,9 @@ come with it. See
 - Code that builds `WorkerConfig` or `WorkerRuntimeConfig` as a literal. Add
   `eager_activity_start: true`.
 
-A worker with queue weights, fairness keys, priority ageing, an adaptive
-limit, a cost hold, a dispatch channel, owner mode, a DR fence or a payload
-store does not change.
+On Postgres, a worker with queue weights, fairness keys, priority ageing, an
+adaptive limit, a cost hold, a dispatch channel, owner mode, a DR fence or a
+payload store does not change.
 
 ## What to do
 

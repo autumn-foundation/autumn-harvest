@@ -399,6 +399,9 @@ impl HistoryMatcher {
                 } if *id == activity_id => {
                     failed_attempts += 1;
                     last_error = Some(error.clone());
+                    // No other call claims it. A rewind to an interleaved
+                    // command would else leave it for the next new command.
+                    self.consumed_out_of_order_events.insert(scan_cursor);
                     scan_cursor += 1;
                 }
                 WorkflowEvent::ChildWorkflowSpawnedDetached { .. } => {

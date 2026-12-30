@@ -8860,3 +8860,114 @@ fn two_started_activities_leave_no_progress_event_at_the_cursor() {
     }
     assert_eq!(matcher.match_activity("next"), HistoryMatch::NoMatch);
 }
+
+/// A local activity that fails and then succeeds beside a recorded side
+/// effect. The rewind to that side effect leaves no failure event for the
+/// next new command.
+#[test]
+fn a_failed_local_attempt_beside_a_side_effect_is_no_divergence() {
+    let activity_id = ActivityExecId::new();
+    let failed = |attempt| WorkflowEvent::LocalActivityFailed {
+        activity_id,
+        error: "flaky".into(),
+        attempt,
+        retry_delay_ms: None,
+    };
+    let terminals = [
+        Some(WorkflowEvent::LocalActivityCompleted {
+            activity_id,
+            output: Value::Null,
+        }),
+        Some(WorkflowEvent::LocalActivityExhausted {
+            activity_id,
+            error: "flaky".into(),
+            attempt: 2,
+        }),
+        // The worker stopped between two attempts.
+        None,
+    ];
+    for terminal in terminals {
+        let mut events = vec![
+            WorkflowEvent::LocalActivityScheduled {
+                activity_id,
+                name: "local".into(),
+                input: Value::Null,
+                resolved: false,
+                retry_policy: None,
+                start_to_close_nanos: None,
+            },
+            WorkflowEvent::MarkerRecorded {
+                name: "beside".into(),
+                details: Value::Null,
+            },
+            failed(1),
+        ];
+        events.extend(terminal.clone());
+        let mut matcher = HistoryMatcher::new(events);
+        let local = matcher.match_local_activity("local");
+        match terminal {
+            Some(WorkflowEvent::LocalActivityCompleted { .. }) => {
+                assert!(matches!(local, HistoryMatch::Matched { .. }), "{local:?}");
+            }
+            Some(_) => assert!(matches!(local, HistoryMatch::Failed { .. }), "{local:?}"),
+            None => assert!(
+                matches!(
+                    local,
+                    HistoryMatch::LocalActivityInProgress {
+                        failed_attempts: 1,
+                        ..
+                    }
+                ),
+                "{local:?}"
+            ),
+        }
+        assert_eq!(matcher.position(), 1, "the cursor rewinds to the marker");
+        matcher.advance();
+        assert_eq!(matcher.match_activity("next"), HistoryMatch::NoMatch);
+        assert!(!matcher.has_non_lifecycle_unconsumed());
+    }
+}
+
+/// An operator extends the deadline of an external activity that runs beside
+/// a recorded marker. The extension is not drift, open or settled.
+#[test]
+fn an_extended_external_deadline_is_no_divergence() {
+    let activity_id = ActivityExecId::new();
+    let token = crate::types::ExternalActivityToken::new();
+    let awaiting = WorkflowEvent::ActivityAwaitingExternal {
+        activity_id,
+        token,
+        name: "review".into(),
+        input: Value::Null,
+        queue: "default".into(),
+        schedule_to_close_secs: 60,
+    };
+    let extended = WorkflowEvent::ActivityExternalDeadlineExtended { activity_id, token };
+
+    let mut open = HistoryMatcher::new(vec![awaiting.clone(), extended.clone()]);
+    let parked = open.match_external_activity("review");
+    assert!(
+        matches!(parked, HistoryMatch::AwaitingExternalCompletion { .. }),
+        "{parked:?}"
+    );
+    assert!(!open.has_non_lifecycle_unconsumed());
+    assert_eq!(open.match_activity("next"), HistoryMatch::NoMatch);
+
+    let mut settled = HistoryMatcher::new(vec![
+        awaiting,
+        WorkflowEvent::MarkerRecorded {
+            name: "beside".into(),
+            details: Value::Null,
+        },
+        extended,
+        WorkflowEvent::ActivityCompletedExternally {
+            activity_id,
+            token,
+            output: Value::Null,
+        },
+    ]);
+    let done = settled.match_external_activity("review");
+    assert!(matches!(done, HistoryMatch::Matched { .. }), "{done:?}");
+    settled.advance();
+    assert_eq!(settled.match_activity("next"), HistoryMatch::NoMatch);
+}

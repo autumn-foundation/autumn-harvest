@@ -104,10 +104,13 @@ impl HistoryMatcher {
                     };
                     return self.settle_terminal(scan_cursor, first_interleaved_command, result);
                 }
-                // Deadline-extended events are informational; skip them.
+                // Deadline-extended events are informational. Consume them, as
+                // no other call claims them. One of them would else meet the
+                // next new command, or the end-of-replay check.
                 WorkflowEvent::ActivityExternalDeadlineExtended {
                     activity_id: id, ..
                 } if *id == activity_id => {
+                    self.consumed_out_of_order_events.insert(scan_cursor);
                     scan_cursor += 1;
                 }
                 // Signals can arrive while an external activity is pending.

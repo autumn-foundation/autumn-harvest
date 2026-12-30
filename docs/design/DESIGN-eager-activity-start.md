@@ -49,7 +49,8 @@ The decision must be a plain activity suspension. It can hold activity
 schedules, markers and side effects only. Each other command has a statement
 of its own, and the locks of the queue gate must not wait behind it. So such
 a decision uses the old path. So does a fork, and a run with a pending
-cancel.
+cancel. A decision with an external signal, cancel or await writes those
+commands first. Its remaining activities can then start.
 
 A decision starts at most 8 rows, and it reads the gate of one queue only.
 The other rows of the decision go to the queue in the same transaction.
@@ -100,6 +101,17 @@ the lock of the execution row. The lock form is `try`, so it never waits.
 When the lock fails, or the queue or the activity type is paused, every row
 goes to the queue.
 
+## The start event in history
+
+The next decision of a run can come while its activity runs, for example
+after a signal. History then holds the start event of that activity. Before
+this change, a claim wrote that event later, so the next decision seldom
+saw it. The replay left it at the cursor, and a new command met it there and
+diverged. The scan of an open activity now consumes its start and heartbeat
+events, as the scan of a settled one does. Two like events had the same
+defect, and got the same rule: a failed attempt of a local activity, and an
+extended deadline of an external one.
+
 ## Ownership of an eager row
 
 An eager row has an owner from its first version. Three cases need care.
@@ -122,7 +134,7 @@ The write changes nothing when the commit failed. When it succeeded, the row
 goes back to `PENDING` with `attempt = 1`, and the next claim runs attempt
 2. That is the result of a worker crash after the start, so no new case
 reaches the workflow. The settle repeats until it succeeds. It holds no
-permit.
+permit. A row whose hand-off took too long is given back in the same way.
 
 **A slow hand-off.** Today the start transaction checks the claim again. An
 eager row skips that check. So the worker measures the time from the write

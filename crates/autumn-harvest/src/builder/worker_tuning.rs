@@ -448,8 +448,8 @@ impl WorkerConfig {
     /// An activity that needs a gate of the claim goes to the queue as before.
     /// Examples are a rate limit, a concurrency key and a session. It also
     /// goes there when the queue or the activity type is paused, and when too
-    /// few activity slots are free. Queue weights, fairness keys,
-    /// priority ageing, an adaptive limit, a cost hold and a dispatch
+    /// few activity slots are free. On Postgres, queue weights, fairness
+    /// keys, priority ageing, an adaptive limit, a cost hold and a dispatch
     /// channel turn the eager start off. So do owner mode, a DR fence and a
     /// payload store.
     ///

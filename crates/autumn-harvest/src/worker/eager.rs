@@ -483,7 +483,7 @@ impl EagerCycle {
                         written,
                         workflow_id: execution.workflow_id.clone(),
                         workflow_name: execution.workflow_name.clone(),
-                        longest: self.starts.parts.longest_handoff(),
+                        starts: Arc::clone(&self.starts),
                     },
                 }),
                 permit: Some(permit),
@@ -551,8 +551,8 @@ pub(super) struct BornStarted {
     written: Instant,
     pub(super) workflow_id: String,
     pub(super) workflow_name: String,
-    /// The longest hand-off of this worker.
-    longest: Duration,
+    /// The worker that wrote the row.
+    starts: Arc<EagerStarts>,
 }
 
 /// What the hand-off of an eager row allows.
@@ -562,7 +562,8 @@ pub(super) enum HandOff {
     Run,
     /// The claim is lost, so nothing is left to do.
     Lost,
-    /// The body must not run. The caller gives the row back.
+    /// The body must not run. The caller gives the row back with
+    /// [`BornStarted::give_back`].
     Late,
 }
 
@@ -575,7 +576,7 @@ impl BornStarted {
     /// Whether the body of `task` can run now.
     ///
     /// Past the bound a peer can hold the row. The caller then gives it back
-    /// with [`release_start`]. After [`RECHECK_AFTER`] it reads the claim, as
+    /// with [`Self::give_back`]. After [`RECHECK_AFTER`] it reads the claim, as
     /// the start transaction of a claimed row does.
     pub(super) async fn hand_off(&self, pool: &DbPool, task: &TaskQueueItem) -> HandOff {
         if self.is_late(task) {
@@ -600,6 +601,16 @@ impl BornStarted {
         }
     }
 
+    /// Give the row back on a task of its own.
+    ///
+    /// The body then ends at once and frees its activity permit. The release
+    /// can wait for a database that is down, and no slot waits with it.
+    pub(super) fn give_back(self, pool: &DbPool, task: &TaskQueueItem) {
+        let (pool, task, starts) = (pool.clone(), task.clone(), self.starts);
+        let tracker = starts.parts.tracker.clone();
+        tracker.spawn(async move { settle(&pool, &task, &starts.parts).await });
+    }
+
     /// Whether the hand-off of `task` took too long to run the body.
     fn is_late(&self, task: &TaskQueueItem) -> bool {
         let std = |timeout: Option<jiff::SignedDuration>| {
@@ -614,7 +625,7 @@ impl BornStarted {
             std(task.heartbeat_timeout),
             std(total),
         ];
-        self.age() > handoff_bound(self.longest, timeouts)
+        self.age() > handoff_bound(self.starts.parts.longest_handoff(), timeouts)
     }
 }
 
@@ -677,7 +688,7 @@ impl Drop for EagerStart {
     }
 }
 
-/// Give back a row whose decision ended with no known commit.
+/// Give back a row that no body runs, and tell the lease keeper so.
 async fn settle(pool: &DbPool, task: &TaskQueueItem, parts: &EagerParts) {
     let key = task
         .started_at
@@ -699,11 +710,7 @@ async fn settle(pool: &DbPool, task: &TaskQueueItem, parts: &EagerParts) {
 ///
 /// It tries again until the database replies. After shutdown began, it stops
 /// after [`RELEASE_TRIES_AT_SHUTDOWN`] tries.
-pub(super) async fn release_start(
-    pool: &DbPool,
-    task: &TaskQueueItem,
-    shutdown: &CancellationToken,
-) -> bool {
+async fn release_start(pool: &DbPool, task: &TaskQueueItem, shutdown: &CancellationToken) -> bool {
     let mut wait = RELEASE_RETRY_MIN;
     let mut tries_at_shutdown = 0;
     loop {

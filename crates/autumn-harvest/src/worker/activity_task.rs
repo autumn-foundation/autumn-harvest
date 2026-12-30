@@ -542,7 +542,7 @@ pub(super) async fn process_activity_task(
                 return Ok(());
             }
             HandOff::Late => {
-                super::eager::release_start(pool, task, shutdown).await;
+                born.give_back(pool, task);
                 return Ok(());
             }
         }

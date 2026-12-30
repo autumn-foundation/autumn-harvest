@@ -44,10 +44,21 @@ decision go to the queue in the same commit.
 On Postgres, a decision starts rows only when it has nothing but activity
 schedules, markers and side effects. Any other command sends all its rows to
 the queue. Examples are a timer, a child, a mutex, a search attribute, an
-update result, an external signal, a progress chunk, the current details and
-a durable log line. A wait for an activity that still runs is one too. Such a
-decision counts no outcome. SQLite has no such
-filter.
+update result, a progress chunk, the current details and a durable log line.
+A wait for an activity that still runs is one too.
+
+Three more rules on Postgres:
+
+- An external signal, cancel or await is an exception. The worker writes it
+  first, with the other commands of this list in the same decision. The
+  activities that remain can then start.
+- An activity of a worker session sends all rows of its decision to the
+  queue. So does an activity with a dynamic rate-limit key.
+- A decision with no activity on a queue that the worker serves starts
+  nothing.
+
+A decision that these rules send to the queue counts no outcome. SQLite has
+none of these rules, and it counts each row.
 
 On SQLite, one file runs one body at a time. So a decision starts one row at
 most, and only the row that the next claim would take. The claim order does
@@ -72,8 +83,8 @@ order turns the setting off.
 
 ## Workers that never start a row eagerly
 
-The setting has no effect on a worker with one of these. The first three
-need one ordered claim for each row. The last three need statements of their
+On Postgres, the setting has no effect on a worker with one of these. The
+first three need one ordered claim for each row. The last three need statements of their
 own in the transaction of the decision.
 
 - queue weights, fairness keys or priority ageing;
@@ -82,6 +93,9 @@ own in the transaction of the decision.
 - owner mode;
 - a DR generation fence;
 - a payload store (`HarvestBuilder::payload_store`).
+
+On SQLite, a cost hold sends a row to the queue only while it holds. A
+payload store does not matter there.
 
 ## What happens on a fault
 
@@ -144,7 +158,7 @@ to the queue:
 |---|---|
 | `started` | The row started with its decision. |
 | `no_capacity` | No activity slot was free above the reserve, or the decision had more than 8 rows. |
-| `held` | The queue or the activity type is paused, or the run is past its deadline. |
+| `held` | The queue or the activity type is paused, or the run is past its deadline. On SQLite, also an active cost hold. |
 | `concurrency_key`, `rate_limit`, `fairness_key`, `session`, `capabilities`, `circuit_breaker`, `sandboxed` | The row needs that gate of the claim. |
 | `other_build`, `not_registered` | This worker cannot run the row. |
 | `other_queue` | This worker does not serve the queue. On Postgres, also a row on another queue than the first row of the decision. |

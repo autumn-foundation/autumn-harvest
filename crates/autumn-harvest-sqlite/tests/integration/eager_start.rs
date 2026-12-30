@@ -579,6 +579,8 @@ async fn a_short_total_deadline_goes_to_the_queue() {
     let dir = tempfile::tempdir().unwrap();
     let (mut rt, path) = file_runtime(&dir);
     register(&mut rt);
+    // A frozen clock, so that a slow disk cannot use up the deadline.
+    let _clock = TestClock::install(&mut rt, T0);
     let mut info = eager_closes_info();
     info.name = "eager_closes_soon";
     info.default_schedule_to_close = Some(Duration::from_millis(900));
