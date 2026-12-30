@@ -456,7 +456,7 @@ mod tests {
         };
         assert_eq!(bound(5_000), MAX_HANDOFF);
         assert_eq!(bound(500), Duration::from_millis(250));
-        let year = Duration::from_secs(31_536_000);
+        let year = Duration::from_hours(8_760);
         assert_eq!(worker_handoff(Duration::MAX, year), MAX_HANDOFF);
         for millis in 1..10_000 {
             assert!(bound(millis) >= Duration::from_millis(250), "{millis} ms");
