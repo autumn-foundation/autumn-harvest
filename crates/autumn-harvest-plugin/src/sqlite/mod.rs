@@ -1972,11 +1972,14 @@ fn control_routing_slot(files: &Files) -> Option<u16> {
 ///
 /// A missing file has none. A file with a fleet epoch was once the shared
 /// control file. Its runs went to the replica, and the next owner drives
-/// them. So such a file has no run of its own either.
+/// them. So such a file has no run of its own either. An unfenced open
+/// after the last fenced open cancels that rule: those writes are in no
+/// replica.
 fn live_runs_of(
     path: &Path,
 ) -> Result<Vec<autumn_harvest_sqlite::OpenRunCount>, autumn_harvest_sqlite::SqliteError> {
-    if !path.exists() || autumn_harvest_sqlite::fleet_epoch::read(path)? > 0 {
+    use autumn_harvest_sqlite::fleet_epoch;
+    if !path.exists() || (fleet_epoch::read(path)? > 0 && !fleet_epoch::opened_unfenced(path)?) {
         return Ok(Vec::new());
     }
     autumn_harvest_sqlite::SqliteReader::open(path)?.open_runs_by_workflow(None, 3)
@@ -3004,6 +3007,11 @@ async fn open_control(
             Err(_) if sibling() => return Ok(ControlOpen::Sibling),
             Err(error) => return Err(error),
         };
+        // A former owner of the shared control file now writes runs that
+        // no replica holds. The mark makes its standby boot check them.
+        runtime
+            .mark_unfenced_open()
+            .map_err(|error| format!("cannot mark the control file {}: {error}", path.display()))?;
         set_up_control(&mut runtime, &path, &registry, &spread)?;
         Ok::<_, String>(ControlOpen::Opened(Box::new(runtime)))
     })

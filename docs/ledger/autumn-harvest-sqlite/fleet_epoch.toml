@@ -15,3 +15,24 @@ kind = ["read"]
 tables = ["harvest_fleet_epoch"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/fleet_epoch.md"
+
+["opened_unfenced"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_fleet_unfenced"]
+measured = "unmeasured"
+
+["mark_unfenced_on"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_fleet_unfenced"]
+measured = "unmeasured"
+
+["clear_unfenced_on"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl"]
+tables = ["harvest_fleet_unfenced"]
+measured = "unmeasured"

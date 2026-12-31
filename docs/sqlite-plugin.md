@@ -1196,7 +1196,10 @@ too, before you turn the setting on there.
 
 To turn the setting off, restart each host without it. Each host then drives the control
 file of its own volume again. The host of the control slot keeps the
-shared runs. The other hosts start from their own older copies.
+shared runs. The other hosts start from their own older copies. A host that drives its
+control file with the setting off writes runs that no replica holds. To
+turn the setting on again, let those runs end first: the boot check counts
+them.
 
 
 file for a live run of that key, as Postgres reads every other shard. A slot

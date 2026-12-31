@@ -7,3 +7,8 @@
   terminal. That host never drives a control file again, so the run would
   stop for good. The error names the file and some of the runs. The guide
   gives the steps to turn the setting on in a fleet that runs.
+- The check skips a control file that was the shared control file, because
+  the replica holds its runs. A file that a host drove with the setting off
+  after that counts again: the new runs are in no replica. The SQLite crate
+  adds `fleet_epoch::opened_unfenced` and
+  `SqliteRuntime::mark_unfenced_open` for this mark.
