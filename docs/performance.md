@@ -3219,6 +3219,10 @@ standalone note rather than part of the claim-path attribution table above:
   the signal inbox at N=400, and one round trip per race on Postgres.
   One statement per decision answers it now: -15.32% `Ir` for the inbox,
   and 465 to 30 deletes for 30 races on Postgres.
+* [`docs/performance-sqlite-event-append.md`](performance-sqlite-event-append.md)
+  — the insert triggers of an event append on `SqliteRuntime`; baseline.
+  Three type tests each build a temporary B-tree on each append, and four
+  each parse the event: 38.04% of all `Ir` of a short run is the insert.
 * [`docs/performance-child-fan-out-drive.md`](performance-child-fan-out-drive.md)
   — a parent that starts N child runs and joins them, on `SqliteRuntime`.
   Each parent cycle checked each open child again, and wrote nothing: up to
