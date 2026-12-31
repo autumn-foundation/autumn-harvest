@@ -42,9 +42,9 @@ use crate::stored_dag_api::{ActivateRequest, PublishRequest, RollbackRequest};
 /// The largest response body that a page reads from a write.
 const MAX_WRITE_BODY: usize = 1 << 20;
 
-/// The stored DAG pages. `prefix` is the mount of Vantage below the router:
-/// `""` on Postgres, where the router is the Vantage router, and `"/ui"` on
-/// `SQLite`, where it is the API router.
+/// The stored DAG pages. `prefix` is the mount of Vantage below the router.
+/// On Postgres, it is `""`, because the router is the Vantage router. On
+/// `SQLite`, it is `"/ui"`, because the router is the API router.
 ///
 /// The writes need an admin. Each route passes the same-origin check.
 pub fn routes(flags: &HarvestApiState, prefix: &str) -> Router<()> {
