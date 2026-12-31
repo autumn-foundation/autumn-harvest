@@ -307,3 +307,45 @@ async fn vantage_publishes_and_activates_on_sqlite() {
         .await;
     assert_ne!(page.status.as_u16(), 200, "{}", page.text());
 }
+
+/// AC (issue #3290): the schedule form of the Vantage page creates a
+/// schedule of `harvest_stored_dag@<name>` on SQLite.
+#[tokio::test(flavor = "multi_thread")]
+async fn vantage_schedules_a_stored_dag_on_sqlite() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let client = app(dir.path());
+    let (status, body) = post(
+        &client,
+        "/harvest/stored-dags",
+        &json!({ "document": sweep("sweep_v1"), "activate": true, "expected_active": null }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let (status, _, text) = post_form(
+        &client,
+        "/harvest/ui/stored-dags/dag/sweep/schedule",
+        "schedule_expr=not+a+cron&timezone=UTC&input=",
+    )
+    .await;
+    assert_eq!(status, 400, "{text}");
+
+    let (status, location, text) = post_form(
+        &client,
+        "/harvest/ui/stored-dags/dag/sweep/schedule",
+        "schedule_expr=0+3+*+*+*&timezone=UTC&input=%7B%22days%22%3A30%7D",
+    )
+    .await;
+    assert_eq!(status, 303, "{text}");
+    assert!(
+        location.starts_with("../sweep?flash=Scheduled"),
+        "{location}"
+    );
+
+    let (status, schedules) = get(&client, "/harvest/admin/schedules").await;
+    assert_eq!(status, 200, "{schedules}");
+    assert!(
+        schedules.to_string().contains("harvest_stored_dag@sweep"),
+        "{schedules}"
+    );
+}

@@ -67,6 +67,23 @@ pub(super) async fn create_workflow_schedule(
         .into_response()
 }
 
+/// `POST /admin/schedules/workflow` with a JSON body that is not parsed
+/// yet. A Vantage form calls it, so the form and the route share one path.
+#[cfg(feature = "stored-dags")]
+pub async fn create_workflow_schedule_json(
+    api_state: HarvestApiState,
+    headers: axum::http::HeaderMap,
+    body: serde_json::Value,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    match serde_json::from_value::<CreateWorkflowScheduleRequest>(body) {
+        Ok(request) => create_workflow_schedule(Extension(api_state), headers, Json(request)).await,
+        Err(error) => {
+            AutumnError::bad_request_msg(format!("invalid request body: {error}")).into_response()
+        }
+    }
+}
+
 /// The schedule create route after the reserved type check.
 #[allow(clippy::too_many_lines)]
 async fn create_unreserved_workflow_schedule(

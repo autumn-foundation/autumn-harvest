@@ -254,12 +254,18 @@ operator puts a new DAG on a running deploy with no build and no restart.
 | `/stored-dags/dag/{name}` | The versions of a name, an activate button for each one, the rollback button and the activation log. |
 | `/stored-dags/dag/{name}/versions/{hash}` | One version: its graph and its document. |
 | `POST /stored-dags/dag/{name}/activate`, `.../rollback` | Move the active pointer. Admin only. |
+| `POST /stored-dags/dag/{name}/schedule` | Creates a schedule of `harvest_stored_dag@<name>`: a cron or `interval:` expression, a timezone and the run input (JSON or YAML). Admin only. |
 
 The forms call the functions of the `/stored-dags` API routes. So a form
 runs the same check and the same write, and writes the same audit row,
 with the source `ui`. The publish and activate forms carry the active hash
 that the page read. If another operator moves the pointer first, the page
 shows the `409` of the API and nothing moves.
+
+The schedule form uses the create path of `POST /admin/schedules/workflow`
+of the backend, with its checks and its audit row, with the source `ui`. A
+bad expression shows the `400` of the route. The page links to the
+Schedules page, filtered to the DAG, for pause, resume, trigger and delete.
 
 ## Event label mapping
 

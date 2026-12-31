@@ -925,3 +925,99 @@ async fn a_dag_named_like_a_form_keeps_its_pages() {
     let (_, _, text) = page(&admin, "/stored-dags", None).await;
     assert!(text.contains("href=\"stored-dags/dag/check\""), "{text}");
 }
+
+/// AC (issue #3290): an admin creates a cron schedule of a stored DAG from
+/// its Vantage page. The schedule targets `harvest_stored_dag@<name>`, and
+/// its audit row has the source `ui`. A bad expression gets a page and no
+/// schedule.
+#[tokio::test]
+async fn vantage_schedules_a_stored_dag() {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        source: String,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        status: String,
+    }
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let state = api_state(&pool);
+    let api = role_app(&state, ROLE_ADMIN);
+    let (status, body) = send(
+        &api,
+        "POST",
+        "/stored-dags",
+        Some(json!({ "document": sweep("sweep_a"), "activate": true, "expected_active": null })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let admin = ui_app(&state, ROLE_ADMIN);
+    let (status, _, text) = page(&admin, "/stored-dags/dag/sweep", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("action=\"sweep/schedule\""), "{text}");
+    assert!(
+        text.contains("href=\"../../schedules?target=harvest_stored_dag%40sweep\""),
+        "{text}"
+    );
+
+    let (status, _, text) = page(
+        &admin,
+        "/stored-dags/dag/sweep/schedule",
+        Some(&[
+            ("schedule_expr", "not a cron"),
+            ("timezone", "UTC"),
+            ("input", "{}"),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+
+    let (status, location, text) = page(
+        &admin,
+        "/stored-dags/dag/sweep/schedule",
+        Some(&[
+            ("schedule_expr", "0 3 * * *"),
+            ("timezone", "Europe/Berlin"),
+            ("input", "days: 30"),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
+    assert!(
+        location.starts_with("../sweep?flash=Scheduled"),
+        "{location}"
+    );
+
+    let (status, schedules) = send(&api, "GET", "/admin/schedules", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{schedules}");
+    let text = schedules.to_string();
+    assert!(text.contains("harvest_stored_dag@sweep"), "{schedules}");
+    assert!(text.contains("Europe/Berlin"), "{schedules}");
+
+    let mut conn = pool.get().await.expect("connection");
+    let rows: Vec<Row> = diesel::sql_query(
+        "SELECT source, status FROM harvest_audit_log WHERE operation = 'schedule.create' \
+         ORDER BY occurred_at, id",
+    )
+    .load(&mut conn)
+    .await
+    .expect("audit rows");
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|row| row.source == "ui"));
+    assert_eq!(
+        rows.last().map(|row| row.status.as_str()),
+        Some("succeeded")
+    );
+
+    // A viewer cannot create one.
+    let viewer = ui_app(&state, ROLE_VIEWER);
+    let (status, _, _) = page(
+        &viewer,
+        "/stored-dags/dag/sweep/schedule",
+        Some(&[("schedule_expr", "0 4 * * *")]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

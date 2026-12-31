@@ -297,6 +297,8 @@ pub(crate) use schedule_candidate::{
 };
 #[cfg(feature = "sqlite")]
 pub(crate) use schedule_create::check_override_fields;
+#[cfg(feature = "stored-dags")]
+pub(crate) use schedule_create::create_workflow_schedule_json;
 #[cfg(feature = "sqlite")]
 pub(crate) use schedule_herd::{ScheduleHerdQuery, build_herd_report};
 #[cfg(test)]
