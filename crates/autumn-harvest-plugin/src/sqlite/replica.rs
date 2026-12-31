@@ -348,6 +348,9 @@ pub struct Replicas {
     requested: Mutex<HashMap<FleetDbKey, Requested>>,
     /// The shipper of the shared control file, on the host that drives it.
     control: Mutex<Option<control::ControlShip>>,
+    /// The restore plan of the last follower copy of the shared control
+    /// file, on a host that does not drive it.
+    follower: Mutex<Option<autumn_web::replication::restore::RestorePlan>>,
     stopped: AtomicBool,
 }
 
@@ -362,6 +365,7 @@ impl Replicas {
             parked: Mutex::new(HashMap::new()),
             requested: Mutex::new(HashMap::new()),
             control: Mutex::new(None),
+            follower: Mutex::new(None),
             stopped: AtomicBool::new(false),
         }
     }

@@ -973,6 +973,23 @@ impl HarvestFleet {
         ))))
     }
 
+    /// Refresh the follower copy of the shared control file at `follower`.
+    /// Returns `true` when the copy changed. It blocks the thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the fleet has no replica, or when the
+    /// refresh fails.
+    pub(crate) fn refresh_control_follower(&self, follower: &Path) -> Result<bool, String> {
+        self.shared
+            .replicas
+            .as_ref()
+            .ok_or_else(|| {
+                "harvest.sqlite.shared_control needs a replica of the slot files".to_owned()
+            })?
+            .refresh_control_follower(follower)
+    }
+
     /// Stop the ship of the shared control file, when this host lost the
     /// control slot.
     pub(crate) fn drop_control(&self) {
