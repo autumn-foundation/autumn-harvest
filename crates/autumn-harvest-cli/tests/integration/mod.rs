@@ -18,3 +18,4 @@ mod schema_check_cli;
 mod stored_dag_cli;
 mod tape_properties;
 mod tls_policy_cli;
+mod version_check_cli;

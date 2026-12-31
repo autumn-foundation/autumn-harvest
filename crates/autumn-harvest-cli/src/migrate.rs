@@ -2,6 +2,7 @@
 
 use super::args::MigrateFormat;
 use super::error::CliError;
+use super::version_check::{CLI_VERSION, StaleCli, stale_for_app_in};
 use autumn_harvest::backup_verify::redact_dsn;
 use autumn_harvest::migrate::MigrationPlan;
 use autumn_harvest::migrate::MigrationReport;
@@ -762,6 +763,26 @@ pub fn migrate_pending_gate(targets: &[(String, MigrationPlan)]) -> Option<CliEr
     })
 }
 
+/// The `--check` verdict: pending migrations first, then an outdated CLI.
+///
+/// A pending migration is certain, whatever the CLI version is. With none
+/// pending, an outdated CLI cannot tell, so the gate must not pass.
+pub fn migrate_check_gate(
+    targets: &[(String, MigrationPlan)],
+    stale: Option<&StaleCli>,
+) -> Option<CliError> {
+    migrate_pending_gate(targets)
+        .or_else(|| stale.map(|stale| CliError::MigrateCliOutdated(stale.to_string())))
+}
+
+/// Compares this CLI with the app of the current directory, and warns on
+/// stderr when the CLI is older. Stdout keeps the report alone.
+fn warn_if_stale() -> Option<StaleCli> {
+    let stale = stale_for_app_in(&std::env::current_dir().ok()?, CLI_VERSION)?;
+    eprintln!("warning: {stale}");
+    Some(stale)
+}
+
 /// Read every target's migration plan, leaving all of them untouched.
 async fn migrate_plans(
     database_url: &[String],
@@ -810,12 +831,15 @@ fn report_and_fail(
 /// - [`CliError::MigrationsPending`] when `--check` is set and any target
 ///   still has a pending migration. The report is printed before the gate
 ///   fires.
+/// - [`CliError::MigrateCliOutdated`] when `--check` is set, nothing is
+///   pending, and the nearest `Cargo.lock` names a newer `autumn-harvest`.
 pub async fn run_migrate_status(
     database_url: &[String],
     include_dir: &[PathBuf],
     format: MigrateFormat,
     check: bool,
 ) -> Result<(), CliError> {
+    let stale = warn_if_stale();
     let scripts = migration_set(include_dir)?;
     let targets = migrate_plans(database_url, &scripts).await?;
 
@@ -827,7 +851,10 @@ pub async fn run_migrate_status(
         MigrateFormat::Json => println!("{}", migrate_plan_json("migrate status", &targets)?),
     }
 
-    if let Some(error) = check.then(|| migrate_pending_gate(&targets)).flatten() {
+    if let Some(error) = check
+        .then(|| migrate_check_gate(&targets, stale.as_ref()))
+        .flatten()
+    {
         return Err(error);
     }
     Ok(())
@@ -851,6 +878,7 @@ pub async fn run_migrate_run(
     format: MigrateFormat,
     dry_run: bool,
 ) -> Result<(), CliError> {
+    warn_if_stale();
     let scripts = migration_set(include_dir)?;
 
     if dry_run {

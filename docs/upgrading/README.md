@@ -272,7 +272,8 @@ These 0.12 behaviors need care during the roll.
    the [0.6.0 guide](0.6.0.md#split--external-mode-still-applies-its-own-harvest-migrations).
 3. Gate the deploy on `harvest migrate status --check`, with the same
    `--include-dir`. Use the CLI of N. The CLI of N-1 does not know the
-   migrations of N, so it exits `0` while they are pending. See
+   migrations of N. Run the gate where the `Cargo.lock` of N is. An older CLI
+   then exits `2`. Without that file, it exits `0` while they are pending. See
    [Install the `harvest` CLI](../getting-started/10-operations.md#install-the-harvest-cli).
 4. Replace the N-1 processes with N processes, in any order and at any
    speed. Runs in flight continue on N. A known limit above can require a

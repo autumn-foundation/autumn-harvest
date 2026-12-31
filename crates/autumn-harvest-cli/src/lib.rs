@@ -110,6 +110,7 @@ mod tables;
 #[cfg(test)]
 mod tests;
 mod token;
+mod version_check;
 mod workflow_commands;
 mod workflow_requests;
 mod workflow_tables;

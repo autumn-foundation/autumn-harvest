@@ -19,10 +19,22 @@ autumn-harvest-cli --` runs the same CLI without an install.
 
 **Use the CLI version of your `autumn-harvest` crate.** `harvest --version`
 prints it. The CLI contains the Harvest migrations of its own version. An older
-CLI does not know the newer migrations, so `harvest migrate status --check`
-exits `0` while they are still pending. When you upgrade Harvest, run the
-install command again first. To install a version that is not the latest, add
-`--version`, for example `--version 0.12.0`.
+CLI does not know the newer migrations, so it cannot see that they are pending.
+When you upgrade Harvest, run the install command again first. To install a
+version that is not the latest, add `--version`, for example
+`--version 0.12.0`.
+
+The CLI prints a warning on stderr when it is older than the app:
+
+- `harvest migrate` reads the nearest `Cargo.lock`, from the current directory
+  up. With an older CLI and nothing pending, `harvest migrate status --check`
+  exits `2`, because it cannot confirm the result.
+- `harvest preflight` reads the version that the server reports. Its exit code
+  does not change.
+
+A deploy host with no `Cargo.lock` gets no `migrate` warning. Copy the
+`Cargo.lock` of the app there, or pin the CLI version in the pipeline.
+CLI versions before this check never warn.
 
 ## Preflight
 

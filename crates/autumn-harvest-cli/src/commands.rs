@@ -510,6 +510,10 @@ pub enum MigrateCommand {
     /// Exits `0` normally, and `1` with `--check` when any target still has a
     /// pending migration (the deploy-gate form: run it before rolling
     /// replicas).
+    ///
+    /// Exits `2` with `--check` when nothing is pending but this CLI is older
+    /// than the `autumn-harvest` in the nearest `Cargo.lock`. An older CLI does
+    /// not know the newer migrations, so it cannot confirm the result.
     Status {
         /// Harvest database to inspect: the value of `harvest.database.url`.
         ///
