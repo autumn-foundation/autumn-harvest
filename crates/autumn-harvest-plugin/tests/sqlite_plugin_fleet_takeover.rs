@@ -754,6 +754,49 @@ async fn a_standby_host_reaches_the_shared_control_file() {
     b.close_all().await;
 }
 
+/// A host that cannot hold the control slot never drives the shared control
+/// file. So a live run in its own control file would stop for good. Its boot
+/// refuses, and the error names the file. Postgres has one default shard, so
+/// it has no such file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_host_with_a_live_run_of_its_own_refuses_to_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let alone = Options::replicated("host-b").owning("8192-16383");
+    let b = boot(dir.path(), &alone);
+    let control = b.control().await;
+    let exec = control
+        .start(
+            "takeover_flow",
+            json!({ "token": "own-run", "wait": true }),
+            StartOptions::default(),
+        )
+        .await
+        .expect("b starts a run in its own control file")
+        .exec_id
+        .to_string();
+    wait_for_event(&control, &exec, "ActivityCompleted").await;
+    drop(control);
+    b.close_all().await;
+    drop(b);
+
+    let path = dir.path().to_path_buf();
+    let refused = tokio::task::spawn_blocking(move || {
+        let _ = boot(&path, &alone.sharing_control());
+    })
+    .await
+    .expect_err("the boot of a standby host with a live run refuses");
+    let panic = refused.into_panic();
+    let message = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+        .unwrap_or_default();
+    assert!(
+        message.contains("host-b/control.harvest.db") && message.contains("1 run"),
+        "{message}"
+    );
+}
+
 /// The state of the run `exec` that `host` reads, or `None` while its read
 /// fails.
 async fn run_state(host: &Host, exec: &str) -> Option<String> {
