@@ -457,9 +457,10 @@ impl DevRuntime {
         // Re-prove the port now, while this code can still run teardown. The
         // window narrows from seconds of provisioning to the microseconds
         // before the server binds.
-        if let Err(error) = reserve_http_port(&config.http_host, http_port) {
-            return Err(abandon_cluster(&postgres, error).await);
-        }
+        let http_port = match reconfirm_http_port(&config.http_host, config.http_port, http_port) {
+            Ok(port) => port,
+            Err(error) => return Err(abandon_cluster(&postgres, error).await),
+        };
 
         let base = format!("http://{}", http_authority(&config.http_host, http_port));
         let api_url = format!("{base}{}", config.api_path);
@@ -892,6 +893,18 @@ fn reserve_http_port(host: &str, requested: u16) -> Result<u16, DevError> {
     Ok(port)
 }
 
+/// Prove the settled port again after provisioning.
+///
+/// A port that the caller named stays a refusal when another process took it.
+/// With `0` the caller accepts any port. So a lost port is replaced by a new
+/// one, and the run does not fail for a choice that the kernel made.
+fn reconfirm_http_port(host: &str, requested: u16, settled: u16) -> Result<u16, DevError> {
+    match reserve_http_port(host, settled) {
+        Err(DevError::HttpPortUnavailable { .. }) if requested == 0 => reserve_http_port(host, 0),
+        outcome => outcome,
+    }
+}
+
 /// Build and run the Autumn app carrying `HarvestPlugin` and the sample.
 ///
 /// Configuration goes in through Autumn's own [`ConfigLoader`] seam, not through
@@ -1289,5 +1302,37 @@ mod leaked_teardown_tests {
             "{message}"
         );
         assert!(message.contains("4243"), "{message}");
+    }
+}
+
+#[cfg(test)]
+mod reconfirm_http_port_tests {
+    //! Another process can take the HTTP port while Postgres is provisioned.
+    //! The outcome depends on who chose that port.
+
+    use super::{DevError, reconfirm_http_port};
+
+    #[test]
+    fn a_lost_kernel_chosen_port_is_replaced() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let lost = held.local_addr().expect("addr").port();
+
+        let port = reconfirm_http_port("127.0.0.1", 0, lost).expect("a new port");
+
+        assert_ne!(port, lost);
+        assert_ne!(port, 0);
+    }
+
+    #[test]
+    fn a_lost_named_port_is_refused() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let lost = held.local_addr().expect("addr").port();
+
+        let error = reconfirm_http_port("127.0.0.1", lost, lost).expect_err("a taken port");
+
+        assert!(
+            matches!(error, DevError::HttpPortUnavailable { port, .. } if port == lost),
+            "{error}"
+        );
     }
 }
