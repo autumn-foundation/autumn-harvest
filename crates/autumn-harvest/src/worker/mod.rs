@@ -32,6 +32,7 @@ mod continue_as_new;
 mod decider;
 mod dispatch_iteration;
 mod dispatch_loop;
+mod eager;
 mod escalation;
 mod execution_state;
 mod external_activity;

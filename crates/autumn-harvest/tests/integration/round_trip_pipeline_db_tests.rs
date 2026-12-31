@@ -738,8 +738,17 @@ const BUDGETED: [&str; 4] = [
 /// makes more runs than the pool has connections, and one of them must reach
 /// a warm connection. It stops when each transaction met its budget. A
 /// transaction that lost its pipeline never does, so [`MAX_RUNS`] ends it.
+///
+/// With the eager start, the decision transaction also carries the start
+/// event. It still takes three round trips.
 #[tokio::test]
 async fn each_transaction_of_a_plain_run_takes_three_round_trips() {
+    for eager in [true, false] {
+        a_plain_run_takes_three_round_trips(eager).await;
+    }
+}
+
+async fn a_plain_run_takes_three_round_trips(eager: bool) {
     let db = database().await;
     let mut admin = connect(&db.url).await;
     let proxy = CountingProxy::before(&db.url).await;
@@ -758,7 +767,11 @@ async fn each_transaction_of_a_plain_run_takes_three_round_trips() {
             propagator: Arc::new(autumn_harvest::telemetry::NoOpPropagator),
             metrics: Arc::clone(&phase) as Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
         })
-        .worker(WorkerConfig::default().with_queues([queue.as_str()]))
+        .worker(
+            WorkerConfig::default()
+                .with_queues([queue.as_str()])
+                .with_eager_activity_start(eager),
+        )
         .build();
     let (registry, _dags, _schedules, config) = built.into_worker_parts();
     let mut config: WorkerRuntimeConfig = config.into();
@@ -788,7 +801,11 @@ async fn each_transaction_of_a_plain_run_takes_three_round_trips() {
     let _ = tokio::time::timeout(Duration::from_secs(30), running).await;
 
     for event in BUDGETED {
-        assert_eq!(proxy.fewest(&[event]), Some(3), "{event}");
+        assert_eq!(
+            proxy.fewest(&[event]),
+            Some(3),
+            "{event}, eager start {eager}"
+        );
     }
     assert!(
         *phase.0.lock().expect("the sum") > 0.0,

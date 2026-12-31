@@ -1093,6 +1093,7 @@ mod dead_letter;
 mod diagnose;
 mod dispatch;
 mod dispatch_pause;
+mod eager_start;
 mod eligibility;
 mod entity_state;
 mod erase;

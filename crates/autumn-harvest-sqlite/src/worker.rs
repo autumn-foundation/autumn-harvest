@@ -20,6 +20,11 @@
 //! task and never re-runs the body. The finalize is transactional, so the
 //! replayable log never records a half-completed activity.
 //!
+//! The cycle that schedules a task can claim and start it in its own
+//! transaction. The drain then runs that body first, with no claim. A crash
+//! before the body leaves the same `RUNNING` row. See
+//! [`eager_start`](crate::eager_start).
+//!
 //! The finalize commit is always synced. The claim commit of a frozen task is
 //! not: it only sets `RUNNING`, and each open undoes that. See [`ClaimSync`].
 //!
@@ -59,6 +64,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::dispatch;
+use crate::eager_start::EagerTask;
 use crate::error::SqliteResult;
 use crate::queue::{self, ClaimedTask};
 use crate::runtime::{ActivityRunner, ActivitySpec, ContextFn, LedgerActivityBody};
@@ -100,6 +106,12 @@ use crate::{session, store};
 /// terminal event, so it does not stop the pass. `false` keeps the drain-all
 /// default. Fan-out (wait-all) and single or sequential activities never set
 /// the flag, so their behavior does not change.
+///
+/// # The eager task
+///
+/// `eager` is the task that the cycle transaction of this drive started. It
+/// is the first task that a claim would take, so its body runs first. See
+/// [`eager_start`](crate::eager_start).
 #[allow(clippy::too_many_arguments)]
 pub async fn drain_ready(
     conn: &mut Connection,
@@ -113,6 +125,7 @@ pub async fn drain_ready(
     activities: &HashMap<String, ActivitySpec>,
     settle_after_first_terminal: bool,
     claim_sync: ClaimSync,
+    eager: Option<Box<EagerTask>>,
 ) -> SqliteResult<bool> {
     let produced = drain_ready_tasks(
         conn,
@@ -123,6 +136,7 @@ pub async fn drain_ready(
         activities,
         settle_after_first_terminal,
         claim_sync,
+        eager,
     )
     .await?;
     Ok(fire_due_timers(conn, exec_id, now)? || produced)
@@ -150,8 +164,11 @@ pub async fn drain_ready_tasks(
     activities: &HashMap<String, ActivitySpec>,
     settle_after_first_terminal: bool,
     claim_sync: ClaimSync,
+    mut eager: Option<Box<EagerTask>>,
 ) -> SqliteResult<bool> {
     let mut produced = false;
+    // The run had no other `PENDING` task when the cycle committed.
+    let alone = eager.as_ref().is_some_and(|eager| eager.alone);
 
     // A retry requeues at `run_at = now`, so this loop re-claims it at once.
     // The whole retry sequence thus converges in one drain pass.
@@ -159,6 +176,10 @@ pub async fn drain_ready_tasks(
     // Exception (issue #600): under an unsettled activity `ctx.race()`, break
     // at the first terminal event (see the fn doc). A retry never breaks.
     loop {
+        // The only task of the run ended, so a claim would find nothing.
+        if alone && produced {
+            break;
+        }
         // Claim the next ready task and freeze its resolved defaults in ONE
         // `BEGIN IMMEDIATE` transaction (issue #1068, #1080). Separate
         // transactions left a committed `RUNNING` row with no frozen defaults.
@@ -182,9 +203,17 @@ pub async fn drain_ready_tasks(
         // early. In `_as_of` simulation `failure_now() == now`, so nothing
         // changes. A clock that steps back never reads before `now`.
         let claim_now = failure_now().max(now);
-        let Some((task, spec, sync)) =
+        // An eager task is claimed and started already. The cycle that
+        // started it applied the gates of a claim.
+        let started = eager.take().map(|eager| eager.task);
+        let is_started = started.is_some();
+        let claimed = if let Some(task) = started {
+            let spec = crate::runtime::activity_spec(activities, &task.name);
+            Some((task, spec, claim_sync))
+        } else {
             claim_ready(conn, exec_id, now, claim_now, activities, owner, claim_sync)?
-        else {
+        };
+        let Some((task, spec, sync)) = claimed else {
             break;
         };
         owner.metrics.record_shard_dispatched(owner.shard_label);
@@ -206,8 +235,15 @@ pub async fn drain_ready_tasks(
         // `ActivityTimedOut { ScheduleToClose }` and move on. The retry path
         // in `finalize_within_tx` covers a body that keeps failing past the
         // deadline. The claim read `claim_now`, so the gates and this check
-        // see one clock.
-        if let Some(bound) = passed_bound(&task, claim_now) {
+        // see one clock. A started task has met its start budget, so only its
+        // total deadline applies.
+        let bound = if is_started {
+            schedule_to_close_exceeded(claim_now, task.schedule_to_close_at)
+                .then_some(TimeoutType::ScheduleToClose)
+        } else {
+            passed_bound(&task, claim_now)
+        };
+        if let Some(bound) = bound {
             finalize_activity_timeout(conn, exec_id, &task, bound)?;
             produced = true;
             if settle_after_first_terminal {
@@ -219,8 +255,13 @@ pub async fn drain_ready_tasks(
         // Ask the breaker after the deadline checks, as Postgres does. An open
         // breaker runs no body. An admitted task and a `FailFast` short
         // circuit record a start here. No other task does. See
-        // [`breaker_admit`].
-        let mut ticket = match breaker_admit(conn, exec_id, &task, spec, owner, claim_now, sync)? {
+        // [`breaker_admit`]. A started task has no breaker and has its start.
+        let admitted = if is_started {
+            admit_started(conn, &task, owner)?
+        } else {
+            breaker_admit(conn, exec_id, &task, spec, owner, claim_now, sync)?
+        };
+        let mut ticket = match admitted {
             BreakerAdmit::Run(ticket) => ticket,
             BreakerAdmit::Deferred | BreakerAdmit::Lost => continue,
             BreakerAdmit::Failed => {
@@ -1259,6 +1300,7 @@ fn remote_owner<'a>(
         worker_build: serve.worker_build,
         task_outcomes: serve.task_outcomes,
         shard_label: 0,
+        fairness_key: None,
         progress: serve.progress.clone(),
     }
 }
@@ -1893,6 +1935,9 @@ pub struct RunOwner<'a> {
     /// counts once on it, as each Postgres dispatch counts on its shard. An
     /// unclaimed file counts on 0, the label of the Postgres default shard.
     pub shard_label: u16,
+    /// The fairness key of the run. A claim of the task market shares its
+    /// slots by the key. So no cycle starts a task of such a run at once.
+    pub fairness_key: Option<&'a str>,
     /// Where the live chunks of each activity attempt go. `None` drops
     /// them. A local body with a context sends its chunks here too, as on
     /// Postgres.
@@ -2330,7 +2375,16 @@ struct BreakerTicket<'a> {
     token: Option<DispatchToken>,
 }
 
-impl BreakerTicket<'_> {
+impl<'a> BreakerTicket<'a> {
+    /// The ticket of an activity with no breaker. It reports nothing.
+    const fn untracked(breakers: &'a CircuitBreakerRegistry) -> Self {
+        Self {
+            breakers,
+            name: String::new(),
+            token: None,
+        }
+    }
+
     /// Report the outcome of the attempt, and record the transition of the
     /// breaker through the shared rule, as the Postgres worker records it.
     fn finish_and_record(mut self, outcome: AttemptOutcome, metrics: &dyn MetricsRecorder) {
@@ -2466,6 +2520,23 @@ fn breaker_admit<'a>(
     }
 }
 
+/// Admit a task that its cycle started.
+///
+/// The cycle starts no task with a breaker, so the ticket tracks nothing. An
+/// operator fail-now can take the task after the commit of the cycle. Its
+/// claim is then lost, and no body runs, as in [`record_start`].
+fn admit_started<'a>(
+    conn: &Connection,
+    task: &ClaimedTask,
+    owner: &RunOwner<'a>,
+) -> SqliteResult<BreakerAdmit<'a>> {
+    if queue::claim_is_current(conn, &task.task_id, task.attempt)? {
+        Ok(BreakerAdmit::Run(BreakerTicket::untracked(owner.breakers)))
+    } else {
+        Ok(BreakerAdmit::Lost)
+    }
+}
+
 /// What the breaker of an activity says about one dispatch.
 enum BreakerGate<'a> {
     /// The call runs. Report its outcome on the ticket.
@@ -2492,11 +2563,7 @@ fn breaker_gate<'a>(
     claim_now: i64,
 ) -> BreakerGate<'a> {
     let Some(policy) = breakers.policy(&task.name) else {
-        return BreakerGate::Allow(BreakerTicket {
-            breakers,
-            name: String::new(),
-            token: None,
-        });
+        return BreakerGate::Allow(BreakerTicket::untracked(breakers));
     };
     match breakers.on_dispatch(&task.name, std::time::Instant::now()) {
         DispatchDecision::Allow { token } => BreakerGate::Allow(BreakerTicket {
@@ -2589,7 +2656,7 @@ fn record_start_tx(
 }
 
 /// Append `ActivityStarted` for `task` in the caller's transaction.
-fn append_start(
+pub fn append_start(
     conn: &Connection,
     exec_id: ExecutionId,
     task: &ClaimedTask,
@@ -4871,6 +4938,7 @@ mod tests {
             worker_build: "",
             task_outcomes: None,
             shard_label: 0,
+            fairness_key: None,
             write_ledger: None,
             progress: None,
         }
@@ -6043,6 +6111,7 @@ mod tests {
             &activities,
             false,
             ClaimSync::Full,
+            None,
         )
         .await
         .unwrap();
@@ -6157,6 +6226,7 @@ mod tests {
             &activities,
             false,
             ClaimSync::Full,
+            None,
         )
         .await
         .unwrap();
@@ -6209,6 +6279,7 @@ mod tests {
             &activities,
             false,
             ClaimSync::Full,
+            None,
         )
         .await
         .unwrap();
@@ -6273,6 +6344,7 @@ mod tests {
             &activities,
             false,
             ClaimSync::Full,
+            None,
         )
         .await
         .unwrap();
@@ -6363,6 +6435,7 @@ mod tests {
             &activities,
             false,
             ClaimSync::Full,
+            None,
         )
         .await
         .unwrap();

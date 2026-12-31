@@ -1,0 +1,4 @@
+{"spec":"ActivityClaim","case":"the worker of an eager start finishes after it gave the row back","checks":{"fixed":"reject@4"}}
+{"op":"init","state":"RUNNING","worker":"w1","attempt":1,"strikes":0,"terminal":0,"actor":null,"by":"w1"}
+{"op":"write","state":"PENDING","worker":null,"attempt":1,"strikes":0,"terminal":0,"actor":{"worker":"w1","attempt":1}}
+{"op":"write","state":"COMPLETED","worker":null,"attempt":1,"strikes":0,"terminal":1,"actor":{"worker":"w1","attempt":1}}

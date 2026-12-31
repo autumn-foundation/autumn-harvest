@@ -99,6 +99,7 @@ fn worker_config(queue: &str) -> WorkerRuntimeConfig {
         // 4 permits of each kind and 2 claim loops, a batch holds 2 rows.
         claim_batch_max: autumn_harvest::builder::WorkerConfig::default().claim_batch_max,
         claim_lean: true,
+        eager_activity_start: true,
         poll_interval: POLL,
         shutdown_timeout: Duration::from_secs(1),
         cancellation_grace_period: Duration::from_secs(1),

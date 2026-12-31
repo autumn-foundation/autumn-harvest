@@ -471,6 +471,10 @@ work is stalling rather than simply queuing briefly.
 threshold (default 30 s). This is the canonical "do I need more workers?"
 signal — it measures actual wait time rather than a depth heuristic.
 
+An activity that [starts with its decision](../operations/eager-activity-start.md)
+counts here with a wait near zero. So the p99 can look healthy while a few
+queued rows wait. `harvest_queue_oldest_pending_age` sees queued rows only.
+
 ### Triage steps
 
 1. Check the `queue` label in the alert to identify the saturated queue.

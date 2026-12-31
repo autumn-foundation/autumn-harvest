@@ -438,6 +438,42 @@ impl WorkerConfig {
         self
     }
 
+    /// Turn the eager activity start on or off. It is on by default.
+    ///
+    /// With it, a decision that schedules an activity also starts it. The
+    /// transaction of the decision writes the activity row as claimed and
+    /// started by this worker, and the body runs right after the commit. The
+    /// activity then costs no claim and no start transaction.
+    ///
+    /// An activity that needs a gate of the claim goes to the queue as before.
+    /// Examples are a rate limit, a concurrency key and a session. It also
+    /// goes there when the queue or the activity type is paused, and when too
+    /// few activity slots are free. On Postgres, queue weights, fairness
+    /// keys, priority ageing, an adaptive limit, a cost hold and a dispatch
+    /// channel turn the eager start off. So do owner mode, a DR fence and a
+    /// payload store.
+    ///
+    /// An eager activity can start before an older queued activity, or one
+    /// with a higher priority. The worker always keeps at least one activity
+    /// slot for each database that it claims from. No eager start takes that
+    /// slot, so queued rows still start in queue order. Use `false` for a
+    /// strict order. See `docs/operations/claim-order.md`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use autumn_harvest::builder::WorkerConfig;
+    ///
+    /// assert!(WorkerConfig::default().eager_activity_start);
+    /// let config = WorkerConfig::default().with_eager_activity_start(false);
+    /// assert!(!config.eager_activity_start);
+    /// ```
+    #[must_use]
+    pub const fn with_eager_activity_start(mut self, on: bool) -> Self {
+        self.eager_activity_start = on;
+        self
+    }
+
     /// Cap the claims that run at once on one shard, across the fleet.
     ///
     /// Each claim first takes one of `slots` advisory locks of its shard. A

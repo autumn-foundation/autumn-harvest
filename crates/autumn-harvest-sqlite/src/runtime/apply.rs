@@ -1,11 +1,13 @@
 //! Applying the commands of one cycle.
 
+use autumn_harvest::eager_start::{Refusal, STARTED_LABEL};
 use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent};
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::history_cap::CapCheck;
 use crate::{
-    composition, external_task, mutex, session, store, stream_chunks, update, worker, workflow_log,
+    composition, eager_start, external_task, mutex, session, store, stream_chunks, update, worker,
+    workflow_log,
 };
 
 use super::SqliteRuntime;
@@ -44,11 +46,15 @@ impl SqliteRuntime {
     /// batch reads no registration of this runtime. It freezes the defaults
     /// of the verdict, and it schedules a local activity whose body the
     /// deciding process ran.
+    ///
+    /// `owner` is the owner of the drain that follows the commit. The batch
+    /// can start its first task for that drain, see [`eager_start`].
     #[allow(clippy::too_many_lines)] // one arm per `WorkflowCommand` variant
     #[allow(clippy::too_many_arguments)] // the inputs of one decision cycle
     pub(super) fn apply_commands(
         &mut self,
         exec: ExecutionId,
+        owner: &worker::RunOwner<'_>,
         ingest: &worker::SignalIngest,
         history: &[WorkflowEvent],
         commands: &[WorkflowCommand],
@@ -354,9 +360,8 @@ impl SqliteRuntime {
         // A fork resolves each new activity from its record (issue #2000).
         // It runs after the race-loser cancels, as on Postgres. A run with no
         // fork marker reads nothing here.
-        if autumn_harvest::fork_plan::fork_marker(history).is_some()
-            && serve_recorded_activities(&tx, exec, &scheduled, now)?
-        {
+        let fork = autumn_harvest::fork_plan::fork_marker(history).is_some();
+        if fork && serve_recorded_activities(&tx, exec, &scheduled, now)? {
             produced = true;
         }
         // A batch that schedules an activity keeps the quota of its decider
@@ -378,13 +383,53 @@ impl SqliteRuntime {
         if let Some(reason) = caps.reached(&tx, exec)? {
             return Ok(Applied::CapReached(reason));
         }
+        // The eager start comes last. So `ActivityStarted` follows each event
+        // of the batch, as it does after a claim, and no cap counts it. A
+        // batch with a local activity ends with no drain. The verdict of a
+        // remote cycle keeps its tasks on the queue.
+        let mut eager = None;
+        let mut eager_outcome = None;
+        if self.eager_activity_start
+            && !scheduled.is_empty()
+            && local.is_none()
+            && recorded.is_none()
+            && !fork
+        {
+            let cycle = eager_start::Cycle {
+                exec,
+                now,
+                decided_at: clock.decided_at,
+                scheduled: &scheduled,
+                owner,
+                activities: &self.activities,
+            };
+            match eager_start::start_first(&tx, &cycle)? {
+                Ok(task) => {
+                    eager = Some(Box::new(task));
+                    eager_outcome = Some(STARTED_LABEL);
+                }
+                Err(refusal) => eager_outcome = Some(refusal.label()),
+            }
+        }
         tx.commit()?;
+        if let Some(outcome) = eager_outcome {
+            self.metrics.record_activity_eager_start(outcome);
+            // One file runs one body at a time, so the others had no slot.
+            for _ in 1..scheduled.len() {
+                self.metrics
+                    .record_activity_eager_start(Refusal::NoCapacity.label());
+            }
+        }
         self.deliver_progress(exec, commands);
         losers.record(self.metrics.as_ref());
         for secs in armed_secs {
             #[allow(clippy::cast_precision_loss)] // a timer of 2^53 seconds is not a real case
             self.metrics.record_timer_started(secs as f64);
         }
-        Ok(Applied::Committed { produced, local })
+        Ok(Applied::Committed {
+            produced,
+            local,
+            eager,
+        })
     }
 }

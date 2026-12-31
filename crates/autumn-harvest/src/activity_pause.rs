@@ -261,10 +261,14 @@ pub const fn release_claim_if_activity_paused_query() -> &'static str {
 /// the single-argument keyspace without a namespace. One of them is the
 /// concurrency gate on this same hot claim path. There, a collision silently
 /// stops dispatch on an unrelated key: the precise failure this feature exists
-/// to prevent. The window leaks at most one already-claimed task per racing
-/// worker, and the issue's own bar is "effective within one poll interval". So
-/// a collision risk to close a sub-millisecond window is the wrong trade. The
-/// leaked task's *next* attempt is held like any other.
+/// to prevent. The window leaks at most the rows of one claim, up to eight in
+/// a batch, per racing worker. The issue's own bar is "effective within one
+/// poll interval". So a collision risk to close a sub-millisecond window is
+/// the wrong trade. The *next* attempt of a leaked task is held like any
+/// other.
+///
+/// An eager activity start has the same race. Its window runs from the gate
+/// read of the decision to the `COMMIT`, and it leaks up to eight rows.
 ///
 /// Returns `true` when the claim was released (the caller must behave as if no
 /// task was claimed).

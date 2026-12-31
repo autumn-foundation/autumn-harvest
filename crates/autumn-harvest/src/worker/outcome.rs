@@ -276,6 +276,7 @@ pub(super) async fn persist_workflow_outcome(
             // the #768 armed cancellable-timer `await_fire` remainder.
             let wake_inline_external = !resolved_inline_external.is_empty();
             let exec_id = persistence.exec_id;
+            let eager = persistence.eager;
             let result = handle_suspended_workflow(
                 conn,
                 registry,
@@ -291,6 +292,10 @@ pub(super) async fn persist_workflow_outcome(
             .await;
             if result.is_ok() && wake_inline_external {
                 queue::wake_workflow_task(conn, exec_id).await?;
+                // The wake leaves a row to claim, so the leader must wake.
+                if let Some(eager) = eager {
+                    eager.note_queued();
+                }
             }
             result.map(|()| (false, Vec::new()))
         }

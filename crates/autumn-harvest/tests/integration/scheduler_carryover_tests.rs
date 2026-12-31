@@ -174,6 +174,7 @@ fn make_worker(worker_id: &str, registry: Arc<HandlerRegistry>) -> Arc<Worker> {
                 claim_slots_per_shard: None,
                 claim_batch_max: None,
                 claim_lean: true,
+                eager_activity_start: true,
                 poll_interval: Duration::from_millis(20),
                 shutdown_timeout: Duration::from_secs(2),
                 cancellation_grace_period: Duration::from_secs(1),

@@ -37,7 +37,8 @@ impl Worker {
         // Every hint the run raises, in the poll loop or in a maintenance
         // loop, then goes to that channel.
         let bound = self.bound_channel();
-        crate::dispatch::with_bound_channel(bound, Box::pin(self.run_bound(pool))).await;
+        let run = self.with_eager_starts(Box::pin(self.run_bound(pool)));
+        crate::dispatch::with_bound_channel(bound, Box::pin(run)).await;
         self.flush_notify_pools(pool).await;
     }
 
@@ -1062,11 +1063,8 @@ impl Worker {
         let _run_defaults =
             spawn_run_defaults_refresh(Arc::clone(self.registry.run_defaults()), pool.clone());
         let bound = self.bound_channel();
-        crate::dispatch::with_bound_channel(
-            bound,
-            Box::pin(self.run_with_listener_bound(pool, listener)),
-        )
-        .await;
+        let run = self.with_eager_starts(Box::pin(self.run_with_listener_bound(pool, listener)));
+        crate::dispatch::with_bound_channel(bound, Box::pin(run)).await;
         self.flush_notify_pools(pool).await;
     }
 

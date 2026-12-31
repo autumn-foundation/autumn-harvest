@@ -2911,9 +2911,18 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               }
+            },
+            {
+              "refId": "B",
+              "expr": "sum by (outcome) (rate(harvest_activity_eager_start_total[$__rate_interval]))",
+              "legendFormat": "eager start: {{outcome}}",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              }
             }
           ],
-          "description": "Per-queue dispatch rate (issue #515) \u2014 confirms the live dispatch split matches configured queue weights."
+          "description": "Per-queue dispatch rate (issue #515) \u2014 confirms the live dispatch split matches configured queue weights. The second query splits the activity rows of each decision into rows that started with it and rows that went to the queue, by reason."
         },
         {
           "id": 45,

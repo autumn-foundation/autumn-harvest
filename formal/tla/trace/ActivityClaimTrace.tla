@@ -62,12 +62,15 @@ StartStep ==
 HeartbeatStep ==
     \E c \in inflight : ActorOK(c) /\ Heartbeat(c) /\ hbBy' = c.seq
 
+\* A row that starts with its decision is RUNNING at its insert. The same
+\* transaction appends its ActivityStarted, so by names the worker.
 TraceInit ==
     /\ Init
+    /\ Log[1].state = "RUNNING" => Log[1].by = Log[1].worker
     /\ Log[1].op = "init"
     /\ row.state = Log[1].state
     /\ row.attempt = Log[1].attempt
-    /\ Log[1].worker = ""
+    /\ row.worker = IF Log[1].worker = "" THEN NoWorker ELSE Log[1].worker
     /\ Log[1].terminal = 0
     /\ cursor = 2
 

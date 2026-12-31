@@ -1414,6 +1414,7 @@ impl SqliteRuntime {
             worker_build: &self.worker_build,
             task_outcomes: self.task_outcomes.as_deref(),
             shard_label: 0,
+            fairness_key: None,
             // The local body sends its live chunks here, as an inline local
             // body sends them to the sink of its runtime.
             progress: progress.cloned(),

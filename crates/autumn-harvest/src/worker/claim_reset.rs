@@ -472,6 +472,7 @@ pub async fn chaos_drive_one_workflow_task(
             &cycle_failure,
             crate::types::ShardId::UNENCODED,
             None,
+            None,
         ))
         .await
     })
@@ -546,6 +547,7 @@ pub async fn chaos_drive_one_workflow_task_cancel_at_hold(
             &frontier_reset_committed,
             &cycle_failure,
             crate::types::ShardId::UNENCODED,
+            None,
             None,
         ));
         let cancelled_at_hold = tokio::select! {

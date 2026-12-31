@@ -1429,6 +1429,20 @@ pub trait MetricsRecorder: Send + Sync {
         let _ = activity_name;
     }
 
+    /// A decision committed one activity row. `outcome` is `started` when the
+    /// decision also started it, or the reason why the row went to the queue.
+    ///
+    /// The labels are [`STARTED_LABEL`](crate::eager_start::STARTED_LABEL)
+    /// and [`Refusal::label`](crate::eager_start::Refusal::label). A decision
+    /// that cannot start a row reports nothing.
+    ///
+    /// Maps to the counter
+    /// [`METRIC_ACTIVITY_EAGER_START`](super::METRIC_ACTIVITY_EAGER_START),
+    /// labelled `outcome`.
+    fn record_activity_eager_start(&self, outcome: &'static str) {
+        let _ = outcome;
+    }
+
     /// A payload was observed at a write boundary (issue #252).
     ///
     /// Called for every payload written (accepted or rejected) to

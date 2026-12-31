@@ -123,6 +123,11 @@ pub struct WorkerConfig {
     ///
     /// Default: `true`. See [`Self::with_claim_lean`].
     pub claim_lean: bool,
+    /// Whether a decision starts its activities at once on this worker, with
+    /// no queued row and no claim.
+    ///
+    /// Default: `true`. See [`Self::with_eager_activity_start`].
+    pub eager_activity_start: bool,
     /// The drain budget on shutdown or on a remote drain without a deadline.
     ///
     /// Default: [`DEFAULT_SHUTDOWN_TIMEOUT`] (25 s). Keep it at least 5 s
@@ -717,6 +722,7 @@ impl Default for WorkerConfig {
             claim_slots_per_shard: None,
             claim_batch_max: std::num::NonZeroU8::new(DEFAULT_CLAIM_BATCH_MAX),
             claim_lean: true,
+            eager_activity_start: true,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             workflow_cache_size: 1000,
             workflow_cache_bytes: DEFAULT_WORKFLOW_CACHE_BYTES,

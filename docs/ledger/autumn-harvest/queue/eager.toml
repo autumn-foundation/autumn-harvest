@@ -1,0 +1,15 @@
+# Ledger profiles for `crates/autumn-harvest/src/queue/eager.rs`. See `docs/ledger/README.md`.
+
+["read_queue_gate"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_activity_pauses", "harvest_queue_pauses", "harvest_workflow_executions"]
+measured = "docs/performance-eager-activity-start.md"
+
+["send_started_row"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_task_queue"]
+measured = "docs/performance-eager-activity-start.md"

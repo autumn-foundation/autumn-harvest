@@ -8,7 +8,7 @@ use super::matches::HistoryMatch;
 use super::scan_set::scan_budget;
 use crate::activity_scan_index::{ExternalKey, ScanRole};
 use crate::event::WorkflowEvent;
-use crate::types::ExternalAwaitId;
+use crate::types::{ActivityExecId, ExternalAwaitId};
 
 impl HistoryMatcher {
     /// Drain any `SignalReceived` and update events at the current cursor.
@@ -236,26 +236,8 @@ impl HistoryMatcher {
                 | WorkflowEvent::ActivityTimedOut { activity_id, .. } => Some(*activity_id),
                 _ => None,
             };
-            // For a long range, the settle reads the activity scan index
-            // and does not walk the range (issue #2330).
             if let Some(aid) = activity_id {
-                let range = command_cursor..terminal_cursor;
-                if range.len() <= scan_budget() || !self.activity_scan_index.is_built() {
-                    self.activity_scan_index.note_walk(range.len());
-                    for idx in range {
-                        #[cfg(test)]
-                        crate::activity_scan_index::steps::count();
-                        if Self::activity_scan_role(&self.events[idx]) == ScanRole::Progress(aid) {
-                            self.consumed_out_of_order_events.insert(idx);
-                        }
-                    }
-                } else {
-                    self.activity_scan_index
-                        .extend(&self.events, Self::activity_scan_role);
-                    for &idx in self.activity_scan_index.progress(aid, range) {
-                        self.consumed_out_of_order_events.insert(idx);
-                    }
-                }
+                self.consume_activity_progress(aid, command_cursor..terminal_cursor);
             }
             self.cursor = command_cursor;
         } else {
@@ -263,5 +245,32 @@ impl HistoryMatcher {
         }
         self.advance_to_next_unconsumed_event();
         result
+    }
+
+    /// Consumes the start and heartbeat events of `activity_id` in `range`.
+    ///
+    /// For a long range, it reads the activity scan index and does not walk
+    /// the range (issue #2330).
+    pub(super) fn consume_activity_progress(
+        &mut self,
+        activity_id: ActivityExecId,
+        range: Range<usize>,
+    ) {
+        if range.len() <= scan_budget() || !self.activity_scan_index.is_built() {
+            self.activity_scan_index.note_walk(range.len());
+            for idx in range {
+                #[cfg(test)]
+                crate::activity_scan_index::steps::count();
+                if Self::activity_scan_role(&self.events[idx]) == ScanRole::Progress(activity_id) {
+                    self.consumed_out_of_order_events.insert(idx);
+                }
+            }
+        } else {
+            self.activity_scan_index
+                .extend(&self.events, Self::activity_scan_role);
+            for &idx in self.activity_scan_index.progress(activity_id, range) {
+                self.consumed_out_of_order_events.insert(idx);
+            }
+        }
     }
 }

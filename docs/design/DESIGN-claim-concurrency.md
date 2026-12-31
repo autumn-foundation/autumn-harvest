@@ -33,7 +33,7 @@ once. **No SQL change. No migration. No new `WorkflowEvent` variant.**
 | B2 | Keep today's loop as the leader. Add N − 1 follower loops. A follower claims only after a sibling claim succeeds, and stops at the first empty claim. | **Adopted.** Idle cost does not change. Concurrency grows only while claims return work. The leader alone still guarantees progress. |
 | B3 | Claim K rows in one statement (`claim_task_batched`). | Deferred. Its candidate scan is the full scan. Each poll holds one permit per kind. It changes claim order (assay 0005). |
 | B4 | Start the next claim before the dispatch of the last one. | Rejected. `dispatch_task` already spawns. Nothing waits between claims except the claim. |
-| B5 | Eager activity dispatch: a workflow task claims its own new activity rows. | Deferred. It changes claim ownership and needs its own fence review. |
+| B5 | Eager activity dispatch: a workflow task claims its own new activity rows. | Adopted later. See [DESIGN-eager-activity-start.md](DESIGN-eager-activity-start.md). |
 | B6 | Scale the loop count with load, as Temporal does. | Partly adopted. B2 is demand-driven. The cap stays a static setting. |
 | B7 | Cut the claim latency again. | Out of scope. See docs/design/DESIGN-1971.md §4. |
 
@@ -124,7 +124,8 @@ re-charter item 1.
 ## 4. Follow-ups (not in this change)
 
 1. Batched claims (B3), once the batched path reads the seek window.
-2. Eager activity dispatch (B5).
+2. Eager activity dispatch (B5). Done: see
+   [DESIGN-eager-activity-start.md](DESIGN-eager-activity-start.md).
 3. An adaptive cap from claim-loop occupancy. Done for batch claims, from
    the free permits: see [claim demand](../performance-claim-demand.md).
 4. Followers in degraded dispatch mode. While a channel fails, the leader

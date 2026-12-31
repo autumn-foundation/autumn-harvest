@@ -891,6 +891,17 @@ proof fn lemma_jitter_below_slot(slot: int, mix: int) requires 0 <= slot, 0 <= m
 pub proof fn lemma_offset_in_slot(index: int, count: int, window: int, mix: int) requires 0 <= index < count, 0 <= window, 0 <= mix < two64(), ensures ({ let slot = window / count; let offset = slot * index + spec_jitter(slot, mix); &&& slot * index <= offset &&& slot > 0 ==> offset < slot * (index + 1) &&& window > 0 ==> offset < window }),
 pub fn spread_offset_nanos(index: u128, count: u128, window: u128, mix: u64) -> (r: u128) requires count > 0, ensures ({ let slot = (window / count) as int; r == saturate(saturate(slot * index) + spec_jitter(slot, mix as int)) }), index < count ==> r == (window / count) as int * index + spec_jitter((window / count) as int, mix as int),
 
+## formal/verus/src/eager_start.rs
+pub const MAX_EAGER_ROWS: usize = 8;
+pub const BACKLOG_SHARE: usize = 4;
+pub const fn permits_to_keep(claim_targets: usize, total: usize, backlog: bool) -> (r: usize) ensures r >= 1, r >= claim_targets, backlog ==> r >= total / 4, r > 1 && r > claim_targets ==> backlog && r == total / 4,
+pub open spec fn spec_grant(free: int, keep: int, wanted: int) -> int { let spare = if free > keep { free - keep } else { 0 }; let capped = if wanted < 8 { wanted } else { 8 }; if spare < capped { spare } else { capped } }
+pub const fn permits_to_grant(free: usize, keep: usize, wanted: usize) -> (r: usize) ensures r == spec_grant(free as int, keep as int, wanted as int), r <= wanted, r <= MAX_EAGER_ROWS, r <= free,
+pub const fn backlog_after(was: bool, asked: usize, claimed: usize, activities: usize) -> (r: bool) ensures claimed < asked ==>! r, claimed >= asked && activities > 0 ==> r, claimed >= asked && activities == 0 ==> r == was,
+pub open spec fn free_after(free: int, keep: int, wanted: Seq < int >) -> int decreases wanted.len(), { if wanted.len() == 0 { free } else { let before = free_after(free, keep, wanted.drop_last()); before - spec_grant(before, keep, wanted.last()) } }
+pub proof fn theorem_decisions_never_take_the_reserve(free: int, keep: int, wanted: Seq < int >) requires free >= 0, keep >= 0, forall | i: int | 0 <= i < wanted.len() ==> #[trigger] wanted [i] >= 0, ensures free >= keep ==> free_after(free, keep, wanted) >= keep, free < keep ==> free_after(free, keep, wanted) == free, decreases wanted.len(),
+pub proof fn theorem_a_claim_loop_finds_a_permit(free: int, keep: int, wanted: Seq < int >) requires free >= 1, keep >= 1, forall | i: int | 0 <= i < wanted.len() ==> #[trigger] wanted [i] >= 0, ensures free_after(free, keep, wanted) >= 1,
+
 ## formal/verus/src/evidence_parts.rs
 pub open spec fn spec_part_end(start: int, len: int, cap: int, cut: int) -> int { if len - start <= cap { len } else if start < cut && cut <= start + cap { cut } else { start + cap } }
 pub fn part_end(start: usize, len: usize, cap: usize, cut: usize) -> (r: usize) requires start < len, 0 < cap, ensures r == spec_part_end(start as int, len as int, cap as int, cut as int), start < r <= len, r - start <= cap, len - start <= cap ==> r == len,

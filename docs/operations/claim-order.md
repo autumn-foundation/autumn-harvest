@@ -49,14 +49,18 @@ therefore not identical.
   start that is less than 30 seconds old.
 - A new start never waits more than 30 seconds behind continuations that
   arrived after it. After that, plain FIFO order applies.
-- An explicit priority always wins. A `High` new start goes before a
-  `Normal` continuation.
+- An explicit priority always wins between queued rows. A `High` new start
+  goes before a `Normal` continuation.
 - Priority ageing reads `scheduled_at`, not the handicap. With
   `priority_aging_secs` below 30, ageing can lift an aged new start one
   level, above a fresh continuation.
 
 ### Limits
 
+- The order covers the rows of the queue. An activity that
+  [starts with its decision](eager-activity-start.md) never enters the
+  queue, so it can start before an older row. A reserve of activity slots
+  keeps the claim loops running.
 - The handicap is a constant. No setting changes it.
 - The dispatch channel (issue #1312) orders its hints by `priority` and
   `scheduled_at`. It ignores the handicap.

@@ -347,6 +347,8 @@ pub mod dispatch;
 pub mod dst;
 /// Durable promises that any caller settles once (issue #1985).
 pub mod durable_promise;
+/// The rules of an activity that starts in the transaction of its decision.
+pub mod eager_start;
 /// Effective runtime-configuration introspection (issue #695).
 ///
 /// [`effective_config::EffectiveConfigView`] is the serialisable, secret-free

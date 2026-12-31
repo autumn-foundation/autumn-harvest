@@ -14,7 +14,9 @@ use super::activity_run::{
 };
 #[cfg(feature = "wasm-activities")]
 use super::activity_start::lost_marker_committed;
-use super::activity_start::{append_start_or_reconcile, claim_of_task, log_lease_lost};
+use super::activity_start::{
+    StartedActivity, append_start_or_reconcile, claim_of_task, log_lease_lost,
+};
 use super::activity_timeout::{
     observe_task_cancellation, warn_llm_calls_after_commit, warn_writes_after_commit,
 };
@@ -28,6 +30,7 @@ use super::attempt_support::{
 use super::capability_miss::CapabilityMissKind;
 use super::claim_reset::releases_activity_claim;
 use super::config::DbPool;
+use super::eager::{BornStarted, HandOff};
 use super::registry::HandlerRegistry;
 use super::retry_timing::task_attempt;
 #[cfg(feature = "wasm-activities")]
@@ -178,6 +181,9 @@ pub(super) async fn process_activity_task(
     pool_labels: &Arc<[u16]>,
     shutdown: &CancellationToken,
     drain_cancel: &CancellationToken,
+    // Set for a row that its decision started. The start transaction is then
+    // done already.
+    born_started: Option<BornStarted>,
 ) -> HarvestResult<()> {
     // Issue #1815: the outlier window times an attempt from dispatch, before
     // the local permit wait, as for a workflow task. A wait for a permit, a
@@ -522,7 +528,35 @@ pub(super) async fn process_activity_task(
         registry.wasm_binding(activity_name).is_some() && registry.wasm_store().is_some();
     #[cfg(not(feature = "wasm-activities"))]
     let wasm_bound = false;
-    let started = {
+    // The wait of an eager row starts at its write, before the dispatch.
+    let local_wait = born_started
+        .as_ref()
+        .map_or_else(|| dispatched_at.elapsed(), BornStarted::age);
+    let started = if let Some(born) = born_started {
+        // Without a body the attempt has no side effect, and `budget_guard`
+        // undoes its deposit.
+        match born.hand_off(pool, task).await {
+            HandOff::Run => {}
+            HandOff::Lost => {
+                log_lease_lost(task, "start");
+                return Ok(());
+            }
+            HandOff::Late => {
+                born.give_back(pool, task);
+                return Ok(());
+            }
+        }
+        let Some(activity_id) = task.activity_id else {
+            let mut conn = crate::pool::acquire_within_pool_bound(pool).await?;
+            return fail_task_only(&mut conn, task.id, "activity task missing activity_id").await;
+        };
+        StartedActivity {
+            activity_id: ActivityExecId::from_uuid(activity_id),
+            workflow_id: born.workflow_id,
+            workflow_name: born.workflow_name,
+            earlier_starts: 0,
+        }
+    } else {
         let conn = match reserved_conn.take() {
             Some(conn) => conn,
             None => count_setup_failure(
@@ -633,7 +667,7 @@ pub(super) async fn process_activity_task(
             task.scheduled_at,
             task.created_at,
             task.started_at.unwrap_or(task.scheduled_at),
-        ) + dispatched_at.elapsed().as_secs_f64(),
+        ) + local_wait.as_secs_f64(),
     );
 
     let attempt = ActivityAttempt {

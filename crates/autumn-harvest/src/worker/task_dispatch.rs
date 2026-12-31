@@ -3,6 +3,7 @@
 use super::activity_task::process_activity_task;
 use super::commands::ClaimedTaskKind;
 use super::config::DbPool;
+use super::eager::EagerRole;
 use super::escalation::{CapabilityMissPolicy, MissingHandler, handle_capability_miss};
 use super::owner_wakes::unload_fenced_partition;
 use super::persist_timing::{PERSIST_TIMING, PersistTiming};
@@ -344,7 +345,14 @@ pub(super) async fn process_task(
     // Issue #2251: the shard of the pool that this task came from. It keys
     // the owner tenure, because it names the database of the owner row.
     owner_shard: crate::types::ShardId,
+    // The part of this task in an eager activity start.
+    eager: EagerRole,
 ) -> HarvestResult<TaskDispatchOutcome> {
+    let (eager_cycle, born_started) = match eager {
+        EagerRole::None => (None, None),
+        EagerRole::Decision(cycle) => (Some(cycle), None),
+        EagerRole::Started(born) => (None, Some(born)),
+    };
     // Issue #804: the workflow path sets this when a
     // frontier reset commits, so the capability-miss interception below knows
     // the persisted counters without re-reading them. Activity tasks never
@@ -361,7 +369,10 @@ pub(super) async fn process_task(
             // counts against the decision cycle.
             // Boxed so `process_task`'s own future does not grow by the whole
             // decision cycle's state (clippy::large_futures).
+            // The cycle owns the eager starts, so a cancelled cycle drops
+            // them at once.
             let cycle = Box::pin(async {
+                let eager_cycle = eager_cycle;
                 let mut conn = crate::pool::acquire_within_pool_bound(pool).await?;
                 // Boxed for the same reason as the enclosing `cycle`
                 // (clippy::large_futures). The state of `process_workflow_task` alone is
@@ -392,6 +403,7 @@ pub(super) async fn process_task(
                         &cycle_failure,
                         owner_shard,
                         Some(pool),
+                        eager_cycle.as_ref(),
                     ),
                 ))
                 .await;
@@ -425,6 +437,7 @@ pub(super) async fn process_task(
                 pool_labels,
                 shutdown,
                 drain_cancel,
+                born_started,
             )
             .await;
             // Acquire only when the dispatch must act on a capability miss or

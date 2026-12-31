@@ -97,6 +97,7 @@ pub const MAX_CANCELLATION_GRACE_PERIOD: Duration = Duration::from_hours(24);
 /// Built from [`WorkerConfig`] (the user-facing builder) via `From`, which
 /// auto-generates a unique worker ID.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // Each flag is one setting.
 pub struct WorkerRuntimeConfig {
     /// Unique identifier for this worker instance.
     pub worker_id: String,
@@ -136,6 +137,9 @@ pub struct WorkerRuntimeConfig {
     /// batch claim sends no lean statement. See
     /// [`crate::builder::WorkerConfig::with_claim_lean`].
     pub claim_lean: bool,
+    /// Whether a decision starts its activities at once on this worker. See
+    /// [`crate::builder::WorkerConfig::with_eager_activity_start`].
+    pub eager_activity_start: bool,
     /// Interval between queue poll attempts when idle.
     pub poll_interval: Duration,
     /// Interval of the database gauge samplers (issue #2668). The value
@@ -464,6 +468,7 @@ impl From<WorkerConfig> for WorkerRuntimeConfig {
             claim_slots_per_shard: cfg.claim_slots_per_shard,
             claim_batch_max: cfg.claim_batch_max,
             claim_lean: cfg.claim_lean,
+            eager_activity_start: cfg.eager_activity_start,
             poll_interval: DEFAULT_WORKER_POLL_INTERVAL,
             gauge_sample_interval: cfg.gauge_sample_interval,
             shutdown_timeout: cfg.shutdown_timeout,

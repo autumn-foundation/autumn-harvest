@@ -8735,3 +8735,239 @@ fn mixed_resolved_and_unresolved_updates_are_reported_independently() {
     assert_eq!(matcher.unfinished_update_handler_count_at_index(3), 1);
     assert!(!matcher.all_handlers_finished_at_index(3));
 }
+
+// ── The progress events of an open activity ─────────────────────────────────
+
+/// A history of one activity that has started and has no terminal event.
+/// `tail` follows its progress events.
+fn open_activity_history(
+    activity_id: ActivityExecId,
+    tail: Vec<WorkflowEvent>,
+) -> Vec<WorkflowEvent> {
+    let mut events = vec![
+        WorkflowEvent::ActivityScheduled {
+            activity_id,
+            name: "slow_task".into(),
+            input: Value::Null,
+            queue: "default".into(),
+            result_cap: None,
+        },
+        WorkflowEvent::ActivityStarted {
+            activity_id,
+            worker_id: WorkerId::new("worker-a"),
+        },
+        WorkflowEvent::ActivityHeartbeat {
+            activity_id,
+            details: Value::Null,
+        },
+    ];
+    events.extend(tail);
+    events
+}
+
+/// The next command of a run is new, not drift, while an earlier activity
+/// runs. An eager start writes the start event with the schedule, so the
+/// next decision always finds one here.
+#[test]
+fn a_new_command_beside_a_started_activity_is_no_divergence() {
+    let slow = ActivityExecId::new();
+    let open = HistoryMatch::ActivityInProgress { activity_id: slow };
+    let matcher = || {
+        let mut matcher = HistoryMatcher::new(open_activity_history(slow, Vec::new()));
+        assert_eq!(matcher.match_activity("slow_task"), open);
+        matcher
+    };
+
+    assert_eq!(matcher().match_activity("next"), HistoryMatch::NoMatch);
+    assert_eq!(
+        matcher().match_activity_strict("next", &Value::Null),
+        HistoryMatch::NoMatch
+    );
+    assert_eq!(matcher().match_timer("next"), HistoryMatch::NoMatch);
+    assert_eq!(
+        matcher().match_local_activity("next"),
+        HistoryMatch::NoMatch
+    );
+    assert_eq!(
+        matcher().match_child_workflow("next", &Value::Null),
+        HistoryMatch::NoMatch
+    );
+    assert!(!matcher().is_replaying());
+}
+
+/// The same holds when the start event comes after a signal, and for a
+/// command that history does record after the progress events.
+#[test]
+fn a_recorded_command_after_a_started_activity_still_matches() {
+    let slow = ActivityExecId::new();
+    let fast = ActivityExecId::new();
+    let history = open_activity_history(
+        slow,
+        vec![
+            WorkflowEvent::ActivityScheduled {
+                activity_id: fast,
+                name: "fast_task".into(),
+                input: Value::Null,
+                queue: "default".into(),
+                result_cap: None,
+            },
+            WorkflowEvent::ActivityStarted {
+                activity_id: fast,
+                worker_id: WorkerId::new("worker-a"),
+            },
+        ],
+    );
+    let mut matcher = HistoryMatcher::new(history);
+    assert_eq!(
+        matcher.match_activity("slow_task"),
+        HistoryMatch::ActivityInProgress { activity_id: slow }
+    );
+    assert_eq!(
+        matcher.match_activity("fast_task"),
+        HistoryMatch::ActivityInProgress { activity_id: fast }
+    );
+    assert_eq!(matcher.match_activity("next"), HistoryMatch::NoMatch);
+}
+
+/// Two activities run at once. The scan of the first one leaves the start
+/// event of the second one for its own scan.
+#[test]
+fn two_started_activities_leave_no_progress_event_at_the_cursor() {
+    let ids = [ActivityExecId::new(), ActivityExecId::new()];
+    let mut events: Vec<_> = ids
+        .iter()
+        .map(|&activity_id| WorkflowEvent::ActivityScheduled {
+            activity_id,
+            name: "slow_task".into(),
+            input: Value::Null,
+            queue: "default".into(),
+            result_cap: None,
+        })
+        .collect();
+    events.extend(
+        ids.iter()
+            .map(|&activity_id| WorkflowEvent::ActivityStarted {
+                activity_id,
+                worker_id: WorkerId::new("worker-a"),
+            }),
+    );
+    let mut matcher = HistoryMatcher::new(events);
+    for activity_id in ids {
+        assert_eq!(
+            matcher.match_activity("slow_task"),
+            HistoryMatch::ActivityInProgress { activity_id }
+        );
+    }
+    assert_eq!(matcher.match_activity("next"), HistoryMatch::NoMatch);
+}
+
+/// A local activity that fails and then succeeds beside a recorded side
+/// effect. The rewind to that side effect leaves no failure event for the
+/// next new command.
+#[test]
+fn a_failed_local_attempt_beside_a_side_effect_is_no_divergence() {
+    let activity_id = ActivityExecId::new();
+    let failed = |attempt| WorkflowEvent::LocalActivityFailed {
+        activity_id,
+        error: "flaky".into(),
+        attempt,
+        retry_delay_ms: None,
+    };
+    let terminals = [
+        Some(WorkflowEvent::LocalActivityCompleted {
+            activity_id,
+            output: Value::Null,
+        }),
+        Some(WorkflowEvent::LocalActivityExhausted {
+            activity_id,
+            error: "flaky".into(),
+            attempt: 2,
+        }),
+        // The worker stopped between two attempts.
+        None,
+    ];
+    for terminal in terminals {
+        let mut events = vec![
+            WorkflowEvent::LocalActivityScheduled {
+                activity_id,
+                name: "local".into(),
+                input: Value::Null,
+                resolved: false,
+                retry_policy: None,
+                start_to_close_nanos: None,
+            },
+            WorkflowEvent::MarkerRecorded {
+                name: "beside".into(),
+                details: Value::Null,
+            },
+            failed(1),
+        ];
+        events.extend(terminal.clone());
+        let mut matcher = HistoryMatcher::new(events);
+        let local = matcher.match_local_activity("local");
+        match terminal {
+            Some(WorkflowEvent::LocalActivityCompleted { .. }) => {
+                assert!(matches!(local, HistoryMatch::Matched { .. }), "{local:?}");
+            }
+            Some(_) => assert!(matches!(local, HistoryMatch::Failed { .. }), "{local:?}"),
+            None => assert!(
+                matches!(
+                    local,
+                    HistoryMatch::LocalActivityInProgress {
+                        failed_attempts: 1,
+                        ..
+                    }
+                ),
+                "{local:?}"
+            ),
+        }
+        assert_eq!(matcher.position(), 1, "the cursor rewinds to the marker");
+        matcher.advance();
+        assert_eq!(matcher.match_activity("next"), HistoryMatch::NoMatch);
+        assert!(!matcher.has_non_lifecycle_unconsumed());
+    }
+}
+
+/// An operator extends the deadline of an external activity that runs beside
+/// a recorded marker. The extension is not drift, open or settled.
+#[test]
+fn an_extended_external_deadline_is_no_divergence() {
+    let activity_id = ActivityExecId::new();
+    let token = crate::types::ExternalActivityToken::new();
+    let awaiting = WorkflowEvent::ActivityAwaitingExternal {
+        activity_id,
+        token,
+        name: "review".into(),
+        input: Value::Null,
+        queue: "default".into(),
+        schedule_to_close_secs: 60,
+    };
+    let extended = WorkflowEvent::ActivityExternalDeadlineExtended { activity_id, token };
+
+    let mut open = HistoryMatcher::new(vec![awaiting.clone(), extended.clone()]);
+    let parked = open.match_external_activity("review");
+    assert!(
+        matches!(parked, HistoryMatch::AwaitingExternalCompletion { .. }),
+        "{parked:?}"
+    );
+    assert!(!open.has_non_lifecycle_unconsumed());
+    assert_eq!(open.match_activity("next"), HistoryMatch::NoMatch);
+
+    let mut settled = HistoryMatcher::new(vec![
+        awaiting,
+        WorkflowEvent::MarkerRecorded {
+            name: "beside".into(),
+            details: Value::Null,
+        },
+        extended,
+        WorkflowEvent::ActivityCompletedExternally {
+            activity_id,
+            token,
+            output: Value::Null,
+        },
+    ]);
+    let done = settled.match_external_activity("review");
+    assert!(matches!(done, HistoryMatch::Matched { .. }), "{done:?}");
+    settled.advance();
+    assert_eq!(settled.match_activity("next"), HistoryMatch::NoMatch);
+}

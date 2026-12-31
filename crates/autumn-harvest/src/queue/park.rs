@@ -90,6 +90,81 @@ pub async fn send_park(
     park_statement(shared, task_id, sticky, true).await
 }
 
+/// SQL for [`send_fenced_park`].
+///
+/// It has the columns of [`park_workflow_task_sticky_query`]. A `NULL` worker
+/// and timeout clear the pin, so one text covers both forms.
+pub(super) const FENCED_PARK_SQL: &str = concat!(
+    "WITH candidate AS ( \
+         SELECT id, wake_requested FROM harvest_task_queue \
+         WHERE id = $1 AND ",
+    crate::row_guard::row_guard_sql!(
+        "task_type = 'workflow' AND state = 'RUNNING' \
+         AND worker_id = $4 AND attempt = $5 AND crash_strikes = $6"
+    ),
+    " FOR UPDATE \
+     ), \
+     updated AS ( \
+         UPDATE harvest_task_queue t \
+         SET worker_id = NULL, \
+             started_at = NULL, \
+             sticky_worker_id = $2, \
+             sticky_until = NOW() + $3, \
+             sticky_timeout = $3, \
+             capability_misses = 0, \
+             capability_miss_workers = '{}', \
+             wake_requested = FALSE \
+         FROM candidate \
+         WHERE t.id = candidate.id \
+         RETURNING candidate.wake_requested AS had_wake_requested \
+     ) \
+     SELECT had_wake_requested FROM updated"
+);
+
+/// [`send_park`] of a decision that started its activities eagerly.
+///
+/// It also matches the claim of the workflow task. See
+/// [`ParkFence`](super::eager::ParkFence) for the reason.
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::TerminalWriteClaimAmbiguous`] when
+/// the worker lost the claim. The transaction must then roll back. Returns
+/// [`crate::error::HarvestError::Database`] on update failure.
+pub async fn send_fenced_park(
+    shared: &AsyncPgConnection,
+    fence: super::eager::ParkFence<'_>,
+    sticky: Option<StickyHint<'_>>,
+) -> HarvestResult<bool> {
+    use diesel::OptionalExtension as _;
+    use diesel::sql_types::{Integer, Interval, Nullable, Text};
+
+    #[derive(diesel::QueryableByName)]
+    struct Parked {
+        #[diesel(sql_type = diesel::sql_types::Bool)]
+        had_wake_requested: bool,
+    }
+
+    let mut shared = shared;
+    let task_id = fence.claim.task_id;
+    let timeout = sticky.map(StickyHint::chrono_timeout).transpose()?;
+    let parked: Option<Parked> = diesel::sql_query(FENCED_PARK_SQL)
+        .bind::<diesel::sql_types::Uuid, _>(task_id)
+        .bind::<Nullable<Text>, _>(sticky.map(|hint| hint.worker_id))
+        .bind::<Nullable<Interval>, _>(timeout.map(ToPgInterval::to_pg_interval))
+        .bind::<Text, _>(&fence.claim.worker_id)
+        .bind::<Integer, _>(fence.claim.attempt)
+        .bind::<Integer, _>(fence.crash_strikes)
+        .cache_prepared()
+        .get_result(&mut shared)
+        .await
+        .optional()
+        .map_err(crate::error::database_error)?;
+    parked
+        .map(|row| row.had_wake_requested)
+        .ok_or(crate::error::HarvestError::TerminalWriteClaimAmbiguous { task_id })
+}
+
 /// The park statement. A shared reference lets a caller send it in a pipeline.
 async fn park_statement(
     shared: &AsyncPgConnection,

@@ -19,6 +19,11 @@
 (* the claim's own transaction, so the stronger guard is equivalent for    *)
 (* them. The capability-miss release checks claim_held and crash_strikes   *)
 (* (issue #1917).                                                          *)
+(*                                                                         *)
+(* An eager activity start writes a new row as claimed and started by the  *)
+(* deciding worker, at attempt 1. InitEager models that row. The worker    *)
+(* gives a row back that it does not run. That release keeps attempt, so   *)
+(* RetryRequeue models it. See docs/design/DESIGN-eager-activity-start.md. *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -71,13 +76,23 @@ TypeOK ==
     /\ writes \subseteq [by : Seqs, holder : Seqs]
     /\ claims \in 0..MaxClaims
 
-Init ==
+\* A decision writes the row to the queue.
+InitQueued ==
     /\ row = [state |-> "PENDING", worker |-> NoWorker, attempt |-> 0, seq |-> 0]
     /\ inflight = {}
+    /\ claims = 0
+
+\* A decision of worker w writes the row as claimed and started.
+InitEager(w) ==
+    /\ row = [state |-> "RUNNING", worker |-> w, attempt |-> 1, seq |-> 1]
+    /\ inflight = {[w |-> w, a |-> 1, seq |-> 1, phase |-> "started"]}
+    /\ claims = 1
+
+Init ==
+    /\ InitQueued \/ \E w \in Workers : InitEager(w)
     /\ events = {}
     /\ hbBy = 0
     /\ writes = {}
-    /\ claims = 0
 
 -----------------------------------------------------------------------------
 (* Actions *)
@@ -138,6 +153,7 @@ OrphanReclaim ==
     /\ UNCHANGED <<inflight, events, writes, claims>>
 
 \* requeue_claimed_task_for_retry: the attempt failed and can retry.
+\* release_abandoned_claim: an eager start gives its row back.
 RetryRequeue(c) ==
     /\ c \in inflight
     /\ c.phase = "started"

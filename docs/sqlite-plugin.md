@@ -1302,6 +1302,10 @@ flowchart LR
   of the task market included. A decision past the budget is cut off, and
   the threshold cut fails the run, as on Postgres. See
   [the backend guide](sqlite-backend.md#workflow-task-timeout-issue-494).
+- **Eager activity start.** `WorkerConfig::with_eager_activity_start`
+  reaches each file. A cycle starts its first activity in its own
+  transaction. It is on by default, as on Postgres. See
+  [the backend guide](sqlite-backend.md#the-eager-activity-start).
 - **Pause ceiling.** `WorkerConfig::max_workflow_pause_duration` is the
   longest pause of a run in each file. A longer pause resumes itself, as on
   Postgres. `HarvestSqlite::pause_workflow` and `resume_workflow` pause and
@@ -2152,7 +2156,9 @@ records the starts, the run durations and terminal statuses, the activity
 attempts, the timers, the schedule runs and skips, the retention passes and
 the SLA breaches. It also records the continue-as-new and workflow retry
 counters, and the metrics of each activity and child that loses a race, as
-on Postgres. A plugin with no scrape records on a no-op recorder.
+on Postgres. `harvest.activity.eager_start` counts each activity of a cycle
+that could start its rows. A plugin with no scrape records on a no-op
+recorder.
 
 A run that a call ends outside a cycle records its terminal status at the
 call, with no duration, as the Postgres route or scan that ends it. Such
@@ -3698,7 +3704,7 @@ that adds one. See
 These options do nothing on SQLite, because they tune Postgres machinery that
 this backend does not have: `worker(..)` other than
 `max_concurrent_sessions`, `labels`, `cost_hold`, `build_id`,
-`workflow_task_timeout`, `poison_pill_threshold` and
+`workflow_task_timeout`, `poison_pill_threshold`,
 `max_workflow_pause_duration`, the durable-route limits, the status
 thresholds and `harvest.outbox.claim_ttl_ms`.
 

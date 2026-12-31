@@ -76,6 +76,12 @@ saturated-activity gate.
   of 10,153 claim statements, and the `throughput` cell gains 1.17 times.
   See [the lean claim tier](performance-claim-lean-tier.md) and
   [Lean claim](operations/claim-lean.md).
+* **A decision starts its own activity** (`with_eager_activity_start`, on by
+  default). It writes the row as claimed and started, and the same worker runs
+  the body after the commit. The activity costs no claim and no start
+  transaction. A default worker gains 1.28 times on loopback and 1.29 times at
+  1 ms of round trip. See
+  [eager activity start](performance-eager-activity-start.md).
 * **Each transaction of a task takes three round trips.** `BEGIN` goes out
   with the reads, the writes share one pipeline, and `COMMIT` goes out alone.
   A terminal decision took 16, an activity completion 9. A default worker
@@ -3336,6 +3342,11 @@ standalone note rather than part of the claim-path attribution table above:
   sends in one statement, and the low-risk poll-tick scanners stay
   prepared (`throughput` 71.8 to 78.5 workflows/s, the median of six
   alternating pairs, `pg_stat_statements`).
+* [`docs/performance-eager-activity-start.md`](performance-eager-activity-start.md)
+  — a claim and a start transaction moved each new activity from a worker to
+  itself. The decision now writes the row as started (`throughput` 213.0 to
+  272.4 workflows/s, the median of six alternating pairs; 27% fewer
+  transactions, `pg_stat_statements`).
 * [`docs/performance-decision-round-trips.md`](performance-decision-round-trips.md)
   — each statement of a task transaction waited for the reply of the one
   before. The reads now go out with `BEGIN`, and the writes share one

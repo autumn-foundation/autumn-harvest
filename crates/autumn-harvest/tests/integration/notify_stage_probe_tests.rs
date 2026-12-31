@@ -121,6 +121,8 @@ fn worker() -> Arc<Worker> {
     ));
     let mut config = runtime_config("stage-probe-worker", 4, 4, Duration::from_secs(30));
     config.queues = vec![QUEUE.to_string()];
+    // An eager start sends no note. This test counts the notes of the queue.
+    config.eager_activity_start = false;
     // Scanner election and the heartbeat write on a timer. Keep them out of
     // the count.
     config.scanner.elect = false;

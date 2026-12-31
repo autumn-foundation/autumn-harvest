@@ -172,6 +172,7 @@ impl Worker {
             AtomicBool::store(&self.gate_refused.workflow, true, Ordering::Relaxed);
         }
         if activity {
+            self.eager.note_backlog();
             AtomicBool::store(&self.gate_refused.activity, true, Ordering::Relaxed);
         }
     }
@@ -442,6 +443,7 @@ impl Worker {
 
     /// Record the claim targets of the claim loops (issue #2255).
     pub(super) fn set_claim_targets(&self, targets: &[ClaimTarget<'_>]) {
+        self.eager.set_claim_targets(targets.len());
         *self
             .claim_targets
             .write()
@@ -480,7 +482,8 @@ impl Worker {
     /// `docs/design/DESIGN-claim-concurrency.md`.
     ///
     /// The caller joins this future with the leader. The drain therefore
-    /// starts only after every claim loop returns.
+    /// starts only after every claim loop returns. An eager activity start
+    /// needs no loop, so a draining decision can still start one.
     pub(super) async fn run_claim_followers(
         &self,
         targets: &[ClaimTarget<'_>],
@@ -922,7 +925,7 @@ impl Worker {
                 }
                 // The task holds the permit from here, so it is a slot in use.
                 let permit = held.take(&task.task_type);
-                self.dispatch_task(*task, target.pool, target.shard, None, permit, None);
+                self.dispatch_task(*task, target.pool, target.shard, None, permit, None, None);
             }
             DeciderEvent::Taken(exec, OwnerTake::Empty) => {
                 state.missed(exec, now);

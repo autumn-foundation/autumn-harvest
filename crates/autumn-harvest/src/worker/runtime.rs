@@ -8,6 +8,7 @@ use super::attempt_support::{
 use super::config::DbPool;
 use super::config::WorkerRuntimeConfig;
 use super::dispatch_loop::{Dispatched, build_dispatch_semaphore};
+use super::eager::{EagerParts, EagerStarts};
 use super::owner_loop::AbortOnDrop;
 #[cfg(feature = "testing")]
 use super::owner_wakes::OWNER_HINTS_MAX;
@@ -92,6 +93,8 @@ pub struct Worker {
     ///
     /// [`CapacityPermit`]: super::poll::CapacityPermit
     pub(super) capacity_freed: Arc<tokio::sync::Notify>,
+    /// The eager starts of the decisions of this worker.
+    pub(super) eager: Arc<EagerStarts>,
     /// Wakes every idle wait when a task deferred at its adaptive limit is
     /// due (issue #1836). Unlike `capacity_freed`, no gate holds it back.
     pub(super) deferral_due: Arc<tokio::sync::Notify>,
@@ -654,6 +657,21 @@ impl Worker {
                 own
             }
         };
+        let shutdown = CancellationToken::new();
+        let dispatched = Dispatched::default();
+        let eager = Arc::new(EagerStarts::new(EagerParts {
+            worker_id: config.worker_id.clone(),
+            build_id: config.build_id.clone(),
+            queues: config.queues.clone(),
+            permits: Arc::clone(&activity_parts.semaphore),
+            permit_total: activity_parts.permit_total,
+            heartbeat_interval: config.worker_heartbeat_interval,
+            capacity_freed: Arc::clone(&capacity_freed),
+            claims: Arc::clone(&dispatched.live),
+            tracker: dispatched.tracker.clone(),
+            shutdown: shutdown.clone(),
+            metrics: Arc::clone(&registry.telemetry().metrics),
+        }));
         Ok(Self {
             config,
             registry,
@@ -668,6 +686,7 @@ impl Worker {
             dispatch_reserved_activity: Arc::new(AtomicUsize::new(0)),
             poll_held: crate::slot_tuner::PollHeldPermits::default(),
             capacity_freed,
+            eager,
             deferral_due,
             owner_woken: Arc::new(tokio::sync::Notify::new()),
             owner_hints: Arc::default(),
@@ -685,9 +704,9 @@ impl Worker {
             pool_refused: AtomicBool::new(false),
             refusal_recorded: tokio::sync::Notify::new(),
             monitoring_started: std::sync::atomic::AtomicBool::new(false),
-            shutdown: CancellationToken::new(),
+            shutdown,
             drain_cancel: CancellationToken::new(),
-            dispatched: Dispatched::default(),
+            dispatched,
             remote_drain_deadline: Arc::new(Mutex::new(None)),
             drain_deadline_max: Arc::new(Mutex::new(None)),
             workflow_cache,

@@ -217,6 +217,7 @@ pub(super) async fn handle_suspended_workflow(
             context.execution.context_headers.as_ref(),
             &context.execution.input,
             crate::fork::is_fork(context.execution),
+            context.persistence.eager,
         )
         .await
     } else if let Some(activity_ids) = extract_all_activity_waits(commands) {

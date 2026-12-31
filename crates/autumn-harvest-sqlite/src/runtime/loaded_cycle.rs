@@ -824,6 +824,7 @@ impl SqliteRuntime {
             worker_build: &worker_build,
             task_outcomes: task_outcomes.as_deref(),
             shard_label: self.shard_label(),
+            fairness_key: config.fairness_key.as_deref(),
             write_ledger: write_ledger.as_ref(),
             progress,
         };
@@ -1246,8 +1247,10 @@ impl SqliteRuntime {
         recorded: Option<&Recorded>,
     ) -> SqliteResult<RunState> {
         let now = clock.now;
-        let batch = self.apply_commands(exec, ingest, history, commands, caps, clock, recorded)?;
-        let applied = match batch {
+        let batch = self.apply_commands(
+            exec, owner, ingest, history, commands, caps, clock, recorded,
+        )?;
+        let (applied, eager) = match batch {
             // A remote cycle never runs a body here. It appends the attempts
             // that the deciding process ran, then replays again.
             Applied::Committed {
@@ -1289,9 +1292,11 @@ impl SqliteRuntime {
             }
             // The batch committed, so the next cycle may resume the parked
             // workflow. A local activity replays the run, so it keeps none.
-            Applied::Committed { produced, .. } => {
+            Applied::Committed {
+                produced, eager, ..
+            } => {
                 parking.fill();
-                produced
+                (produced, eager)
             }
             Applied::CapReached(reason) => {
                 // Issue #2021: a pending cancel wins over a cap that its
@@ -1305,6 +1310,11 @@ impl SqliteRuntime {
         // The batch sealed this run (issue #2026). Run none of its work. The
         // next cycle reports the terminal state.
         if store::execution_state(&self.conn, exec)? != "RUNNING" {
+            // Another connection can stop the run after the commit. A task
+            // that the batch started then goes back to the queue.
+            if eager.is_some() {
+                queue::reclaim_running_for_execution(&self.conn, exec)?;
+            }
             return Ok(RunState::InProgress);
         }
         let settle_after_first_terminal = worker::activity_race_in_flight(history, commands);
@@ -1320,6 +1330,7 @@ impl SqliteRuntime {
                 &self.activities,
                 settle_after_first_terminal,
                 self.claim_sync,
+                eager,
             )
         });
         // Issue #2029: the first deadline of the run bounds the drain. That is

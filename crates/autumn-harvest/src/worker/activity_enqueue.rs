@@ -4,6 +4,7 @@ use super::capability_miss::CapabilityMissKind;
 use super::commands::{
     DetachedSpawnPersistence, ScheduledActivityCommand, build_suspension_events,
 };
+use super::eager::EagerCycle;
 use super::park::fail_activities_for_broken_sessions;
 use super::registry::HandlerRegistry;
 use super::retry_timing::{bounded_duration_from_std, saturating_fire_at};
@@ -11,7 +12,7 @@ use super::timer_lifecycle::{apply_race_loser_cancellations, plan_timer_lifecycl
 use crate::context::WorkflowCommand;
 use crate::error::{CapabilityMissPhase, HarvestError, HarvestResult};
 use crate::event::WorkflowEvent;
-use crate::models::TaskQueueItem;
+use crate::models::{TaskQueueItem, WorkflowExecution};
 use crate::queue::TaskType;
 use crate::telemetry::{ATTR_ACTIVITY_NAME, ATTR_EXECUTION_ID, ATTR_QUEUE};
 use crate::types::{ActivityExecId, ExecutionId};
@@ -474,7 +475,12 @@ pub(super) fn build_activity_enqueue_plan(
 /// Returns the errors of [`build_activity_enqueue_plan`], an owner-fence
 /// error when this process no longer owns the decision, and a database error
 /// when a write fails.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+// significant_drop_tightening: the pipeline or the fallback takes `start`.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::significant_drop_tightening
+)]
 pub(super) async fn persist_scheduled_activities(
     conn: &mut AsyncPgConnection,
     registry: &HandlerRegistry,
@@ -494,10 +500,12 @@ pub(super) async fn persist_scheduled_activities(
     // Issue #2000: `true` when the run is a fork, so a recorded fork serves
     // each activity from its record instead of running it.
     is_fork: bool,
+    // The eager starts of this decision, or `None` when it starts no row.
+    eager: Option<&EagerCycle>,
 ) -> HarvestResult<()> {
     let ActivityEnqueuePlan {
         activity_events,
-        enqueued,
+        mut enqueued,
         dynamic_rate_buckets,
     } = build_activity_enqueue_plan(
         registry,
@@ -544,26 +552,38 @@ pub(super) async fn persist_scheduled_activities(
         let (mut timer_events, _min_fires_at) =
             plan_timer_lifecycle(conn, exec_id, commands).await?;
         let mut act_iter = activity_events.into_iter();
-        let events = build_suspension_events(commands, &mut timer_events, |cmd| {
+        let mut events = build_suspension_events(commands, &mut timer_events, |cmd| {
             if matches!(cmd, WorkflowCommand::ScheduleActivity { .. }) {
                 act_iter.next()
             } else {
                 None
             }
         });
-        if plain
-            && let Some(append) = store::PreparedAppend::new(
+        if plain {
+            let scheduled_events = events.len();
+            let start = eager.and_then(|cycle| {
+                let picked = cycle.pick(registry, &mut enqueued)?;
+                events.extend(started_events(&enqueued[..picked.rows()], cycle));
+                Some(EagerRows {
+                    cycle,
+                    picked,
+                    execution: detached_spawns.parent_execution,
+                })
+            });
+            if let Some(append) = store::PreparedAppend::new(
                 conn,
                 exec_id,
                 &events,
                 next_event_id,
                 registry.payload_codecs(),
-            )?
-            && let Some(batch) = queue::PreparedBatch::new(conn, &enqueued)?
-        {
-            let had_wake_requested =
-                append_enqueue_and_park(conn, task_id, sticky, append, batch).await?;
-            return Ok((Vec::new(), had_wake_requested, false));
+            )? && let Some(batch) = queue::PreparedBatch::new(conn, &enqueued)?
+            {
+                let had_wake_requested =
+                    append_enqueue_and_park(conn, task_id, sticky, append, batch, start).await?;
+                return Ok((Vec::new(), had_wake_requested, false));
+            }
+            // The batch does not fit in one pipeline, so no row starts here.
+            events.truncate(scheduled_events);
         }
         let events_len = i32::try_from(events.len()).unwrap_or(i32::MAX);
         store::append_events_offloaded_with_codecs(
@@ -676,8 +696,34 @@ const fn command_needs_its_own_step(command: &WorkflowCommand) -> bool {
     )
 }
 
+/// The rows of a decision that start with it.
+struct EagerRows<'a> {
+    cycle: &'a EagerCycle,
+    picked: super::eager::Picked,
+    execution: &'a WorkflowExecution,
+}
+
+/// The `ActivityStarted` event of each row of `rows`.
+///
+/// They follow every other event of the decision, as the start of a claimed
+/// row does.
+fn started_events<'a>(
+    rows: &'a [queue::EnqueueParams],
+    cycle: &'a EagerCycle,
+) -> impl Iterator<Item = WorkflowEvent> + 'a {
+    rows.iter()
+        .filter_map(|row| row.activity_id)
+        .map(|activity_id| WorkflowEvent::ActivityStarted {
+            activity_id: ActivityExecId::from_uuid(activity_id),
+            worker_id: crate::types::WorkerId::new(cycle.worker_id()),
+        })
+}
+
 /// Append the events, insert the task rows and park the workflow task, in one
 /// pipeline. Returns the wake flag of the park.
+///
+/// With `start`, the first rows go in as started, and the park checks the
+/// claim of the workflow task. The cycle then owns those rows.
 ///
 /// The server runs them in that order, so the locks are taken in the order of
 /// the sequential form. Every check that can fail in the client is done
@@ -694,7 +740,13 @@ async fn append_enqueue_and_park(
     sticky: Option<queue::StickyHint<'_>>,
     append: store::PreparedAppend<'_>,
     batch: queue::PreparedBatch<'_>,
+    start: Option<EagerRows<'_>>,
 ) -> HarvestResult<bool> {
+    let batch = match &start {
+        Some(start) => batch.starting(start.picked.rows(), start.cycle.worker_id()),
+        None => batch,
+    };
+    let written = std::time::Instant::now();
     let shared: &AsyncPgConnection = conn;
     // One phase runs at a time. So the `tasks` phase starts when the event
     // insert replies, and it ends when the task insert replies.
@@ -712,15 +764,30 @@ async fn append_enqueue_and_park(
         inserted
     };
     let tasks = async {
-        let stamp = batch.send(shared).await;
+        let sent = batch.send(shared).await;
         set_phase(None);
-        stamp
+        sent
     };
-    let (inserted, stamp, parked) =
-        futures::future::join3(events, tasks, queue::send_park(shared, task_id, sticky)).await;
-    let (inserted, stamp, had_wake_requested) = (inserted?, stamp?, parked?);
+    let park = async {
+        match &start {
+            Some(start) => queue::send_fenced_park(shared, start.cycle.park_fence(), sticky).await,
+            None => queue::send_park(shared, task_id, sticky).await,
+        }
+    };
+    let (inserted, sent, parked) = futures::future::join3(events, tasks, park).await;
+    let (inserted, sent, had_wake_requested) = (inserted?, sent?, parked?);
     append.notify(conn, inserted).await?;
-    batch.announce(conn, stamp).await?;
+    let queued = batch.queued_rows() > 0;
+    let started = batch.announce(conn, sent).await?;
+    if let Some(start) = start {
+        start.cycle.hold(
+            start.picked,
+            started,
+            written,
+            start.execution,
+            queued || had_wake_requested,
+        );
+    }
     Ok(had_wake_requested)
 }
 

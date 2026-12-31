@@ -1848,6 +1848,7 @@ fn default_runtime_config() -> WorkerRuntimeConfig {
         claim_slots_per_shard: None,
         claim_batch_max: None,
         claim_lean: true,
+        eager_activity_start: true,
         poll_interval: Duration::from_millis(100),
         shutdown_timeout: Duration::from_secs(5),
         cancellation_grace_period: Duration::from_secs(5),
@@ -2859,6 +2860,7 @@ fn worker_config_from_builder() {
         claim_slots_per_shard: None,
         claim_batch_max: std::num::NonZeroU8::new(6),
         claim_lean: false,
+        eager_activity_start: false,
         shutdown_timeout: Duration::from_secs(60),
         workflow_cache_size: 500,
         workflow_cache_bytes: crate::builder::DEFAULT_WORKFLOW_CACHE_BYTES,
@@ -2913,6 +2915,10 @@ fn worker_config_from_builder() {
     assert_eq!(runtime_cfg.max_concurrent_activities, 15);
     assert_eq!(runtime_cfg.max_concurrent_claims, 3);
     assert!(!runtime_cfg.claim_lean, "the switch passes through");
+    assert!(
+        !runtime_cfg.eager_activity_start,
+        "the switch passes through"
+    );
     assert_eq!(
         runtime_cfg.claim_batch_max,
         std::num::NonZeroU8::new(6),

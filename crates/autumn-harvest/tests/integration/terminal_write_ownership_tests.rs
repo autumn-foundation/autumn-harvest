@@ -617,6 +617,7 @@ async fn fail_task_and_execution_with_history_makes_no_terminal_decision_when_th
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[allow(clippy::significant_drop_tightening)] // The persist borrows `persistence`.
 async fn persist_workflow_continue_as_new_makes_no_terminal_decision_when_the_claim_moved() {
     let (url, _container) = setup_db().await;
     let (exec_id, task) = seed_claimed_task(&url, "q1184-continue-as-new", "dispatcher-a").await;

@@ -33,7 +33,8 @@
 //! build ramp guard (issue #1814), and `harvest.tls.key_exchange` from the
 //! dispatch sampler (issue #2920). It also aggregates
 //! `harvest.workflow.sla_breached`, which the SLA breach scanner records once
-//! per breached run.
+//! per breached run. It also aggregates `harvest.activity.eager_start`, the
+//! one signal that shows if activities start with their decision.
 //!
 //! Every other `MetricsRecorder` method keeps the trait's no-op default. This
 //! endpoint does **not** back the full starter alert pack in `docs/alerts/`.
@@ -159,6 +160,7 @@ impl Histogram {
 struct Inner {
     workflow_started: Counter,
     workflow_sla_breached: Counter,
+    activity_eager_start: Counter,
     workflow_duration: Histogram,
     activity_duration: Histogram,
     timer_started: Counter,
@@ -356,6 +358,12 @@ impl MetricsRecorder for HarvestMetricsRecorder {
         self.0
             .workflow_sla_breached
             .incr(vec![workflow_name.to_owned(), queue.to_owned()], 1);
+    }
+
+    fn record_activity_eager_start(&self, outcome: &'static str) {
+        self.0
+            .activity_eager_start
+            .incr(vec![outcome.to_owned()], 1);
     }
 
     fn record_workflow_started(&self, workflow_name: &str, queue: &str) {
@@ -785,6 +793,17 @@ fn push_histogram_rows(
     });
 }
 
+/// The outcomes of the eager activity start.
+fn push_eager_start_metric(families: &mut Vec<MetricFamily>, inner: &Inner) {
+    push_counter(
+        families,
+        "harvest_activity_eager_start_total",
+        "Total number of activity rows that could start with their decision, by outcome",
+        &[METRIC_LABEL_OUTCOME],
+        inner.activity_eager_start.snapshot(),
+    );
+}
+
 /// The nine ADR-0001 §7 catalogue metrics named in issue #355.
 fn push_catalogue_metrics(families: &mut Vec<MetricFamily>, inner: &Inner) {
     push_counter(
@@ -1125,6 +1144,7 @@ impl MetricsSource for HarvestMetricsRecorder {
     fn collect(&self) -> Vec<MetricFamily> {
         let mut families = Vec::new();
         push_catalogue_metrics(&mut families, &self.0);
+        push_eager_start_metric(&mut families, &self.0);
         push_sampler_adjacent_metrics(&mut families, &self.0);
         push_saturation_metrics(&mut families, &self.0);
         push_connector_metrics(&mut families, &self.0);
@@ -1351,6 +1371,20 @@ mod tests {
             sample_value(f, &[("workflow", "onboarding"), ("queue", "default")]),
             2.0
         );
+    }
+
+    #[test]
+    fn eager_start_is_a_counter_with_an_outcome_label() {
+        let recorder = HarvestMetricsRecorder::new();
+        recorder.record_activity_eager_start("started");
+        recorder.record_activity_eager_start("started");
+        recorder.record_activity_eager_start("held");
+
+        let families = recorder.collect();
+        let f = family(&families, "harvest_activity_eager_start_total");
+        assert_eq!(f.kind, MetricKind::Counter);
+        assert_eq!(sample_value(f, &[("outcome", "started")]), 2.0);
+        assert_eq!(sample_value(f, &[("outcome", "held")]), 1.0);
     }
 
     #[test]

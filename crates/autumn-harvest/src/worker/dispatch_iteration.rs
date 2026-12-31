@@ -283,6 +283,7 @@ impl Worker {
                         claimed.reservation,
                         None,
                         Some(acked_rx.clone()),
+                        None,
                     );
                     dispatched += 1;
                     // Only a reference this shard actually dispatched spends

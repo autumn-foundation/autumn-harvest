@@ -998,6 +998,7 @@ async fn a_builder_configured_codec_encrypts_the_start_input_and_replay_round_tr
 // `last_completion_result` ──────────────────────────────────────────────────
 
 #[tokio::test]
+#[allow(clippy::significant_drop_tightening)] // The persist borrows `persistence`.
 async fn continue_as_new_decodes_the_carried_codec_envelope_before_reencoding_it() {
     // `persist_workflow_continue_as_new` forwards the predecessor's STORED
     // `last_completion_result` verbatim (issue #524), to preserve scheduled

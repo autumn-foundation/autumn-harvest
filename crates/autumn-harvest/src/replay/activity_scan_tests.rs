@@ -202,9 +202,32 @@ fn oracle_scan_activity_terminal(
 
     if let Some(command_cursor) = first_interleaved_command {
         m.cursor = command_cursor;
-        m.advance_to_next_unconsumed_event();
     }
+    let tail = m.cursor..m.events.len();
+    oracle_consume_progress(m, activity_id, tail);
+    m.advance_to_next_unconsumed_event();
     HistoryMatch::ActivityInProgress { activity_id }
+}
+
+/// Consumes the start and heartbeat events of one activity in `range`.
+fn oracle_consume_progress(
+    m: &mut HistoryMatcher,
+    activity_id: ActivityExecId,
+    range: std::ops::Range<usize>,
+) {
+    for idx in range {
+        match &m.events[idx] {
+            WorkflowEvent::ActivityStarted {
+                activity_id: id, ..
+            }
+            | WorkflowEvent::ActivityHeartbeat {
+                activity_id: id, ..
+            } if *id == activity_id => {
+                m.consumed_out_of_order_events.insert(idx);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn oracle_settle_terminal(
@@ -222,19 +245,7 @@ fn oracle_settle_terminal(
             _ => None,
         };
         if let Some(aid) = activity_id {
-            for idx in command_cursor..terminal_cursor {
-                match &m.events[idx] {
-                    WorkflowEvent::ActivityStarted {
-                        activity_id: id, ..
-                    }
-                    | WorkflowEvent::ActivityHeartbeat {
-                        activity_id: id, ..
-                    } if *id == aid => {
-                        m.consumed_out_of_order_events.insert(idx);
-                    }
-                    _ => {}
-                }
-            }
+            oracle_consume_progress(m, aid, command_cursor..terminal_cursor);
         }
         m.cursor = command_cursor;
     } else {
