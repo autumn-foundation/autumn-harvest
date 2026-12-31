@@ -1968,12 +1968,15 @@ fn control_routing_slot(files: &Files) -> Option<u16> {
     }
 }
 
-/// The open runs of the control file at `path`, by workflow type. A
-/// missing file has none.
+/// The open runs of the control file at `path`, by workflow type.
+///
+/// A missing file has none. A file with a fleet epoch was once the shared
+/// control file. Its runs went to the replica, and the next owner drives
+/// them. So such a file has no run of its own either.
 fn live_runs_of(
     path: &Path,
 ) -> Result<Vec<autumn_harvest_sqlite::OpenRunCount>, autumn_harvest_sqlite::SqliteError> {
-    if !path.exists() {
+    if !path.exists() || autumn_harvest_sqlite::fleet_epoch::read(path)? > 0 {
         return Ok(Vec::new());
     }
     autumn_harvest_sqlite::SqliteReader::open(path)?.open_runs_by_workflow(None, 3)
@@ -1991,10 +1994,14 @@ fn standby_refusal(path: &Path, open: &[autumn_harvest_sqlite::OpenRunCount]) ->
         .flat_map(|row| row.sample_exec_ids.iter().map(String::as_str))
         .take(3)
         .collect();
-    let noun = if total == 1 { "run" } else { "runs" };
+    let (noun, verb) = if total == 1 {
+        ("run", "is")
+    } else {
+        ("runs", "are")
+    };
     Some(format!(
         "harvest.sqlite.shared_control: this host cannot hold the control slot, and its control \
-         file {} holds {total} {noun} that are not terminal (for example {}). This host never \
+         file {} holds {total} {noun} that {verb} not terminal (for example {}). This host never \
          drives that file, so those runs would stop. Finish or cancel them with shared_control \
          off, then turn it on",
         path.display(),

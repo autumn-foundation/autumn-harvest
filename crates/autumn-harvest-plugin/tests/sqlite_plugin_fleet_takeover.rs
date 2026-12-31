@@ -797,6 +797,38 @@ async fn a_standby_host_with_a_live_run_of_its_own_refuses_to_boot() {
     );
 }
 
+/// A host that drove the shared control file keeps a copy with open runs.
+/// Those runs are in the replica, and the next owner drives them. So the
+/// host still boots after its slots no longer claim the control slot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_former_owner_boots_as_a_standby_over_its_shared_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), &Options::replicated("host-a").sharing_control());
+    let control = a.control().await;
+    let exec = control
+        .start(
+            "takeover_flow",
+            json!({ "token": "shared-run", "wait": true }),
+            StartOptions::default(),
+        )
+        .await
+        .expect("a starts a run in the shared control file")
+        .exec_id
+        .to_string();
+    wait_for_event(&control, &exec, "ActivityCompleted").await;
+    drop(control);
+    a.close_all().await;
+    drop(a);
+
+    let standby = boot(
+        dir.path(),
+        &Options::replicated("host-a")
+            .owning("8192-16383")
+            .sharing_control(),
+    );
+    standby.close_all().await;
+}
+
 /// The state of the run `exec` that `host` reads, or `None` while its read
 /// fails.
 async fn run_state(host: &Host, exec: &str) -> Option<String> {
