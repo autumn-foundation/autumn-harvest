@@ -1171,6 +1171,36 @@ The `HarvestSqlite` extractor gives only the control Harvest of a driver.
 On a host without the control slot it answers `503`. The code schedules of a control file
 from before slot mode keep no pause state when this setting is on.
 
+##### Turn on the shared control file in a fleet that runs
+
+Before this setting, each host drives the control file of its own volume.
+After it, only the host of the control slot drives a control file. The
+runs in the control file of each other host do not move to the shared
+file.
+
+1. Find the host that holds the control slot. Its `slots` claim the routing
+   slot of the default slot.
+2. On each other host, let the runs of its control file end, or cancel
+   them. A host whose `slots` do not claim the control slot never drives a
+   control file again. Its boot stops while its control file holds a run
+   that is not terminal. The error names the file and some of the runs.
+3. Turn the setting on at the host of the control slot first. It keeps its
+   control file, and it ships the file to the replica.
+4. Turn the setting on at each other host.
+
+A host that claims the control slot, but does not hold it at its boot,
+passes the check. When it takes the slot later, it restores the control
+file from the replica if its own copy is from an older epoch. That restore
+replaces its own copy and the runs in it. So let the runs of that host end
+too, before you turn the setting on there.
+
+To turn the setting off, restart each host without it. Each host then drives the control
+file of its own volume again. The host of the control slot keeps the
+shared runs. The other hosts start from their own older copies. A host that drives its
+control file with the setting off writes runs that no replica holds. To
+turn the setting on again, let those runs end first: the boot check counts
+them.
+
 
 file for a live run of that key, as Postgres reads every other shard. A slot
 file of another host cannot be read. So with ownership on, such a request

@@ -1731,6 +1731,7 @@ async fn start(
             state.config().replication.as_deref(),
         );
         check_shared_control(state, &files, replicated, front)?;
+        check_standby_control_file(state, &files, &path).await?;
         // No local control file hands its schedules to the slots, so the
         // slots open with the code values.
         if let Some(carried) = files.carried() {
@@ -1900,6 +1901,116 @@ fn check_shared_control(
             )))
         },
     )
+}
+
+/// Refuse the boot of a host that can never hold the control slot while
+/// its own control file holds a run that is not terminal.
+///
+/// Such a host never drives the shared control file. It never drives its
+/// own control file either, so each run there would stop for good. The
+/// error names the file and the runs. Finish or cancel the runs with
+/// `shared_control` off, then turn it on.
+///
+/// A host that claims the control slot can drive its own file, so the
+/// check passes it.
+///
+/// # Errors
+///
+/// Returns a `503` that names the file, or the error of the read.
+async fn check_standby_control_file(
+    state: &AppState,
+    files: &Files,
+    path: &Path,
+) -> autumn_web::AutumnResult<()> {
+    let Some(slot) = control_routing_slot(files) else {
+        return Ok(());
+    };
+    let claims = state
+        .config()
+        .database
+        .fleet
+        .as_ref()
+        .and_then(|fleet| fleet.ownership.as_ref())
+        .map(autumn_web::config::FleetOwnershipConfig::ranges);
+    // The fleet checks its own ownership config and reports it.
+    let Some(Ok(claims)) = claims else {
+        return Ok(());
+    };
+    if claims
+        .iter()
+        .any(|(start, end)| (*start..=*end).contains(&slot))
+    {
+        return Ok(());
+    }
+    let file = path.to_path_buf();
+    let open = tokio::task::spawn_blocking(move || live_runs_of(&file))
+        .await
+        .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?
+        .map_err(|error| {
+            AutumnError::service_unavailable_msg(format!(
+                "cannot read the control file {}: {error}",
+                path.display()
+            ))
+        })?;
+    standby_refusal(path, &open).map_or(Ok(()), |message| {
+        Err(AutumnError::service_unavailable_msg(message))
+    })
+}
+
+/// The routing slot of the control slot of `files`, or `None` outside
+/// slot mode.
+fn control_routing_slot(files: &Files) -> Option<u16> {
+    match files {
+        Files::Slots(_, fleet::Placement::Slot { slots, .. }) => slots
+            .first()
+            .and_then(|first| slots::key_of(slots, *first))
+            .map(|key| key.routing_slot()),
+        _ => None,
+    }
+}
+
+/// The open runs of the control file at `path`, by workflow type.
+///
+/// A missing file has none. A file with a fleet epoch was once the shared
+/// control file. Its runs went to the replica, and the next owner drives
+/// them. So such a file has no run of its own either. An unfenced open
+/// after the last fenced open cancels that rule: those writes are in no
+/// replica.
+fn live_runs_of(
+    path: &Path,
+) -> Result<Vec<autumn_harvest_sqlite::OpenRunCount>, autumn_harvest_sqlite::SqliteError> {
+    use autumn_harvest_sqlite::fleet_epoch;
+    if !path.exists() || (fleet_epoch::read(path)? > 0 && !fleet_epoch::opened_unfenced(path)?) {
+        return Ok(Vec::new());
+    }
+    autumn_harvest_sqlite::SqliteReader::open(path)?.open_runs_by_workflow(None, 3)
+}
+
+/// The refusal of a standby host whose control file at `path` holds the
+/// open runs `open`, or `None` when it holds none.
+fn standby_refusal(path: &Path, open: &[autumn_harvest_sqlite::OpenRunCount]) -> Option<String> {
+    let total: i64 = open.iter().map(|row| row.count).sum();
+    if total == 0 {
+        return None;
+    }
+    let sample: Vec<&str> = open
+        .iter()
+        .flat_map(|row| row.sample_exec_ids.iter().map(String::as_str))
+        .take(3)
+        .collect();
+    let (noun, verb) = if total == 1 {
+        ("run", "is")
+    } else {
+        ("runs", "are")
+    };
+    Some(format!(
+        "harvest.sqlite.shared_control: this host cannot hold the control slot, and its control \
+         file {} holds {total} {noun} that {verb} not terminal (for example {}). This host never \
+         drives that file, so those runs would stop. Finish or cancel them with shared_control \
+         off, then turn it on",
+        path.display(),
+        sample.join(", ")
+    ))
 }
 
 /// Whether the Harvest files get a replica: from the plugin builder
@@ -2897,6 +3008,11 @@ async fn open_control(
             Err(_) if sibling() => return Ok(ControlOpen::Sibling),
             Err(error) => return Err(error),
         };
+        // A former owner of the shared control file now writes runs that
+        // no replica holds. The mark makes its standby boot check them.
+        runtime
+            .mark_unfenced_open()
+            .map_err(|error| format!("cannot mark the control file {}: {error}", path.display()))?;
         set_up_control(&mut runtime, &path, &registry, &spread)?;
         Ok::<_, String>(ControlOpen::Opened(Box::new(runtime)))
     })
@@ -4146,6 +4262,44 @@ mod tests {
         assert!(extract(state.clone()).await.is_ok());
         cell.clear();
         assert!(extract(state).await.is_err());
+    }
+
+    /// A standby control file with no open run passes. One with open runs
+    /// gets a refusal that names the file, the count and a sample.
+    #[test]
+    fn a_standby_refusal_names_the_file_and_its_open_runs() {
+        let path = Path::new("/data/host-b/control.harvest.db");
+        assert_eq!(standby_refusal(path, &[]), None);
+        let row = |name: &str, count: i64, ids: &[&str]| autumn_harvest_sqlite::OpenRunCount {
+            workflow_name: name.to_owned(),
+            count,
+            oldest_started_at: jiff::Timestamp::UNIX_EPOCH,
+            sample_exec_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+        };
+        let refusal = standby_refusal(
+            path,
+            &[row("a", 3, &["r1", "r2", "r3"]), row("b", 1, &["r4"])],
+        )
+        .expect("a refusal");
+        assert!(
+            refusal.contains("/data/host-b/control.harvest.db"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("holds 4 runs"), "{refusal}");
+        assert!(refusal.contains("r1, r2, r3)"), "{refusal}");
+        assert!(!refusal.contains("r4"), "{refusal}");
+    }
+
+    /// A missing control file has no open run.
+    #[test]
+    fn a_missing_control_file_has_no_live_run() {
+        let dir = tempfile::tempdir().expect("a dir");
+        let runs = live_runs_of(&dir.path().join("none.db")).expect("no read error");
+        assert_eq!(runs, Vec::<autumn_harvest_sqlite::OpenRunCount>::new());
+        assert!(
+            !dir.path().join("none.db").exists(),
+            "the check creates no file"
+        );
     }
 
     /// The shared control stores open the control database that the app

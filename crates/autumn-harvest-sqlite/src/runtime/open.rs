@@ -138,6 +138,7 @@ impl SqliteRuntime {
         if let Some(epoch) = epoch {
             runtime.raise_fleet_epoch(epoch)?;
         }
+        crate::fleet_epoch::clear_unfenced_on(&runtime.conn)?;
         Ok(runtime)
     }
 
@@ -257,6 +258,17 @@ impl SqliteRuntime {
     /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the write fails.
     pub fn raise_fleet_epoch(&self, epoch: u64) -> SqliteResult<()> {
         crate::fleet_epoch::raise_on(&self.conn, epoch)
+    }
+
+    /// Mark that an unfenced runtime opens this file after a fenced open.
+    /// A file with no epoch gets no mark. The next fenced open removes the
+    /// mark. See [`fleet_epoch::opened_unfenced`](crate::fleet_epoch::opened_unfenced).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the write fails.
+    pub fn mark_unfenced_open(&self) -> SqliteResult<()> {
+        crate::fleet_epoch::mark_unfenced_on(&self.conn)
     }
 
     /// Open a private, in-memory database (each call is a fresh, empty database —

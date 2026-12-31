@@ -754,6 +754,133 @@ async fn a_standby_host_reaches_the_shared_control_file() {
     b.close_all().await;
 }
 
+/// A host that cannot hold the control slot never drives the shared control
+/// file. So a live run in its own control file would stop for good. Its boot
+/// refuses, and the error names the file. Postgres has one default shard, so
+/// it has no such file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_host_with_a_live_run_of_its_own_refuses_to_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let alone = Options::replicated("host-b").owning("8192-16383");
+    let b = boot(dir.path(), &alone);
+    let control = b.control().await;
+    let exec = control
+        .start(
+            "takeover_flow",
+            json!({ "token": "own-run", "wait": true }),
+            StartOptions::default(),
+        )
+        .await
+        .expect("b starts a run in its own control file")
+        .exec_id
+        .to_string();
+    wait_for_event(&control, &exec, "ActivityCompleted").await;
+    drop(control);
+    b.close_all().await;
+    drop(b);
+
+    let message = boot_refusal(dir.path(), alone.sharing_control()).await;
+    assert!(
+        message.contains("host-b/control.harvest.db") && message.contains("1 run"),
+        "{message}"
+    );
+}
+
+/// The panic text of a boot of `options` that must refuse.
+async fn boot_refusal(dir: &std::path::Path, options: Options<'static>) -> String {
+    let path = dir.to_path_buf();
+    let refused = tokio::task::spawn_blocking(move || {
+        let _ = boot(&path, &options);
+    })
+    .await
+    .expect_err("the boot refuses");
+    let panic = refused.into_panic();
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+        .unwrap_or_default()
+}
+
+/// A former owner that drives its control file with `shared_control` off
+/// starts runs that no replica holds. So its boot as a standby refuses,
+/// although the file once opened as the shared control file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_former_owner_with_a_run_from_an_unshared_boot_refuses_to_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = boot(dir.path(), &Options::replicated("host-a").sharing_control());
+    shared
+        .control()
+        .await
+        .shutdown()
+        .await
+        .expect("the shared owner lets the control file go");
+    shared.close_all().await;
+    drop(shared);
+
+    let alone = boot(dir.path(), &Options::replicated("host-a"));
+    let control = alone.control().await;
+    let exec = control
+        .start(
+            "takeover_flow",
+            json!({ "token": "lone-run", "wait": true }),
+            StartOptions::default(),
+        )
+        .await
+        .expect("a starts a run with shared_control off")
+        .exec_id
+        .to_string();
+    wait_for_event(&control, &exec, "ActivityCompleted").await;
+    control
+        .shutdown()
+        .await
+        .expect("a lets its control file go");
+    drop(control);
+    alone.close_all().await;
+    drop(alone);
+
+    let standby = Options::replicated("host-a")
+        .owning("8192-16383")
+        .sharing_control();
+    let message = boot_refusal(dir.path(), standby).await;
+    assert!(
+        message.contains("host-a/control.harvest.db") && message.contains("1 run"),
+        "{message}"
+    );
+}
+
+/// A host that drove the shared control file keeps a copy with open runs.
+/// Those runs are in the replica, and the next owner drives them. So the
+/// host still boots after its slots no longer claim the control slot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_former_owner_boots_as_a_standby_over_its_shared_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(dir.path(), &Options::replicated("host-a").sharing_control());
+    let control = a.control().await;
+    let exec = control
+        .start(
+            "takeover_flow",
+            json!({ "token": "shared-run", "wait": true }),
+            StartOptions::default(),
+        )
+        .await
+        .expect("a starts a run in the shared control file")
+        .exec_id
+        .to_string();
+    wait_for_event(&control, &exec, "ActivityCompleted").await;
+    drop(control);
+    a.close_all().await;
+    drop(a);
+
+    let standby = boot(
+        dir.path(),
+        &Options::replicated("host-a")
+            .owning("8192-16383")
+            .sharing_control(),
+    );
+    standby.close_all().await;
+}
+
 /// The state of the run `exec` that `host` reads, or `None` while its read
 /// fails.
 async fn run_state(host: &Host, exec: &str) -> Option<String> {
