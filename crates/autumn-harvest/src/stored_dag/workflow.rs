@@ -2,15 +2,18 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::context::WorkflowContext;
+use crate::dag::DagDefinition;
 use crate::info::WorkflowInfo;
 
 use super::StoredDagError;
-use super::document::StoredDagDocument;
+use super::cache::{self, DagCache};
+use super::document::{StoredDagDocument, hash_text};
 
 /// The workflow name of every stored DAG run.
 pub use crate::workflow_table::STORED_DAG_WORKFLOW;
@@ -114,15 +117,12 @@ fn handle(
     input: Value,
 ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
     Box::pin(async move {
-        let input = match crate::workflow_table::stored_dag_name(ctx.workflow_type()) {
-            Some(name) if !is_pinned(&input) => resolve_by_name(ctx, name, input).await?,
-            name => {
-                check_name(name, &input).map_err(|e| e.to_string())?;
-                input
-            }
+        let name = crate::workflow_table::stored_dag_name(ctx.workflow_type());
+        let (dag, input) = match name {
+            Some(name) if !is_pinned(&input) => (resolve_by_name(ctx, name).await?, input),
+            name => load(name, input).map_err(|e| e.to_string())?,
         };
-        let (levels, tasks, input) = load(input).map_err(|e| e.to_string())?;
-        crate::dag::run_unified_dag(ctx, input, levels, tasks).await
+        crate::dag::walk_dag(ctx, input, dag.execution_levels(), dag.tasks()).await
     })
 }
 
@@ -131,40 +131,29 @@ fn is_pinned(input: &Value) -> bool {
     input.get("harvest_stored_dag").is_some()
 }
 
-/// Read the active version of `name` and pin it to the DAG input `input`.
+/// Read the active version of `name` and build it.
 ///
 /// The read is an activity on the queue of the run, so history records the
 /// version. A replay gets the recorded output and reads no store.
-async fn resolve_by_name(ctx: &WorkflowContext, name: &str, input: Value) -> Result<Value, String> {
+async fn resolve_by_name(ctx: &WorkflowContext, name: &str) -> Result<Arc<DagDefinition>, String> {
     let request = serde_json::json!({ "name": name });
     let output = ctx
         .execute_activity_raw(super::RESOLVE_ACTIVITY, request, ctx.queue_name())
         .await
         .map_err(|e| e.to_string())?;
-    let pin = super::source::pin_from_output(output).map_err(|e| e.to_string())?;
-    if pin.document.name != name {
-        return Err(StoredDagError::NameMismatch {
-            workflow: name.to_owned(),
-            document: pin.document.name,
-        }
-        .to_string());
-    }
-    serde_json::to_value(StoredDagStart {
-        harvest_stored_dag: pin,
-        input,
-    })
-    .map_err(|e| e.to_string())
+    check_name(Some(name), &output)
+        .and_then(|()| build_pin(cache::shared(), output, "resolve output"))
+        .map_err(|e| e.to_string())
 }
 
-/// A pinned start of the type `harvest_stored_dag@<name>` must pin a
-/// document named `<name>`. So the run list of a name holds only its runs.
-fn check_name(name: Option<&str>, input: &Value) -> Result<(), StoredDagError> {
+/// A run of the type `harvest_stored_dag@<name>` must pin a document named
+/// `<name>`. So the run list of a name holds only its runs.
+fn check_name(name: Option<&str>, pin: &Value) -> Result<(), StoredDagError> {
     let Some(name) = name else {
         return Ok(());
     };
-    let document = input
-        .get("harvest_stored_dag")
-        .and_then(|pin| pin.get("document"))
+    let document = pin
+        .get("document")
         .and_then(|doc| doc.get("name"))
         .and_then(Value::as_str);
     match document {
@@ -176,27 +165,54 @@ fn check_name(name: Option<&str>, input: &Value) -> Result<(), StoredDagError> {
     }
 }
 
-/// Read, check and build the pinned document of a start input.
-///
-/// The build is synchronous, so the non-`Send` builder drops before the
-/// walk awaits.
-type Loaded = (Vec<Vec<usize>>, Vec<crate::dag::DagTask>, Value);
+/// [`StoredDagStart`] with the pin still in JSON.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStart {
+    harvest_stored_dag: Value,
+    #[serde(default)]
+    input: Value,
+}
 
-pub(super) fn load(input: Value) -> Result<Loaded, StoredDagError> {
-    let start: StoredDagStart = serde_json::from_value(input)
+/// Read, check and build the pinned document of a start input. `name` is the
+/// DAG name in the workflow type, if any.
+pub(super) fn load(
+    name: Option<&str>,
+    input: Value,
+) -> Result<(Arc<DagDefinition>, Value), StoredDagError> {
+    let start: RawStart = serde_json::from_value(input)
         .map_err(|e| StoredDagError::Parse(format!("stored DAG start input: {e}")))?;
-    let pin = start.harvest_stored_dag;
-    let actual = pin.document.content_hash()?;
+    check_name(name, &start.harvest_stored_dag)?;
+    let dag = build_pin(cache::shared(), start.harvest_stored_dag, "start input")?;
+    Ok((dag, start.input))
+}
+
+/// Check and build a [`StoredDagPin`] in JSON, or take the DAG that this
+/// process built from an equal pin. `origin` names the pin in a parse error.
+pub(super) fn build_pin(
+    cache: &Mutex<DagCache>,
+    raw: Value,
+    origin: &str,
+) -> Result<Arc<DagDefinition>, StoredDagError> {
+    if let Some(dag) = cache::lookup(cache, &raw) {
+        return Ok(dag);
+    }
+    let pin = StoredDagPin::deserialize(&raw)
+        .map_err(|e| StoredDagError::Parse(format!("stored DAG {origin}: {e}")))?;
+    let canonical = pin.document.canonical_json()?;
+    let actual = hash_text(&canonical);
     if actual != pin.hash {
         return Err(StoredDagError::HashMismatch {
             expected: pin.hash,
             actual,
         });
     }
-    let definition = pin.document.compile()?;
-    Ok((
-        definition.execution_levels().to_vec(),
-        definition.tasks().to_vec(),
-        start.input,
-    ))
+    let dag = Arc::new(pin.document.compile()?);
+    cache.lock().unwrap_or_else(PoisonError::into_inner).put(
+        pin.hash,
+        raw,
+        Arc::clone(&dag),
+        canonical.len(),
+    );
+    Ok(dag)
 }

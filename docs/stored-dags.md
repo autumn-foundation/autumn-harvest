@@ -215,6 +215,8 @@ records it, so the history pins the definition:
 - A run keeps its version after a new activation. Only new starts change.
 - A worker reads no store to run or to replay.
 - A changed document with an old hash fails the run before any task.
+- A worker keeps the built DAGs of recent runs in memory, up to 128 DAGs and
+  1 MiB of documents. So a replay does not build its document again.
 
 ## Runs by name and schedules
 

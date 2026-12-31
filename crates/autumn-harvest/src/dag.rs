@@ -1673,12 +1673,23 @@ fn short_activity_name(type_name: &str) -> String {
 /// [`HarvestError::SagaCompensationFailed`](crate::error::HarvestError::SagaCompensationFailed)
 /// with both the original error and the compensation errors. A **cancelled**
 /// run never unwinds (`docs/saga.md`: cancellation does not auto-compensate).
-#[allow(clippy::too_many_lines, clippy::type_complexity)]
 pub async fn run_unified_dag(
     ctx: &crate::context::WorkflowContext,
     input: Value,
     levels: Vec<Vec<usize>>,
     tasks: Vec<DagTask>,
+) -> Result<Value, String> {
+    walk_dag(ctx, input, &levels, &tasks).await
+}
+
+/// [`run_unified_dag`] over a borrowed graph. A stored DAG run borrows the
+/// graph that its worker keeps between decisions.
+#[allow(clippy::too_many_lines, clippy::type_complexity)]
+pub(crate) async fn walk_dag(
+    ctx: &crate::context::WorkflowContext,
+    input: Value,
+    levels: &[Vec<usize>],
+    tasks: &[DagTask],
 ) -> Result<Value, String> {
     use std::future::Future;
     use std::pin::Pin;
@@ -1705,7 +1716,7 @@ pub async fn run_unified_dag(
     // the precise diagnostic operator-visible.
     let mut shape_failure: Option<String> = None;
 
-    for level in &levels {
+    for level in levels {
         // Signal/timer gate (issue #746). DagBuilder::build puts a gate alone in
         // its level, so it is handled inline. It awaits a signal, not an
         // activity, and must never be batched into `activity_futs`. Detect a
@@ -1971,7 +1982,7 @@ pub async fn run_unified_dag(
                 }));
             } else {
                 // A replayed node reads no input, so it copies no output.
-                let (graph, conf, done) = (&tasks, &input, &outputs);
+                let (graph, conf, done) = (tasks, &input, &outputs);
                 let build_input = move || resolve_node_input(graph, task_idx, conf, done);
                 activity_futs.push(Box::pin(async move {
                     let (status, val, dispatched, reason) = match ctx
@@ -2033,8 +2044,8 @@ pub async fn run_unified_dag(
         }
         return unwind_dag_compensations(
             ctx,
-            &levels,
-            &tasks,
+            levels,
+            tasks,
             &NodeUnwindState {
                 statuses: &statuses,
                 dispatched_forward: &dispatched_forward,

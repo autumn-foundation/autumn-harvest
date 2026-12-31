@@ -167,6 +167,6 @@ A resident run gains less, because it evaluates each condition once.
 
 | Idea | Upper bound | Why not here |
 |---|---|---|
-| Keep the built DAG of a document between cold decisions, by its hash | `StoredDagDocument::compile`, 24.02% of the cold `steps` run at N=80 after the change | It needs a cache with a size limit. That is a design decision. |
-| Encode the document once per decision. `content_hash` and `compile` each encode it | About half of `canonical_json`, 4.89% of the same run before the change | It is a separate, small change. |
+| Keep the built DAG of a document between cold decisions, by its hash | `StoredDagDocument::compile`, 24.02% of the cold `steps` run at N=80 after the change | Done later. See [the cache](performance-stored-dag-cache.md). |
+| Encode the document once per decision. `content_hash` and `compile` each encode it | About half of `canonical_json`, 4.89% of the same run before the change | The cache now skips both on a hit. |
 | Convert only the fields that a condition reads | The rest of `dispatch_decision`, 19.74% of the same run after the change | It needs the Rhai syntax tree, which is behind the `internals` feature. |
