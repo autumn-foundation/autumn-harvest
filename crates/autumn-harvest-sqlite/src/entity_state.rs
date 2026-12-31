@@ -31,14 +31,17 @@ use crate::error::SqliteResult;
 
 /// The table, its index and its trigger.
 ///
-/// [`SqliteRuntime::open`](crate::SqliteRuntime::open) applies it after the
+/// [`SqliteRuntime::open`](crate::SqliteRuntime::open) installs it after the
 /// schema. Each statement is idempotent, so an older file gains the
 /// projection on its next open.
 ///
-/// The `WHEN` clause skips every other event. The `->` operator keeps the
+/// The `WHEN` clause skips every other event. Its first term reads only the
+/// start of the text, where the serializer writes the type. So an event
+/// whose type does not start with `S` needs no JSON parse. A text that starts
+/// in another way, or with an escape, goes to the next terms. The `->` operator keeps the
 /// value as JSON text, as the Postgres `jsonb` column keeps it. The `SELECT`
 /// has a `WHERE` clause, so `SQLite` parses `ON CONFLICT` as the upsert.
-pub const PROJECTION: &str = r"
+const PROJECTION: &str = r#"
 CREATE TABLE IF NOT EXISTS harvest_entity_state (
     workflow_name TEXT    NOT NULL,
     workflow_id   TEXT    NOT NULL,
@@ -56,7 +59,8 @@ CREATE INDEX IF NOT EXISTS idx_harvest_entity_state_exec
 
 CREATE TRIGGER IF NOT EXISTS harvest_entity_state_projection_trg
     AFTER INSERT ON harvest_events
-    WHEN json_extract(NEW.event_json, '$.type') = 'SideEffectRecorded'
+    WHEN NEW.event_json NOT GLOB '{"type":"[^S\]*'
+     AND json_extract(NEW.event_json, '$.type') = 'SideEffectRecorded'
      AND json_extract(NEW.event_json, '$.data.kind') = 'EntityState'
 BEGIN
     INSERT INTO harvest_entity_state
@@ -79,7 +83,22 @@ BEGIN
      WHERE (exec_id = excluded.exec_id AND seq < excluded.seq)
         OR (exec_id <> excluded.exec_id AND event_rowid < excluded.event_rowid);
 END;
-";
+"#;
+
+/// Install the table, its index and its trigger. A trigger from before the
+/// prefix test parses each event, so this function replaces it.
+///
+/// # Errors
+///
+/// Returns a persistence error if a statement fails.
+pub fn install(conn: &Connection) -> SqliteResult<()> {
+    crate::schema::create_or_replace(
+        conn,
+        &[("trigger", "harvest_entity_state_projection_trg")],
+        "NOT GLOB",
+        &[PROJECTION],
+    )
+}
 
 /// The newest state snapshot of one entity key.
 #[derive(Debug, Clone, PartialEq)]
@@ -165,7 +184,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(schema::SCHEMA).unwrap();
         schema::migrate(&conn).unwrap();
-        conn.execute_batch(super::PROJECTION).unwrap();
+        super::install(&conn).unwrap();
         let mut stmt = conn
             .prepare(
                 "EXPLAIN QUERY PLAN SELECT s.snapshot, x.state FROM harvest_entity_state s \
@@ -182,5 +201,48 @@ mod tests {
             plan.iter().all(|line| !line.starts_with("SCAN")),
             "{plan:?}"
         );
+    }
+
+    /// The prefix test is a shortcut for the text that the serializer writes.
+    /// Each other spelling of a snapshot must project too. A file of an older
+    /// build gets the new trigger on its next open.
+    #[test]
+    fn each_spelling_of_a_snapshot_projects() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema::SCHEMA).unwrap();
+        schema::migrate(&conn).unwrap();
+        super::install(&conn).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER harvest_entity_state_projection_trg; \
+             CREATE TRIGGER harvest_entity_state_projection_trg \
+             AFTER INSERT ON harvest_events \
+             BEGIN SELECT RAISE(ABORT, 'old rule'); END; \
+             INSERT INTO harvest_executions \
+                 (exec_id, workflow_name, workflow_id, input_json, state) \
+             VALUES ('run', 'w', 'k', 'null', 'RUNNING');",
+        )
+        .unwrap();
+        super::install(&conn).unwrap();
+        let data = |n: usize| format!(r#"{{"kind":"EntityState","name":"s","value":{n}}}"#);
+        let texts = [
+            format!(r#"{{"type":"SideEffectRecorded","data":{}}}"#, data(0)),
+            format!(r#"{{"data":{},"type":"SideEffectRecorded"}}"#, data(1)),
+            format!(r#"{{ "type": "SideEffectRecorded", "data":{}}}"#, data(2)),
+            format!(r#"{{"type":"\u0053ideEffectRecorded","data":{}}}"#, data(3)),
+        ];
+        for (seq, text) in texts.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
+                 VALUES ('run', ?1, ?2, 0)",
+                rusqlite::params![i64::try_from(seq).unwrap(), text],
+            )
+            .unwrap();
+            let snapshot: String = conn
+                .query_row("SELECT snapshot FROM harvest_entity_state", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(snapshot, seq.to_string(), "{text}");
+        }
     }
 }

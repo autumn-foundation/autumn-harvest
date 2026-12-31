@@ -1913,6 +1913,53 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::SqliteResult;
 
+/// Run the idempotent statements `create`, which create `objects`.
+///
+/// `objects` holds the kind and the name of each index or trigger. An older
+/// file can hold one whose stored SQL lacks `marker`. `CREATE ... IF NOT
+/// EXISTS` would keep it, so this function drops it first. The drop and the
+/// create share one transaction, so no append of another connection misses a
+/// trigger.
+///
+/// # Errors
+///
+/// Returns a persistence error if a statement fails.
+pub fn create_or_replace(
+    conn: &Connection,
+    objects: &[(&str, &str)],
+    marker: &str,
+    create: &[&str],
+) -> SqliteResult<()> {
+    let mut stale = Vec::new();
+    for (kind, name) in objects {
+        let old: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema \
+                 WHERE type = ?1 AND name = ?2 AND instr(sql, ?3) = 0)",
+            )?
+            .query_row([kind, name, &marker], |row| row.get(0))?;
+        if old {
+            stale.push(format!("DROP {kind} IF EXISTS {name};"));
+        }
+    }
+    if stale.is_empty() {
+        for sql in create {
+            conn.execute_batch(sql)?;
+        }
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    for sql in stale
+        .iter()
+        .map(String::as_str)
+        .chain(create.iter().copied())
+    {
+        tx.execute_batch(sql)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Bring an existing database file up to the current [`SCHEMA`] shape by adding
 /// any columns introduced after it was created.
 ///

@@ -143,3 +143,10 @@ backend = ["sqlite"]
 kind = ["ddl", "write"]
 tables = ["harvest_executions", "harvest_row_marks"]
 measured = "unmeasured"
+
+["create_or_replace"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
