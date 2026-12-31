@@ -39,6 +39,7 @@ use super::scaffold::run_new;
 use super::schema_check::run_schema_check;
 use super::schema_check::run_schema_update;
 use super::shard::run_shard_rebalance;
+use super::stored_dag;
 use super::tables::canary_exit_code;
 use super::tables::canary_should_gate;
 use super::tables::preflight_exit_code;
@@ -335,6 +336,15 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
     } = &cli.command
     {
         return agent_profile::run_policy_set(&cli, kind, set).await;
+    }
+
+    // A stored DAG command with no `--expected` or hash reads the active
+    // version first (issue #3269).
+    if let Commands::Dag { command } = &cli.command
+        && let Some(stored) = stored_dag::StoredDagCommand::of(command)
+        && stored.reads_first()
+    {
+        return stored_dag::run_multi_step(&cli, &stored).await;
     }
 
     // --wait mode: issue drain then poll until Stopped or timeout.

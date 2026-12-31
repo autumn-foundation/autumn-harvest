@@ -7,7 +7,7 @@ use tokio::net::TcpListener;
 
 /// Answer each request in turn with the next scripted status and body.
 /// Each answer closes its connection. The task returns every request.
-async fn scripted_server(
+pub async fn scripted_server(
     script: Vec<(&'static str, String)>,
 ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -59,11 +59,11 @@ fn complete(request: &[u8]) -> bool {
     request.len() >= end + 4 + length
 }
 
-fn first_line(request: &str) -> &str {
+pub fn first_line(request: &str) -> &str {
     request.lines().next().unwrap_or_default()
 }
 
-fn body(request: &str) -> serde_json::Value {
+pub fn body(request: &str) -> serde_json::Value {
     let (_, body) = request.split_once("\r\n\r\n").expect("a body");
     serde_json::from_str(body).expect("a JSON body")
 }

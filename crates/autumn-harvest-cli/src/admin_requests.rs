@@ -106,6 +106,18 @@ pub fn dag_request(command: &DagCommand, actor: Option<&str>) -> Result<ApiReque
                 Value::Object(body),
             ))
         }
+        DagCommand::Check { .. }
+        | DagCommand::Publish(_)
+        | DagCommand::Published
+        | DagCommand::Versions { .. }
+        | DagCommand::Show { .. }
+        | DagCommand::Activations { .. }
+        | DagCommand::Activate(_)
+        | DagCommand::Rollback { .. }
+        | DagCommand::Run(_) => super::stored_dag::StoredDagCommand::of(command)
+            .map_or(Err(CliError::StoredDagIsMultiStep), |stored| {
+                super::stored_dag::request(&stored)
+            }),
     }
 }
 

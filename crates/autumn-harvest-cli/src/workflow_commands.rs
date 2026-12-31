@@ -732,6 +732,44 @@ pub enum DagCommand {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// Check a stored DAG document and show its hash, with no write
+    /// (issue #3269).
+    Check {
+        /// The document: a JSON or YAML file, or `-` for stdin.
+        file: PathBuf,
+    },
+    /// Publish a stored DAG document. A running deploy runs it with no new
+    /// build (issue #3269).
+    Publish(crate::stored_dag::PublishArgs),
+    /// List the active version of each stored DAG.
+    Published,
+    /// List the versions of one stored DAG.
+    Versions {
+        /// Stored DAG name.
+        name: String,
+    },
+    /// Show one version of a stored DAG, with its document. Without a hash,
+    /// show the active version.
+    Show {
+        /// Stored DAG name.
+        name: String,
+        /// Content hash of the version.
+        hash: Option<String>,
+    },
+    /// Show the activation log of one stored DAG.
+    Activations {
+        /// Stored DAG name.
+        name: String,
+    },
+    /// Make one published version of a stored DAG the active one.
+    Activate(crate::stored_dag::ActivateArgs),
+    /// Make the previous active version of a stored DAG active again.
+    Rollback {
+        /// Stored DAG name.
+        name: String,
+    },
+    /// Start a run of the active version of a stored DAG.
+    Run(crate::stored_dag::RunArgs),
     /// Remove the operator override of a DAG, so every field takes its code
     /// value again (issue #2388).
     ClearOverride {
