@@ -185,6 +185,10 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
         .merge(
             crate::api::stored_dag_routes(&state.flags).layer(axum::Extension(state.flags.clone())),
         );
+    // The stored DAG pages use the same global store, so only the control
+    // router serves them (issue #3286).
+    #[cfg(feature = "stored-dags")]
+    let admin = admin.merge(crate::ui::stored_dag_ui_routes(&state.flags, "/ui"));
     // The gate runs inside the stack, after the token and role layers, as on
     // Postgres. A verified token or role then counts as a credential.
     let verified = middleware::from_fn_with_state(state.clone(), verified_tenant_scope);

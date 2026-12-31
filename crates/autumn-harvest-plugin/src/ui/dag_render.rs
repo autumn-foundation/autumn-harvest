@@ -299,6 +299,61 @@ pub(super) fn render_dag_run_graph_svg(
     }
 }
 
+/// Render the shape of a DAG with no run: one box per node and one line per
+/// edge. The stored DAG pages show it for a document. `names[i]` is the
+/// name of node `i`, and `upstreams[i]` holds its upstream indices.
+#[cfg(feature = "stored-dags")]
+pub(super) fn render_dag_shape_svg(
+    names: &[String],
+    levels: &[Vec<usize>],
+    upstreams: &[Vec<usize>],
+) -> Markup {
+    let layout = build_graph_layout(levels, names.len());
+    let mut edges: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for (idx, ups) in upstreams.iter().enumerate() {
+        let Some(&(nx, ny)) = layout.pos.get(idx) else {
+            continue;
+        };
+        for &u in ups {
+            if let Some(&(ux, uy)) = layout.pos.get(u) {
+                edges.push((
+                    ux + DAG_NODE_W,
+                    uy + DAG_NODE_H / 2.0,
+                    nx,
+                    ny + DAG_NODE_H / 2.0,
+                ));
+            }
+        }
+    }
+    html! {
+        div class="dag-graph-scroll" {
+            svg xmlns="http://www.w3.org/2000/svg"
+                width=(dag_svg_coord(layout.width))
+                height=(dag_svg_coord(layout.height))
+                role="img"
+                aria-label="DAG graph" {
+                @for (x1, y1, x2, y2) in &edges {
+                    line x1=(dag_svg_coord(*x1)) y1=(dag_svg_coord(*y1))
+                         x2=(dag_svg_coord(*x2)) y2=(dag_svg_coord(*y2))
+                         class="dag-edge" {}
+                }
+                @for (idx, name) in names.iter().enumerate() {
+                    @let (x, y) = layout.pos.get(idx).copied().unwrap_or((0.0, 0.0));
+                    g {
+                        rect x=(dag_svg_coord(x)) y=(dag_svg_coord(y))
+                             width=(dag_svg_coord(DAG_NODE_W)) height=(dag_svg_coord(DAG_NODE_H))
+                             rx="6" fill="#1e293b" class="dag-node" {}
+                        text x=(dag_svg_coord(x + 8.0)) y=(dag_svg_coord(y + 25.0)) class="dag-node-label" {
+                            (name)
+                        }
+                        title { (name) }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A compact status legend for the graph (colour + icon + label per status).
 fn dag_status_legend() -> Markup {
     const LEGEND: [DagNodeStatus; 8] = [

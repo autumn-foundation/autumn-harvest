@@ -3521,6 +3521,10 @@ it under `{path}/tenants/{key}/ui`:
   admin. Each form writes every file through the writes of the JSON
   routes, writes the Postgres audit row with the actor and the source `ui`,
   and goes back to the page.
+- `ui/stored-dags`: the stored DAG pages, with the `stored-dags` feature.
+  The store is global, so only the control router serves them, not a
+  tenant route. The publish, activate and rollback forms need an admin and
+  write the audit row of the JSON routes with the source `ui`.
 
 The pages render with the Postgres render functions, so the two backends
 show the same markup. A list reads every file of a slot fleet. A slot of

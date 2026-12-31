@@ -148,6 +148,9 @@ pub(super) fn layout_live(
                     nav {
                         a.active href={ (base_href) "workflows" } { "Workflows" }
                         a href={ (base_href) "dags" } { "DAGs" }
+                        @if cfg!(feature = "stored-dags") {
+                            a href={ (base_href) "stored-dags" } { "Stored DAGs" }
+                        }
                         a href={ (base_href) "workers" } { "Workers" }
                         a href={ (base_href) "schedules" } { "Schedules" }
                         a href={ (base_href) "dead-letters" } { "Dead Letters" }

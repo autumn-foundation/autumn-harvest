@@ -89,7 +89,7 @@ pub struct VersionSummary {
 
 /// The routes of a plugin with the `stored-dags` feature.
 #[cfg(feature = "stored-dags")]
-mod enabled {
+pub(crate) mod enabled {
     use std::future::Future;
     use std::sync::Arc;
 
@@ -130,6 +130,32 @@ mod enabled {
     const PUBLISH_ROUTE: &str = "POST /stored-dags";
     const ACTIVATE_ROUTE: &str = "POST /stored-dags/{name}/activate";
     const ROLLBACK_ROUTE: &str = "POST /stored-dags/{name}/rollback";
+
+    /// The route prefix of a Vantage form. Its audit row has the source
+    /// `ui`.
+    const UI_ROUTE_PREFIX: &str = "POST /ui/";
+
+    /// The route of each write, as its audit row names it.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Routes {
+        pub publish: &'static str,
+        pub activate: &'static str,
+        pub rollback: &'static str,
+    }
+
+    /// The routes of the management API.
+    pub const API_ROUTES: Routes = Routes {
+        publish: PUBLISH_ROUTE,
+        activate: ACTIVATE_ROUTE,
+        rollback: ROLLBACK_ROUTE,
+    };
+
+    /// The routes of the Vantage forms.
+    pub const UI_ROUTES: Routes = Routes {
+        publish: "POST /ui/stored-dags/publish",
+        activate: "POST /ui/stored-dags/dag/{name}/activate",
+        rollback: "POST /ui/stored-dags/dag/{name}/rollback",
+    };
 
     /// The installed store.
     fn store(api_state: &HarvestApiState) -> Result<Arc<dyn DagVersionStore>, AutumnError> {
@@ -190,7 +216,7 @@ mod enabled {
             .collect()
     }
 
-    pub(super) async fn list_active(api_state: &HarvestApiState) -> Result<Value, AutumnError> {
+    pub async fn list_active(api_state: &HarvestApiState) -> Result<Value, AutumnError> {
         let rows = store(api_state)?
             .active_all()
             .await
@@ -202,10 +228,7 @@ mod enabled {
         Ok(json!({ "dags": dags }))
     }
 
-    pub(super) fn check(
-        api_state: &HarvestApiState,
-        document: &Value,
-    ) -> Result<Value, AutumnError> {
+    pub fn check(api_state: &HarvestApiState, document: &Value) -> Result<Value, AutumnError> {
         let text = document_text(document)?;
         let checked =
             check_document(&text, &api_state.stored_dag_catalog()).map_err(|e| check_error(&e))?;
@@ -219,10 +242,7 @@ mod enabled {
         }))
     }
 
-    pub(super) async fn versions(
-        api_state: &HarvestApiState,
-        name: &str,
-    ) -> Result<Value, AutumnError> {
+    pub async fn versions(api_state: &HarvestApiState, name: &str) -> Result<Value, AutumnError> {
         let store = store(api_state)?;
         let rows = store
             .list(name)
@@ -246,7 +266,7 @@ mod enabled {
         Ok(json!({ "name": name, "active": active, "versions": versions }))
     }
 
-    pub(super) async fn version(
+    pub async fn version(
         api_state: &HarvestApiState,
         name: &str,
         hash: &str,
@@ -269,7 +289,7 @@ mod enabled {
         Ok(body)
     }
 
-    pub(super) async fn activations(
+    pub async fn activations(
         api_state: &HarvestApiState,
         name: &str,
     ) -> Result<Value, AutumnError> {
@@ -318,6 +338,11 @@ mod enabled {
             route: &'static str,
         ) -> Self {
             let (actor, source, request_id) = audit_context(headers, &api_state);
+            let source = if route.starts_with(UI_ROUTE_PREFIX) {
+                autumn_harvest::audit::SOURCE_UI.to_owned()
+            } else {
+                source
+            };
             Self {
                 api_state,
                 name,
@@ -562,10 +587,11 @@ mod enabled {
         Ok(Committed { body, summary })
     }
 
-    pub(super) async fn publish(
+    pub async fn publish(
         api_state: HarvestApiState,
         headers: &HeaderMap,
         request: Result<Json<PublishRequest>, JsonRejection>,
+        routes: Routes,
     ) -> Response {
         // The audit row names the DAG of the document. A body that does not
         // decode names no DAG.
@@ -581,7 +607,7 @@ mod enabled {
             headers,
             name,
             OP_STORED_DAG_PUBLISH,
-            PUBLISH_ROUTE,
+            routes.publish,
         );
         detached(async move {
             let outcome = publish_write(&write.api_state, request, &write.actor).await;
@@ -590,18 +616,19 @@ mod enabled {
         .await
     }
 
-    pub(super) async fn activate(
+    pub async fn activate(
         api_state: HarvestApiState,
         headers: &HeaderMap,
         name: String,
         request: Result<Json<ActivateRequest>, JsonRejection>,
+        routes: Routes,
     ) -> Response {
         let write = Write::new(
             api_state,
             headers,
             name,
             OP_STORED_DAG_ACTIVATE,
-            ACTIVATE_ROUTE,
+            routes.activate,
         );
         detached(async move {
             let outcome =
@@ -611,18 +638,19 @@ mod enabled {
         .await
     }
 
-    pub(super) async fn rollback(
+    pub async fn rollback(
         api_state: HarvestApiState,
         headers: &HeaderMap,
         name: String,
         request: Result<Json<RollbackRequest>, JsonRejection>,
+        routes: Routes,
     ) -> Response {
         let write = Write::new(
             api_state,
             headers,
             name,
             OP_STORED_DAG_ROLLBACK,
-            ROLLBACK_ROUTE,
+            routes.rollback,
         );
         detached(async move {
             let outcome =
@@ -741,7 +769,7 @@ pub async fn publish(
     request: Result<Json<PublishRequest>, JsonRejection>,
 ) -> Response {
     #[cfg(feature = "stored-dags")]
-    return enabled::publish(api_state, &headers, request).await;
+    return enabled::publish(api_state, &headers, request, enabled::API_ROUTES).await;
     #[cfg(not(feature = "stored-dags"))]
     {
         use axum::response::IntoResponse as _;
@@ -812,7 +840,7 @@ pub async fn activate(
     request: Result<Json<ActivateRequest>, JsonRejection>,
 ) -> Response {
     #[cfg(feature = "stored-dags")]
-    return enabled::activate(api_state, &headers, name, request).await;
+    return enabled::activate(api_state, &headers, name, request, enabled::API_ROUTES).await;
     #[cfg(not(feature = "stored-dags"))]
     {
         use axum::response::IntoResponse as _;
@@ -829,7 +857,7 @@ pub async fn rollback(
     request: Result<Json<RollbackRequest>, JsonRejection>,
 ) -> Response {
     #[cfg(feature = "stored-dags")]
-    return enabled::rollback(api_state, &headers, name, request).await;
+    return enabled::rollback(api_state, &headers, name, request, enabled::API_ROUTES).await;
     #[cfg(not(feature = "stored-dags"))]
     {
         use axum::response::IntoResponse as _;

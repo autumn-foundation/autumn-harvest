@@ -604,3 +604,324 @@ fn wire_registers_stored_dags_on_a_builder() {
         .count();
     assert_eq!(trampolines, 1);
 }
+
+/// Vantage on the same state, behind the role layer, in the `prod` profile.
+fn ui_app(state: &HarvestApiState, role: &'static str) -> App {
+    let roles = HarvestRoles::builder()
+        .builtin_roles()
+        .build()
+        .expect("valid roles");
+    StandaloneAdminAuth::new()
+        .with_deployment_profile("prod")
+        .with_roles(roles)
+        .mount(
+            autumn_harvest_plugin::harvest_ui_router(state.clone()),
+            state,
+        )
+        .layer(axum::middleware::from_fn(
+            move |mut request: Request, next: Next| async move {
+                request.extensions_mut().insert(RoleGrant::new([role]));
+                next.run(request).await
+            },
+        ))
+}
+
+/// Encode form fields as a browser does.
+fn form_body(fields: &[(&str, &str)]) -> String {
+    let encode = |text: &str| {
+        text.bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                    (byte as char).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect::<String>()
+    };
+    fields
+        .iter()
+        .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// One page request. A form posts as a same-origin browser form. Returns
+/// the status, the `Location` and the page text.
+async fn page(app: &App, uri: &str, form: Option<&[(&str, &str)]>) -> (StatusCode, String, String) {
+    let mut builder = axum::http::Request::builder()
+        .uri(uri)
+        .header("x-harvest-actor", ACTOR);
+    let body = form.map_or_else(Body::empty, |fields| Body::from(form_body(fields)));
+    if form.is_some() {
+        builder = builder
+            .method("POST")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("sec-fetch-site", "same-origin");
+    }
+    let response = app
+        .clone()
+        .oneshot(builder.body(body).expect("request"))
+        .await
+        .expect("request failed");
+    let status = response.status();
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (
+        status,
+        location,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+/// The `source` of each stored DAG audit row, oldest first.
+async fn audit_sources(pool: &DbPool) -> Vec<String> {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        source: String,
+    }
+    let mut conn = pool.get().await.expect("connection");
+    let rows: Vec<Row> = diesel::sql_query(
+        "SELECT source FROM harvest_audit_log WHERE target_type = 'stored_dag' \
+         ORDER BY occurred_at, id",
+    )
+    .load(&mut conn)
+    .await
+    .expect("audit sources");
+    rows.into_iter().map(|row| row.source).collect()
+}
+
+const SWEEP_YAML: &str = "\
+harvest_dag: 1
+name: sweep
+tasks:
+  - activity: sweep_a
+  - activity: sweep_b
+    upstream: [sweep_a]
+";
+
+/// AC (issue #3286): an admin checks a YAML upload, sees its graph,
+/// publishes and activates it, activates another version, and rolls back,
+/// all from Vantage. A stale page gets the conflict. Each write is audited
+/// with the source `ui`.
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one walk through the whole page flow"
+)]
+async fn vantage_publishes_activates_and_rolls_back_a_stored_dag() {
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let state = api_state(&pool);
+    let admin = ui_app(&state, ROLE_ADMIN);
+
+    let (status, _, text) = page(&admin, "/stored-dags", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        text.contains("No stored DAG has an active version."),
+        "{text}"
+    );
+    assert!(text.contains("Stored DAGs"), "{text}");
+
+    let (status, _, text) = page(
+        &admin,
+        "/stored-dags/check",
+        Some(&[("document", SWEEP_YAML)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        text.contains("<svg"),
+        "the check page draws the graph: {text}"
+    );
+    assert!(text.contains("2 nodes in 2 levels"), "{text}");
+    let (_, checked) = send(
+        &role_app(&state, ROLE_ADMIN),
+        "POST",
+        "/stored-dags/check",
+        Some(json!({"harvest_dag": 1, "name": "sweep", "tasks": [
+            {"activity": "sweep_a"},
+            {"activity": "sweep_b", "upstream": ["sweep_a"]}
+        ]})),
+        &[],
+    )
+    .await;
+    let v1 = checked["hash"].as_str().expect("hash").to_owned();
+    assert!(text.contains(&v1), "the check page shows the hash");
+
+    // The check wrote nothing.
+    let (_, _, text) = page(&admin, "/stored-dags", None).await;
+    assert!(
+        text.contains("No stored DAG has an active version."),
+        "{text}"
+    );
+
+    let (status, location, text) = page(
+        &admin,
+        "/stored-dags/publish",
+        Some(&[
+            ("document", SWEEP_YAML),
+            ("activate", "on"),
+            ("expected", ""),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
+    assert!(location.starts_with("dag/sweep?flash="), "{location}");
+
+    let (status, _, text) = page(&admin, "/stored-dags/dag/sweep", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("ACTIVE") && text.contains(&v1), "{text}");
+    // The header links lead back to the Vantage root.
+    assert!(text.contains("href=\"../../workflows\""), "{text}");
+
+    // A second version, published but not active.
+    let v2_doc = r#"{"harvest_dag":1,"name":"sweep","tasks":[{"activity":"sweep_b"}]}"#;
+    let (status, _, text) = page(
+        &admin,
+        "/stored-dags/publish",
+        Some(&[("document", v2_doc), ("expected", "")]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
+    let (_, versions) = send(
+        &role_app(&state, ROLE_ADMIN),
+        "GET",
+        "/stored-dags/sweep",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(versions["active"], json!(v1));
+    let v2 = versions["versions"]
+        .as_array()
+        .expect("versions")
+        .iter()
+        .map(|row| row["hash"].as_str().expect("hash").to_owned())
+        .find(|hash| *hash != v1)
+        .expect("a second version");
+
+    // A page that read no active version is stale now.
+    let (status, _, text) = page(
+        &admin,
+        "/stored-dags/dag/sweep/activate",
+        Some(&[("hash", &v2), ("expected", "")]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert!(
+        text.contains("not the one that the request expects"),
+        "{text}"
+    );
+
+    let (status, location, text) = page(
+        &admin,
+        "/stored-dags/dag/sweep/activate",
+        Some(&[("hash", &v2), ("expected", &v1)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
+    assert!(location.starts_with("../sweep?flash="), "{location}");
+
+    let (status, _, text) = page(
+        &admin,
+        &format!("/stored-dags/dag/sweep/versions/{v2}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("sweep_b") && text.contains("<svg"), "{text}");
+    assert!(text.contains("href=\"../../../../workflows\""), "{text}");
+
+    let (status, _, text) = page(&admin, "/stored-dags/dag/sweep/rollback", Some(&[])).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
+    let (_, versions) = send(
+        &role_app(&state, ROLE_ADMIN),
+        "GET",
+        "/stored-dags/sweep",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(versions["active"], json!(v1));
+
+    // Publish, publish, refused activate, activate, rollback.
+    let sources = audit_sources(&pool).await;
+    assert_eq!(sources.len(), 5, "{sources:?}");
+    assert!(sources.iter().all(|source| source == "ui"), "{sources:?}");
+}
+
+/// A viewer reads the pages but cannot write.
+#[tokio::test]
+async fn vantage_writes_need_an_admin() {
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let state = api_state(&pool);
+    let viewer = ui_app(&state, ROLE_VIEWER);
+
+    let (status, _, text) = page(&viewer, "/stored-dags", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, _, _) = page(
+        &viewer,
+        "/stored-dags/publish",
+        Some(&[
+            ("document", SWEEP_YAML),
+            ("activate", "on"),
+            ("expected", ""),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = page(&viewer, "/stored-dags/dag/sweep/rollback", Some(&[])).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(audit_sources(&pool).await, Vec::<String>::new());
+
+    // An upload that is neither JSON nor YAML gets a page, not a write.
+    let admin = ui_app(&state, ROLE_ADMIN);
+    let (status, _, text) =
+        page(&admin, "/stored-dags/check", Some(&[("document", "[1, 2")])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(text.contains("neither JSON"), "{text}");
+}
+
+/// A DAG may have the name of a form route, such as `check`. Its pages
+/// still open.
+#[tokio::test]
+async fn a_dag_named_like_a_form_keeps_its_pages() {
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let state = api_state(&pool);
+    let admin = ui_app(&state, ROLE_ADMIN);
+    for name in ["check", "publish"] {
+        let document =
+            json!({"harvest_dag": 1, "name": name, "tasks": [{"activity": "sweep_a"}]}).to_string();
+        let (status, location, text) = page(
+            &admin,
+            "/stored-dags/publish",
+            Some(&[
+                ("document", &document),
+                ("activate", "on"),
+                ("expected", ""),
+            ]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
+        assert!(
+            location.starts_with(&format!("dag/{name}?flash=")),
+            "{location}"
+        );
+        let (status, _, text) = page(&admin, &format!("/stored-dags/dag/{name}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {text}");
+        assert!(text.contains("ACTIVE"), "{text}");
+    }
+    let (_, _, text) = page(&admin, "/stored-dags", None).await;
+    assert!(text.contains("href=\"stored-dags/dag/check\""), "{text}");
+}
