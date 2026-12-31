@@ -41,6 +41,7 @@ use super::lineage::format_run_chain_table;
 use super::migrate::MigrateRunTarget;
 use super::migrate::format_migrate_plan_text;
 use super::migrate::format_migrate_run_text;
+use super::migrate::migrate_check_gate;
 use super::migrate::migrate_error;
 use super::migrate::migrate_pending_gate;
 use super::migrate::migrate_plan_json;
@@ -79,6 +80,7 @@ use super::tables::version_usage_guard_exit_code;
 use super::token::build_bootstrap_token;
 use super::token::build_bootstrap_token_for_tenant;
 use super::token::token_request;
+use super::version_check::stale_cli;
 use super::workflow_tables::activity_list_wants_raw_json;
 use super::workflow_tables::activity_list_wants_table;
 use super::workflow_tables::batch_preview_wants_raw_json;
@@ -6183,6 +6185,28 @@ mod migrate_cli_tests {
         let message = error.to_string();
         assert!(message.contains("--include-dir"), "{message}");
         assert!(message.contains("--database-url"), "{message}");
+    }
+
+    #[test]
+    fn an_outdated_cli_cannot_pass_the_check_gate() {
+        let stale = stale_cli("0.11.0", "0.12.0", "Cargo.lock");
+        let clean = vec![("postgres://harvest/a".to_string(), plan(&[], 3, &[]))];
+        let error = migrate_check_gate(&clean, stale.as_ref()).expect("a stale CLI must gate");
+        assert!(
+            matches!(error, CliError::MigrateCliOutdated(_)),
+            "{error:?}"
+        );
+        // Exit 2 = "could not determine".
+        assert_eq!(error.exit_code(), 2);
+        assert!(migrate_check_gate(&clean, None).is_none());
+
+        // A known pending migration is a certain verdict, so it wins.
+        let pending = vec![(
+            "postgres://harvest/a".to_string(),
+            plan(&["20260801000000_x"], 2, &[]),
+        )];
+        let error = migrate_check_gate(&pending, stale.as_ref()).expect("must gate");
+        assert_eq!(error.exit_code(), 1);
     }
 
     #[test]

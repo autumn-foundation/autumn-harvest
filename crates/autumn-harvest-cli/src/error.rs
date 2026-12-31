@@ -452,6 +452,14 @@ pub enum CliError {
         /// How many databases still have at least one pending migration.
         databases: usize,
     },
+
+    /// `migrate status --check` found nothing pending, but this CLI is older
+    /// than the app, so it cannot see the newer migrations.
+    ///
+    /// Exit code is `2`, "could not determine". A match with the app version
+    /// can still show that nothing is pending.
+    #[error("migrate status: cannot confirm that no migration is pending: {0}")]
+    MigrateCliOutdated(String),
 }
 
 impl CliError {
@@ -476,6 +484,7 @@ impl CliError {
             Self::WorkflowReachabilityGate { .. }
             | Self::QueueCoverageGate { .. }
             | Self::RestoreUndetermined { .. }
+            | Self::MigrateCliOutdated(_)
             | Self::DebugDiffInconclusive { .. } => 2,
             _ => 1,
         }

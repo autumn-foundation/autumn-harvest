@@ -49,6 +49,7 @@ use super::tables::version_usage_guard_exit_code;
 use super::tables::version_usage_should_guard;
 use super::token::run_token_bootstrap;
 use super::tui;
+use super::version_check::{CLI_VERSION, stale_for_preflight};
 use super::workflow_commands::WorkflowCommand;
 use super::workflow_tables::queue_coverage_exit_code;
 use super::workflow_tables::queue_coverage_is_strict;
@@ -431,6 +432,10 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
         println!("{}", render_response(&cli, &response)?);
     }
     if matches!(cli.command, Commands::Preflight) {
+        // The exit code stays the verdict of the server.
+        if let Some(stale) = stale_for_preflight(&response, CLI_VERSION) {
+            eprintln!("warning: {stale}");
+        }
         let exit_code = preflight_exit_code(&response);
         if exit_code != 0 {
             let status = response
