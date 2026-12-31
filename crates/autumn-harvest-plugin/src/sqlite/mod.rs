@@ -4286,7 +4286,7 @@ mod tests {
     fn a_missing_control_file_has_no_live_run() {
         let dir = tempfile::tempdir().expect("a dir");
         let runs = live_runs_of(&dir.path().join("none.db")).expect("no read error");
-        assert!(runs.is_empty());
+        assert_eq!(runs, Vec::<autumn_harvest_sqlite::OpenRunCount>::new());
         assert!(
             !dir.path().join("none.db").exists(),
             "the check creates no file"
