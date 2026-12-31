@@ -46,6 +46,7 @@
 //! # }
 //! ```
 
+mod cache;
 mod catalog;
 mod check;
 mod compile;

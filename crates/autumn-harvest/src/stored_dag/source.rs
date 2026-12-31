@@ -18,7 +18,6 @@ use crate::context::ActivityContext;
 use crate::failure::{ActivityFailure, IntoActivityErrorString};
 use crate::info::ActivityInfo;
 
-use super::StoredDagError;
 use super::store::StoredDagRow;
 use super::workflow::StoredDagPin;
 
@@ -154,12 +153,6 @@ pub async fn resolve(source: &StoredDagSource, input: Value) -> Result<Value, St
 
 fn permanent(error_type: &str, message: impl Into<String>) -> String {
     ActivityFailure::non_retryable(error_type, message).into_error_payload()
-}
-
-/// The pin that [`RESOLVE_ACTIVITY`] returned.
-pub(super) fn pin_from_output(output: Value) -> Result<StoredDagPin, StoredDagError> {
-    serde_json::from_value(output)
-        .map_err(|e| StoredDagError::Parse(format!("stored DAG resolve output: {e}")))
 }
 
 /// The active versions of the Postgres store.

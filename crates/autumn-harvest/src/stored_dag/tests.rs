@@ -1,10 +1,13 @@
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
+use super::cache::{DagCache, lookup, same_json};
 use super::store::{ActivateDecision, Expected, decide_activate};
-use super::workflow::load;
+use super::workflow::{build_pin, load};
 use super::*;
 use crate::dag::{DagBuildError, DagBuilder, DagDefinition, DagInputBinding, GateTimeoutAction};
 use crate::policy::{JitterPolicy, MapFailurePolicy, RetryPolicy, TriggerRule};
@@ -513,24 +516,143 @@ fn a_start_input_pins_the_document_and_its_hash() {
         value["harvest_stored_dag"]["hash"],
         json!(document.content_hash().unwrap())
     );
-    let (levels, tasks, input) = load(value.clone()).unwrap();
-    assert_eq!(levels, [vec![0]]);
-    assert_eq!(tasks[0].activity_name, "a");
+    let (dag, input) = load(None, value.clone()).unwrap();
+    assert_eq!(dag.execution_levels(), [vec![0]]);
+    assert_eq!(dag.tasks()[0].activity_name, "a");
     assert_eq!(input, json!({"k": 1}));
 
     let mut tampered = value.clone();
     tampered["harvest_stored_dag"]["document"]["tasks"][0]["activity"] = json!("b");
     assert!(matches!(
-        load(tampered),
+        load(None, tampered),
         Err(StoredDagError::HashMismatch { .. })
     ));
     assert!(matches!(
-        load(json!({"nope": 1})),
+        load(None, json!({"nope": 1})),
         Err(StoredDagError::Parse(_))
     ));
     let mut no_input = value;
     no_input.as_object_mut().unwrap().remove("input");
-    assert_eq!(load(no_input).unwrap().2, Value::Null);
+    assert_eq!(load(None, no_input).unwrap().1, Value::Null);
+}
+
+fn dag_cache(entries: usize, json_bytes: usize) -> Mutex<DagCache> {
+    Mutex::new(DagCache::new(
+        NonZeroUsize::new(entries).unwrap(),
+        json_bytes,
+    ))
+}
+
+fn pin(name: &str, with: &Value) -> Value {
+    let document = doc(&json!({
+        "harvest_dag": 1, "name": name, "tasks": [{"activity": "a", "with": with}]
+    }));
+    let start = StoredDagStart::new(document, Value::Null).unwrap();
+    start.to_value().unwrap()["harvest_stored_dag"].take()
+}
+
+fn json_bytes(pin: &Value) -> usize {
+    doc(&pin["document"]).canonical_json().unwrap().len()
+}
+
+#[test]
+fn an_equal_pin_takes_the_built_dag() {
+    let cache = dag_cache(4, 10_000);
+    let first = pin("h", &json!({"n": 1}));
+    let built = build_pin(&cache, first.clone(), "start input").unwrap();
+    let again = build_pin(&cache, first, "start input").unwrap();
+    assert!(Arc::ptr_eq(&built, &again));
+}
+
+#[test]
+fn a_cached_hash_does_not_admit_a_changed_document() {
+    let cache = dag_cache(4, 10_000);
+    let good = pin("h", &json!({"n": 0.0}));
+    build_pin(&cache, good.clone(), "start input").unwrap();
+
+    for changed in [json!({"n": 1.0}), json!({"n": -0.0}), json!({"n": 0})] {
+        let mut tampered = good.clone();
+        tampered["document"]["tasks"][0]["with"] = changed;
+        assert!(matches!(
+            build_pin(&cache, tampered, "start input"),
+            Err(StoredDagError::HashMismatch { .. })
+        ));
+    }
+    let mut extra = good.clone();
+    extra["more"] = json!(1);
+    assert!(matches!(
+        build_pin(&cache, extra, "start input"),
+        Err(StoredDagError::Parse(_))
+    ));
+    assert_eq!(cache.lock().unwrap().sizes().0, 1);
+    assert!(lookup(&cache, &good).is_some());
+}
+
+#[test]
+fn a_cached_pin_of_another_name_is_refused() {
+    let start = json!({"harvest_stored_dag": pin("other_name", &json!(1))});
+    load(Some("other_name"), start.clone()).unwrap();
+    assert!(matches!(
+        load(Some("mine"), start),
+        Err(StoredDagError::NameMismatch { .. })
+    ));
+}
+
+#[test]
+fn the_dag_cache_stays_in_its_bounds() {
+    let pins: Vec<Value> = (0..4).map(|i| pin(&format!("d{i}"), &json!(i))).collect();
+    let size = json_bytes(&pins[0]);
+    let build = |cache: &Mutex<DagCache>, i: usize| {
+        build_pin(cache, pins[i].clone(), "start input").unwrap();
+    };
+
+    // The entry bound drops the least recently used pin.
+    let cache = dag_cache(2, 10 * size);
+    build(&cache, 0);
+    build(&cache, 1);
+    build(&cache, 0);
+    build(&cache, 2);
+    assert!(lookup(&cache, &pins[0]).is_some());
+    assert!(lookup(&cache, &pins[1]).is_none());
+    assert_eq!(cache.lock().unwrap().sizes(), (2, 2 * size));
+
+    // So does the byte bound.
+    let cache = dag_cache(10, 2 * size);
+    for i in 0..4 {
+        build(&cache, i);
+    }
+    assert_eq!(cache.lock().unwrap().sizes(), (2, 2 * size));
+    assert!(lookup(&cache, &pins[3]).is_some());
+
+    // A document over the byte bound builds, but takes no place.
+    let cache = dag_cache(10, size - 1);
+    build(&cache, 0);
+    assert_eq!(cache.lock().unwrap().sizes(), (0, 0));
+}
+
+#[test]
+fn a_repeated_put_counts_its_bytes_once() {
+    let cache = dag_cache(4, 10_000);
+    let raw = pin("h", &json!(1));
+    let dag = build_pin(&cache, raw.clone(), "start input").unwrap();
+    let before = cache.lock().unwrap().sizes();
+    let hash = raw["hash"].as_str().unwrap().to_owned();
+    cache.lock().unwrap().put(hash, raw, dag, before.1);
+    assert_eq!(cache.lock().unwrap().sizes(), before);
+}
+
+proptest! {
+    /// Equal under `same_json` means the same canonical text.
+    #[test]
+    fn same_json_agrees_with_the_text(
+        a in prop_oneof![Just(json!(0.0)), Just(json!(-0.0)), Just(json!(0)), Just(json!([0]))],
+        b in prop_oneof![Just(json!(0.0)), Just(json!(-0.0)), Just(json!(0)), Just(json!([0]))],
+        key in "[ab]", other in "[ab]",
+    ) {
+        let (a, b) = (json!({ key: [a, null, "s"] }), json!({ other: [b, null, "s"] }));
+        let (text_a, text_b) = (a.to_string(), b.to_string());
+        prop_assert_eq!(same_json(&a, &b), text_a == text_b);
+    }
 }
 
 #[test]
