@@ -83,18 +83,54 @@ macro_rules! request_of {
     };
 }
 
-/// The outcome types, as the Postgres trigger lists them.
-macro_rules! outcome_types {
-    () => {
-        "('ExternalSignalDelivered', 'ExternalSignalFailed', 'ExternalCancelDelivered', \
-         'ExternalCancelFailed', 'ExternalAwaitResolved', 'ExternalAwaitFailed')"
+/// A test that is false when the text of the event in the column `c` starts
+/// with a type that is not external.
+///
+/// The serializer writes the type first, and only an external type starts
+/// with `E`. So most appends stop here and parse no JSON. A text that starts
+/// in another way, or with an escape, passes, and the next term reads its
+/// type. The test never decides that an event is external.
+macro_rules! may_be_external {
+    ($c:literal) => {
+        concat!($c, " NOT GLOB '{\"type\":\"[^E\\]*'")
+    };
+}
+
+/// Whether the event in the column `c` is an outcome event.
+///
+/// `request_of` gives a request type for an outcome type only. An `IN` over
+/// the six types would build a temporary B-tree on each append.
+macro_rules! is_outcome {
+    ($c:literal) => {
+        concat!(
+            may_be_external!($c),
+            " AND ",
+            request_of!($c),
+            " IS NOT NULL"
+        )
+    };
+}
+
+/// Whether the event in the column `c` is a request event. It is a `CASE`
+/// for the reason that `is_outcome` gives.
+macro_rules! is_request {
+    ($c:literal) => {
+        concat!(
+            may_be_external!($c),
+            " AND CASE json_extract(",
+            $c,
+            ", '$.type') \
+             WHEN 'ExternalSignalRequested' THEN 1 \
+             WHEN 'ExternalCancelRequested' THEN 1 \
+             WHEN 'ExternalAwaitRequested' THEN 1 END IS NOT NULL"
+        )
     };
 }
 
 /// Whether the run `run` holds an outcome of the request type `kind` with
 /// the correlation id `id`.
 ///
-/// The type term is the `WHERE` of `OUTCOME_INDEX`, and the id term is
+/// The outcome terms are the `WHERE` of `OUTCOME_INDEX`, and the id term is
 /// its key. So the lookup seeks the index on the run and the id. It reads
 /// no other event of the run.
 macro_rules! outcome_exists {
@@ -102,8 +138,8 @@ macro_rules! outcome_exists {
         concat!(
             "EXISTS (SELECT 1 FROM harvest_events AS o WHERE o.exec_id = ",
             $run,
-            " AND json_extract(o.event_json, '$.type') IN ",
-            outcome_types!(),
+            " AND ",
+            is_outcome!("o.event_json"),
             " AND ",
             request_of!("o.event_json"),
             " = ",
@@ -129,24 +165,31 @@ macro_rules! outcome_exists {
 /// uses an index expression only for the same expression in a query. So
 /// the two must not drift.
 ///
-/// An older file keeps the request trigger that it has. Its lookup holds
-/// the same expressions, so it seeks this index too.
+/// [`install`] replaces the index and the triggers of an older file
+/// together, so the lookup and the index hold the same expressions.
 const OUTCOME_INDEX: &str = concat!(
     "CREATE INDEX IF NOT EXISTS harvest_events_external_outcome_idx \
      ON harvest_events (exec_id, ",
     correlation_of!("event_json"),
-    ") WHERE json_extract(event_json, '$.type') IN ",
-    outcome_types!(),
+    ") WHERE ",
+    is_outcome!("event_json"),
     ";"
 );
+
+/// The objects of `OUTCOME_INDEX` and `TRIGGERS`, by kind and name.
+const EVENT_OBJECTS: [(&str, &str); 3] = [
+    ("index", "harvest_events_external_outcome_idx"),
+    ("trigger", "harvest_external_outbox_request_trg"),
+    ("trigger", "harvest_external_outbox_resolve_trg"),
+];
 
 /// The two projection triggers.
 const TRIGGERS: &str = concat!(
     "CREATE TRIGGER IF NOT EXISTS harvest_external_outbox_request_trg \
      AFTER INSERT ON harvest_events \
-     WHEN json_extract(NEW.event_json, '$.type') IN \
-     ('ExternalSignalRequested', 'ExternalCancelRequested', 'ExternalAwaitRequested') \
-     BEGIN \
+     WHEN ",
+    is_request!("NEW.event_json"),
+    " BEGIN \
      INSERT OR IGNORE INTO harvest_external_outbox_pending \
      (exec_id, seq, request_type, correlation_id, requested_at) \
      SELECT NEW.exec_id, NEW.seq, json_extract(NEW.event_json, '$.type'), r.id, NEW.recorded_at \
@@ -162,8 +205,8 @@ const TRIGGERS: &str = concat!(
     "; END; \
      CREATE TRIGGER IF NOT EXISTS harvest_external_outbox_resolve_trg \
      AFTER INSERT ON harvest_events \
-     WHEN json_extract(NEW.event_json, '$.type') IN ",
-    outcome_types!(),
+     WHEN ",
+    is_outcome!("NEW.event_json"),
     " BEGIN \
      DELETE FROM harvest_external_outbox_pending \
      WHERE exec_id = NEW.exec_id AND request_type = ",
@@ -180,9 +223,9 @@ const BACKFILL: &str = concat!(
      SELECT q.exec_id, q.seq, json_extract(q.event_json, '$.type'), ",
     correlation_of!("q.event_json"),
     ", q.recorded_at FROM harvest_events AS q \
-     WHERE json_extract(q.event_json, '$.type') IN \
-     ('ExternalSignalRequested', 'ExternalCancelRequested', 'ExternalAwaitRequested') \
-     AND ",
+     WHERE ",
+    is_request!("q.event_json"),
+    " AND ",
     correlation_of!("q.event_json"),
     " IS NOT NULL AND NOT ",
     outcome_exists!(
@@ -1134,6 +1177,9 @@ pub fn raise_reapplied_epoch(conn: &Connection, epoch: u64) -> SqliteResult<()> 
 /// no table gets a row for each request with no outcome, as the Postgres
 /// migration backfills. An older file gets the index on its next open.
 ///
+/// An index or a trigger from before the prefix test parses each event on
+/// each append. This function replaces it, in one transaction.
+///
 /// # Errors
 ///
 /// Returns a persistence error if a statement fails.
@@ -1145,8 +1191,12 @@ pub fn install(conn: &Connection) -> SqliteResult<()> {
         )?
         .query_row([], |row| row.get(0))?;
     conn.execute_batch(TABLE)?;
-    conn.execute_batch(OUTCOME_INDEX)?;
-    conn.execute_batch(TRIGGERS)?;
+    crate::schema::create_or_replace(
+        conn,
+        &EVENT_OBJECTS,
+        may_be_external!(""),
+        &[OUTCOME_INDEX, TRIGGERS],
+    )?;
     if !existed {
         conn.execute(BACKFILL, [])?;
     }
@@ -1330,6 +1380,7 @@ pub fn grace_expired(requested_at_us: i64, now_us: i64, grace: std::time::Durati
 
 #[cfg(test)]
 mod tests {
+    use autumn_harvest::WorkflowEvent;
     use std::time::Duration;
 
     use rusqlite::{Connection, StatementStatus, params};
@@ -1473,6 +1524,131 @@ mod tests {
             "the request trigger reads the history: {short} steps after 2,000 events, \
              {long} steps after 8,000"
         );
+    }
+
+    /// Append the event text `json` to the run `exec`.
+    fn append_text(conn: &Connection, exec: &str, seq: i64, json: &str) -> i32 {
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO harvest_events (exec_id, seq, event_json, recorded_at) \
+                 VALUES (?1, ?2, ?3, 0)",
+            )
+            .unwrap();
+        stmt.execute(params![exec, seq, json]).unwrap();
+        stmt.get_status(StatementStatus::VmStep)
+    }
+
+    /// The `seq` of each pending row of `exec`.
+    fn pending_seqs(conn: &Connection, exec: &str) -> Vec<i64> {
+        conn.prepare(
+            "SELECT seq FROM harvest_external_outbox_pending WHERE exec_id = ?1 ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([exec], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    /// The three rules built a temporary B-tree each, with six, six and
+    /// three rows. The steps to fill them are most of the steps of such an
+    /// append. The text comes from the serializer, so the test also fails when
+    /// the type is no longer first.
+    #[test]
+    fn an_append_of_another_event_fills_no_temporary_table() {
+        let conn = outbox_file();
+        let other = serde_json::to_string(&WorkflowEvent::TimerFired {
+            timer_id: autumn_harvest::types::TimerId::new("t"),
+        })
+        .unwrap();
+        let with_rules = append_text(&conn, "run", 0, &other);
+        conn.execute_batch(
+            "DROP TRIGGER harvest_external_outbox_request_trg; \
+             DROP TRIGGER harvest_external_outbox_resolve_trg; \
+             DROP INDEX harvest_events_external_outcome_idx;",
+        )
+        .unwrap();
+        let without_rules = append_text(&conn, "run", 1, &other);
+        assert!(
+            with_rules - without_rules <= 40,
+            "the rules cost {with_rules} - {without_rules} steps"
+        );
+    }
+
+    /// The prefix test is a shortcut for the text that the serializer writes.
+    /// Each other spelling of the same event must project in the same way.
+    #[test]
+    fn each_spelling_of_an_external_event_projects() {
+        let conn = outbox_file();
+        for (kind, outcomes, key) in [
+            ("Signal", ["Delivered", "Failed"], "signal_id"),
+            ("Cancel", ["Delivered", "Failed"], "cancel_id"),
+            ("Await", ["Resolved", "Failed"], "await_id"),
+        ] {
+            for outcome in outcomes {
+                let texts = |event: &str| {
+                    let (first, rest) = event.split_at(1);
+                    let escape = format!("\\u{:04x}{rest}", first.as_bytes()[0]);
+                    [
+                        format!(r#"{{"type":"{event}","data":{{"{key}":"a"}}}}"#),
+                        format!(r#"{{"data":{{"{key}":"a"}},"type":"{event}"}}"#),
+                        format!(r#"{{ "type" : "{event}", "data": {{"{key}":"a"}} }}"#),
+                        format!(r#"{{"type":"{escape}","data":{{"{key}":"a"}}}}"#),
+                    ]
+                };
+                let requests = texts(&format!("External{kind}Requested"));
+                let results = texts(&format!("External{kind}{outcome}"));
+                for (n, (request, result)) in requests.iter().zip(&results).enumerate() {
+                    let run = format!("{kind}-{outcome}-{n}");
+                    append_text(&conn, &run, 0, request);
+                    assert_eq!(pending_seqs(&conn, &run), [0], "{request}");
+                    append_text(&conn, &run, 1, result);
+                    assert!(pending_seqs(&conn, &run).is_empty(), "{result}");
+                    append_text(&conn, &run, 2, request);
+                    assert!(
+                        pending_seqs(&conn, &run).is_empty(),
+                        "the index holds no {result}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A file of an older build holds the rules with no prefix test. The
+    /// next open replaces them, keeps the pending rows, and keeps the lookup
+    /// on the index.
+    #[test]
+    fn an_open_replaces_the_rules_of_an_older_file() {
+        let conn = outbox_file();
+        let request = r#"{"type":"ExternalSignalRequested","data":{"signal_id":"a"}}"#;
+        append_text(&conn, "run", 0, request);
+        conn.execute_batch(
+            "DROP TRIGGER harvest_external_outbox_request_trg; \
+             DROP TRIGGER harvest_external_outbox_resolve_trg; \
+             DROP INDEX harvest_events_external_outcome_idx; \
+             CREATE INDEX harvest_events_external_outcome_idx ON harvest_events (exec_id) \
+             WHERE json_extract(event_json, '$.type') IN ('a', 'b', 'c'); \
+             CREATE TRIGGER harvest_external_outbox_request_trg AFTER INSERT ON harvest_events \
+             BEGIN SELECT RAISE(ABORT, 'old request rule'); END; \
+             CREATE TRIGGER harvest_external_outbox_resolve_trg AFTER INSERT ON harvest_events \
+             BEGIN SELECT RAISE(ABORT, 'old outcome rule'); END;",
+        )
+        .unwrap();
+        install(&conn).unwrap();
+        assert_eq!(pending_seqs(&conn, "run"), [0]);
+        let args = params!["run", "ExternalSignalRequested", "a"];
+        assert!(seeks_the_outcome_index(&plan(&conn, OUTCOME_LOOKUP, args)));
+        let outcome = r#"{"type":"ExternalSignalDelivered","data":{"signal_id":"a"}}"#;
+        append_text(&conn, "run", 1, outcome);
+        assert_eq!(pending_seqs(&conn, "run"), [0_i64; 0]);
+
+        let version = |conn: &Connection| -> i64 {
+            conn.query_row("PRAGMA schema_version", [], |row| row.get(0))
+                .unwrap()
+        };
+        let before = version(&conn);
+        install(&conn).unwrap();
+        assert_eq!(version(&conn), before, "a current file stays as it is");
     }
 
     /// The applied set of a file, as the schema has it.

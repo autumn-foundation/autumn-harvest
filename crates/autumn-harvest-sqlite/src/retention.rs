@@ -863,7 +863,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(schema::SCHEMA).unwrap();
         schema::migrate(&conn).unwrap();
-        conn.execute_batch(crate::entity_state::PROJECTION).unwrap();
+        crate::entity_state::install(&conn).unwrap();
         crate::outbox::install(&conn).unwrap();
 
         let candidates = plan(

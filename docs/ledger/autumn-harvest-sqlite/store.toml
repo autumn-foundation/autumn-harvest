@@ -5,7 +5,7 @@ driver = "per_task"
 backend = ["sqlite"]
 kind = ["write"]
 tables = ["harvest_events"]
-measured = "unmeasured"
+measured = "docs/performance-sqlite-event-append.md"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
 ["append_event_seq_inline"]

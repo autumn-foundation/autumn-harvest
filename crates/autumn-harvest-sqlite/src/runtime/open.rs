@@ -317,7 +317,7 @@ impl SqliteRuntime {
         // A sanction row that a crash left would open the guard.
         crate::append_only::clear_leaked(conn)?;
         // The entity state projection (issue #2259), as on Postgres.
-        conn.execute_batch(crate::entity_state::PROJECTION)?;
+        crate::entity_state::install(conn)?;
         // Bring an existing file up to the current shape (issue #1068). The
         // `CREATE TABLE IF NOT EXISTS` above leaves a pre-existing table with its
         // ORIGINAL columns. This additive, idempotent step adds each column
