@@ -86,7 +86,7 @@ fn duplicate_version_prefixes_is_empty_for_distinct_prefixes() {
 /// stays that way. Renaming an applied migration would orphan its
 /// `__diesel_schema_migrations` row and make Diesel re-run it.
 ///
-/// CLAUDE.md states the same boundary under *Name every migration with a
+/// AGENTS.md states the same boundary under *Name every migration with a
 /// second-precision UTC timestamp*. The two must not drift. An operator who
 /// reads the rule and a contributor who trips the guard must read the same
 /// thing.

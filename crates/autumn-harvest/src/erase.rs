@@ -5,7 +5,7 @@
 //! This module implements **sanctioned in-place mutation exception #2** of
 //! `harvest_events.event_data` rows. There are exactly two such writers. One is
 //! this module. The other is codec key re-encryption (`crate::codec_rotation`,
-//! issue #948, exception #3). The "Engine Invariants" section of `CLAUDE.md`
+//! issue #948, exception #3). The "Engine Invariants" section of `AGENTS.md`
 //! lists both with their scope guarantees. This comment once also named the
 //! heartbeat checkpoint. That checkpoint mutates `harvest_task_queue`, not the
 //! event log; see that section. Payload-bearing fields inside each event's
@@ -1335,7 +1335,7 @@ mod db {
     /// shard via `pool` (issue #1263 item 10).
     ///
     /// PII erasure is sanctioned exception #2 to `harvest_events` being
-    /// append-only (see `CLAUDE.md`). That exception is only meaningful if
+    /// append-only (see `AGENTS.md`). That exception is only meaningful if
     /// it actually reaches every payload it claims to. Before this, a
     /// cross-shard child's row lived entirely outside the query
     /// (`parent_id.eq`) this module used to find children. An erase request

@@ -33,7 +33,7 @@
 //! # Scope
 //!
 //! The export reads rows and the drop is DDL. Neither writes `event_data`,
-//! so the two sanctioned writers in `CLAUDE.md` do not change. Payload fields
+//! so the two sanctioned writers in `AGENTS.md` do not change. Payload fields
 //! stay in their stored form, so codec ciphertext stays ciphertext.
 
 use std::collections::BTreeMap;

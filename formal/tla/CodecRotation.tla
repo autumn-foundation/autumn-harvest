@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* Codec key re-encryption against PII erasure (issues #948 and #495).     *)
 (*                                                                         *)
-(* CLAUDE.md names two sanctioned writers of harvest_events.event_data.    *)
+(* AGENTS.md names two sanctioned writers of harvest_events.event_data.    *)
 (* The rotation sweep reads a payload under the retired key and writes it  *)
 (* again under the active key. Erasure writes a tombstone.                 *)
 (*                                                                         *)

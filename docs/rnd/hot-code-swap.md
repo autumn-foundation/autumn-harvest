@@ -145,7 +145,7 @@ be at least as contained.
 ### C7 — The replay surface must not move
 
 `harvest_events` is append-only, with exactly **two** sanctioned in-place
-writers (`erase.rs`, `codec_rotation.rs`; see `CLAUDE.md`). Hosting must add no
+writers (`erase.rs`, `codec_rotation.rs`; see `AGENTS.md`). Hosting must add no
 third writer, no new `WorkflowEvent` variant, no change to event JSON, and no
 change to `HistoryMatcher` or executor semantics. This is not a nice-to-have: a
 history recorded by module-hosted code must replay under statically-linked code

@@ -44,8 +44,8 @@ pub(crate) const GUARD_TRIGGER_TGTYPE: i16 = 19;
 
 /// A sanctioned rewrite of stored `harvest_events.event_data`.
 ///
-/// CLAUDE.md names exactly these two writers. Add a variant only together
-/// with a CLAUDE.md entry, its scope guarantee, its proof, and a migration
+/// AGENTS.md names exactly these two writers. Add a variant only together
+/// with an AGENTS.md entry, its scope guarantee, its proof, and a migration
 /// that adds its value to the guard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventRewrite {

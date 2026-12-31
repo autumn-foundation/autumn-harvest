@@ -201,7 +201,7 @@ action. Every config gives the same result with the new action.
 #### `CodecRotation` — model (c)
 
 The sweep reads a payload under the retired key and writes it under the
-active key. Erasure writes a tombstone. `CLAUDE.md` names these two writers
+active key. Erasure writes a tombstone. `AGENTS.md` names these two writers
 as the only exceptions to the append-only `harvest_events` rule.
 
 Invariants:

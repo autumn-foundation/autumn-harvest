@@ -2135,7 +2135,7 @@ plaintext, let retention delete it, or erase it with
 `POST /workflows/{id}/erase-payloads` (terminal executions only). Harvest has
 no plaintext-to-ciphertext migration. That migration would be a third
 in-place mutation of `harvest_events`, and the engine invariants in
-`CLAUDE.md` allow two.
+`AGENTS.md` allow two.
 
 ```rust,ignore
 use autumn_harvest::payload_codec::{CODEC_LEGACY_KEY_ID, IdentityCodec};

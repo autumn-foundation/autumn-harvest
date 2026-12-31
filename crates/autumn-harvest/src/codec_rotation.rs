@@ -16,7 +16,7 @@
 //! Re-encryption **mutates stored `harvest_events.event_data` bytes in place**.
 //! Exactly two code paths write `event_data` after insert: PII erasure
 //! ([`crate::erase`], issue #495, historically "exception #2") and this
-//! ("#3"). See the "Engine Invariants" section of `CLAUDE.md`. It also says
+//! ("#3"). See the "Engine Invariants" section of `AGENTS.md`. It also says
 //! why the heartbeat checkpoint that issue #948 named as the first exception
 //! is not one: it mutates `harvest_task_queue`, not the event log.
 //!

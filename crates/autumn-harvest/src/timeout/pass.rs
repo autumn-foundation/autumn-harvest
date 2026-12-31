@@ -374,7 +374,7 @@ async fn enforce_timeouts_pass(
     //
     // ⚠️ This is the ONLY resident of this pass that mutates
     // `harvest_events.event_data` in place — sanctioned exception #3, see
-    // `crate::codec_rotation` and CLAUDE.md. Only the ciphertext bytes inside
+    // `crate::codec_rotation` and AGENTS.md. Only the ciphertext bytes inside
     // payload fields change; decoded plaintext, event `type`, ids, ordering and
     // timestamps are untouched, so replay is unaffected by construction.
     //

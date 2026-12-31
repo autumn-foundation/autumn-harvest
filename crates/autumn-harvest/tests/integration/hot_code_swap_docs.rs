@@ -190,15 +190,15 @@ fn the_shipped_routing_apis_the_design_leans_on_exist() {
 }
 
 #[test]
-fn the_append_only_exception_count_matches_claude_md() {
+fn the_append_only_exception_count_matches_agents_md() {
     // The report asserts it adds no third writer of `harvest_events.event_data`.
-    // CLAUDE.md is the authority on how many there are. If another lands, this
+    // AGENTS.md is the authority on how many there are. If another lands, this
     // fails, and the claim gets re-examined instead of aging into a lie.
-    let claude_md = read_normalized(&repo_root().join("CLAUDE.md"));
+    let agents_md = read_normalized(&repo_root().join("AGENTS.md"));
     assert!(
-        claude_md
+        agents_md
             .contains("Exactly **two** code paths write `harvest_events.event_data` after insert"),
-        "CLAUDE.md's append-only exception count changed — re-check §7 of the report"
+        "AGENTS.md's append-only exception count changed — re-check §7 of the report"
     );
     let report = read_report();
     // A check that the report mentions `harvest_events` is vacuous. The word
@@ -207,7 +207,7 @@ fn the_append_only_exception_count_matches_claude_md() {
     assert!(
         report.contains("no third in-place writer of `harvest_events.event_data`"),
         "§7 must state, in those words, that this change adds no third in-place \
-         writer of `harvest_events.event_data` — the claim CLAUDE.md's exception \
+         writer of `harvest_events.event_data` — the claim AGENTS.md's exception \
          count is what makes checkable"
     );
 }
@@ -394,11 +394,11 @@ fn the_migration_the_registry_design_names_exists() {
     assert_eq!(
         version.len(),
         14,
-        "second-precision UTC prefix required (CLAUDE.md)"
+        "second-precision UTC prefix required (AGENTS.md)"
     );
     assert!(
         !version.ends_with("000000"),
-        "CLAUDE.md forbids a day-only prefix with a zeroed time: {version}"
+        "AGENTS.md forbids a day-only prefix with a zeroed time: {version}"
     );
     let report = read_report();
     assert!(

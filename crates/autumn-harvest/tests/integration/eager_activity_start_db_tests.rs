@@ -875,6 +875,15 @@ async fn a_decision_that_lost_its_claim_starts_nothing() {
     .expect("start")
     .exec_id();
     let mut conn = bed.conn().await;
+    // The peer is alive. The reclaim of a dead worker's tasks would otherwise
+    // give the task back to the worker during the wait below.
+    diesel::sql_query(
+        "INSERT INTO harvest_workers (worker_id, last_heartbeat_at, max_concurrency, host) \
+         VALUES ('peer', NOW(), 10, 'localhost')",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("register the peer");
     let mut taken = 0;
     for _ in 0..400 {
         taken = diesel::sql_query(

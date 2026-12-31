@@ -449,7 +449,7 @@ Because none of these carry a rotatable key id, none of them counts toward
 
 Re-encryption mutates stored `harvest_events.event_data` bytes in place. That is
 **sanctioned in-place mutation exception #3**, named alongside the other two in
-the "Engine Invariants" section of the repository `CLAUDE.md`.
+the "Engine Invariants" section of the repository `AGENTS.md`.
 
 The scope guarantee that makes it safe: only the ciphertext bytes inside payload
 fields change. The decoded plaintext is byte-identical before and after, and the
@@ -461,7 +461,7 @@ histories and `ReplaySucceeded` both times.
 
 The sweep writes with a **compare-and-swap** on the row's previous bytes, so it
 always loses a race against PII erasure — the only other code path that
-mutates `harvest_events.event_data` after insert (see CLAUDE.md's Engine
+mutates `harvest_events.event_data` after insert (see AGENTS.md's Engine
 Invariants; a heartbeat checkpoint mutates `harvest_task_queue`, not the event
 log, so it is not a party to this race). Losing is the only safe direction:
 writing re-encrypted ciphertext over an erasure tombstone would resurrect

@@ -7,7 +7,7 @@
 //! * The ADR has one sequence diagram for the four owner flows.
 //! * Each stage 1 question of the research report has an answer or a
 //!   deferral to an issue of the epic.
-//! * The glossaries and the `CLAUDE.md` invariant name the new unit.
+//! * The glossaries and the `AGENTS.md` invariant name the new unit.
 //! * Each symbol and test that the ADR cites is real.
 //! * Each prose sentence has 25 words or fewer.
 //!
@@ -548,12 +548,12 @@ fn glossaries_define_the_decision_partition() {
 }
 
 #[test]
-fn claude_md_states_the_owner_fence_invariant() {
-    let claude = read("CLAUDE.md");
-    let invariants = section(&claude, "\n## Engine Invariants\n", "\n## ")
-        .unwrap_or_else(|| panic!("CLAUDE.md lost `## Engine Invariants`"));
+fn agents_md_states_the_owner_fence_invariant() {
+    let agents = read("AGENTS.md");
+    let invariants = section(&agents, "\n## Engine Invariants\n", "\n## ")
+        .unwrap_or_else(|| panic!("AGENTS.md lost `## Engine Invariants`"));
     let rule = section(invariants, "\n### Decision owner fence", "\n### ")
-        .unwrap_or_else(|| panic!("CLAUDE.md engine invariants lack the owner fence rule"));
+        .unwrap_or_else(|| panic!("AGENTS.md engine invariants lack the owner fence rule"));
     for fact in [
         "docs/adr/0009-decision-owner.md",
         "`FOR KEY SHARE`",
@@ -563,7 +563,7 @@ fn claude_md_states_the_owner_fence_invariant() {
     ] {
         assert!(
             rule.contains(fact),
-            "the CLAUDE.md owner fence rule lacks {fact}"
+            "the AGENTS.md owner fence rule lacks {fact}"
         );
     }
 }

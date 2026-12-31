@@ -18,6 +18,9 @@
 //!
 //! Usage: `cargo xtask audit root-files [--self-test]`.
 //!
+//! `CLAUDE.md` must stay an import of `AGENTS.md`. Some agents read only
+//! `AGENTS.md`, so a rule that lands in `CLAUDE.md` alone is lost to them.
+//!
 //! This module also holds the `git ls-files` reader that
 //! `cargo xtask audit tracked-artifacts` shares.
 
@@ -52,7 +55,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ),
     (
         "CLAUDE.md",
-        "agent instructions; agents read it from the root",
+        "import of AGENTS.md; Claude Code reads it from the root",
     ),
     ("CONTRIBUTING.md", "GitHub links it from the root"),
     ("Cargo.lock", "workspace lockfile"),
@@ -184,11 +187,31 @@ fn findings(paths: &[TrackedPath], allowed: &[&str]) -> Vec<String> {
     found
 }
 
+/// Returns a message when `text`, the content of `CLAUDE.md`, is more than an
+/// import of `AGENTS.md`.
+///
+/// Only a title and a short note may sit beside the import line. A second
+/// heading or a list item is a rule.
+fn claude_md_finding(text: &str) -> Option<&'static str> {
+    if !text.lines().any(|line| line.trim_end() == "@AGENTS.md") {
+        return Some("CLAUDE.md: the line `@AGENTS.md` is missing");
+    }
+    let holds_rules = text.lines().any(|line| {
+        let line = line.trim_start();
+        ["##", "- ", "* ", "|", "```"]
+            .iter()
+            .any(|start| line.starts_with(start))
+    });
+    holds_rules.then_some("CLAUDE.md: holds rules; move them to AGENTS.md")
+}
+
 /// Checks the real tree and prints the findings.
 fn check() -> Result<ExitCode> {
     let paths = tracked_paths()?;
     let allowed: Vec<&str> = ALLOWED.iter().map(|(path, _)| *path).collect();
-    let found = findings(&paths, &allowed);
+    let mut found = findings(&paths, &allowed);
+    let claude_md = fs::read_string(repo_root().join("CLAUDE.md"))?;
+    found.extend(claude_md_finding(&claude_md).map(String::from));
     for message in &found {
         println!("{message}");
     }
@@ -250,6 +273,13 @@ fn self_test() -> Result<()> {
         found == ["Cargo.toml: in ALLOWED, but not tracked"],
         "{found:?}"
     );
+
+    ensure!(claude_md_finding("# Agents\n\nSee it.\n\n@AGENTS.md\n").is_none());
+    ensure!(claude_md_finding("# Agents\n\nSee AGENTS.md.\n").is_some());
+    for rule in ["## Rules\n", "- Never do it.\n"] {
+        let text = format!("@AGENTS.md\n\n{rule}");
+        ensure!(claude_md_finding(&text).is_some(), "{text}");
+    }
     Ok(())
 }
 
