@@ -14,7 +14,9 @@ come with it. See
 - **An explicit priority.** It orders the rows of the queue. It does not
   hold back a row that starts with its decision.
 - **`ActivityStarted`.** It commits with `ActivityScheduled` for such a row.
-  A tool that reads the task queue sees no `PENDING` state for it.
+  A tool that reads the task queue sees no `PENDING` state for it. With
+  decision boundaries on, the start comes before the `DecisionCommitted` of
+  its decision, not after it.
 - **Schedule-to-start.** The wait of such a row is near zero. So
   `harvest.queue.schedule_to_start` shows a lower p99. Alert on
   `harvest.queue.oldest_pending_age` too.
@@ -24,6 +26,9 @@ come with it. See
 
 - A worker that needs a strict priority order between activities.
 - A test or a tool that expects a `PENDING` activity row after a decision.
+- A test that compares the exact order of events. A start needs a free slot,
+  so a worker with few activity slots can write either order. Turn the
+  setting off in such a test.
 - Code that builds `WorkerConfig` or `WorkerRuntimeConfig` as a literal. Add
   `eager_activity_start: true`.
 

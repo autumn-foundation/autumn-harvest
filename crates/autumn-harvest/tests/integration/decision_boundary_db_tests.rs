@@ -21,7 +21,7 @@ use autumn_harvest::queue::{self, EnqueueParams, TaskType};
 use autumn_harvest::schema::harvest_workflow_executions;
 use autumn_harvest::store;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
-use autumn_harvest::worker::{DbPool, HandlerRegistry, Worker};
+use autumn_harvest::worker::{DbPool, HandlerRegistry, Worker, WorkerRuntimeConfig};
 use autumn_harvest::{ExecutionId, ShardId};
 
 use diesel::sql_types::{BigInt, Text, Uuid as SqlUuid};
@@ -311,8 +311,18 @@ struct Running {
 
 impl Running {
     fn start(queue: &str, pool: &DbPool, policy: WorkflowHistoryPolicy) -> Self {
+        Self::start_with(queue, pool, policy, |_| {})
+    }
+
+    fn start_with(
+        queue: &str,
+        pool: &DbPool,
+        policy: WorkflowHistoryPolicy,
+        tune: impl FnOnce(&mut WorkerRuntimeConfig),
+    ) -> Self {
         let worker_id = format!("w1833-{}", Uuid::new_v4().simple());
         let mut config = runtime_config(&worker_id, 2, 2, Duration::from_secs(10));
+        tune(&mut config);
         config.queues = vec![queue.to_string()];
         config.build_id = BUILD_ID.to_string();
         let decisions = Arc::new(DecisionCount::default());
@@ -486,8 +496,18 @@ async fn completed_two_steps(
     pool: &DbPool,
     policy: WorkflowHistoryPolicy,
 ) -> (ExecutionId, Vec<WorkflowEvent>, String) {
+    tuned_two_steps(url, pool, policy, |_| {}).await
+}
+
+/// [`completed_two_steps`] on a worker with a tuned config.
+async fn tuned_two_steps(
+    url: &str,
+    pool: &DbPool,
+    policy: WorkflowHistoryPolicy,
+    tune: impl FnOnce(&mut WorkerRuntimeConfig),
+) -> (ExecutionId, Vec<WorkflowEvent>, String) {
     let queue = unique("two");
-    let running = Running::start(&queue, pool, policy);
+    let running = Running::start_with(&queue, pool, policy, tune);
     let worker_id = running.worker_id.clone();
     let mut conn = connect(url).await;
     let exec_id = seed(
@@ -510,7 +530,12 @@ async fn completed_two_steps(
 async fn each_decision_ends_with_one_boundary_naming_build_and_worker() {
     let (url, _container) = setup_test_database_url_or_env().await;
     let pool = build_test_pool(&url);
-    let (_, events, worker_id) = completed_two_steps(&url, &pool, boundaries_on()).await;
+    // An eager start puts `ActivityStarted` before the boundary. The next test
+    // covers that order.
+    let (_, events, worker_id) = tuned_two_steps(&url, &pool, boundaries_on(), |config| {
+        config.eager_activity_start = false;
+    })
+    .await;
 
     assert_eq!(
         type_names(&events),
@@ -524,6 +549,39 @@ async fn each_decision_ends_with_one_boundary_naming_build_and_worker() {
             "ActivityScheduled",
             "DecisionCommitted",
             "ActivityStarted",
+            "ActivityCompleted",
+            "WorkflowCompleted",
+            "DecisionCommitted",
+        ]
+    );
+    let expected = (BUILD_ID.to_string(), worker_id);
+    assert_eq!(boundaries(&events), vec![expected; 3]);
+}
+
+/// A decision that starts its own activity records the start. The boundary is
+/// still its last event.
+#[tokio::test]
+async fn the_boundary_follows_an_eager_start() {
+    let (url, _container) = setup_test_database_url_or_env().await;
+    let pool = build_test_pool(&url);
+    // The claim loops hold a few permits. The rest is free for each decision.
+    let (_, events, worker_id) = tuned_two_steps(&url, &pool, boundaries_on(), |config| {
+        config.max_concurrent_activities = 32;
+    })
+    .await;
+
+    assert_eq!(
+        type_names(&events),
+        [
+            "WorkflowStarted",
+            "ActivityScheduled",
+            "ActivityStarted",
+            "DecisionCommitted",
+            "ActivityCompleted",
+            "SideEffectRecorded",
+            "ActivityScheduled",
+            "ActivityStarted",
+            "DecisionCommitted",
             "ActivityCompleted",
             "WorkflowCompleted",
             "DecisionCommitted",
