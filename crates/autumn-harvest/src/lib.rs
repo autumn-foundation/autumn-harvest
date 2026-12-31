@@ -276,7 +276,7 @@ pub mod codec_key_state;
 /// Payload-codec key rotation and the lazy re-encryption sweep (issue #948).
 ///
 /// Home of **sanctioned in-place mutation exception #3** — see the module docs
-/// and the "Engine invariants" section of `CLAUDE.md`.
+/// and the "Engine invariants" section of `AGENTS.md`.
 pub mod codec_rotation;
 /// Durable completion callbacks (issue #605).
 ///

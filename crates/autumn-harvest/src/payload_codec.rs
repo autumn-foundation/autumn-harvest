@@ -417,7 +417,7 @@ impl<'a> CodecEnvelopeParts<'a> {
 ///
 /// It cannot be eliminated for rows already on disk without rewriting
 /// stored history. `harvest_events` being append-only forbids that outside
-/// the two sanctioned exceptions in `CLAUDE.md`. The legacy flat shapes
+/// the two sanctioned exceptions in `AGENTS.md`. The legacy flat shapes
 /// above carry the identical, pre-existing residual for the same reason.
 ///
 /// **Third residual: the codec columns (issue #1979).** The engine decodes

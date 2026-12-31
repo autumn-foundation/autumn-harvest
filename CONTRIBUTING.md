@@ -1,8 +1,8 @@
 # Contributing
 
-Thank you for your help. This file is a summary. [`AGENTS.md`](AGENTS.md) and
-[`CLAUDE.md`](CLAUDE.md) contain the rules for each change. The rules apply to
-human contributors and to agents. Read them before you start.
+Thank you for your help. This file is a summary. [`AGENTS.md`](AGENTS.md)
+contains the rules for each change. The rules apply to human contributors and
+to agents. Read them before you start.
 
 ## Before you start
 
@@ -41,7 +41,7 @@ ones that apply to your change.
   or fewer, active voice, present tense, no contractions, no first person.
 - Do not delete the reason for a comment to make it shorter. Split a long
   sentence into several short sentences.
-- Do not change a stored `harvest_events` row. `CLAUDE.md` names the two
+- Do not change a stored `harvest_events` row. `AGENTS.md` names the two
   sanctioned exceptions.
 - Start each new migration directory name with a second-precision UTC
   timestamp (`date -u +%Y%m%d%H%M%S`). Bound each lock on a hot table. Read

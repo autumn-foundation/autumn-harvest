@@ -51,7 +51,7 @@
 //! Nothing here appends to, reorders, or rewrites `harvest_events`. The copy
 //! `INSERT`s new rows on a **different** database and never touches a stored row
 //! on the source. So shard rebalancing is **not** a fourth exception to the
-//! `harvest_events` invariant in `CLAUDE.md`. It is an instance of it, and it
+//! `harvest_events` invariant in `AGENTS.md`. It is an instance of it, and it
 //! introduces **zero** new `WorkflowEvent` variants.
 
 mod fingerprint;

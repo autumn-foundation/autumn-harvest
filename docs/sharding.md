@@ -985,7 +985,7 @@ anything that acts on an execution by id. The contract:
 A migration appends **nothing** to `harvest_events` and rewrites **nothing**. The
 copy `INSERT`s new rows on a *different* database; the source's rows are read-only
 throughout. Shard rebalancing is therefore **not** a fourth exception to the
-append-only invariant in `CLAUDE.md` — it is an instance of it. All bookkeeping
+append-only invariant in `AGENTS.md` — it is an instance of it. All bookkeeping
 lives in columns and in `harvest_shard_migrations`.
 
 ### Using it

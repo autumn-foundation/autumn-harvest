@@ -623,7 +623,7 @@ mod tests {
     }
 }
 
-/// CLAUDE.md names exactly two writers of stored `harvest_events.event_data`.
+/// AGENTS.md names exactly two writers of stored `harvest_events.event_data`.
 /// This guard fails when a third source file writes that column in place.
 ///
 /// The database also enforces the rule, through the trigger in
@@ -678,7 +678,7 @@ mod append_only_guard {
         }
         assert!(
             offenders.is_empty(),
-            "a new in-place writer of harvest_events.event_data; CLAUDE.md allows only \
+            "a new in-place writer of harvest_events.event_data; AGENTS.md allows only \
              erase.rs and codec_rotation.rs:\n  {}",
             offenders.join("\n  ")
         );

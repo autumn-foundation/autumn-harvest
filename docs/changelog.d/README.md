@@ -13,7 +13,7 @@ Historically every PR appended a `Phase N` entry to the phase list (and to `CHAN
   - `<slug>` = a short kebab-case description, e.g. `pr-812-schedule-update`.
 - The file contains the **full changelog entry** that goes into the phase list in [`docs/shipped-work.md`](../shipped-work.md): the issue number, what shipped, key design decisions, invariant/append-only notes (new `WorkflowEvent` variant? migration?), and test evidence. Same content, new home.
 - **Do NOT edit the `### Phase Status` list in `docs/shipped-work.md` or `CHANGELOG.md` directly in a feature PR.** Those files are now updated only by a periodic collation sweep.
-- **Never put a changelog entry in `CLAUDE.md`.** That file is agent instructions; the phase list used to live there and now lives in `docs/shipped-work.md`.
+- **Never put a changelog entry in `AGENTS.md` or `CLAUDE.md`.** Those files are agent instructions; the phase list used to live in `CLAUDE.md` and now lives in `docs/shipped-work.md`.
 
 ## Collation
 
