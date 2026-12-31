@@ -59,6 +59,22 @@ impl CompletionCallbackDeliverer for Held {
     }
 }
 
+/// A deliverer that answers `200` and counts its calls.
+#[derive(Default)]
+struct Delivered(std::sync::atomic::AtomicUsize);
+
+impl CompletionCallbackDeliverer for Delivered {
+    fn deliver<'a>(
+        &'a self,
+        _target_url: &'a str,
+        _body: &'a [u8],
+        _headers: &'a [(&'static str, String)],
+    ) -> DeliverFuture<'a> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { DeliveryAttempt::success(200) })
+    }
+}
+
 fn callbacks() -> CompletionCallbackBuilderConfig {
     CompletionCallbackBuilderConfig {
         allowlist: HostAllowlist::new().with_pattern(HOST),
@@ -82,6 +98,18 @@ fn app_with(dir: &std::path::Path, config: CompletionCallbackBuilderConfig) -> T
         .profile("dev")
         .plugin(plugin(config))
         .build()
+}
+
+/// An app whose pump sends each due delivery to `deliverer`.
+fn delivering_app(dir: &std::path::Path, deliverer: &std::sync::Arc<Delivered>) -> TestClient {
+    app_with(
+        dir,
+        CompletionCallbackBuilderConfig {
+            allowlist: HostAllowlist::new().with_pattern(HOST),
+            deliverer: Some(deliverer.clone()),
+            ..CompletionCallbackBuilderConfig::default()
+        },
+    )
 }
 
 fn app(dir: &std::path::Path) -> TestClient {
@@ -1111,6 +1139,15 @@ async fn the_list_holds_the_rows_in_callback_index_order() {
             ..base
         },
     );
+    // The driver runs the delivery pump at each tick. A due `PENDING` row
+    // would change under the read, so this row is due only in 2100.
+    raw(dir.path())
+        .execute(
+            "UPDATE harvest_completion_deliveries SET next_attempt_at = 4102444800000 \
+             WHERE id = ?1",
+            [&first],
+        )
+        .unwrap();
 
     let listed = get(&client, &deliveries_path(&exec)).await;
     assert_eq!(listed.status, 200, "{listed:?}");
@@ -1120,7 +1157,7 @@ async fn the_list_holds_the_rows_in_callback_index_order() {
     assert_eq!(wire_contract::completion_delivery_shape(&rows[1]), second);
     assert_eq!(rows[0]["callback_index"], 0);
     assert_eq!(rows[0]["target_url"], "https://hook.example/done");
-    assert_eq!(rows[0]["next_attempt_at"], "2026-01-01T00:00:00Z");
+    assert_eq!(rows[0]["next_attempt_at"], "2100-01-01T00:00:00Z");
     assert_eq!(rows[0]["created_at"], "2026-01-01T00:00:00Z");
     assert!(rows[0].get("last_status").is_none(), "{listed:?}");
     assert_eq!(rows[1]["last_status"], 200);
@@ -1141,10 +1178,17 @@ async fn the_list_of_an_unknown_run_is_an_empty_200() {
 }
 
 /// Mirrors `a_redrive_resets_a_failed_row_and_clears_its_dead_letter`.
+///
+/// The redrive makes the row due at once, and the driver runs the delivery
+/// pump at each tick. So the test does not read the row between the
+/// redrive and the next pump turn. A `FAILED` row is not due, so the pump
+/// calls the deliverer only after the redrive. The row then ends at the
+/// next attempt, under the raised cap, with no error and no dead letter.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_redrive_resets_a_failed_row_and_clears_its_dead_letter() {
     let dir = tempfile::tempdir().unwrap();
-    let client = plain_app(dir.path());
+    let deliverer = std::sync::Arc::new(Delivered::default());
+    let client = delivering_app(dir.path(), &deliverer);
     let exec = completed(&client, &json!({ "input": {} })).await;
     let delivery = seed_failed_delivery(dir.path(), &exec);
     assert_eq!(callback_dead_letters(dir.path(), &delivery), 1);
@@ -1152,21 +1196,42 @@ async fn a_redrive_resets_a_failed_row_and_clears_its_dead_letter() {
     let redriven = post(&client, &redrive_path(&exec, &delivery), &json!({})).await;
     wire_contract::redrive_response_shape(&redriven, &exec, &delivery, "redriven");
 
-    let listed = get(&client, &deliveries_path(&exec)).await;
-    let row = &listed.body[0];
+    let listed = wait_for_delivery_state(&client, &exec, "DELIVERED").await;
+    let row = &listed[0];
     wire_contract::completion_delivery_shape(row);
-    assert_eq!(row["state"], "PENDING", "{row}");
-    assert_eq!(row["attempt"], 1, "{row}");
+    assert_eq!(row["attempt"], 2, "{row}");
     assert_eq!(row["max_attempts"], 2, "{row}");
-    assert!(row.get("last_status").is_none(), "{row}");
+    assert_eq!(row["last_status"], 200, "{row}");
     assert!(row.get("last_error").is_none(), "{row}");
     assert_eq!(callback_dead_letters(dir.path(), &delivery), 0);
+    assert_eq!(
+        deliverer.0.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the pump sends the redriven row once"
+    );
 
     let rows = audit_rows(&client, "completion_callback.redrive", &delivery).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["status"], "succeeded", "{rows:?}");
     assert_eq!(rows[0]["actor"], ACTOR, "{rows:?}");
     assert_replays(&client, &exec).await;
+}
+
+/// The delivery rows of `exec`, once the first row is in `state`.
+async fn wait_for_delivery_state(client: &TestClient, exec: &str, state: &str) -> Vec<Value> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let listed = get(client, &deliveries_path(exec)).await;
+        let rows = listed.body.as_array().cloned().unwrap_or_default();
+        if rows.first().is_some_and(|row| row["state"] == state) {
+            return rows;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the delivery never reached {state}: {listed:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
 }
 
 /// Mirrors `a_redrive_of_an_unknown_delivery_is_a_404_with_a_failed_audit_row`.
@@ -1260,7 +1325,8 @@ async fn an_unparseable_delivery_id_is_a_404_with_no_audit_row() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_dlq_replay_of_a_callback_dead_letter_redrives_its_delivery() {
     let dir = tempfile::tempdir().unwrap();
-    let client = plain_app(dir.path());
+    let deliverer = std::sync::Arc::new(Delivered::default());
+    let client = delivering_app(dir.path(), &deliverer);
     let exec = completed(&client, &json!({ "input": {} })).await;
     let delivery = seed_failed_delivery(dir.path(), &exec);
     let letter: String = raw(dir.path())
@@ -1278,7 +1344,13 @@ async fn the_dlq_replay_of_a_callback_dead_letter_redrives_its_delivery() {
     .await;
     assert_eq!(answer.status, 202, "{answer:?}");
     assert_eq!(answer.body["task_id"], delivery.as_str(), "{answer:?}");
-    let listed = get(&client, &deliveries_path(&exec)).await;
-    assert_eq!(listed.body[0]["state"], "PENDING", "{listed:?}");
+    // The replay makes the row due, and the pump sends it at its next turn.
+    let listed = wait_for_delivery_state(&client, &exec, "DELIVERED").await;
+    assert_eq!(listed[0]["attempt"], 2, "{listed:?}");
     assert_eq!(callback_dead_letters(dir.path(), &delivery), 0);
+    assert_eq!(
+        deliverer.0.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the pump sends the replayed row once"
+    );
 }
