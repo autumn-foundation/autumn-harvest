@@ -1370,8 +1370,9 @@ route. The `harvest_entity_state` table holds the latest state of each key
   - Workflow code passes caller data to `continue_as_new_as` for an entity
     type. Workflow code is trusted.
   - The SQLite worker gives every run an `Unknown` start source, so
-    `Entity::run` keeps every input. The store records a source for a batch,
-    a fork, a reset and a re-run only, and the worker does not read it.
+    `Entity::run` keeps every input. The store records the source of a start,
+    but the worker does not read it. See
+    [Starting a workflow](sqlite-backend.md#6-starting-a-workflow).
 - **Reads are not admin-gated.** The by-id query route
   `GET /workflows/by-id/{name}/{key}/query/harvest.entity.state` returns the
   full state. It is a read route like `GET /workflows/{id}`, and it is not
