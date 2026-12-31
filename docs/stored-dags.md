@@ -453,6 +453,18 @@ version, to make the command send one request.
 `harvest dag run` starts `harvest_stored_dag@<name>`. The run reads the
 active version when it starts.
 
+## Publish from Vantage
+
+With the `stored-dags` feature, Vantage has a **Stored DAGs** page at
+`ui/stored-dags`. Paste a JSON or YAML document and press **Check**. The
+check page shows the hash, the warnings and the graph, and writes nothing.
+**Publish** stores the version, and activates it when the box is checked.
+The page of each name lists its versions, with an activate button for each
+one, a rollback button and the activation log.
+
+The forms use the write and the audit of the API routes, with the source
+`ui`. They need an admin. See [Vantage UI](vantage-ui.md#stored-dags--stored-dags).
+
 ## From a `#[dag]`
 
 `StoredDagDocument::from_dag_info(&info)` exports a compiled DAG. The
@@ -463,7 +475,7 @@ Write the condition with `.when("<expression>")` on the builder instead.
 ## What is not here yet
 
 - Functions or loops in a template. A template only reads values.
-- A UI for the store.
+- A schedule form for a stored DAG in Vantage.
 - Signed documents and the retirement of old versions.
 - WASM activities and WASM workflows.
 - A San Mateo transport for `harvest_http`.

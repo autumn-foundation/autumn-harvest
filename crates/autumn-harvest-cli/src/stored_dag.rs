@@ -358,7 +358,7 @@ mod tests {
         path
     }
 
-    const YAML: &str = "name: sweep\nschema_version: 1\ndefault_queue: default\ntasks:\n  - id: sweep\n    activity: harvest_sql\n";
+    const YAML: &str = "name: sweep\nharvest_dag: 1\ndefault_queue: default\ntasks:\n  - id: sweep\n    activity: harvest_sql\n";
 
     #[test]
     fn a_yaml_document_is_sent_as_json() {

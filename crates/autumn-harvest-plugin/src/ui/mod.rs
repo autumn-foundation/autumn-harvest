@@ -21,6 +21,8 @@ mod schedule_backfill;
 mod schedule_drilldown;
 mod schedules;
 mod schedules_render;
+#[cfg(feature = "stored-dags")]
+mod stored_dags;
 mod style;
 #[cfg(test)]
 mod tests;
@@ -91,6 +93,8 @@ pub(crate) use schedule_drilldown::{
 };
 #[cfg(feature = "sqlite")]
 pub(crate) use schedules::{ScheduleBulkParams, ScheduleListParams};
+#[cfg(all(feature = "stored-dags", feature = "sqlite"))]
+pub(crate) use stored_dags::routes as stored_dag_ui_routes;
 #[cfg(feature = "sqlite")]
 pub(crate) use style::STYLE;
 #[cfg(feature = "sqlite")]

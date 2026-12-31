@@ -142,6 +142,7 @@ pub fn harvest_ui_router(api_state: HarvestApiState) -> Router<()> {
             "/admin/gates/{id}/lift",
             post(lift_gate_ui).route_layer(require_admin),
         )
+        .merge(stored_dag_pages(&api_state))
         // Issue #1802: outside `dev`, this gate refuses a form post with no
         // credential. A declared boundary, a scoped token, an admin session or
         // the opt-out admits it. The gate passes `GET`, `HEAD` and `OPTIONS`.
@@ -157,6 +158,17 @@ pub fn harvest_ui_router(api_state: HarvestApiState) -> Router<()> {
         .layer(axum::middleware::from_fn(
             crate::same_origin::require_same_origin,
         ))
+}
+
+/// The stored DAG pages, when the `stored-dags` feature is on.
+fn stored_dag_pages(api_state: &HarvestApiState) -> Router<()> {
+    #[cfg(feature = "stored-dags")]
+    return super::stored_dags::routes(api_state, "");
+    #[cfg(not(feature = "stored-dags"))]
+    {
+        let _ = api_state;
+        Router::new()
+    }
 }
 
 async fn index() -> axum::response::Redirect {

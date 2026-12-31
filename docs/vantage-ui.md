@@ -240,6 +240,27 @@ earlier shard is down, and a not-found result during an outage is a `503` rather
 **Out of scope (tracked elsewhere):** creating or editing schedules from the UI (#771),
 overdue-schedule detection (#696), recent-runs enrichment (#762).
 
+### Stored DAGs — `/stored-dags`
+
+The page needs the `stored-dags` feature of `autumn-harvest-plugin`. It
+lists the active version of each stored DAG and has an upload form. An
+operator puts a new DAG on a running deploy with no build and no restart.
+
+| Page | Job |
+|---|---|
+| `/stored-dags` | The active version of each name, and the upload form. |
+| `POST /stored-dags/check` | The check of a JSON or YAML upload: the hash, the warnings, the graph and the canonical document. It writes nothing. |
+| `POST /stored-dags/publish` | Publishes the checked document, and activates it when the box is checked. Admin only. |
+| `/stored-dags/{name}` | The versions of a name, an activate button for each one, the rollback button and the activation log. |
+| `/stored-dags/{name}/versions/{hash}` | One version: its graph and its document. |
+| `POST /stored-dags/{name}/activate`, `.../rollback` | Move the active pointer. Admin only. |
+
+The forms call the functions of the `/stored-dags` API routes. So a form
+runs the same check and the same write, and writes the same audit row,
+with the source `ui`. The publish and activate forms carry the active hash
+that the page read. If another operator moves the pointer first, the page
+shows the `409` of the API and nothing moves.
+
 ## Event label mapping
 
 Vantage translates raw `WorkflowEvent` type strings to friendlier labels:

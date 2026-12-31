@@ -204,3 +204,105 @@ async fn the_run_default_routes_accept_a_stored_dag_type() {
     .await;
     assert_eq!(status, 404);
 }
+
+/// A same-origin form post, as a browser sends it. Returns the status, the
+/// `Location` and the page text.
+async fn post_form(client: &TestClient, path: &str, body: &str) -> (u16, String, String) {
+    let response = client.post(path).form(body).send().await;
+    let location = response.header("location").unwrap_or_default().to_owned();
+    (response.status.as_u16(), location, response.text())
+}
+
+/// AC (issue #3286): Vantage on SQLite checks, publishes, activates and
+/// rolls back a stored DAG, and the next run by name follows each move.
+#[tokio::test(flavor = "multi_thread")]
+async fn vantage_publishes_and_activates_on_sqlite() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let client = app(dir.path());
+
+    let page = client.get("/harvest/ui/stored-dags").send().await;
+    assert_eq!(page.status.as_u16(), 200, "{}", page.text());
+    assert!(page.text().contains("No stored DAG has an active version."));
+
+    let yaml = "harvest_dag: 1\nname: sweep\ndefault_queue: default\ntasks:\n  - id: sweep\n    activity: sweep_v1\n";
+    let encoded = |text: &str| {
+        text.bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() {
+                    (byte as char).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect::<String>()
+    };
+    let (status, _, text) = post_form(
+        &client,
+        "/harvest/ui/stored-dags/check",
+        &format!("document={}", encoded(yaml)),
+    )
+    .await;
+    assert_eq!(status, 200, "{text}");
+    assert!(
+        text.contains("<svg") && text.contains("1 nodes in 1 levels"),
+        "{text}"
+    );
+
+    let (status, location, text) = post_form(
+        &client,
+        "/harvest/ui/stored-dags/publish",
+        &format!("document={}&activate=on&expected=", encoded(yaml)),
+    )
+    .await;
+    assert_eq!(status, 303, "{text}");
+    assert!(location.starts_with("sweep?flash="), "{location}");
+    let exec = start_by_name(&client, "ui-v1").await;
+    assert!(
+        wait_output(&client, &exec)
+            .await
+            .to_string()
+            .contains("\"v1\"")
+    );
+
+    let (status, body) = post(
+        &client,
+        "/harvest/stored-dags",
+        &json!({ "document": sweep("sweep_v2") }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let v2 = body["hash"].as_str().expect("hash").to_owned();
+    let (_, versions) = get(&client, "/harvest/stored-dags/sweep").await;
+    let v1 = versions["active"].as_str().expect("active").to_owned();
+
+    let page = client.get("/harvest/ui/stored-dags/sweep").send().await;
+    assert_eq!(page.status.as_u16(), 200);
+    assert!(page.text().contains(&v2) && page.text().contains("ACTIVE"));
+
+    let (status, _, text) = post_form(
+        &client,
+        "/harvest/ui/stored-dags/sweep/activate",
+        &format!("hash={v2}&expected={v1}"),
+    )
+    .await;
+    assert_eq!(status, 303, "{text}");
+    let exec = start_by_name(&client, "ui-v2").await;
+    assert!(
+        wait_output(&client, &exec)
+            .await
+            .to_string()
+            .contains("\"v2\"")
+    );
+
+    let (status, _, text) = post_form(&client, "/harvest/ui/stored-dags/sweep/rollback", "").await;
+    assert_eq!(status, 303, "{text}");
+    let (_, versions) = get(&client, "/harvest/stored-dags/sweep").await;
+    assert_eq!(versions["active"], json!(v1));
+
+    // The tenant routes do not serve the global store.
+    let page = client
+        .get("/harvest/tenants/acme/ui/stored-dags")
+        .send()
+        .await;
+    assert_ne!(page.status.as_u16(), 200, "{}", page.text());
+}

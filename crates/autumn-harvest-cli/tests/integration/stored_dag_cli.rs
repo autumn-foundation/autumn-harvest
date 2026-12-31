@@ -7,7 +7,7 @@ use serde_json::json;
 
 const SWEEP_YAML: &str = "\
 name: sweep
-schema_version: 1
+harvest_dag: 1
 default_queue: default
 tasks:
   - id: purge

@@ -101,7 +101,7 @@ sqlite = ["autumn-web/sqlite", "dep:autumn-harvest-sqlite", "autumn-harvest-agen
 # Stored DAGs (issue #3269): the `/stored-dags` routes, the trampoline
 # workflow and the resolve activity. Rhai links `smartstring`, so the feature
 # is off by default. Without it, each `/stored-dags` route answers 404.
-stored-dags = ["autumn-harvest/stored-dags", "autumn-harvest-sqlite?/stored-dags"]
+stored-dags = ["autumn-harvest/stored-dags", "autumn-harvest-sqlite?/stored-dags", "dep:serde-saphyr"]
 
 
 [dependencies]
@@ -116,6 +116,9 @@ tokio = { workspace = true }
 tokio-util = { version = "0.7", features = ["rt"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The stored DAG pages read a YAML upload (issue #3286). The workspace
+# lockfile already has it through autumn-web.
+serde-saphyr = { version = "2.0.0", optional = true }
 toml = { workspace = true }
 uuid = { workspace = true }
 jiff = { workspace = true }
