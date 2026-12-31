@@ -281,6 +281,7 @@ linux        autumn-harvest         integration                      -          
 linux        autumn-harvest         integration                      -                          standalone_activity_overhead_perf
 linux        autumn-harvest         integration                      -                          start_duplicate_codec_failure_tests
 linux        autumn-harvest         integration                      -                          start_idempotency_tests
+linux        autumn-harvest         integration                      -                          start_pipeline_db_tests
 linux        autumn-harvest         integration                      -                          start_source_tests
 linux        autumn-harvest         integration                      -                          sticky_default_tests
 linux        autumn-harvest         integration                      -                          sticky_routing_tests
@@ -523,5 +524,6 @@ linuxpart    autumn-harvest         integration                      -          
 linuxpart    autumn-harvest         integration                      -                          retention_archive_codec_tests
 linuxpart    autumn-harvest         integration                      -                          retention_overrides_tests
 linuxpart    autumn-harvest         integration                      -                          retention_summary_tests
+linuxpart    autumn-harvest         integration                      -                          start_pipeline_db_tests
 linuxpart    autumn-harvest         integration                      -                          workflow_retry_tests
 linuxpart    autumn-harvest         integration                      testing                    decision_boundary_db_tests

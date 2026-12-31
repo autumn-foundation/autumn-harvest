@@ -135,12 +135,7 @@ use WorkflowState::{
 /// not listed either.
 pub const TRANSITIONS: &[Transition] = &[
     // ── Row inserts ─────────────────────────────────────────────────────────
-    t(
-        None,
-        Running,
-        "execution/start.rs",
-        "start_or_load_workflow_execution_collect_with_codecs_and_quota_override",
-    ),
+    t(None, Running, "execution/start_pipeline.rs", "insert_run"),
     t(None, Running, "execution/replace.rs", "replace_execution"),
     t(
         None,

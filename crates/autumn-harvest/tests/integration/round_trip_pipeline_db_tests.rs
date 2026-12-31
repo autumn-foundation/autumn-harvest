@@ -294,8 +294,8 @@ async fn fail(conn: &mut AsyncPgConnection, fx: &Fixture) {
 /// arrives before the first reply goes back. So a client message that follows
 /// a reply starts a new round trip. It counts its first connection only. The
 /// connections of a notify sender run beside it.
-struct CountingProxy {
-    url: String,
+pub struct CountingProxy {
+    pub url: String,
     round_trips: Arc<AtomicUsize>,
     transactions: Transactions,
 }
@@ -308,7 +308,7 @@ type Transactions = Arc<Mutex<Vec<(usize, String)>>>;
 const HOLD: Duration = Duration::from_millis(40);
 
 impl CountingProxy {
-    async fn before(url: &str) -> Self {
+    pub async fn before(url: &str) -> Self {
         let (scheme, rest) = url.split_once("://").expect("a URL");
         let (login, rest) = rest.rsplit_once('@').expect("a login");
         let (server, database) = rest.split_once('/').expect("a database");
@@ -352,7 +352,7 @@ impl CountingProxy {
     }
 
     /// The round trips of `work`.
-    async fn count<T>(&self, work: impl Future<Output = T>) -> usize {
+    pub async fn count<T>(&self, work: impl Future<Output = T>) -> usize {
         self.round_trips.store(0, Ordering::SeqCst);
         work.await;
         self.round_trips.load(Ordering::SeqCst)
@@ -663,6 +663,35 @@ async fn a_failed_begin_is_reported_and_leaves_a_working_connection() {
     insert_probe(&mut conn).await;
     finish(&mut conn, Ok(())).await.expect("commit");
     assert_eq!(probe_rows(&mut conn).await, 1);
+}
+
+/// A `SAVEPOINT` can fail too. The names of savepoints repeat, so a rollback
+/// would then find an older one and revive the failed outer transaction. The
+/// check must leave that transaction failed, as `conn.transaction` does.
+#[tokio::test]
+async fn a_failed_savepoint_does_not_revive_the_outer_transaction() {
+    let db = database().await;
+    let mut conn = connect(&db.url).await;
+    probe_table(&mut conn).await;
+    open(&mut conn).await;
+    // The first savepoint leaves its name behind.
+    open(&mut conn).await;
+    discard(&mut conn).await.expect("roll back the savepoint");
+    insert_probe(&mut conn).await;
+
+    let begin = TxStart::open_with_sql_for_test(&mut conn, "SELECT 1/0").expect("open");
+    let reply = begin.send(&conn).await;
+    let error = begin
+        .check(&mut conn, reply)
+        .await
+        .expect_err("no savepoint");
+    assert!(error.to_string().contains("division by zero"), "{error}");
+
+    let late = conn.batch_execute("SELECT 1").await;
+    assert!(late.is_err(), "the outer transaction must stay failed");
+    discard(&mut conn).await.expect("roll back");
+    assert!(no_open_transaction(&mut conn));
+    assert_eq!(probe_rows(&mut conn).await, 0);
 }
 
 /// A future that is dropped in the pipeline leaves the depth open. The pool

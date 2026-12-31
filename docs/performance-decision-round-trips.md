@@ -159,6 +159,9 @@ The functions that send these statements, for the
 * **The claim takes four round trips.** Its writes depend on a row that the
   claim statement finds, so the rechecks follow it.
 * **`COMMIT` keeps its own round trip.** See rule 3.
+* **The start of a workflow kept its old form here.** A
+  [later change](performance-workflow-start-round-trips.md) cut it to three
+  round trips.
 * **SQLite does not change.** It runs in the process of the worker, so it has
   no round trip.
 

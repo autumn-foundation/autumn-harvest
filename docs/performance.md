@@ -87,6 +87,11 @@ saturated-activity gate.
   A terminal decision took 16, an activity completion 9. A default worker
   gains 1.55 times at 1 ms of round trip and 1.20 times on loopback. See
   [three round trips](performance-decision-round-trips.md).
+* **A fresh workflow start takes three round trips too.** It took 8, and 10
+  with the admission gate. Its insert has one text now, so it stays prepared.
+  One connection starts 2.39 times as many workflows at 1 ms of round trip,
+  and 1.45 times as many on loopback. With the gate, the ratios are 3.02 and
+  1.82. See [the workflow start](performance-workflow-start-round-trips.md).
 * **One claim takes every free slot, up to eight, and a second claim loop
   runs on demand.** Two loops used to split one batch into two statements. A
   short read of new events also keeps its cached plan now. A default
@@ -3353,6 +3358,11 @@ standalone note rather than part of the claim-path attribution table above:
   pipeline (round trips of a terminal decision 16 to 3, an activity
   completion 9 to 3, an activity start 7 to 3, a scheduling decision 6 to 3,
   statement log behind a delay proxy).
+* [`docs/performance-workflow-start-round-trips.md`](performance-workflow-start-round-trips.md)
+  — each statement of a workflow start waited for the reply of the one
+  before, and the server planned the start insert each time. A start of a free
+  key now sends its three inserts at once (round trips 8 to 3, and 10 to 3
+  with the admission gate, statement log behind a delay proxy).
 * [`docs/performance-worker-task-stats-prune.md`](performance-worker-task-stats-prune.md)
   — each worker heartbeat ran `prune_worker_task_stats` as a sequential scan
   that parsed every cohort key. The prune now states the retention bound that

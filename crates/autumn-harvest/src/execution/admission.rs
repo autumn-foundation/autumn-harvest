@@ -2,6 +2,7 @@
 
 use diesel_async::AsyncPgConnection;
 
+use super::params::StartWorkflowParams;
 use crate::error::HarvestError;
 use crate::error::HarvestResult;
 use crate::types::ExecutionId;
@@ -137,6 +138,38 @@ pub struct PendingSupersede<'a> {
     pub(crate) self_exec_id: ExecutionId,
 }
 
+/// The policy and the key that [`enforce_quota_admission`] enforces.
+///
+/// `None` means that it sends no statement and admits.
+pub(super) fn applicable_quota(
+    quota_policy: Option<crate::quota::QuotaPolicy>,
+    quota_key: Option<&str>,
+) -> Option<(crate::quota::QuotaPolicy, &str)> {
+    let policy = quota_policy.filter(crate::quota::QuotaPolicy::has_any_cap)?;
+    Some((policy, quota_key?))
+}
+
+/// Refuse a start whose input is over the cap of the request (issue #252).
+///
+/// Only a start that creates a run asks. A duplicate resolves against the run
+/// that exists, and it does not read the input.
+pub(super) fn refuse_input_over_cap(request: &StartWorkflowParams<'_>) -> HarvestResult<()> {
+    if request.max_workflow_input_bytes == 0 {
+        return Ok(());
+    }
+    let observed = serde_json::to_string(&request.input).map_or(0, |s| s.len() as u64);
+    if observed <= request.max_workflow_input_bytes {
+        return Ok(());
+    }
+    Err(HarvestError::PayloadTooLarge {
+        kind: crate::error::PayloadKind::WorkflowInput,
+        observed_bytes: observed,
+        cap_bytes: request.max_workflow_input_bytes,
+        workflow_type: request.workflow_name.to_string(),
+        activity_name: None,
+    })
+}
+
 /// Enforce the declared per-tenant resource quota (issue #946) against a
 /// row this transaction just inserted, before its `WorkflowStarted` event is
 /// appended.
@@ -209,13 +242,7 @@ pub async fn enforce_quota_admission(
     pending_supersede: Option<PendingSupersede<'_>>,
     self_exec_id: ExecutionId,
 ) -> HarvestResult<Vec<uuid::Uuid>> {
-    let Some(policy) = quota_policy else {
-        return Ok(Vec::new());
-    };
-    if !policy.has_any_cap() {
-        return Ok(Vec::new());
-    }
-    let Some(key) = quota_key else {
+    let Some((policy, key)) = applicable_quota(quota_policy, quota_key) else {
         return Ok(Vec::new());
     };
     // The operator override of the caps applies here (issue #2408). Every

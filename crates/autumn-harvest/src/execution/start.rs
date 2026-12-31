@@ -4,7 +4,6 @@ use diesel::ExpressionMethods;
 use diesel::OptionalExtension;
 use diesel::QueryDsl;
 use diesel::SelectableHelper;
-use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use jiff::Timestamp;
@@ -13,6 +12,7 @@ use uuid::Uuid;
 use super::admission::PendingSupersede;
 use super::admission::admit_fresh_start;
 use super::admission::enforce_quota_admission;
+use super::admission::refuse_input_over_cap;
 use super::cancel::cancel_workflow_execution_collect_now;
 use super::cancel::inline_cancel;
 use super::lookup::try_load_by_key;
@@ -25,6 +25,7 @@ use super::params::emit_start_cancel_metrics;
 use super::params::refuse_other_tenant;
 use super::replace::replace_execution;
 use super::replace::run_latest_wins_supersede;
+use super::start_pipeline;
 use super::start_variants::ActiveConflictBehavior;
 use super::start_variants::effective_active_conflict_behavior;
 use super::start_variants::is_active_conflict_state;
@@ -32,7 +33,6 @@ use super::start_variants::start_will_create_new_execution;
 use super::unfinished_handlers::check_and_report_unfinished_handlers_batch;
 use super::update_with_start::resolve_carryover;
 use super::with_start::load_workflow_execution_by_key_for_update;
-use super::with_start::lock_execution_admission;
 use super::with_start::try_load_active_execution_for_update;
 use crate::build_routing;
 use crate::completion_trigger::DeferredTriggerStart;
@@ -47,8 +47,17 @@ use crate::queue::EnqueueParams;
 use crate::queue::TaskType;
 use crate::schema::harvest_workflow_executions;
 use crate::store;
+use crate::tx_pipeline;
 use crate::types::ExecutionId;
 use crate::types::WorkflowIdReusePolicy;
+
+/// A start, and the follow-ups that its caller runs after the commit.
+type StartOutcome = (
+    StartedWorkflowExecution,
+    Vec<DeferredTriggerStart>,
+    Vec<crate::execution::DeferredCheck>,
+    Vec<StartCancelledRun>,
+);
 
 /// Start a workflow execution or load the existing one, returning both the result
 /// and any deferred completion-trigger starts **without spawning them**.
@@ -101,7 +110,8 @@ use crate::types::WorkflowIdReusePolicy;
 /// [`try_load_active_execution_for_update`] locks the prior at the top of the
 /// start transaction. Its state feeds [`start_will_create_new_execution`]. The
 /// gate applies iff a new execution will be created. An idempotent ATTACH
-/// admits nothing and is never gated.
+/// admits nothing and is never gated. A start of a free key has no prior to
+/// lock, so the probe of `start_pipeline` takes the place of that read.
 ///
 /// `TerminateIfRunning` always creates. So the gate applies ONCE, unlocked (a
 /// constant decision), *before* the pre-check cancellation. A blocked start
@@ -137,12 +147,7 @@ pub async fn start_or_load_workflow_execution_collect(
     reject_fresh_if_debounced: bool,
     metrics: Option<&(dyn crate::telemetry::MetricsRecorder + Send + Sync)>,
     gate: Option<crate::admission_gate::GateMode>,
-) -> HarvestResult<(
-    StartedWorkflowExecution,
-    Vec<DeferredTriggerStart>,
-    Vec<crate::execution::DeferredCheck>,
-    Vec<StartCancelledRun>,
-)> {
+) -> HarvestResult<StartOutcome> {
     start_or_load_workflow_execution_collect_with_codecs(
         conn,
         request,
@@ -170,12 +175,7 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs(
     metrics: Option<&(dyn crate::telemetry::MetricsRecorder + Send + Sync)>,
     gate: Option<crate::admission_gate::GateMode>,
     codecs: &crate::payload_codec::PayloadCodecs,
-) -> HarvestResult<(
-    StartedWorkflowExecution,
-    Vec<DeferredTriggerStart>,
-    Vec<crate::execution::DeferredCheck>,
-    Vec<StartCancelledRun>,
-)> {
+) -> HarvestResult<StartOutcome> {
     start_or_load_workflow_execution_collect_with_codecs_and_quota_override(
         conn,
         request,
@@ -220,12 +220,7 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
     gate: Option<crate::admission_gate::GateMode>,
     quota_key_input_override: Option<&serde_json::Value>,
     codecs: &crate::payload_codec::PayloadCodecs,
-) -> HarvestResult<(
-    StartedWorkflowExecution,
-    Vec<DeferredTriggerStart>,
-    Vec<crate::execution::DeferredCheck>,
-    Vec<StartCancelledRun>,
-)> {
+) -> HarvestResult<StartOutcome> {
     let exec_id = request.exec_id;
     let shard_id_value = request.shard_id();
 
@@ -296,14 +291,6 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
     } else {
         now
     };
-
-    // Look up the active build policy for this queue. If a policy exists, new
-    // executions are stamped with its build_id so workers can enforce routing.
-    // Resolved *before* the TerminateIfRunning pre-check so a build-policy DB
-    // error returns without leaving a committed pre-check cancellation whose
-    // follow-up starts would be lost.
-    let policy = build_routing::get_build_policy(conn, request.queue_name).await?;
-    let assigned_build = policy.map(|p| p.resolve_assigned_build(exec_id));
 
     // Resolve the declared per-tenant quota policy (issue #946) from the
     // process-global workflow metadata mirror. `concurrency`/`sla`/`retry_policy`
@@ -414,9 +401,7 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
     // a later rollback of that outer transaction could orphan. They are
     // appended to the returned deferred list, so the caller spawns them only
     // after its outer commit.
-    let mut pre_check_deferred: Vec<DeferredTriggerStart> = Vec::new();
-    let mut deferred_checks: Vec<crate::execution::DeferredCheck> = Vec::new();
-    let mut pre_check_cancel_metrics: Vec<StartCancelledRun> = Vec::new();
+    let mut pre_check = PreCheckCancel::default();
 
     // Effective active-prior behavior from the two orthogonal axes (issue #685).
     // `terminate_via_pre_check` is the ONE case whose create-vs-attach decision
@@ -437,6 +422,18 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
         effective_active_conflict_behavior(request.reuse_policy, request.conflict_policy);
     let terminate_via_pre_check = request.reuse_policy == WorkflowIdReusePolicy::TerminateIfRunning
         && effective_conflict == ActiveConflictBehavior::Terminate;
+
+    // Look up the active build policy for this queue. If a policy exists, new
+    // executions are stamped with its build_id so workers can enforce routing.
+    // Resolved *before* the TerminateIfRunning pre-check so a build-policy DB
+    // error returns without leaving a committed pre-check cancellation whose
+    // follow-up starts would be lost. Every other start has no pre-check. It
+    // reads the policy in the first round trip of its transaction instead.
+    let early_policy = if terminate_via_pre_check {
+        build_routing::get_build_policy(conn, request.queue_name).await?
+    } else {
+        None
+    };
 
     // POINT 1 (issue #618, PR #1014): `terminate_via_pre_check` ALWAYS creates a
     // replacement (state-independent). So its `will_create` is a constant `true`,
@@ -535,16 +532,32 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
         .await
         {
             Ok((_cancelled, mut deferred, mut checks, metrics_opt)) => {
-                pre_check_deferred.append(&mut deferred);
-                deferred_checks.append(&mut checks);
+                pre_check.deferred.append(&mut deferred);
+                pre_check.checks.append(&mut checks);
                 if let Some((wf_name, q_name)) = metrics_opt {
-                    pre_check_cancel_metrics.push(StartCancelledRun::terminated(wf_name, q_name));
+                    pre_check
+                        .cancelled
+                        .push(StartCancelledRun::terminated(wf_name, q_name));
                 }
             }
             Err(HarvestError::Config(_)) => {}
             Err(e) => return Err(e),
         }
     }
+
+    // The transaction is open from here to `finish`. No `?` can stand between
+    // the two, because an early return would leave it open.
+    let opened = match start_pipeline::open(conn, &request, !terminate_via_pre_check).await {
+        Ok(opened) => opened,
+        Err(error) => {
+            pre_check.settle(conn, in_outer_transaction, metrics).await;
+            return Err(error);
+        }
+    };
+    let assigned_build = opened
+        .policy
+        .or(early_policy)
+        .map(|p| p.resolve_assigned_build(exec_id));
 
     // The server-side ceiling caps the per-call timeout before the deadline is
     // computed. So callers cannot request arbitrarily long SLA windows, even
@@ -677,32 +690,63 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
         enqueue.scheduled_at = target_start_time;
     }
 
-    let main_result = Box::pin(conn.transaction::<(
-        StartedWorkflowExecution,
-        Vec<DeferredTriggerStart>,
-        Vec<crate::execution::DeferredCheck>,
-        Vec<StartCancelledRun>,
-    ), HarvestError, _>(async |conn| {
-        let row = row;
-        let enqueue = enqueue;
-        let mut encode_failure = encode_failure;
-        let quota_key = quota_key.clone();
-        // `gate`, `metrics`, `shard_id_value`, `quota_policy`, and
-        // `quota_enforcement_policy` (issue #946) are all `Copy`, so the
-        // `async |conn|` closure captures them directly from the enclosing
-        // function's environment.
-        let mut tx_deferred_checks = Vec::new();
+    // A fresh start of a free key with no extra read between its inserts sends
+    // the three of them in one round trip.
+    if opened.vacant
+        && !reject_fresh_if_debounced
+        && encode_failure.is_none()
+        && start_pipeline::is_plain(
+            &request,
+            now,
+            quota_enforcement_policy,
+            quota_key.as_deref(),
+        )
+    {
+        let events = [started_event(&request, target_start_time, (None, None))];
+        let fresh = start_pipeline::FreshStart {
+            row: &row,
+            events: &events,
+            task: &enqueue,
+        };
+        // POINT 1 above gated `terminate_via_pre_check` already. The probe
+        // took the place of the locked read of a prior run: there is none to
+        // lock. A run that appears after it makes the insert write nothing,
+        // and the sequential form below then gates the start again.
+        let admit = || match gate {
+            Some(mode) if !terminate_via_pre_check => admit_fresh_start(
+                mode,
+                metrics,
+                request.workflow_name,
+                request.queue_name,
+                shard_id_value,
+                request.owner,
+            ),
+            _ => Ok(()),
+        };
+        match Box::pin(fresh.send(conn, &request, codecs, admit)).await {
+            start_pipeline::Attempt::Ended(Ok(started)) => {
+                // No run was replaced or superseded, so only the pre-check has
+                // follow-ups.
+                return Ok((
+                    started,
+                    pre_check.deferred,
+                    pre_check.checks,
+                    pre_check.cancelled,
+                ));
+            }
+            start_pipeline::Attempt::Ended(Err(error)) => {
+                pre_check.settle(conn, in_outer_transaction, metrics).await;
+                return Err(error);
+            }
+            start_pipeline::Attempt::Undecided => {}
+        }
+    }
 
-        // Serialize this whole admission decision against every other start
-        // racing the same business key (issue #948). Taken unconditionally,
-        // before any occupant read. The occupant check below, the reconciled-seal
-        // lookup, and the fresh `INSERT`, are then all atomic. A concurrent
-        // transaction deciding the same key cannot interleave with any of
-        // them. The active-uniqueness index alone does not serialize that,
-        // because a reconciled seal is deliberately excluded from it. See
-        // `lock_execution_admission`'s own doc comment for the race this
-        // closes.
-        lock_execution_admission(conn, request.workflow_name, request.workflow_id).await?;
+    // The sequential form. The transaction is open, and it holds the admission
+    // lock of the key.
+    let body: HarvestResult<StartOutcome> = Box::pin(async {
+        let mut encode_failure = encode_failure;
+        let mut tx_deferred_checks = Vec::new();
 
         // `RejectDuplicate` must refuse against a reconciled `MIGRATED`
         // seal. `AllowDuplicateFailedOnly` must attach to one whose live
@@ -817,7 +861,7 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
                         let mut attached_seal = seal;
                         attached_seal.state = attached_seal.effective_terminal_state().to_string();
                         return Ok((
-                            StartedWorkflowExecution::from_row(attached_seal, false),
+                            StartedWorkflowExecution::attached(attached_seal),
                             Vec::new(),
                             tx_deferred_checks,
                             Vec::new(),
@@ -891,13 +935,6 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
             }
         }
 
-        // `on_conflict_do_nothing()` (no explicit target) lets Postgres
-        // arbitrate against the partial unique index from the continue-as-new
-        // migration. That index only enforces uniqueness on rows whose state
-        // is not sealed (`CONTINUED_AS_NEW` or `TERMINATED`). A previously
-        // sealed continue-as-new chain or reset
-        // source therefore does not block reusing the same
-        // (workflow_name, workflow_id).
         let inserted = if encode_failure.is_some() {
             // The row holds a placeholder, so probe instead of insert. The
             // probe sees what the unique index would reject. With no
@@ -914,22 +951,10 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
             }
             None
         } else {
-            diesel::insert_into(harvest_workflow_executions::table)
-                .values(&row)
-                .on_conflict_do_nothing()
-                .returning(WorkflowExecution::as_returning())
-                // Not marked with `cache_prepared` (issue #2651). Each `None`
-                // of the row renders `DEFAULT`, and the caller of a start
-                // chooses most of the 28 options. So this insert has one text
-                // for each option set. A cached text costs each connection
-                // about 150 KB, and nothing evicts it.
-                .get_result(conn)
-                .await
-                .optional()
-                .map_err(database_error)?
+            start_pipeline::insert_run(conn, &row).await?
         };
 
-        if let Some(execution) = inserted {
+        if let Some(started) = inserted {
             // Atomic debounce gate: this INSERT is a fresh start. A debounced
             // workflow that must go through debounce admission rolls it back
             // and signals the caller. There is no TOCTOU: the decision is made
@@ -947,18 +972,7 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
             }
             // Enforce the input cap only on the fresh-insert path. Duplicates
             // never reach here so the reuse-policy outcome is unaffected.
-            if request.max_workflow_input_bytes > 0 {
-                let observed = serde_json::to_string(&request.input).map_or(0, |s| s.len() as u64);
-                if observed > request.max_workflow_input_bytes {
-                    return Err(crate::error::HarvestError::PayloadTooLarge {
-                        kind: crate::error::PayloadKind::WorkflowInput,
-                        observed_bytes: observed,
-                        cap_bytes: request.max_workflow_input_bytes,
-                        workflow_type: request.workflow_name.to_string(),
-                        activity_name: None,
-                    });
-                }
-            }
+            refuse_input_over_cap(&request)?;
             // Quota admission counts every non-terminal row on the key
             // (issue #1228, Finding 1). That count includes an incumbent
             // the `cancel_running` supersede pass below is about to cancel.
@@ -1025,7 +1039,7 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
             // row. Excludes the new row (`id != exec_id`) as a safety
             // guard. The new row has state RUNNING, not COMPLETED, so it can
             // never match. The explicit exclusion is defensive.
-            let (carryover_result, carryover_error) = if let Some(sched_id) = request.schedule_id {
+            let carryover = if let Some(sched_id) = request.schedule_id {
                 resolve_carryover(
                     conn,
                     sched_id,
@@ -1037,13 +1051,7 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
             } else {
                 (None, None)
             };
-            let started_event = WorkflowEvent::WorkflowStarted {
-                input: request.input.to_value(),
-                timestamp: target_start_time,
-                last_completion_result: carryover_result,
-                last_error: carryover_error,
-                scheduled_time: request.scheduled_for,
-            };
+            let started_event = started_event(&request, target_start_time, carryover);
             store::append_events_with_codecs(conn, exec_id, &[started_event], 0, codecs).await?;
             queue::enqueue(conn, &enqueue).await?;
 
@@ -1057,7 +1065,6 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
             // "later-admitted run wins" a function of admission order rather
             // than wall-clock. It re-acquires the SAME per-key lock the dry-run
             // credit above already took, so this never contends with itself.
-            let started = StartedWorkflowExecution::from_row(execution, true);
             let (tx_cancel_metrics, supersede_deferred) = run_latest_wins_supersede(
                 conn,
                 &request,
@@ -1179,7 +1186,7 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
                 // Return the existing running/paused execution unchanged —
                 // no new WorkflowStarted event, no task enqueued, no cancel.
                 ActiveConflictBehavior::Attach => Ok((
-                    StartedWorkflowExecution::from_row(existing, false),
+                    StartedWorkflowExecution::attached(existing),
                     Vec::new(),
                     tx_deferred_checks,
                     Vec::new(),
@@ -1307,7 +1314,7 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
             // to the pre-#685 behavior.
             match request.reuse_policy {
                 WorkflowIdReusePolicy::AllowDuplicate => Ok((
-                    StartedWorkflowExecution::from_row(existing, false),
+                    StartedWorkflowExecution::attached(existing),
                     Vec::new(),
                     tx_deferred_checks,
                     Vec::new(),
@@ -1373,7 +1380,7 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
                             // terminal state: return the existing execution
                             // unchanged.
                             Ok((
-                                StartedWorkflowExecution::from_row(existing, false),
+                                StartedWorkflowExecution::attached(existing),
                                 Vec::new(),
                                 tx_deferred_checks,
                                 Vec::new(),
@@ -1427,10 +1434,9 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
                 }
             }
         }
-    }))
+    })
     .await;
-
-    let mut cancel_metrics = pre_check_cancel_metrics;
+    let main_result = tx_pipeline::finish(conn, body).await;
 
     match main_result {
         Ok((
@@ -1442,35 +1448,71 @@ pub async fn start_or_load_workflow_execution_collect_with_codecs_and_quota_over
             // Spawn order: the pre-check cancellation's follow-ups first, then the
             // start's own deferred follow-ups — all returned for the caller to spawn
             // after its outer commit.
-            pre_check_deferred.append(&mut deferred_starts);
-            deferred_checks.append(&mut trans_deferred_checks);
-            cancel_metrics.append(&mut trans_cancel_metrics);
+            pre_check.deferred.append(&mut deferred_starts);
+            pre_check.checks.append(&mut trans_deferred_checks);
+            pre_check.cancelled.append(&mut trans_cancel_metrics);
             Ok((
                 cancel_result,
-                pre_check_deferred,
-                deferred_checks,
-                cancel_metrics,
+                pre_check.deferred,
+                pre_check.checks,
+                pre_check.cancelled,
             ))
         }
         Err(e) => {
-            // The replacement start failed. A TerminateIfRunning pre-check cancel may
-            // already be durable (Transaction 1 committed). For a top-level caller,
-            // spawn its follow-ups now: the cancellation is permanent even though no
-            // new run started. For a caller inside an outer transaction, that
-            // transaction rolls the cancellation back. So suppress the spawn and let
-            // the caller's rollback revert everything.
-            if !in_outer_transaction {
-                for start in pre_check_deferred {
-                    start.spawn();
-                }
-                let _ = check_and_report_unfinished_handlers_batch(conn, &deferred_checks, metrics)
-                    .await;
-                if let Some(m) = metrics {
-                    emit_start_cancel_metrics(m, &cancel_metrics);
-                }
-            }
+            pre_check.settle(conn, in_outer_transaction, metrics).await;
             Err(e)
         }
+    }
+}
+
+/// The follow-ups of a `TerminateIfRunning` pre-check cancellation.
+#[derive(Default)]
+struct PreCheckCancel {
+    deferred: Vec<DeferredTriggerStart>,
+    checks: Vec<crate::execution::DeferredCheck>,
+    cancelled: Vec<StartCancelledRun>,
+}
+
+impl PreCheckCancel {
+    /// Run the follow-ups of a start that failed after its pre-check.
+    ///
+    /// The pre-check cancel may already be durable (Transaction 1 committed).
+    /// For a top-level caller, spawn its follow-ups now: the cancellation is
+    /// permanent even though no new run started. For a caller inside an outer
+    /// transaction, that transaction rolls the cancellation back. So suppress
+    /// the spawn and let the caller's rollback revert everything.
+    async fn settle(
+        self,
+        conn: &mut AsyncPgConnection,
+        in_outer_transaction: bool,
+        metrics: Option<&(dyn crate::telemetry::MetricsRecorder + Send + Sync)>,
+    ) {
+        if in_outer_transaction {
+            return;
+        }
+        for start in self.deferred {
+            start.spawn();
+        }
+        let _ = check_and_report_unfinished_handlers_batch(conn, &self.checks, metrics).await;
+        if let Some(m) = metrics {
+            emit_start_cancel_metrics(m, &self.cancelled);
+        }
+    }
+}
+
+/// The first event of a run. `carryover` is the last completion result and the
+/// last error of its schedule.
+fn started_event(
+    request: &StartWorkflowParams<'_>,
+    timestamp: Timestamp,
+    carryover: (Option<serde_json::Value>, Option<String>),
+) -> WorkflowEvent {
+    WorkflowEvent::WorkflowStarted {
+        input: request.input.to_value(),
+        timestamp,
+        last_completion_result: carryover.0,
+        last_error: carryover.1,
+        scheduled_time: request.scheduled_for,
     }
 }
 

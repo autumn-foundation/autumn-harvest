@@ -489,6 +489,8 @@ mod start_duplicate_codec_failure_tests;
 #[cfg(feature = "db")]
 mod start_idempotency_tests;
 #[cfg(feature = "db")]
+mod start_pipeline_db_tests;
+#[cfg(feature = "db")]
 mod start_source_tests;
 #[cfg(feature = "db")]
 mod sticky_default_tests;

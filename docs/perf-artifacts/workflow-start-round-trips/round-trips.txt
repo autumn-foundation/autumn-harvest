@@ -1,0 +1,94 @@
+== plain, before
+starts 12 median 8 min 8 max 8
+* bind SELECT id, queue_name, build_id, deployment_name, created_at, updated_at, target_build_id,
+  execute SELECT id, queue_name, build_id, deployment_name, created_at, updated_at, target_build_id,
+* statement BEGIN
+* bind SELECT pg_advisory_xact_lock(hashtext($1)::bigint)
+  execute SELECT pg_advisory_xact_lock(hashtext($1)::bigint)
+* parse INSERT INTO "harvest_workflow_executions" ("id", "workflow_name", "workflow_id", "shard_id
+* bind INSERT INTO "harvest_workflow_executions" ("id", "workflow_name", "workflow_id", "shard_id
+  execute INSERT INTO "harvest_workflow_executions" ("id", "workflow_name", "workflow_id", "shard_id
+* bind INSERT INTO "harvest_events" ("workflow_exec_id", "event_id", "event_type", "event_data") 
+  execute INSERT INTO "harvest_events" ("workflow_exec_id", "event_id", "event_type", "event_data") 
+* bind INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "ac
+  execute INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "ac
+* statement COMMIT
+== plain, after
+starts 31 median 3 min 3 max 3
+* statement BEGIN
+  bind SELECT id, queue_name, build_id, deployment_name, created_at, updated_at, target_build_id,
+  execute SELECT id, queue_name, build_id, deployment_name, created_at, updated_at, target_build_id,
+  bind SELECT pg_advisory_xact_lock(hashtext($1)::bigint)
+  execute SELECT pg_advisory_xact_lock(hashtext($1)::bigint)
+  bind SELECT CASE WHEN EXISTS ( SELECT 1 FROM harvest_workflow_executions WHERE workflow_name = 
+  execute SELECT CASE WHEN EXISTS ( SELECT 1 FROM harvest_workflow_executions WHERE workflow_name = 
+* bind INSERT INTO "harvest_workflow_executions" ("id", "workflow_name", "workflow_id", "shard_id
+  execute INSERT INTO "harvest_workflow_executions" ("id", "workflow_name", "workflow_id", "shard_id
+  bind INSERT INTO "harvest_events" ("workflow_exec_id", "event_id", "event_type", "event_data") 
+  execute INSERT INTO "harvest_events" ("workflow_exec_id", "event_id", "event_type", "event_data") 
+  bind INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "ac
+  execute INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "ac
+* statement COMMIT
+== gated, before
+starts 10 median 10 min 10 max 10
+* bind SELECT id, queue_name, build_id, deployment_name, created_at, updated_at, target_build_id,
+  execute SELECT id, queue_name, build_id, deployment_name, created_at, updated_at, target_build_id,
+* statement BEGIN
+* bind SELECT pg_advisory_xact_lock(hashtext($1)::bigint)
+  execute SELECT pg_advisory_xact_lock(hashtext($1)::bigint)
+* parse SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", 
+* bind SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", 
+  execute SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", 
+* parse INSERT INTO "harvest_workflow_executions" ("id", "workflow_name", "workflow_id", "shard_id
+* bind INSERT INTO "harvest_workflow_executions" ("id", "workflow_name", "workflow_id", "shard_id
+  execute INSERT INTO "harvest_workflow_executions" ("id", "workflow_name", "workflow_id", "shard_id
+* bind INSERT INTO "harvest_events" ("workflow_exec_id", "event_id", "event_type", "event_data") 
+  execute INSERT INTO "harvest_events" ("workflow_exec_id", "event_id", "event_type", "event_data") 
+* bind INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "ac
+  execute INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "ac
+* statement COMMIT
+== gated, after
+starts 31 median 3 min 3 max 3
+* statement BEGIN
+  bind SELECT id, queue_name, build_id, deployment_name, created_at, updated_at, target_build_id,
+  execute SELECT id, queue_name, build_id, deployment_name, created_at, updated_at, target_build_id,
+  bind SELECT pg_advisory_xact_lock(hashtext($1)::bigint)
+  execute SELECT pg_advisory_xact_lock(hashtext($1)::bigint)
+  bind SELECT CASE WHEN EXISTS ( SELECT 1 FROM harvest_workflow_executions WHERE workflow_name = 
+  execute SELECT CASE WHEN EXISTS ( SELECT 1 FROM harvest_workflow_executions WHERE workflow_name = 
+* bind INSERT INTO "harvest_workflow_executions" ("id", "workflow_name", "workflow_id", "shard_id
+  execute INSERT INTO "harvest_workflow_executions" ("id", "workflow_name", "workflow_id", "shard_id
+  bind INSERT INTO "harvest_events" ("workflow_exec_id", "event_id", "event_type", "event_data") 
+  execute INSERT INTO "harvest_events" ("workflow_exec_id", "event_id", "event_type", "event_data") 
+  bind INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "ac
+  execute INSERT INTO "harvest_task_queue" ("id", "queue_name", "task_type", "workflow_exec_id", "ac
+* statement COMMIT
+== attach, before
+starts 12 median 8 min 8 max 8
+* bind SELECT id, queue_name, build_id, deployment_name, created_at, updated_at, target_build_id,
+  execute SELECT id, queue_name, build_id, deployment_name, created_at, updated_at, target_build_id,
+* statement BEGIN
+* bind SELECT pg_advisory_xact_lock(hashtext($1)::bigint)
+  execute SELECT pg_advisory_xact_lock(hashtext($1)::bigint)
+* parse INSERT INTO "harvest_workflow_executions" ("id", "workflow_name", "workflow_id", "shard_id
+* bind INSERT INTO "harvest_workflow_executions" ("id", "workflow_name", "workflow_id", "shard_id
+  execute INSERT INTO "harvest_workflow_executions" ("id", "workflow_name", "workflow_id", "shard_id
+* parse SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", 
+* bind SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", 
+  execute SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", 
+* statement COMMIT
+== attach, after
+starts 19 median 5 min 5 max 5
+* statement BEGIN
+  bind SELECT id, queue_name, build_id, deployment_name, created_at, updated_at, target_build_id,
+  execute SELECT id, queue_name, build_id, deployment_name, created_at, updated_at, target_build_id,
+  bind SELECT pg_advisory_xact_lock(hashtext($1)::bigint)
+  execute SELECT pg_advisory_xact_lock(hashtext($1)::bigint)
+  bind SELECT CASE WHEN EXISTS ( SELECT 1 FROM harvest_workflow_executions WHERE workflow_name = 
+  execute SELECT CASE WHEN EXISTS ( SELECT 1 FROM harvest_workflow_executions WHERE workflow_name = 
+* bind INSERT INTO "harvest_workflow_executions" ("id", "workflow_name", "workflow_id", "shard_id
+  execute INSERT INTO "harvest_workflow_executions" ("id", "workflow_name", "workflow_id", "shard_id
+* parse SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", 
+* bind SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", 
+  execute SELECT "harvest_workflow_executions"."id", "harvest_workflow_executions"."workflow_name", 
+* statement COMMIT

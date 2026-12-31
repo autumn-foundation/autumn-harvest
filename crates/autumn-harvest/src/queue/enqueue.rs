@@ -229,13 +229,9 @@ pub(super) async fn send_task_rows(
     let mut shared = shared;
 
     let _phase = crate::worker::PersistPhaseTimer::start(crate::telemetry::PersistPhase::Tasks);
-    // Each `None` of a row renders `DEFAULT`, so the text of the insert
-    // follows the option set of the row. One row has a bounded set of
-    // texts. The activities that the deployment declares give the option
-    // sets. Four request options multiply them: build id, fairness key,
-    // context headers and trace context. The stamp doubles them. A
-    // deployment has tens of texts, at about 50 KB each for a connection.
-    // A batch multiplies that set by its row count, so only a single row
+    // Each `None` of a row binds `NULL`, so the text follows the row count
+    // and the stamp only. A cached text costs a connection about 50 KB. A
+    // small batch of a decision goes as single rows, so only a single row
     // is cached (issue #2651).
     let cache = rows.len() == 1;
     let insert = diesel::insert_into(harvest_task_queue::table).values(rows);

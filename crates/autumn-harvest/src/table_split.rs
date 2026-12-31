@@ -280,8 +280,14 @@ macro_rules! __split_from_row {
 /// The macro writes one borrowed view per declaration, in a hidden module
 /// named by the first argument. A view field is `&field` for a plain field,
 /// and `field.as_ref()` for an `Option` field. That is what
-/// `#[derive(Insertable)]` does for `&Struct`, so `None` still inserts
-/// `DEFAULT`. The view borrows, so an insert copies no JSON.
+/// `#[derive(Insertable)]` does for `&Struct`. The view borrows, so an insert
+/// copies no JSON.
+///
+/// `None` binds `NULL`. The derive would render `DEFAULT` for it, and each set
+/// of present options then gives a new SQL text. With `NULL`, an insert has
+/// one text, and a connection can cache it (issue #2651). So a column behind
+/// an `Option` field must have no database default. `NULL` would replace that
+/// default. `table_split_db_tests` checks each split table.
 ///
 /// Write an `Option` field as `name: Option<Inner>`. The macro matches that
 /// spelling. A type alias for an `Option` reads as a plain field.
@@ -296,7 +302,7 @@ macro_rules! __split_from_row {
 /// example `at: Option<Timestamp> as crate::time::sql::SqlTimestamp`. The view then
 /// holds the wrapper by value, converted with `From`. For an `Option` field,
 /// name the wrapper of the inner value. The view field is then
-/// `Option<Wrapper>`, so `None` still inserts `DEFAULT`.
+/// `Option<Wrapper>`.
 #[macro_export]
 macro_rules! split_insertable {
     (
@@ -306,6 +312,8 @@ macro_rules! split_insertable {
         ext $ext:ident { $($efields:tt)* } $(,)?
     ) => {
         #[doc(hidden)]
+        // The derive bounds `&Option<&T>` for a field that binds `NULL`.
+        #[allow(clippy::ref_option_ref)]
         pub mod $module {
             //! The borrowed insert views of one split struct (issue #2492).
             #[allow(unused_imports)]
@@ -403,6 +411,7 @@ macro_rules! split_insertable {
         /// The columns of one declaration, borrowed from a row to insert.
         #[derive(diesel::Insertable)]
         #[diesel(table_name = $table)]
+        #[diesel(treat_none_as_default_value = false)]
         pub struct $view<'r, $a> {
             $($field)*
             /// Ties the view to the row, whether or not a field uses `'a`.

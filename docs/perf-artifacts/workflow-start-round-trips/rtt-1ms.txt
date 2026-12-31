@@ -1,0 +1,80 @@
+# pair build arm writers starts/s p50_ms p99_ms
+1 before plain 1 75.9 13.104 14.606
+1 before plain 8 658.2 12.070 14.110
+1 before gated 1 60.5 16.503 17.840
+1 before gated 8 519.7 15.288 17.497
+1 before attach 1 74.0 13.505 14.771
+1 before attach 8 645.4 12.307 14.929
+1 after plain 1 182.4 5.482 6.220
+1 after plain 8 1428.3 5.511 7.529
+1 after gated 1 188.4 5.291 5.999
+1 after gated 8 1446.2 5.460 7.219
+1 after attach 1 115.4 8.619 9.430
+1 after attach 8 1016.1 7.789 9.332
+2 after plain 1 190.0 5.225 5.971
+2 after plain 8 1489.9 5.291 6.906
+2 after gated 1 184.3 5.397 6.152
+2 after gated 8 1486.2 5.314 6.893
+2 after attach 1 114.4 8.708 9.840
+2 after attach 8 984.1 8.049 10.193
+2 before plain 1 80.0 12.367 14.067
+2 before plain 8 695.2 11.454 12.866
+2 before gated 1 62.4 15.924 17.538
+2 before gated 8 530.7 15.006 17.030
+2 before attach 1 80.0 12.429 13.651
+2 before attach 8 670.7 11.834 13.507
+3 before plain 1 77.5 12.870 14.325
+3 before plain 8 698.1 11.392 12.687
+3 before gated 1 63.0 15.772 17.168
+3 before gated 8 537.7 14.858 16.425
+3 before attach 1 75.0 13.371 14.485
+3 before attach 8 691.6 11.488 12.918
+3 after plain 1 187.8 5.326 5.993
+3 after plain 8 1472.3 5.352 7.071
+3 after gated 1 189.4 5.240 5.965
+3 after gated 8 1472.5 5.357 6.987
+3 after attach 1 116.9 8.557 9.390
+3 after attach 8 973.0 8.121 10.065
+4 after plain 1 190.5 5.226 5.852
+4 after plain 8 1484.2 5.319 6.926
+4 after gated 1 193.3 5.143 5.780
+4 after gated 8 1501.4 5.254 6.785
+4 after attach 1 125.9 7.894 8.857
+4 after attach 8 1050.6 7.548 8.847
+4 before plain 1 81.9 12.147 13.166
+4 before plain 8 710.2 11.224 12.305
+4 before gated 1 64.0 15.507 16.774
+4 before gated 8 546.7 14.565 15.998
+4 before attach 1 80.5 12.358 13.491
+4 before attach 8 698.1 11.387 12.841
+5 before plain 1 81.0 12.343 13.359
+5 before plain 8 703.7 11.343 12.419
+5 before gated 1 63.0 15.842 17.105
+5 before gated 8 548.7 14.554 16.130
+5 before attach 1 79.5 12.576 13.699
+5 before attach 8 696.6 11.427 12.674
+5 after plain 1 196.9 5.047 5.915
+5 after plain 8 1530.3 5.157 6.599
+5 after gated 1 190.4 5.206 5.997
+5 after gated 8 1480.4 5.318 6.983
+5 after attach 1 119.5 8.314 9.192
+5 after attach 8 1023.5 7.745 9.094
+6 after plain 1 186.9 5.311 6.142
+6 after plain 8 1483.8 5.323 6.876
+6 after gated 1 195.0 5.087 5.839
+6 after gated 8 1513.6 5.218 6.719
+6 after attach 1 122.9 8.066 8.966
+6 after attach 8 1047.0 7.590 8.750
+6 before plain 1 79.9 12.486 13.807
+6 before plain 8 697.2 11.434 12.795
+6 before gated 1 61.5 15.995 17.864
+6 before gated 8 546.7 14.558 16.167
+6 before attach 1 81.5 12.290 13.275
+6 before attach 8 700.7 11.348 12.464
+# arm writers before after median_ratio pairs_faster
+attach 1 79.8 118.2 1.53 6/6
+attach 8 694.1 1019.8 1.48 6/6
+gated 1 62.7 189.9 3.02 6/6
+gated 8 542.2 1483.3 2.76 6/6
+plain 1 80.0 188.9 2.39 6/6
+plain 8 697.7 1484.0 2.14 6/6

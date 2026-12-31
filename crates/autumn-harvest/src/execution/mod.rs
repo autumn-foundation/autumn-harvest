@@ -20,6 +20,7 @@ mod retry_chain;
 mod schedule_runs;
 mod signal_with_start;
 mod start;
+mod start_pipeline;
 mod start_variants;
 mod terminate;
 mod triage;
