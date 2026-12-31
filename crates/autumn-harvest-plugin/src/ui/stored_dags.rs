@@ -512,7 +512,7 @@ pub fn render_versions(versions: &Value, activations: &Value, flash: Option<&str
     layout(
         &format!("{name} · Stored DAGs · Vantage"),
         &body,
-        "../",
+        "../../",
         None,
     )
 }
@@ -557,7 +557,7 @@ pub fn render_version(version: &Value) -> Markup {
     layout(
         &format!("{name} · Stored DAGs · Vantage"),
         &body,
-        "../../../",
+        "../../../../",
         None,
     )
 }

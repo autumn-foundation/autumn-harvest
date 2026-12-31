@@ -780,6 +780,8 @@ async fn vantage_publishes_activates_and_rolls_back_a_stored_dag() {
     let (status, _, text) = page(&admin, "/stored-dags/dag/sweep", None).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(text.contains("ACTIVE") && text.contains(&v1), "{text}");
+    // The header links lead back to the Vantage root.
+    assert!(text.contains("href=\"../../workflows\""), "{text}");
 
     // A second version, published but not active.
     let v2_doc = r#"{"harvest_dag":1,"name":"sweep","tasks":[{"activity":"sweep_b"}]}"#;
@@ -837,6 +839,7 @@ async fn vantage_publishes_activates_and_rolls_back_a_stored_dag() {
     .await;
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(text.contains("sweep_b") && text.contains("<svg"), "{text}");
+    assert!(text.contains("href=\"../../../../workflows\""), "{text}");
 
     let (status, _, text) = page(&admin, "/stored-dags/dag/sweep/rollback", Some(&[])).await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
