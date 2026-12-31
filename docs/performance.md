@@ -3213,6 +3213,9 @@ standalone note rather than part of the claim-path attribution table above:
   `when` check copied every upstream output up to three times: 32.17% of all
   `Ir` of a cold run with 80 list-then-act pairs. It now copies only an
   output that the text names, and once: -14.08% `Ir` for that run.
+* [`docs/performance-stored-dag-cache.md`](performance-stored-dag-cache.md)
+  — the same run. Each cold decision parsed, hashed and built the pinned
+  document again: 43% of all `Ir` with 80 list-then-act pairs.
 * [`docs/performance-race-settle.md`](performance-race-settle.md)
   — a run that waits for a signal or a child with a deadline, `N` times, on
   `SqliteRuntime`. Each settled race read the history to its end, so a
