@@ -34,9 +34,10 @@
 - **Second trigger:** the release after that one. Its N-1 has a fleet, so
   `mixed-version-smoke` can then run a SQLite leg.
 
-**One assumption to confirm.** Step 1 drops the upgrade path for a control
-database that an unreleased `trunk-dev` build created. If such a database
-must survive, keep the column adds.
+**Confirmed (2026-12-31).** Step 1 drops the upgrade path for a control
+database that an unreleased `trunk-dev` build created. The maintainer
+confirmed that no such database must survive. The drop still waits for the
+trigger.
 
 ## Evidence
 
