@@ -73,6 +73,10 @@ pub async fn apply_race_loser_cancellations(
     // The terminals take the same deferral as `child_terminal_metrics`.
     let mut cascade: Vec<crate::execution::DeferredCheck> = Vec::new();
 
+    // A replay emits the teardown of each past race again. One delete for a
+    // group of them keeps a decision at one round trip, not one per race.
+    let mut losing_timers: Vec<&str> = Vec::new();
+
     for cmd in commands {
         let WorkflowCommand::CancelRaceLosers {
             reason,
@@ -93,14 +97,7 @@ pub async fn apply_race_loser_cancellations(
                 queue::cancel_activity_task_with_reason(conn, *activity_id, reason.message())
                     .await?
             {
-                synthetic_events.push(WorkflowEvent::ActivityFailed {
-                    activity_id: *activity_id,
-                    error: reason.message().to_string(),
-                    attempt: 1,
-                    error_type: "Error".to_string(),
-                    non_retryable: true,
-                    details: None,
-                });
+                synthetic_events.push(lost_activity(*activity_id, *reason));
                 // Issue #1247: deferred past the post-loop reload below.
                 // `cancel_activity_task` is not yet durable outside this
                 // transaction, so a later reload failure rolls it back.
@@ -111,8 +108,12 @@ pub async fn apply_race_loser_cancellations(
             }
         }
 
-        for timer_id in timers {
-            queue::delete_pending_timer(conn, exec_id, timer_id).await?;
+        losing_timers.extend(timers.iter().map(crate::types::TimerId::as_str));
+        // The cancel of a child can fire a due deadline of this parent (issue
+        // #779), so the timers named so far go first.
+        if !children.is_empty() {
+            queue::delete_pending_timers(conn, exec_id, &std::mem::take(&mut losing_timers))
+                .await?;
         }
 
         for child_id in children {
@@ -202,6 +203,8 @@ pub async fn apply_race_loser_cancellations(
         }
     }
 
+    queue::delete_pending_timers(conn, exec_id, &losing_timers).await?;
+
     child_terminal_events.extend(
         reload_race_loser_events(
             conn,
@@ -239,6 +242,21 @@ pub async fn apply_race_loser_cancellations(
     // its in-memory history with them before doing so.
     child_terminal_events.extend(synthetic_events);
     Ok((deferred, child_terminal_events))
+}
+
+/// The terminal of a losing activity that this cycle cancelled.
+fn lost_activity(
+    activity_id: crate::types::ActivityExecId,
+    reason: crate::context::LoserCancelReason,
+) -> WorkflowEvent {
+    WorkflowEvent::ActivityFailed {
+        activity_id,
+        error: reason.message().to_string(),
+        attempt: 1,
+        error_type: "Error".to_string(),
+        non_retryable: true,
+        details: None,
+    }
 }
 
 /// One reload for every child `apply_race_loser_cancellations` cancelled,

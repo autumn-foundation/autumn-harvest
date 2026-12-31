@@ -381,6 +381,78 @@ and `PATCH` retry only when the request did not go out, or on a 408 or a
 An endpoint takes any `HttpTransport`. `ReqwestTransport` is the plain
 client. A gateway, for example a San Mateo proxy, can be a transport.
 
+## Publish over REST
+
+The plugin serves the store over its management API. Turn on the
+`stored-dags` feature of `autumn-harvest-plugin`. It turns on the same
+feature in `autumn-harvest`, and in `autumn-harvest-sqlite` when the
+`sqlite` feature is on.
+
+```toml
+autumn-harvest-plugin = { version = "0.12", features = ["stored-dags"] }
+```
+
+With the feature, the plugin registers the trampoline workflow, the resolve
+activity and a `StoredDagSource`. An app that puts its own source in the
+builder state keeps it. The plugin records the activities of the builder.
+An upload that names another activity fails the check.
+
+| Route | Job |
+|---|---|
+| `GET /stored-dags` | The active version of each name. |
+| `POST /stored-dags/check` | Checks a document and returns its hash. Stores nothing. |
+| `POST /stored-dags` | Publishes a document. With `"activate": true`, also activates it. |
+| `GET /stored-dags/{name}` | The versions of a name. |
+| `GET /stored-dags/{name}/versions/{hash}` | One version and its document. |
+| `GET /stored-dags/{name}/activations` | The activation log. |
+| `POST /stored-dags/{name}/activate` | Moves the pointer to `hash`. |
+| `POST /stored-dags/{name}/rollback` | Moves the pointer back to the version before the last move. |
+
+An activation needs `expected_active`: the hash that must be active, or
+`null` for a name with no active version. A stale value gives 409, and an
+unknown hash gives 404. A document that fails the check gives 422.
+
+The three writes are in `audit::ADMIN_SCOPE_ROUTES`. Only an admin token or
+the admin role reaches them, because a version can run SQL and HTTP steps.
+Each write adds an audit row: `stored_dag.publish`, `stored_dag.activate` or
+`stored_dag.rollback`. The reads need the read scope.
+
+```sh
+curl -X POST "$HARVEST/stored-dags" -H "Authorization: Bearer $ADMIN" \
+  -H 'Content-Type: application/json' \
+  -d '{"document": '"$(cat sweep.json)"', "activate": true, "expected_active": null}'
+```
+
+The next run of `harvest_stored_dag@sweep`, and the next fire of its
+schedule, runs the new version. No worker restarts.
+
+## Publish with the CLI
+
+`harvest dag` calls the same routes. A document file is JSON or YAML, and
+`-` reads stdin. The command sends the document as JSON.
+
+```sh
+harvest dag check sweep.yaml                  # the check and the hash, no write
+harvest dag publish sweep.yaml --activate     # publish, then make it active
+harvest dag published                         # the active version of each name
+harvest dag versions sweep
+harvest dag show sweep                        # the active document
+harvest dag show sweep <hash>
+harvest dag activations sweep
+harvest dag activate sweep <hash>
+harvest dag rollback sweep
+harvest dag run sweep --input-json '{"day": "2026-12-30"}'
+```
+
+An activation is a compare-and-swap. Without `--expected`, `publish
+--activate` and `activate` read the active version first and send it. A
+409 then says that another operator moved the pointer in between. Give
+`--expected <hash>`, or `--expected none` for a name with no active
+version, to make the command send one request.
+
+`harvest dag run` starts `harvest_stored_dag@<name>`. The run reads the
+active version when it starts.
+
 ## From a `#[dag]`
 
 `StoredDagDocument::from_dag_info(&info)` exports a compiled DAG. The
@@ -391,7 +463,7 @@ Write the condition with `.when("<expression>")` on the builder instead.
 ## What is not here yet
 
 - Functions or loops in a template. A template only reads values.
-- REST routes, a CLI and a UI for the store.
+- A UI for the store.
 - Signed documents and the retirement of old versions.
 - WASM activities and WASM workflows.
 - A San Mateo transport for `harvest_http`.

@@ -614,7 +614,9 @@ let harness = AgentHarness::new(model).tool(SandboxTool::new(Arc::new(runtime)).
 | Either | Allowed | `External` |
 
 A non-zero exit is a tool result. A denial is a tool error that the model can
-read. The harness cuts a long tool result. So the tool returns a bounded
+read. A request that the policy denies never runs, so its error has the kind
+`Refused`: the call changed nothing. A denial that the backend gives has the
+kind `Tool`, because the run had started. The harness cuts a long tool result. So the tool returns a bounded
 view. It holds the status, a head and a tail of each stream, and a short part
 of each text output file. The bounds count the JSON text, so escaped
 characters cannot push the status out of the cut. An output entry that does

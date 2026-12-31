@@ -400,10 +400,7 @@ fn route_refusal(
         .dags
         .iter()
         .any(|dag| dag.name == workflow_name);
-    let registered = handle
-        .workflow_names()
-        .iter()
-        .any(|name| name == workflow_name);
+    let registered = handle.serves_workflow(workflow_name);
     if !registered && !is_dag {
         let response = AutumnError::not_found_msg(format!(
             "workflow type '{workflow_name}' is not registered on this node"

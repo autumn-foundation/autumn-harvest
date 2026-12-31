@@ -181,7 +181,10 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
         .merge(super::tls_policy::routes(&state.flags))
         .merge(super::canary::routes(&state))
         .merge(super::type_defaults::routes(&state))
-        .merge(crate::api::agent_routes(&state.flags).layer(axum::Extension(state.flags.clone())));
+        .merge(crate::api::agent_routes(&state.flags).layer(axum::Extension(state.flags.clone())))
+        .merge(
+            crate::api::stored_dag_routes(&state.flags).layer(axum::Extension(state.flags.clone())),
+        );
     // The gate runs inside the stack, after the token and role layers, as on
     // Postgres. A verified token or role then counts as a credential.
     let verified = middleware::from_fn_with_state(state.clone(), verified_tenant_scope);

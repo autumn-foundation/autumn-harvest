@@ -32,6 +32,13 @@ tables = ["harvest_timers"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/queue.md"
 
+["delete_pending_timers"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_timers"]
+measured = "docs/performance-race-timer-teardown.md"
+
 ["fail_open_tasks_for_execution"]
 driver = "per_task"
 backend = ["postgres"]

@@ -48,6 +48,9 @@ crossterm = "0.29.0"
 percent-encoding = "2"
 ratatui = "0.30.2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+# `harvest dag publish` reads a YAML document (issue #3269). The workspace
+# lockfile already has it through autumn-web.
+serde-saphyr = "2.0.0"
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

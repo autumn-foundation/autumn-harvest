@@ -8989,6 +8989,370 @@
     },
     {
       "method": "GET",
+      "path": "/stored-dags",
+      "category": "dag",
+      "read_only": true,
+      "description": "List the active version of each stored DAG name, in name order (issue #3269). Each version has name, hash, schema_version, published_by, published_at and active.",
+      "params": [],
+      "request_body": null,
+      "success_response": {
+        "status": 200,
+        "fields": [
+          "dags"
+        ]
+      },
+      "error_responses": [
+        {
+          "status": 404,
+          "description": "The plugin is built without the stored-dags feature."
+        },
+        {
+          "status": 503,
+          "description": "The stored DAG store is unavailable."
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/stored-dags/check",
+      "category": "dag",
+      "read_only": true,
+      "post_for_body_only": true,
+      "description": "Check a stored DAG document and write nothing (issue #3269). The check parses the document, builds the DAG, checks each activity against the activities that this process registers, and runs the DAG linter. The body is the document itself. The answer gives the name, the content hash, the linter warnings and the canonical document.",
+      "idempotency": "Fully idempotent read-only operation; no state is written.",
+      "params": [],
+      "request_body": {
+        "required": true,
+        "free_form": true,
+        "fields": []
+      },
+      "success_response": {
+        "status": 200,
+        "fields": [
+          "name",
+          "hash",
+          "warnings",
+          "document"
+        ]
+      },
+      "error_responses": [
+        {
+          "status": 400,
+          "description": "The body is not JSON, or not an object."
+        },
+        {
+          "status": 404,
+          "description": "The plugin is built without the stored-dags feature."
+        },
+        {
+          "status": 422,
+          "description": "The document does not parse, does not build, or names an activity that this process does not register."
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/stored-dags",
+      "category": "dag",
+      "read_only": false,
+      "description": "Publish a stored DAG version, and activate it on request (issue #3269). The store keeps the canonical JSON under its content hash. A run of harvest_stored_dag@<name> that starts after the activation runs the new version, with no compile and no restart. The route is in ADMIN_SCOPE_ROUTES: only an admin token reaches it, because a version can run SQL and HTTP steps. Audited under stored_dag.publish: the row has the DAG name as target_id and the hash in error_summary.",
+      "idempotency": "Idempotent: a second publish of the same document stores nothing and answers stored false. The first publisher stays on record.",
+      "params": [],
+      "request_body": {
+        "required": true,
+        "free_form": false,
+        "fields": [
+          {
+            "name": "document",
+            "required": true,
+            "description": "The stored DAG document, as a JSON object."
+          },
+          {
+            "name": "activate",
+            "type": "boolean",
+            "description": "Also move the active pointer to the new version. Defaults to false."
+          },
+          {
+            "name": "expected_active",
+            "description": "The active hash that the caller read, or null for none. An activation needs it. A different active version refuses the activation."
+          }
+        ]
+      },
+      "success_response": {
+        "status": 200,
+        "fields": [
+          "name",
+          "hash",
+          "stored",
+          "warnings",
+          "activation"
+        ]
+      },
+      "error_responses": [
+        {
+          "status": 400,
+          "description": "Bad body: an unknown field, a document that is not an object, or activate without expected_active."
+        },
+        {
+          "status": 404,
+          "description": "The plugin is built without the stored-dags feature."
+        },
+        {
+          "status": 409,
+          "description": "The version is stored, but the active version is not expected_active. Nothing moved."
+        },
+        {
+          "status": 422,
+          "description": "The document does not parse, does not build, or names an activity that this process does not register."
+        },
+        {
+          "status": 500,
+          "description": "The write committed but its audit row failed. The body holds committed true. Do not send the request again."
+        },
+        {
+          "status": 503,
+          "description": "The stored DAG store is unavailable."
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/stored-dags/{name}",
+      "category": "dag",
+      "read_only": true,
+      "description": "List the stored versions of one DAG name, oldest first, with its active hash (issue #3269). Each version has name, hash, schema_version, published_by, published_at and active.",
+      "params": [
+        {
+          "name": "name",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "Stored DAG name: the name field of its document."
+        }
+      ],
+      "request_body": null,
+      "success_response": {
+        "status": 200,
+        "fields": [
+          "name",
+          "active",
+          "versions"
+        ]
+      },
+      "error_responses": [
+        {
+          "status": 404,
+          "description": "The name has no version, or the plugin is built without the stored-dags feature."
+        },
+        {
+          "status": 503,
+          "description": "The stored DAG store is unavailable."
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/stored-dags/{name}/versions/{hash}",
+      "category": "dag",
+      "read_only": true,
+      "description": "Show one stored version with its canonical document (issue #3269).",
+      "params": [
+        {
+          "name": "name",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "Stored DAG name: the name field of its document."
+        },
+        {
+          "name": "hash",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "Content hash of the version: the SHA-256 of its canonical JSON."
+        }
+      ],
+      "request_body": null,
+      "success_response": {
+        "status": 200,
+        "fields": [
+          "name",
+          "hash",
+          "schema_version",
+          "published_by",
+          "published_at",
+          "active",
+          "document"
+        ]
+      },
+      "error_responses": [
+        {
+          "status": 404,
+          "description": "The name has no such version, or the plugin is built without the stored-dags feature."
+        },
+        {
+          "status": 503,
+          "description": "The stored DAG store is unavailable."
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/stored-dags/{name}/activations",
+      "category": "dag",
+      "read_only": true,
+      "description": "List each move of the active pointer of one DAG name, oldest first (issue #3269). Each move has seq, from, to, actor and activated_at.",
+      "params": [
+        {
+          "name": "name",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "Stored DAG name: the name field of its document."
+        }
+      ],
+      "request_body": null,
+      "success_response": {
+        "status": 200,
+        "fields": [
+          "name",
+          "activations"
+        ]
+      },
+      "error_responses": [
+        {
+          "status": 404,
+          "description": "The plugin is built without the stored-dags feature."
+        },
+        {
+          "status": 503,
+          "description": "The stored DAG store is unavailable."
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/stored-dags/{name}/activate",
+      "category": "dag",
+      "read_only": false,
+      "description": "Move the active pointer of a DAG name to a stored version, with a compare-and-swap on the active hash (issue #3269). The next run of harvest_stored_dag@<name> runs the version. A run in flight keeps its own version. The route is in ADMIN_SCOPE_ROUTES: only an admin token reaches it, because a version can run SQL and HTTP steps. Audited under stored_dag.activate: the row has the name as target_id and both hashes in error_summary.",
+      "idempotency": "Idempotent: activating the active version answers changed false and logs no move. A stale expected_active is a 409.",
+      "params": [
+        {
+          "name": "name",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "Stored DAG name: the name field of its document."
+        }
+      ],
+      "request_body": {
+        "required": true,
+        "free_form": false,
+        "fields": [
+          {
+            "name": "hash",
+            "required": true,
+            "description": "The version to activate."
+          },
+          {
+            "name": "expected_active",
+            "required": true,
+            "description": "The active hash that the caller read, or null for none."
+          }
+        ]
+      },
+      "success_response": {
+        "status": 200,
+        "fields": [
+          "name",
+          "from",
+          "to",
+          "epoch",
+          "changed",
+          "actor"
+        ]
+      },
+      "error_responses": [
+        {
+          "status": 400,
+          "description": "Bad body: no expected_active, or an unknown field."
+        },
+        {
+          "status": 404,
+          "description": "The name has no such version, or the plugin is built without the stored-dags feature."
+        },
+        {
+          "status": 409,
+          "description": "The active version is not expected_active. The message names it."
+        },
+        {
+          "status": 500,
+          "description": "The move committed but its audit row failed. The body holds committed true. Do not send the request again."
+        },
+        {
+          "status": 503,
+          "description": "The stored DAG store is unavailable."
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/stored-dags/{name}/rollback",
+      "category": "dag",
+      "read_only": false,
+      "description": "Activate the version that was active before the last move of a DAG name (issue #3269). The rollback expects the version of the last move to be active. The route is in ADMIN_SCOPE_ROUTES: only an admin token reaches it, because a version can run SQL and HTTP steps. Audited under stored_dag.rollback, in the form of stored_dag.activate.",
+      "idempotency": "Not idempotent: each rollback moves the pointer back one step. A second rollback after a first one is refused with 409 when the active version no longer matches the last move.",
+      "params": [
+        {
+          "name": "name",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "Stored DAG name: the name field of its document."
+        }
+      ],
+      "request_body": {
+        "required": false,
+        "free_form": false,
+        "fields": []
+      },
+      "success_response": {
+        "status": 200,
+        "fields": [
+          "name",
+          "from",
+          "to",
+          "epoch",
+          "changed",
+          "actor"
+        ]
+      },
+      "error_responses": [
+        {
+          "status": 400,
+          "description": "Bad body: an unknown field."
+        },
+        {
+          "status": 404,
+          "description": "The plugin is built without the stored-dags feature."
+        },
+        {
+          "status": 409,
+          "description": "The name has no earlier active version, or the pointer moved during the rollback."
+        },
+        {
+          "status": 500,
+          "description": "The move committed but its audit row failed. The body holds committed true. Do not send the request again."
+        },
+        {
+          "status": 503,
+          "description": "The stored DAG store is unavailable."
+        }
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/admin/retention",
       "category": "admin",
       "read_only": true,

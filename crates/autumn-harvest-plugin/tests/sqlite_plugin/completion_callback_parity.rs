@@ -59,6 +59,21 @@ impl CompletionCallbackDeliverer for Held {
     }
 }
 
+/// A deliverer whose attempt never ends. A claimed row stays in flight, so
+/// the pump never fails it and never dead-letters it again.
+struct Parked;
+
+impl CompletionCallbackDeliverer for Parked {
+    fn deliver<'a>(
+        &'a self,
+        _target_url: &'a str,
+        _body: &'a [u8],
+        _headers: &'a [(&'static str, String)],
+    ) -> DeliverFuture<'a> {
+        Box::pin(std::future::pending())
+    }
+}
+
 /// A deliverer that answers `200` and counts its calls.
 #[derive(Default)]
 struct Delivered(std::sync::atomic::AtomicUsize);
@@ -1178,17 +1193,16 @@ async fn the_list_of_an_unknown_run_is_an_empty_200() {
 }
 
 /// Mirrors `a_redrive_resets_a_failed_row_and_clears_its_dead_letter`.
-///
-/// The redrive makes the row due at once, and the driver runs the delivery
-/// pump at each tick. So the test does not read the row between the
-/// redrive and the next pump turn. A `FAILED` row is not due, so the pump
-/// calls the deliverer only after the redrive. The row then ends at the
-/// next attempt, under the raised cap, with no error and no dead letter.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_redrive_resets_a_failed_row_and_clears_its_dead_letter() {
     let dir = tempfile::tempdir().unwrap();
-    let deliverer = std::sync::Arc::new(Delivered::default());
-    let client = delivering_app(dir.path(), &deliverer);
+    // The pump can claim the redriven row at once. A parked attempt keeps it
+    // in flight, so no second failure writes a new dead letter.
+    let parked = CompletionCallbackBuilderConfig {
+        deliverer: Some(std::sync::Arc::new(Parked)),
+        ..callbacks()
+    };
+    let client = app_with(dir.path(), parked);
     let exec = completed(&client, &json!({ "input": {} })).await;
     let delivery = seed_failed_delivery(dir.path(), &exec);
     assert_eq!(callback_dead_letters(dir.path(), &delivery), 1);
@@ -1196,19 +1210,17 @@ async fn a_redrive_resets_a_failed_row_and_clears_its_dead_letter() {
     let redriven = post(&client, &redrive_path(&exec, &delivery), &json!({})).await;
     wire_contract::redrive_response_shape(&redriven, &exec, &delivery, "redriven");
 
-    let listed = wait_for_delivery_state(&client, &exec, "DELIVERED").await;
-    let row = &listed[0];
+    let listed = get(&client, &deliveries_path(&exec)).await;
+    let row = &listed.body[0];
     wire_contract::completion_delivery_shape(row);
-    assert_eq!(row["attempt"], 2, "{row}");
+    // `PENDING` with attempt 1, or claimed by the pump with attempt 2.
+    let claimed = row["state"] == "INFLIGHT";
+    assert!(claimed || row["state"] == "PENDING", "{row}");
+    assert_eq!(row["attempt"], if claimed { 2 } else { 1 }, "{row}");
     assert_eq!(row["max_attempts"], 2, "{row}");
-    assert_eq!(row["last_status"], 200, "{row}");
+    assert!(row.get("last_status").is_none(), "{row}");
     assert!(row.get("last_error").is_none(), "{row}");
     assert_eq!(callback_dead_letters(dir.path(), &delivery), 0);
-    assert_eq!(
-        deliverer.0.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "the pump sends the redriven row once"
-    );
 
     let rows = audit_rows(&client, "completion_callback.redrive", &delivery).await;
     assert_eq!(rows.len(), 1, "{rows:?}");

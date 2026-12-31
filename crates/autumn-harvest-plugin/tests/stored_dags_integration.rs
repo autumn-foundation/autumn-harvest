@@ -1,0 +1,606 @@
+//! HTTP integration tests for the stored DAG routes on Postgres (issue
+//! #3269).
+//!
+//! The routes check, publish, read, activate and roll back stored DAG
+//! versions. The tests drive the real router behind the role and token
+//! layers, as a standalone mount in the `prod` profile. The three writes
+//! need the admin scope, and each one writes one audit row.
+//!
+//! With `HARVEST_TEST_DATABASE_URL` set, each test creates and migrates its
+//! own database on that server. Otherwise a testcontainers Postgres starts.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use autumn_harvest::RetentionConfig;
+use autumn_harvest::builder::WorkerConfig;
+use autumn_harvest::effective_config::{EffectiveConfigView, PayloadCapsView, PoolConfigView};
+use autumn_harvest::scheduler::{DagCatalog, SchedulerMonitor};
+use autumn_harvest::shard::ShardRouter;
+use autumn_harvest::stored_dag::ActivityCatalog;
+use autumn_harvest::worker::{DbPool, HandlerRegistry};
+use autumn_harvest_plugin::HarvestDbPool;
+use autumn_harvest_plugin::api::{
+    HarvestApiRuntime, HarvestApiState, HarvestRetentionRuntime, StandaloneAdminAuth,
+    harvest_api_router,
+};
+use autumn_harvest_plugin::roles::{
+    HarvestRoles, ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER, RoleGrant,
+};
+use autumn_web::reexports::axum;
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
+use serde_json::{Value, json};
+use testcontainers::ContainerAsync;
+use testcontainers::ImageExt;
+use testcontainers_modules::postgres::Postgres;
+use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+type App = axum::Router;
+
+const ACTOR: &str = "ops-alice";
+
+/// A migrated database. The container, if any, lives as long as the test.
+async fn setup_database() -> (String, Option<ContainerAsync<Postgres>>) {
+    if let Ok(url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
+        return (fresh_database(&url).await, None);
+    }
+    let container = Postgres::default()
+        .with_init_sql(autumn_harvest::test_init_sql().into_bytes())
+        .with_tag("16")
+        .start()
+        .await
+        .expect("postgres container should start");
+    let host = container.get_host().await.expect("host");
+    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+    (url, Some(container))
+}
+
+/// Create and migrate a new database next to the database at `url`.
+async fn fresh_database(url: &str) -> String {
+    let mut admin = AsyncPgConnection::establish(url).await.expect("connect");
+    let (base, query) = url
+        .split_once('?')
+        .map_or((url, None), |(b, q)| (b, Some(q)));
+    let prefix = base.rsplit_once('/').map_or(base, |(prefix, _)| prefix);
+    let name = format!("harvest_stored_dags_{}", Uuid::new_v4().simple());
+    diesel::sql_query(format!("CREATE DATABASE {name}"))
+        .execute(&mut admin)
+        .await
+        .expect("create database");
+    let fresh = query.map_or_else(
+        || format!("{prefix}/{name}"),
+        |q| format!("{prefix}/{name}?{q}"),
+    );
+    let mut conn = AsyncPgConnection::establish(&fresh)
+        .await
+        .expect("connect fresh database");
+    conn.batch_execute(&autumn_harvest::test_init_sql())
+        .await
+        .expect("migrate fresh database");
+    fresh
+}
+
+fn build_pool(url: &str) -> DbPool {
+    let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url);
+    deadpool::managed::Pool::builder(manager)
+        .max_size(4)
+        .build()
+        .expect("pool should build")
+}
+
+fn api_state(pool: &DbPool) -> HarvestApiState {
+    let api_state = HarvestApiState::new();
+    api_state.install_storage_pool(HarvestDbPool::from(pool.clone()));
+    api_state.set_stored_dag_catalog(ActivityCatalog::from_names(["sweep_a", "sweep_b"]));
+    api_state.install(
+        HarvestApiRuntime::new(
+            Arc::new(HandlerRegistry::new(
+                vec![autumn_harvest::stored_dag::workflow_info()],
+                vec![autumn_harvest::stored_dag::resolve_activity_info()],
+            )),
+            Arc::new(DagCatalog::default()),
+            Arc::new(Vec::new()),
+            Some("stored-dags-test".to_string()),
+            vec!["default".to_string()],
+            SchedulerMonitor::offline(),
+            HarvestRetentionRuntime::disabled(RetentionConfig::default()),
+            ShardRouter::single(),
+        )
+        .with_effective_config(effective_config()),
+    );
+    api_state
+}
+
+/// A snapshot for `GET /admin/config`. Its values are not under test.
+fn effective_config() -> EffectiveConfigView {
+    EffectiveConfigView::capture(
+        &WorkerConfig::default(),
+        PayloadCapsView::new(
+            1024,
+            1024,
+            1024,
+            1024,
+            1024,
+            None,
+            None,
+            None,
+            Duration::from_secs(3600),
+            100,
+            false,
+            1024,
+        ),
+        &ShardRouter::single(),
+        PoolConfigView {
+            worker_pool_max_connections: 4,
+            shard_pool_count: 1,
+        },
+        Duration::from_millis(500),
+        None,
+        None,
+    )
+}
+
+/// The router behind the role layer, in the `prod` profile with no auth
+/// boundary. Host middleware grants `role` to each request.
+fn role_app(state: &HarvestApiState, role: &'static str) -> App {
+    let roles = HarvestRoles::builder()
+        .builtin_roles()
+        .build()
+        .expect("valid roles");
+    StandaloneAdminAuth::new()
+        .with_deployment_profile("prod")
+        .with_roles(roles)
+        .mount(harvest_api_router(state.clone()), state)
+        .layer(axum::middleware::from_fn(
+            move |mut request: Request, next: Next| async move {
+                request.extensions_mut().insert(RoleGrant::new([role]));
+                next.run(request).await
+            },
+        ))
+}
+
+/// The embedder boundary plus the token layer. It mints tokens.
+fn boundary_app(state: &HarvestApiState) -> App {
+    StandaloneAdminAuth::new()
+        .with_api_tokens()
+        .with_admin_auth_boundary()
+        .mount(harvest_api_router(state.clone()), state)
+}
+
+/// Tokens are the only auth.
+fn token_app(state: &HarvestApiState) -> App {
+    StandaloneAdminAuth::new()
+        .with_api_tokens()
+        .mount(harvest_api_router(state.clone()), state)
+}
+
+async fn send(
+    app: &App,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    let mut builder = axum::http::Request::builder().method(method).uri(uri);
+    // A header of the caller replaces the default actor.
+    if !headers.iter().any(|(name, _)| *name == "x-harvest-actor") {
+        builder = builder.header("x-harvest-actor", ACTOR);
+    }
+    if body.is_some() {
+        builder = builder.header("content-type", "application/json");
+    }
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let body = body.map_or_else(Body::empty, |body| Body::from(body.to_string()));
+    let response = app
+        .clone()
+        .oneshot(builder.body(body).expect("request"))
+        .await
+        .expect("request failed");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, json)
+}
+
+/// Mint a token through the boundary app. Returns the secret.
+async fn mint(app: &App, name: &str, scope: &str) -> String {
+    let (status, body) = send(
+        app,
+        "POST",
+        "/admin/tokens",
+        Some(json!({ "name": name, "scope": scope })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "mint: {body}");
+    body["secret"].as_str().expect("secret").to_owned()
+}
+
+#[derive(diesel::QueryableByName, Debug, PartialEq, Eq)]
+struct AuditLogRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    operation: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    status: String,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    target_id: Option<String>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    error_summary: Option<String>,
+}
+
+/// The `harvest_audit_log` rows of stored DAGs, oldest first.
+async fn audit_log(pool: &DbPool) -> Vec<AuditLogRow> {
+    let mut conn = pool.get().await.expect("connection");
+    diesel::sql_query(
+        "SELECT operation, status, target_id, error_summary \
+         FROM harvest_audit_log \
+         WHERE target_type = 'stored_dag' \
+         ORDER BY occurred_at, id",
+    )
+    .load(&mut conn)
+    .await
+    .expect("audit log rows")
+}
+
+/// A document of the DAG `sweep` whose one node runs `activity`.
+fn sweep(activity: &str) -> Value {
+    json!({
+        "harvest_dag": 1,
+        "name": "sweep",
+        "tasks": [{
+            "activity": activity,
+            "retry": {"max_attempts": 3, "initial_interval": "1s"},
+            "timeout": "30s"
+        }]
+    })
+}
+
+/// AC: publish, activate, read, roll back. A stale expectation moves
+/// nothing, and each write writes one audit row.
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one walk through the whole lifecycle"
+)]
+async fn publish_activate_and_roll_back_a_stored_dag() {
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let state = api_state(&pool);
+    let admin = role_app(&state, ROLE_ADMIN);
+
+    let (status, checked) = send(
+        &admin,
+        "POST",
+        "/stored-dags/check",
+        Some(sweep("sweep_a")),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    let v1 = checked["hash"].as_str().expect("hash").to_owned();
+    assert_eq!(checked["name"], json!("sweep"));
+    assert!(checked["warnings"].is_array());
+
+    // The check wrote nothing.
+    let (status, body) = send(&admin, "GET", "/stored-dags", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "dags": [] }));
+
+    let (status, body) = send(
+        &admin,
+        "POST",
+        "/stored-dags",
+        Some(json!({ "document": sweep("sweep_a"), "activate": true, "expected_active": null })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["hash"], json!(v1));
+    assert_eq!(body["stored"], json!(true));
+    assert_eq!(body["activation"]["to"], json!(v1));
+    assert_eq!(body["activation"]["from"], Value::Null);
+
+    // A second publish of the same document stores nothing.
+    let (status, body) = send(
+        &admin,
+        "POST",
+        "/stored-dags",
+        Some(json!({ "document": sweep("sweep_a") })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["stored"], json!(false));
+    assert_eq!(body["activation"], Value::Null);
+
+    let (status, body) = send(
+        &admin,
+        "POST",
+        "/stored-dags",
+        Some(json!({ "document": sweep("sweep_b") })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v2 = body["hash"].as_str().expect("hash").to_owned();
+    assert_ne!(v1, v2);
+
+    let (status, body) = send(&admin, "GET", "/stored-dags/sweep", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["active"], json!(v1));
+    let versions = body["versions"].as_array().expect("versions");
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0]["published_by"], json!(ACTOR));
+
+    let (status, body) = send(
+        &admin,
+        "GET",
+        &format!("/stored-dags/sweep/versions/{v2}"),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["active"], json!(false));
+    assert_eq!(body["document"]["tasks"][0]["activity"], json!("sweep_b"));
+
+    // A stale expectation moves nothing.
+    let (status, body) = send(
+        &admin,
+        "POST",
+        "/stored-dags/sweep/activate",
+        Some(json!({ "hash": v2, "expected_active": null })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let (status, body) = send(
+        &admin,
+        "POST",
+        "/stored-dags/sweep/activate",
+        Some(json!({ "hash": v2, "expected_active": v1 })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["from"], json!(v1));
+    assert_eq!(body["to"], json!(v2));
+    assert_eq!(body["changed"], json!(true));
+
+    let (status, body) = send(&admin, "GET", "/stored-dags/sweep/activations", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["activations"].as_array().map(Vec::len), Some(2));
+
+    let (status, body) = send(&admin, "POST", "/stored-dags/sweep/rollback", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["from"], json!(v2));
+    assert_eq!(body["to"], json!(v1));
+
+    let (status, body) = send(&admin, "GET", "/stored-dags", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["dags"][0]["hash"], json!(v1));
+
+    let rows = audit_log(&pool).await;
+    let ops: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| (row.operation.as_str(), row.status.as_str()))
+        .collect();
+    assert_eq!(
+        ops,
+        [
+            ("stored_dag.publish", "succeeded"),
+            ("stored_dag.publish", "succeeded"),
+            ("stored_dag.publish", "succeeded"),
+            ("stored_dag.activate", "failed"),
+            ("stored_dag.activate", "succeeded"),
+            ("stored_dag.rollback", "succeeded"),
+        ]
+    );
+    assert!(
+        rows.iter()
+            .all(|row| row.target_id.as_deref() == Some("sweep"))
+    );
+    let first = rows[0].error_summary.as_deref().unwrap_or_default();
+    assert!(
+        first.contains(&v1) && first.contains("activated"),
+        "{first}"
+    );
+}
+
+/// AC: the three writes need the admin scope. A read needs only a read.
+#[tokio::test]
+async fn the_writes_need_the_admin_scope() {
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let state = api_state(&pool);
+    let publish = json!({ "document": sweep("sweep_a") });
+
+    let operator = role_app(&state, ROLE_OPERATOR);
+    let (status, body) = send(
+        &operator,
+        "POST",
+        "/stored-dags",
+        Some(publish.clone()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let viewer = role_app(&state, ROLE_VIEWER);
+    let (status, body) = send(&viewer, "GET", "/stored-dags", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(
+        &viewer,
+        "POST",
+        "/stored-dags/check",
+        Some(sweep("sweep_a")),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let boundary = boundary_app(&state);
+    let mutate = mint(&boundary, "mutate", "mutate").await;
+    let admin = mint(&boundary, "admin", "admin").await;
+    let tokens = token_app(&state);
+    let bearer = format!("Bearer {mutate}");
+    let (status, body) = send(
+        &tokens,
+        "POST",
+        "/stored-dags",
+        Some(publish.clone()),
+        &[("authorization", &bearer)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let bearer = format!("Bearer {admin}");
+    let (status, body) = send(
+        &tokens,
+        "POST",
+        "/stored-dags",
+        Some(publish),
+        &[("authorization", &bearer)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// AC: a bad document, a missing expectation and an unknown version are
+/// refused, and nothing changes.
+#[tokio::test]
+async fn bad_writes_are_refused() {
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let admin = role_app(&api_state(&pool), ROLE_ADMIN);
+
+    let (status, body) = send(
+        &admin,
+        "POST",
+        "/stored-dags/check",
+        Some(sweep("no_such_step")),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = send(
+        &admin,
+        "POST",
+        "/stored-dags",
+        Some(json!({ "document": sweep("no_such_step") })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = send(
+        &admin,
+        "POST",
+        "/stored-dags",
+        Some(json!({ "document": sweep("sweep_a"), "activate": true })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = send(
+        &admin,
+        "POST",
+        "/stored-dags/sweep/activate",
+        Some(json!({ "hash": "feed", "expected_active": null })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = send(&admin, "POST", "/stored-dags/sweep/rollback", None, &[]).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = send(&admin, "GET", "/stored-dags/sweep", None, &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = send(&admin, "GET", "/stored-dags", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "dags": [] }));
+}
+
+/// AC: the HTTP start route accepts a stored DAG name, served by the
+/// trampoline workflow (issue #3265). The run keeps the full type.
+#[tokio::test]
+async fn the_start_route_accepts_a_stored_dag_name() {
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let admin = role_app(&api_state(&pool), ROLE_ADMIN);
+
+    let (status, body) = send(
+        &admin,
+        "POST",
+        "/workflows/harvest_stored_dag@sweep/start",
+        Some(json!({ "input": {}, "workflow_id": "sweep-1" })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let exec = body["execution_id"]
+        .as_str()
+        .expect("execution id")
+        .to_owned();
+    let (status, body) = send(&admin, "GET", &format!("/workflows/{exec}"), None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["execution"]["workflow_name"],
+        json!("harvest_stored_dag@sweep")
+    );
+
+    let (status, body) = send(
+        &admin,
+        "POST",
+        "/workflows/not_registered@sweep/start",
+        Some(json!({ "input": {} })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+/// AC: `wire` registers the trampoline, the resolve activity and the
+/// source, and records the registered activities for uploads.
+#[test]
+fn wire_registers_stored_dags_on_a_builder() {
+    use autumn_harvest::stored_dag::{RESOLVE_ACTIVITY, STORED_DAG_WORKFLOW, StoredDagSource};
+
+    let state = HarvestApiState::new();
+    let mut sweep = autumn_harvest::stored_dag::resolve_activity_info();
+    sweep.name = "sweep_a";
+    let builder = autumn_harvest::HarvestBuilder::default().activities(vec![sweep]);
+    let builder = autumn_harvest_plugin::stored_dag_api::wire(builder, &state);
+    assert!(
+        builder
+            .workflow_infos()
+            .iter()
+            .any(|info| info.name == STORED_DAG_WORKFLOW)
+    );
+    assert!(
+        builder
+            .activity_infos()
+            .iter()
+            .any(|info| info.name == RESOLVE_ACTIVITY)
+    );
+    assert!(builder.has_state::<StoredDagSource>());
+
+    // A second wire registers nothing twice.
+    let builder = autumn_harvest_plugin::stored_dag_api::wire(builder, &state);
+    let trampolines = builder
+        .workflow_infos()
+        .iter()
+        .filter(|info| info.name == STORED_DAG_WORKFLOW)
+        .count();
+    assert_eq!(trampolines, 1);
+}

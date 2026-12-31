@@ -93,7 +93,7 @@ The built-in tools return it for an argument error:
 |---|---|
 | `memory` | An input that does not decode, an empty entry, an unknown block, an `old` text with no unique match, and an edit that does not fit. |
 | The swarm tools | A call with no session or no workspace, and a missing input field. `SwarmError::Invalid`, `NoMain` and `NoItem` convert to it. |
-| `run_code` | An input that does not decode. |
+| `run_code` | An input that does not decode. After 0.12.0, also a request that the sandbox policy denies. |
 | `load_skill` and the workflow-run tools | A call of `execute`, which the harness never makes. |
 
 `memory::apply_op` and `memory::apply_labelled_op` return it too, so an app
@@ -102,7 +102,8 @@ memory store that calls them returns it as well.
 These stay `ErrorKind::Tool`:
 
 - a workspace over its cap after the tool ran, which the model reads;
-- a sandbox policy denial, `SandboxError::Denied`;
+- a `SandboxError::Denied` of a run, such as a command that does not start
+  (in 0.12.0, each policy denial too);
 - `SwarmError::Contended`, `Workspace` and `Backend`;
 - a memory store that cannot keep flow labels.
 
