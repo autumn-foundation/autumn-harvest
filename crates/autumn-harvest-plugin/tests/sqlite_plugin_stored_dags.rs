@@ -255,7 +255,7 @@ async fn vantage_publishes_and_activates_on_sqlite() {
     )
     .await;
     assert_eq!(status, 303, "{text}");
-    assert!(location.starts_with("sweep?flash="), "{location}");
+    assert!(location.starts_with("dag/sweep?flash="), "{location}");
     let exec = start_by_name(&client, "ui-v1").await;
     assert!(
         wait_output(&client, &exec)
@@ -275,13 +275,13 @@ async fn vantage_publishes_and_activates_on_sqlite() {
     let (_, versions) = get(&client, "/harvest/stored-dags/sweep").await;
     let v1 = versions["active"].as_str().expect("active").to_owned();
 
-    let page = client.get("/harvest/ui/stored-dags/sweep").send().await;
+    let page = client.get("/harvest/ui/stored-dags/dag/sweep").send().await;
     assert_eq!(page.status.as_u16(), 200);
     assert!(page.text().contains(&v2) && page.text().contains("ACTIVE"));
 
     let (status, _, text) = post_form(
         &client,
-        "/harvest/ui/stored-dags/sweep/activate",
+        "/harvest/ui/stored-dags/dag/sweep/activate",
         &format!("hash={v2}&expected={v1}"),
     )
     .await;
@@ -294,7 +294,8 @@ async fn vantage_publishes_and_activates_on_sqlite() {
             .contains("\"v2\"")
     );
 
-    let (status, _, text) = post_form(&client, "/harvest/ui/stored-dags/sweep/rollback", "").await;
+    let (status, _, text) =
+        post_form(&client, "/harvest/ui/stored-dags/dag/sweep/rollback", "").await;
     assert_eq!(status, 303, "{text}");
     let (_, versions) = get(&client, "/harvest/stored-dags/sweep").await;
     assert_eq!(versions["active"], json!(v1));

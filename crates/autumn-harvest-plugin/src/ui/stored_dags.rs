@@ -10,11 +10,14 @@
 //!   It writes nothing.
 //! - `POST ui/stored-dags/publish`: publish, and activate on request.
 //!   Admin only.
-//! - `GET ui/stored-dags/{name}`: the versions and the activation log.
-//! - `GET ui/stored-dags/{name}/versions/{hash}`: one version, its graph
-//!   and its document.
-//! - `POST ui/stored-dags/{name}/activate` and `.../rollback`: move the
+//! - `GET ui/stored-dags/dag/{name}`: the versions and the activation log.
+//! - `GET ui/stored-dags/dag/{name}/versions/{hash}`: one version, its
+//!   graph and its document.
+//! - `POST ui/stored-dags/dag/{name}/activate` and `.../rollback`: move the
 //!   active pointer. Admin only.
+//!
+//! The pages of a name are below `dag/`. Any text is a valid DAG name, so a
+//! name such as `check` must not share a path with a form.
 //!
 //! A document is JSON or YAML. The publish and activate forms carry the
 //! active hash that the page read. A concurrent move then fails with the
@@ -54,13 +57,16 @@ pub fn routes(flags: &HarvestApiState, prefix: &str) -> Router<()> {
         .route(&at(""), get(list))
         .route(&at("/check"), post(check))
         .route(&at("/publish"), post(publish).route_layer(admin.clone()))
-        .route(&at("/{name}"), get(versions))
-        .route(&at("/{name}/versions/{hash}"), get(version))
+        .route(&at("/dag/{name}"), get(versions))
+        .route(&at("/dag/{name}/versions/{hash}"), get(version))
         .route(
-            &at("/{name}/activate"),
+            &at("/dag/{name}/activate"),
             post(activate).route_layer(admin.clone()),
         )
-        .route(&at("/{name}/rollback"), post(rollback).route_layer(admin))
+        .route(
+            &at("/dag/{name}/rollback"),
+            post(rollback).route_layer(admin),
+        )
         .layer(Extension(flags.clone()))
         .layer(middleware::from_fn(crate::same_origin::require_same_origin))
 }
@@ -273,7 +279,7 @@ pub fn render_list(active: &Value, flash: Option<&str>) -> Markup {
                     @for dag in &dags {
                         @let name = text(dag, "name");
                         tr {
-                            td { a href={ "stored-dags/" (url_encode(name)) } { (name) } }
+                            td { a href={ "stored-dags/dag/" (url_encode(name)) } { (name) } }
                             td { code { (text(dag, "hash")) } }
                             td { (text(dag, "published_by")) }
                             td { (text(dag, "published_at")) }
@@ -400,7 +406,7 @@ async fn publish(
         format!("Published {hash}.")
     };
     Redirect::to(&format!(
-        "{}?flash={}",
+        "dag/{}?flash={}",
         url_encode(name),
         url_encode(&flash)
     ))
@@ -415,11 +421,11 @@ async fn versions(
 ) -> Response {
     let versions = match enabled::versions(&api_state, &name).await {
         Ok(versions) => versions,
-        Err(error) => return read_error(&error, "../"),
+        Err(error) => return read_error(&error, "../../"),
     };
     let activations = match enabled::activations(&api_state, &name).await {
         Ok(activations) => activations,
-        Err(error) => return read_error(&error, "../"),
+        Err(error) => return read_error(&error, "../../"),
     };
     render_versions(&versions, &activations, query.flash.as_deref()).into_response()
 }
@@ -501,7 +507,7 @@ pub fn render_versions(versions: &Value, activations: &Value, flash: Option<&str
                 }
             }
         }
-        p { a href="../stored-dags" { "Back to stored DAGs" } }
+        p { a href="../../stored-dags" { "Back to stored DAGs" } }
     };
     layout(
         &format!("{name} · Stored DAGs · Vantage"),
@@ -518,7 +524,7 @@ async fn version(
 ) -> Response {
     match enabled::version(&api_state, &name, &hash).await {
         Ok(version) => render_version(&version).into_response(),
-        Err(error) => read_error(&error, "../../../"),
+        Err(error) => read_error(&error, "../../../../"),
     }
 }
 
@@ -587,7 +593,7 @@ async fn activate(
     .await;
     let (status, body) = write_outcome(response).await;
     if !status.is_success() {
-        return error_page(status, &refusal(&body), "../../");
+        return error_page(status, &refusal(&body), "../../../");
     }
     back_to(&name, &format!("Activated {}.", text(&body, "to")))
 }
@@ -608,7 +614,7 @@ async fn rollback(
     .await;
     let (status, body) = write_outcome(response).await;
     if !status.is_success() {
-        return error_page(status, &refusal(&body), "../../");
+        return error_page(status, &refusal(&body), "../../../");
     }
     back_to(&name, &format!("Rolled back to {}.", text(&body, "to")))
 }

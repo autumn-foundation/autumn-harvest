@@ -251,9 +251,9 @@ operator puts a new DAG on a running deploy with no build and no restart.
 | `/stored-dags` | The active version of each name, and the upload form. |
 | `POST /stored-dags/check` | The check of a JSON or YAML upload: the hash, the warnings, the graph and the canonical document. It writes nothing. |
 | `POST /stored-dags/publish` | Publishes the checked document, and activates it when the box is checked. Admin only. |
-| `/stored-dags/{name}` | The versions of a name, an activate button for each one, the rollback button and the activation log. |
-| `/stored-dags/{name}/versions/{hash}` | One version: its graph and its document. |
-| `POST /stored-dags/{name}/activate`, `.../rollback` | Move the active pointer. Admin only. |
+| `/stored-dags/dag/{name}` | The versions of a name, an activate button for each one, the rollback button and the activation log. |
+| `/stored-dags/dag/{name}/versions/{hash}` | One version: its graph and its document. |
+| `POST /stored-dags/dag/{name}/activate`, `.../rollback` | Move the active pointer. Admin only. |
 
 The forms call the functions of the `/stored-dags` API routes. So a form
 runs the same check and the same write, and writes the same audit row,

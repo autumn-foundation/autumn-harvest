@@ -775,9 +775,9 @@ async fn vantage_publishes_activates_and_rolls_back_a_stored_dag() {
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
-    assert!(location.starts_with("sweep?flash="), "{location}");
+    assert!(location.starts_with("dag/sweep?flash="), "{location}");
 
-    let (status, _, text) = page(&admin, "/stored-dags/sweep", None).await;
+    let (status, _, text) = page(&admin, "/stored-dags/dag/sweep", None).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(text.contains("ACTIVE") && text.contains(&v1), "{text}");
 
@@ -810,7 +810,7 @@ async fn vantage_publishes_activates_and_rolls_back_a_stored_dag() {
     // A page that read no active version is stale now.
     let (status, _, text) = page(
         &admin,
-        "/stored-dags/sweep/activate",
+        "/stored-dags/dag/sweep/activate",
         Some(&[("hash", &v2), ("expected", "")]),
     )
     .await;
@@ -822,18 +822,23 @@ async fn vantage_publishes_activates_and_rolls_back_a_stored_dag() {
 
     let (status, location, text) = page(
         &admin,
-        "/stored-dags/sweep/activate",
+        "/stored-dags/dag/sweep/activate",
         Some(&[("hash", &v2), ("expected", &v1)]),
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
     assert!(location.starts_with("../sweep?flash="), "{location}");
 
-    let (status, _, text) = page(&admin, &format!("/stored-dags/sweep/versions/{v2}"), None).await;
+    let (status, _, text) = page(
+        &admin,
+        &format!("/stored-dags/dag/sweep/versions/{v2}"),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(text.contains("sweep_b") && text.contains("<svg"), "{text}");
 
-    let (status, _, text) = page(&admin, "/stored-dags/sweep/rollback", Some(&[])).await;
+    let (status, _, text) = page(&admin, "/stored-dags/dag/sweep/rollback", Some(&[])).await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
     let (_, versions) = send(
         &role_app(&state, ROLE_ADMIN),
@@ -872,7 +877,7 @@ async fn vantage_writes_need_an_admin() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _, _) = page(&viewer, "/stored-dags/sweep/rollback", Some(&[])).await;
+    let (status, _, _) = page(&viewer, "/stored-dags/dag/sweep/rollback", Some(&[])).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(audit_sources(&pool).await, Vec::<String>::new());
 
@@ -882,4 +887,38 @@ async fn vantage_writes_need_an_admin() {
         page(&admin, "/stored-dags/check", Some(&[("document", "[1, 2")])).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
     assert!(text.contains("neither JSON"), "{text}");
+}
+
+/// A DAG may have the name of a form route, such as `check`. Its pages
+/// still open.
+#[tokio::test]
+async fn a_dag_named_like_a_form_keeps_its_pages() {
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let state = api_state(&pool);
+    let admin = ui_app(&state, ROLE_ADMIN);
+    for name in ["check", "publish"] {
+        let document =
+            json!({"harvest_dag": 1, "name": name, "tasks": [{"activity": "sweep_a"}]}).to_string();
+        let (status, location, text) = page(
+            &admin,
+            "/stored-dags/publish",
+            Some(&[
+                ("document", &document),
+                ("activate", "on"),
+                ("expected", ""),
+            ]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
+        assert!(
+            location.starts_with(&format!("dag/{name}?flash=")),
+            "{location}"
+        );
+        let (status, _, text) = page(&admin, &format!("/stored-dags/dag/{name}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {text}");
+        assert!(text.contains("ACTIVE"), "{text}");
+    }
+    let (_, _, text) = page(&admin, "/stored-dags", None).await;
+    assert!(text.contains("href=\"stored-dags/dag/check\""), "{text}");
 }

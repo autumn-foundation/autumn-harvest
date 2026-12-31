@@ -153,8 +153,8 @@ pub(crate) mod enabled {
     /// The routes of the Vantage forms.
     pub const UI_ROUTES: Routes = Routes {
         publish: "POST /ui/stored-dags/publish",
-        activate: "POST /ui/stored-dags/{name}/activate",
-        rollback: "POST /ui/stored-dags/{name}/rollback",
+        activate: "POST /ui/stored-dags/dag/{name}/activate",
+        rollback: "POST /ui/stored-dags/dag/{name}/rollback",
     };
 
     /// The installed store.
