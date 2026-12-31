@@ -462,6 +462,10 @@ check page shows the hash, the warnings and the graph, and writes nothing.
 The page of each name lists its versions, with an activate button for each
 one, a rollback button and the activation log.
 
+The page of a name also has a schedule form. It creates a schedule of
+`harvest_stored_dag@<name>` from a cron expression, a timezone and the run
+input. So a new cron job needs no build, no restart and no script.
+
 The forms use the write and the audit of the API routes, with the source
 `ui`. They need an admin. See [Vantage UI](vantage-ui.md#stored-dags--stored-dags).
 
@@ -475,7 +479,6 @@ Write the condition with `.when("<expression>")` on the builder instead.
 ## What is not here yet
 
 - Functions or loops in a template. A template only reads values.
-- A schedule form for a stored DAG in Vantage.
 - Signed documents and the retirement of old versions.
 - WASM activities and WASM workflows.
 - A San Mateo transport for `harvest_http`.

@@ -15,6 +15,9 @@
 //!   graph and its document.
 //! - `POST ui/stored-dags/dag/{name}/activate` and `.../rollback`: move the
 //!   active pointer. Admin only.
+//! - `POST ui/stored-dags/dag/{name}/schedule`: create a schedule of
+//!   `harvest_stored_dag@<name>` through the create path of
+//!   `POST /admin/schedules/workflow` (issue #3290). Admin only.
 //!
 //! The pages of a name are below `dag/`. Any text is a valid DAG name, so a
 //! name such as `check` must not share a path with a form.
@@ -35,6 +38,9 @@ use axum::routing::{get, post};
 use maud::{Markup, html};
 use serde::Deserialize;
 use serde_json::Value;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use super::common::{layout, pretty_json, url_encode};
 use super::dag_render::render_dag_shape_svg;
@@ -45,12 +51,18 @@ use crate::stored_dag_api::{ActivateRequest, PublishRequest, RollbackRequest};
 /// The largest response body that a page reads from a write.
 const MAX_WRITE_BODY: usize = 1 << 20;
 
+/// The create path of `POST /admin/schedules/workflow` on one backend. It
+/// takes the request headers and the JSON body, and gives the response of
+/// the route.
+pub type ScheduleCreate =
+    Arc<dyn Fn(HeaderMap, Value) -> Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync>;
+
 /// The stored DAG pages. `prefix` is the mount of Vantage below the router.
 /// On Postgres, it is `""`, because the router is the Vantage router. On
 /// `SQLite`, it is `"/ui"`, because the router is the API router.
 ///
 /// The writes need an admin. Each route passes the same-origin check.
-pub fn routes(flags: &HarvestApiState, prefix: &str) -> Router<()> {
+pub fn routes(flags: &HarvestApiState, prefix: &str, schedule: ScheduleCreate) -> Router<()> {
     let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
     let at = |path: &str| format!("{prefix}/stored-dags{path}");
     Router::new()
@@ -65,8 +77,13 @@ pub fn routes(flags: &HarvestApiState, prefix: &str) -> Router<()> {
         )
         .route(
             &at("/dag/{name}/rollback"),
-            post(rollback).route_layer(admin),
+            post(rollback).route_layer(admin.clone()),
         )
+        .route(
+            &at("/dag/{name}/schedule"),
+            post(create_schedule).route_layer(admin),
+        )
+        .layer(Extension(schedule))
         .layer(Extension(flags.clone()))
         .layer(middleware::from_fn(crate::same_origin::require_same_origin))
 }
@@ -102,6 +119,19 @@ pub struct ActivateForm {
     /// The active hash that the page read. Empty for none.
     #[serde(default)]
     expected: String,
+}
+
+/// The schedule form of the versions page.
+#[derive(Debug, Deserialize)]
+pub struct ScheduleForm {
+    /// A cron expression, or `interval:<seconds>`.
+    schedule_expr: String,
+    /// The IANA timezone of a cron expression.
+    #[serde(default)]
+    timezone: String,
+    /// The run input: JSON or YAML. Empty for `{}`.
+    #[serde(default)]
+    input: String,
 }
 
 /// The name in the path.
@@ -488,6 +518,7 @@ pub fn render_versions(versions: &Value, activations: &Value, flash: Option<&str
                 button type="submit" { "Roll back to the previous version" }
             }
         }
+        (schedule_card(name))
         h3 { "Activation log" }
         @if moves.is_empty() {
             div.card.empty { "No activation yet." }
@@ -617,4 +648,96 @@ async fn rollback(
         return error_page(status, &refusal(&body), "../../../");
     }
     back_to(&name, &format!("Rolled back to {}.", text(&body, "to")))
+}
+
+/// The workflow type of the runs of `name`.
+fn workflow_type(name: &str) -> String {
+    autumn_harvest::stored_dag::stored_dag_workflow_type(name)
+}
+
+/// The schedule card of the versions page: the schedule form, and a link
+/// to the schedules of the DAG.
+fn schedule_card(name: &str) -> Markup {
+    let workflow = workflow_type(name);
+    html! {
+        div.card {
+            h3 { "Schedule" }
+            p.subtle {
+                "A schedule of " code { (workflow) } " runs the active version at each fire. "
+                a href={ "../../schedules?target=" (url_encode(&workflow)) } { "See its schedules" }
+                " to pause, resume, trigger or delete one."
+            }
+            form method="POST" action={ (url_encode(name)) "/schedule" } {
+                label {
+                    "Expression "
+                    input type="text" name="schedule_expr" required placeholder="0 3 * * *"
+                        aria-label="Cron expression, or interval:<seconds>";
+                }
+                " "
+                label {
+                    "Timezone "
+                    input type="text" name="timezone" value="UTC" aria-label="IANA timezone";
+                }
+                label {
+                    "Run input (JSON or YAML)"
+                    textarea name="input" rows="4" cols="80" spellcheck="false"
+                        aria-label="Run input" { "{}" }
+                }
+                div.actions { button type="submit" { "Create schedule" } }
+            }
+        }
+    }
+}
+
+/// Parse the run input of the schedule form. Empty text is `{}`.
+fn parse_input(text: &str) -> Result<Value, String> {
+    if text.trim().is_empty() {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+    serde_json::from_str::<Value>(text).or_else(|json_error| {
+        serde_saphyr::from_str::<Value>(text).map_err(|yaml_error| {
+            format!("the run input is neither JSON ({json_error}) nor YAML ({yaml_error})")
+        })
+    })
+}
+
+/// `POST ui/stored-dags/dag/{name}/schedule`. Admin only.
+///
+/// The form sends the create body of `POST /admin/schedules/workflow` to
+/// the create path of the backend. The header `X-Harvest-Source: ui` gives
+/// the audit row the source `ui`.
+async fn create_schedule(
+    Extension(schedule): Extension<ScheduleCreate>,
+    headers: HeaderMap,
+    Path(NameParams { name }): Path<NameParams>,
+    Form(form): Form<ScheduleForm>,
+) -> Response {
+    let input = match parse_input(&form.input) {
+        Ok(input) => input,
+        Err(message) => return error_page(StatusCode::BAD_REQUEST, &message, "../../../"),
+    };
+    let timezone = match form.timezone.trim() {
+        "" => "UTC",
+        zone => zone,
+    };
+    let expr = form.schedule_expr.trim();
+    let body = serde_json::json!({
+        "workflow_name": workflow_type(&name),
+        "schedule_expr": expr,
+        "timezone": timezone,
+        "input": input,
+    });
+    let mut headers = headers;
+    headers.insert(
+        autumn_harvest::audit::HEADER_SOURCE,
+        axum::http::HeaderValue::from_static(autumn_harvest::audit::SOURCE_UI),
+    );
+    let (status, answer) = write_outcome(schedule(headers, body).await).await;
+    if !status.is_success() {
+        return error_page(status, &refusal(&answer), "../../../");
+    }
+    back_to(
+        &name,
+        &format!("Scheduled {} at {expr}.", workflow_type(&name)),
+    )
 }

@@ -744,6 +744,16 @@ async fn create(
     Ok((StatusCode::CREATED, entry).into_response())
 }
 
+/// `POST /admin/schedules/workflow` with a JSON body. A Vantage form calls
+/// it, so the form and the route share one path.
+#[cfg(feature = "stored-dags")]
+pub async fn create_json(state: ApiState, headers: HeaderMap, body: Value) -> Response {
+    match create(State(state), headers, Bytes::from(body.to_string())).await {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
 /// The `403` of a create body that names a reserved workflow type.
 ///
 /// It reads only `workflow_name`. A body that does not parse goes on to
