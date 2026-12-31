@@ -47,6 +47,8 @@ use diesel_async::{
 #[must_use = "an opened transaction needs its BEGIN and an end"]
 pub struct TxStart {
     sql: String,
+    /// It stands for a savepoint in the transaction of a caller.
+    nested: bool,
 }
 
 impl TxStart {
@@ -73,8 +75,9 @@ impl TxStart {
     /// Same as [`open`](Self::open).
     #[doc(hidden)]
     pub fn open_with_sql_for_test(conn: &mut AsyncPgConnection, sql: &str) -> HarvestResult<Self> {
-        Self::open(conn).map(|_| Self {
+        Self::open(conn).map(|opened| Self {
             sql: sql.to_string(),
+            ..opened
         })
     }
 
@@ -101,7 +104,10 @@ impl TxStart {
             .unwrap_or(std::num::NonZeroU32::MIN);
         conn.instrumentation()
             .on_connection_event(InstrumentationEvent::begin_transaction(depth));
-        Ok(Self { sql })
+        Ok(Self {
+            nested: sql != "BEGIN",
+            sql,
+        })
     }
 
     /// Send the `BEGIN`. It must be the first future of its join.
@@ -121,6 +127,10 @@ impl TxStart {
     /// Returns the error of the `BEGIN`, after a rollback. The rollback error
     /// never hides it. A failed rollback breaks the transaction manager, so
     /// the pool drops the connection.
+    ///
+    /// A savepoint that failed was never set, so it gets no rollback. The
+    /// names of savepoints repeat. A rollback would then return to an older
+    /// one, and an outer transaction that failed could commit a part.
     pub async fn check(
         self,
         conn: &mut AsyncPgConnection,
@@ -129,7 +139,16 @@ impl TxStart {
         let Err(error) = begin else {
             return Ok(());
         };
-        let _ = AnsiTransactionManager::rollback_transaction(conn).await;
+        if self.nested {
+            if let TransactionManagerStatus::Valid(valid) =
+                AnsiTransactionManager::transaction_manager_status_mut(conn)
+            {
+                // The depth is above one, so this cannot fail.
+                let _ = valid.change_transaction_depth(TransactionDepthChange::DecreaseDepth);
+            }
+        } else {
+            let _ = AnsiTransactionManager::rollback_transaction(conn).await;
+        }
         Err(database_error(error))
     }
 }

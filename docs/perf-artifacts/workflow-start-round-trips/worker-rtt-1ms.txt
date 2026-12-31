@@ -1,0 +1,8 @@
+20x50_before_1 rate=130.7 inflight=64.6
+20x50_after_1 rate=136.6 inflight=73.2
+20x50_after_2 rate=134.4 inflight=73.3
+20x50_before_2 rate=133.5 inflight=64.8
+20x50_before_3 rate=134.4 inflight=65.0
+20x50_after_3 rate=136.8 inflight=73.2
+20x50_after_4 rate=137.4 inflight=73.3
+20x50_before_4 rate=135.0 inflight=64.6

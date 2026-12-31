@@ -409,17 +409,20 @@ fn admission_lock_namespace(workflow_name: &str, workflow_id: &str) -> String {
 /// `pg_advisory_xact_lock` releases automatically at commit or rollback, so
 /// it needs no explicit unlock and cannot outlive the admission
 /// transaction it guards.
+///
+/// A shared reference lets a start send it in the pipeline of its `BEGIN`.
 #[cfg(feature = "db")]
 pub(super) async fn lock_execution_admission(
-    conn: &mut AsyncPgConnection,
+    shared: &AsyncPgConnection,
     workflow_name: &str,
     workflow_id: &str,
 ) -> HarvestResult<()> {
+    let mut shared = shared;
     let namespace = admission_lock_namespace(workflow_name, workflow_id);
     diesel::sql_query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)")
         .bind::<diesel::sql_types::Text, _>(namespace)
         .cache_prepared()
-        .execute(conn)
+        .execute(&mut shared)
         .await
         .map_err(database_error)?;
     Ok(())

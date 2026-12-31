@@ -32,14 +32,6 @@ tables = ["harvest_build_compat"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/build_routing.md"
 
-["get_build_policy"]
-driver = "per_request"
-backend = ["postgres"]
-kind = ["read"]
-tables = ["harvest_build_policies"]
-measured = "unmeasured"
-plan = "docs/ledger/plans/autumn-harvest/build_routing.md"
-
 ["list_build_compat"]
 driver = "per_request"
 backend = ["postgres"]
@@ -79,6 +71,13 @@ kind = ["read"]
 tables = ["harvest_build_policies", "harvest_ramp_abort_reports", "harvest_ramp_retired_ids"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/build_routing.md"
+
+["read_build_policy"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_build_policies"]
+measured = "docs/performance-workflow-start-round-trips.md"
 
 ["request_retired"]
 driver = "per_request"

@@ -1231,6 +1231,25 @@ pub proof fn theorem_a_failure_keeps_the_files(f: Files, fails: Seq < bool >, ba
 pub proof fn theorem_a_clean_failure_restores_each_file(f: Files, fails: Seq < bool >, back: Seq < bool >) requires start(f), ! set_aside(f, fails, back).moved, forall | j: int | 0 <= j < f.sides.len() ==>! #[trigger] fails_at(back, j), ensures set_aside(f, fails, back).files.main == f.main, set_aside(f, fails, back).files.sides =~= f.sides,
 pub proof fn theorem_a_clean_run_moves(f: Files, fails: Seq < bool >, back: Seq < bool >) requires start(f), forall | m: int | 0 <= m ==>! #[trigger] fails_at(fails, m), ensures set_aside(f, fails, back).moved,
 
+## formal/verus/src/start_pipeline.rs
+pub enum RunReply { Row, NoRow, Fault, }
+pub struct Rows { pub runs: int, pub events: int, pub tasks: int, }
+pub enum End { Created, Existing, Failed, }
+pub struct World { pub probe_vacant: bool, pub seal: bool, pub occupied: bool, pub run_fault: bool, pub event_good: bool, pub task_good: bool, }
+pub open spec fn nothing() -> Rows { Rows { runs: 0, events: 0, tasks: 0 } }
+pub open spec fn whole() -> Rows { Rows { runs: 1, events: 1, tasks: 1 } }
+pub open spec fn run_reply(w: World) -> RunReply { if w.run_fault { RunReply::Fault } else if w.occupied { RunReply::NoRow } else { RunReply::Row } }
+pub open spec fn staged(w: World) -> Rows { Rows { runs: if run_reply(w) is Row { 1int } else { 0int }, events: if w.event_good { 1int } else { 0int }, tasks: if w.task_good { 1int } else { 0int }, } }
+pub open spec fn seal_is_reported(w: World) -> bool { w.seal ==>! w.probe_vacant }
+pub open spec fn sequential(w: World) -> (Rows, End) { if w.seal { (nothing(), End::Existing) } else if run_reply(w) is Fault { (nothing(), End::Failed) } else if run_reply(w) is NoRow { (nothing(), End::Existing) } else if w.event_good && w.task_good { (whole(), End::Created) } else { (nothing(), End::Failed) } }
+pub open spec fn pipelined(w: World) -> (Rows, End) { if ! w.probe_vacant { sequential(w) } else if run_reply(w) is Fault { (nothing(), End::Failed) } else if run_reply(w) is NoRow { sequential(w) } else if w.event_good && w.task_good { (staged(w), End::Created) } else { (nothing(), End::Failed) } }
+pub open spec fn blind(w: World) -> Rows { if w.event_good && w.task_good { staged(w) } else { nothing() } }
+pub proof fn theorem_the_pipelined_start_equals_the_sequential_start(w: World) requires seal_is_reported(w), ensures pipelined(w) == sequential(w),
+pub proof fn theorem_a_start_is_whole_or_absent(w: World) ensures pipelined(w).1 is Created <==> pipelined(w).0 == whole(), ! (pipelined(w).1 is Created) <==> pipelined(w).0 == nothing(),
+pub proof fn theorem_the_probe_never_changes_the_result(w: World, probe: bool) requires ! w.seal, ensures pipelined(World { probe_vacant: probe,..w }) == pipelined(w),
+pub proof fn theorem_a_missed_seal_creates_a_second_run() ensures exists | w: World | w.seal && (#[trigger] pipelined(w)).1 is Created,
+pub proof fn theorem_a_blind_commit_writes_into_another_run() ensures exists | w: World | (#[trigger] blind(w)).runs == 0 && blind(w).events == 1,
+
 ## formal/verus/src/stored_dag.rs
 pub enum Expected { Any, Empty, Hash(u64), }
 pub enum ActivateDecision { UnknownVersion, Conflict, Unchanged, Activate, }

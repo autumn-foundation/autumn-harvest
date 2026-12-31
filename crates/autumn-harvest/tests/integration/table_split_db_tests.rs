@@ -331,3 +331,120 @@ async fn a_schedule_round_trips_its_extension_field() {
     assert!(read.last_run_at.is_none());
     assert!(read.retry_policy.is_none());
 }
+
+/// The stored row of `id`, without the columns that differ for each row. The
+/// default of `created_at` can be the wall clock.
+async fn stored(conn: &mut AsyncPgConnection, table: &str, id: Uuid) -> serde_json::Value {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::Jsonb)]
+        row: serde_json::Value,
+    }
+    diesel::sql_query(format!(
+        "SELECT to_jsonb(t) - ARRAY['id', 'workflow_id', 'run_id', 'workflow_name', 'dag_name', \
+           'created_at'] \
+           AS row FROM {table} t WHERE id = $1"
+    ))
+    .bind::<diesel::sql_types::Uuid, _>(id)
+    .get_result::<Row>(conn)
+    .await
+    .expect("read the stored row")
+    .row
+}
+
+/// An absent option binds `NULL`, and a column that an insert leaves out takes
+/// its database default. The two must store the same row. This test fails when
+/// a migration gives such a column a default.
+#[tokio::test]
+async fn an_absent_option_stores_what_a_left_out_column_stores() {
+    let (mut conn, _container) = connect().await;
+    conn.test_transaction::<(), diesel::result::Error, _>(async |conn| {
+        let (bound, left_out) = (Uuid::new_v4(), Uuid::new_v4());
+        let text = json!({
+            "id": bound, "workflow_name": "split_none", "workflow_id": bound.to_string(),
+            "run_id": bound, "shard_id": 0, "input": {}, "queue_name": "default",
+            "workflow_attempt": 1,
+        })
+        .to_string();
+        let none: NewWorkflowExecution<'_> =
+            serde_json::from_str(&text).expect("a run with no option");
+        diesel::insert_into(harvest_workflow_executions::table)
+            .values(&none)
+            .execute(conn)
+            .await
+            .expect("insert the row");
+        diesel::sql_query(format!(
+            "INSERT INTO harvest_workflow_executions (id, workflow_name, workflow_id, run_id, \
+               shard_id, input, queue_name, workflow_attempt) \
+             VALUES ('{left_out}', 'split_none', '{left_out}', '{left_out}', 0, '{{}}', \
+               'default', 1)"
+        ))
+        .execute(conn)
+        .await
+        .expect("insert the row");
+        let table = "harvest_workflow_executions";
+        assert_eq!(
+            stored(conn, table, bound).await,
+            stored(conn, table, left_out).await
+        );
+
+        let at = "2026-01-01T00:00:00Z";
+        let text = json!({
+            "id": bound, "queue_name": "default", "task_type": "workflow", "input": {},
+            "priority": 0, "max_attempts": 1, "scheduled_at": at, "new_start": false,
+        })
+        .to_string();
+        let none: NewTaskQueueItem<'_> =
+            serde_json::from_str(&text).expect("a task with no option");
+        diesel::insert_into(harvest_task_queue::table)
+            .values(&none)
+            .execute(conn)
+            .await
+            .expect("insert the row");
+        diesel::sql_query(format!(
+            "INSERT INTO harvest_task_queue (id, queue_name, task_type, input, priority, \
+               max_attempts, scheduled_at, new_start) \
+             VALUES ('{left_out}', 'default', 'workflow', '{{}}', 0, 1, '{at}', false)"
+        ))
+        .execute(conn)
+        .await
+        .expect("insert the row");
+        let table = "harvest_task_queue";
+        assert_eq!(
+            stored(conn, table, bound).await,
+            stored(conn, table, left_out).await
+        );
+
+        // A schedule names a DAG or a workflow, so one of the two is present.
+        let text = json!({
+            "id": bound, "dag_name": "split_none_bound", "timezone": "UTC", "catchup": false,
+            "max_active_runs": 1, "is_paused": false, "jitter_secs": 0,
+            "overlap_policy": "skip", "buffered_runs": [], "buffer_all_max": 1,
+            "skip_policy": "skip",
+        })
+        .to_string();
+        let none: NewHarvestSchedule<'_> =
+            serde_json::from_str(&text).expect("a schedule with no option");
+        diesel::insert_into(harvest_schedules::table)
+            .values(&none)
+            .execute(conn)
+            .await
+            .expect("insert the row");
+        diesel::sql_query(format!(
+            "INSERT INTO harvest_schedules (id, dag_name, timezone, catchup, max_active_runs, \
+               is_paused, jitter_secs, overlap_policy, buffered_runs, buffer_all_max, skip_policy) \
+             VALUES ('{left_out}', 'split_none_left', 'UTC', false, 1, false, 0, 'skip', '[]', 1, \
+               'skip')"
+        ))
+        .execute(conn)
+        .await
+        .expect("insert the row");
+        let table = "harvest_schedules";
+        assert_eq!(
+            stored(conn, table, bound).await,
+            stored(conn, table, left_out).await
+        );
+        Ok(())
+    })
+    .await;
+}

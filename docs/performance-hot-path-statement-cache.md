@@ -154,11 +154,13 @@ under a generic plan and 5 under a custom plan. So each load by
 primary key carries the mark, and every other load of the model runs as
 before. `cached_stmt_db_tests` pins both sides.
 
-**The workflow start insert is not marked.** Its row has 28 options, and
-the caller of a start chooses most of them. Each option set is one text,
+**The workflow start insert was not marked.** Its row has 28 options, and
+the caller of a start chooses most of them. Each option set was one text,
 and one cached text costs a connection about 150 KB. A task insert of one
-row is marked: its option sets follow the activities that the deployment
-declares, so it has tens of texts at about 50 KB each.
+row was marked: its option sets follow the activities that the deployment
+declares, so it had tens of texts at about 50 KB each. A
+[later change](performance-workflow-start-round-trips.md) binds each absent
+option as `NULL`. Both inserts then have one text, and both are marked.
 
 No statement text changes. Each statement sends the same SQL and the same
 binds as before.

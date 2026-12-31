@@ -9,6 +9,7 @@ use crate::error::HarvestError;
 use crate::error::HarvestResult;
 use crate::event::WorkflowEvent;
 use crate::models::WorkflowExecution;
+use crate::schema::harvest_workflow_executions;
 use crate::shared_json::SharedJson;
 use crate::telemetry::TraceContextCarrier;
 use crate::types::ExecutionId;
@@ -436,6 +437,22 @@ pub fn emit_start_cancel_metrics<M: crate::telemetry::MetricsRecorder + ?Sized>(
     }
 }
 
+/// The columns that the result of a start needs from its insert.
+///
+/// Each one is named, so a connection can cache an insert that returns them
+/// (issue #2651).
+pub(super) const RUN_HEAD: (
+    harvest_workflow_executions::id,
+    harvest_workflow_executions::workflow_name,
+    harvest_workflow_executions::workflow_id,
+    harvest_workflow_executions::state,
+) = (
+    harvest_workflow_executions::id,
+    harvest_workflow_executions::workflow_name,
+    harvest_workflow_executions::workflow_id,
+    harvest_workflow_executions::state,
+);
+
 /// Result of an idempotent workflow start attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartedWorkflowExecution {
@@ -447,13 +464,27 @@ pub struct StartedWorkflowExecution {
 }
 
 impl StartedWorkflowExecution {
-    pub(super) fn from_row(execution: WorkflowExecution, created: bool) -> Self {
+    /// The result of a start that attached to `execution`.
+    pub(super) fn attached(execution: WorkflowExecution) -> Self {
         Self {
             exec_id: ExecutionId::from_uuid(execution.id),
             workflow_name: execution.workflow_name,
             workflow_id: execution.workflow_id,
             state: execution.state,
-            created,
+            created: false,
+        }
+    }
+
+    /// The result of a start that inserted a run, from its [`RUN_HEAD`].
+    pub(super) fn created(
+        (id, workflow_name, workflow_id, state): (uuid::Uuid, String, String, String),
+    ) -> Self {
+        Self {
+            exec_id: ExecutionId::from_uuid(id),
+            workflow_name,
+            workflow_id,
+            state,
+            created: true,
         }
     }
 }

@@ -329,7 +329,7 @@ pub async fn start_or_load_workflow_execution_idempotent_with_codecs(
 /// does NOT do:
 ///
 /// - `None` (no non-sealed prior) → CREATE.
-/// - `AllowDuplicate` + any non-sealed prior → ATTACH (`from_row(existing, false)`,
+/// - `AllowDuplicate` + any non-sealed prior → ATTACH (`attached(existing)`,
 ///   unconditional — including a terminal `COMPLETED`/`FAILED`/`CANCELLED`/`TIMED_OUT`
 ///   prior; no new admission).
 /// - `RejectDuplicate` + any non-sealed prior → `Err(AlreadyExists)`. Nothing

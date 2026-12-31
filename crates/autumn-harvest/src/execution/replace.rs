@@ -2,7 +2,6 @@
 
 use diesel::ExpressionMethods;
 use diesel::QueryDsl;
-use diesel::SelectableHelper;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use jiff::Timestamp;
@@ -10,10 +9,13 @@ use jiff_diesel::ToDiesel;
 
 use super::admission::PendingSupersede;
 use super::admission::enforce_quota_admission;
+use super::admission::refuse_input_over_cap;
+use super::params::RUN_HEAD;
 use super::params::StartCancelledRun;
 use super::params::StartWorkflowParams;
 use super::params::StartedWorkflowExecution;
 use super::update_with_start::resolve_carryover;
+use crate::cached_stmt::CachePreparedDsl as _;
 use crate::completion_trigger::DeferredTriggerStart;
 use crate::error::HarvestError;
 use crate::error::HarvestResult;
@@ -341,23 +343,13 @@ pub(super) async fn replace_execution(
 
     let new_execution = diesel::insert_into(harvest_workflow_executions::table)
         .values(new_row)
-        .returning(WorkflowExecution::as_returning())
+        .returning(RUN_HEAD)
+        .cache_prepared()
         .get_result(conn)
         .await
         .map_err(database_error)?;
 
-    if request.max_workflow_input_bytes > 0 {
-        let observed = serde_json::to_string(&request.input).map_or(0, |s| s.len() as u64);
-        if observed > request.max_workflow_input_bytes {
-            return Err(crate::error::HarvestError::PayloadTooLarge {
-                kind: crate::error::PayloadKind::WorkflowInput,
-                observed_bytes: observed,
-                cap_bytes: request.max_workflow_input_bytes,
-                workflow_type: request.workflow_name.to_string(),
-                activity_name: None,
-            });
-        }
-    }
+    refuse_input_over_cap(request)?;
     // Enforce the declared per-tenant resource quota (issue #946) on this
     // replacement admission too. `replace_execution` is a SECOND
     // row-creation path, reached by `AllowDuplicateFailedOnly`,
@@ -436,7 +428,7 @@ pub(super) async fn replace_execution(
     queue::enqueue(conn, enqueue).await?;
 
     Ok((
-        StartedWorkflowExecution::from_row(new_execution, true),
+        StartedWorkflowExecution::created(new_execution),
         Vec::new(),
         credited_ids,
     ))

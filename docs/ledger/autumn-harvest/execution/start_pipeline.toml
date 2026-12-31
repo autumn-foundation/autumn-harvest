@@ -1,0 +1,15 @@
+# Ledger profiles for `crates/autumn-harvest/src/execution/start_pipeline.rs`. See `docs/ledger/README.md`.
+
+["insert_run"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_workflow_executions"]
+measured = "docs/performance-workflow-start-round-trips.md"
+
+["probe_vacancy"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "docs/performance-workflow-start-round-trips.md"

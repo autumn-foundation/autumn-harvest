@@ -572,6 +572,18 @@ pub async fn get_build_policy(
     conn: &mut AsyncPgConnection,
     queue_name: &str,
 ) -> HarvestResult<Option<BuildPolicy>> {
+    read_build_policy(conn, queue_name).await
+}
+
+/// The statement of [`get_build_policy`].
+///
+/// A shared reference lets a workflow start send it in a pipeline.
+#[cfg(feature = "db")]
+pub(crate) async fn read_build_policy(
+    shared: &AsyncPgConnection,
+    queue_name: &str,
+) -> HarvestResult<Option<BuildPolicy>> {
+    let mut shared = shared;
     // The column list is a constant, so the text is one constant text. Each
     // workflow start reads the policy of its queue (issue #2651).
     let rows: Vec<BuildPolicyRow> = diesel::sql_query(format!(
@@ -581,7 +593,7 @@ pub async fn get_build_policy(
     ))
     .bind::<diesel::sql_types::Text, _>(queue_name)
     .cache_prepared()
-    .load(conn)
+    .load(&mut shared)
     .await
     .map_err(database_error)?;
 

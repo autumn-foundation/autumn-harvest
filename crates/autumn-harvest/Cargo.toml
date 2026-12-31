@@ -582,6 +582,13 @@ name = "group_commit_bench"
 required-features = ["db"]
 harness = false
 
+# Workflow start throughput (closed loop, no worker). `harness = false`: it
+# measures wall time over a window, not one iteration.
+[[bench]]
+name = "workflow_start_bench"
+required-features = ["db"]
+harness = false
+
 # Claim latency after 1M terminal task rows, before and after the task-queue
 # hygiene fix (issue #1811). `harness = false` for the same reason as
 # `claim_bench`: claims and the janitor sweep are destructive.
