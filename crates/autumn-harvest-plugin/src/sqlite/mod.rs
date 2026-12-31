@@ -1931,10 +1931,9 @@ async fn check_standby_control_file(
         .as_ref()
         .and_then(|fleet| fleet.ownership.as_ref())
         .map(autumn_web::config::FleetOwnershipConfig::ranges);
-    let claims = match claims {
-        Some(Ok(ranges)) => ranges,
-        // The fleet checks its own ownership config and reports it.
-        None | Some(Err(_)) => return Ok(()),
+    // The fleet checks its own ownership config and reports it.
+    let Some(Ok(claims)) = claims else {
+        return Ok(());
     };
     if claims
         .iter()
