@@ -3,8 +3,8 @@
 //! A pass drives each running run once. It drives the run of the highest
 //! priority first, as a Postgres claim takes the task of the highest
 //! priority first. With `set_fairness_keys(true)`, it takes the fairness
-//! key with the smallest lag among runs of one priority, as the Postgres
-//! fair claim does, and a claim charges the key of its run. The order then
+//! key with the smallest lag among runs of one priority. This is the
+//! Postgres fair claim. A claim charges the key of its run. The order then
 //! matters when a cap, a rate limit or a hold keeps a task back.
 //!
 //! The Postgres twins are `queue::tests` (priority order) and
@@ -93,6 +93,62 @@ async fn a_pass_takes_the_fairness_keys_in_turn() {
     let (mut rt, seen) = recording(&dir);
     for n in 1..=3 {
         start(&mut rt, n, StartOptions::new().fairness_key("acme"));
+    }
+    start(&mut rt, 10, StartOptions::new().fairness_key("globex"));
+    drain(&mut rt).await;
+    assert_eq!(*seen.lock().unwrap(), [1, 10, 2, 3]);
+}
+
+#[activity(queue = "dco-bulk")]
+async fn dco_bulk(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// Runs one [`dco_bulk`] on the `dco-bulk` queue.
+#[workflow]
+async fn dco_bulk_flow(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    ctx.execute_activity::<_, i64>(&dco_bulk_info(), json!(n))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The runs start on `default`, and their activities go to `dco-bulk`. The
+/// decision of each run charges its key on `default`, as a Postgres
+/// workflow task claim does. So the keys still take turns.
+#[tokio::test]
+async fn the_keys_take_turns_when_the_activity_is_on_another_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _path) = file_runtime(&dir);
+    rt.set_fairness_keys(true);
+    rt.register_workflow(&dco_bulk_flow_info());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    rt.register_activity_with_body(&dco_bulk_info(), move |input| {
+        log.lock().unwrap().push(input.as_i64().unwrap());
+        Ok(input)
+    });
+    for (n, key) in [(1, "acme"), (2, "acme"), (3, "acme"), (10, "globex")] {
+        rt.start_workflow_with_options(
+            "dco_bulk_flow",
+            json!(n),
+            StartOptions::new().fairness_key(key),
+        )
+        .unwrap();
+    }
+    drain(&mut rt).await;
+    assert_eq!(*seen.lock().unwrap(), [1, 10, 2, 3]);
+}
+
+/// With fair claims on, no task starts in the transaction of its cycle, as
+/// a Postgres worker with fairness keys starts none. A run with the
+/// default key then still pays for its claim.
+#[tokio::test]
+async fn an_unkeyed_run_takes_its_turn_with_eager_starts_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, seen) = recording(&dir);
+    rt.set_eager_activity_start(true);
+    for n in 1..=3 {
+        start(&mut rt, n, StartOptions::new());
     }
     start(&mut rt, 10, StartOptions::new().fairness_key("globex"));
     drain(&mut rt).await;

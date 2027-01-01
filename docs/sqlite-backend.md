@@ -1117,8 +1117,12 @@ A driver pass drives the run of the highest priority first, as a Postgres
 claim takes the task of the highest priority first. The priority of a run
 is the highest priority of its `PENDING` tasks, else its start priority.
 With `fairness_keys` on (`SqliteRuntime::set_fairness_keys`), the pass
-takes the runs of one priority by the fair lag of their key, and each
-inline claim charges the key of its run, as the Postgres fair claim does.
+takes the runs of one priority by the fair lag of their key, as the
+Postgres fair claim does. Each inline claim charges the key of its run on
+the queue of its task. A drive that claims no task on the queue of its
+lane charges that queue once, as a Postgres workflow task claim does. So
+the keys take turns also when the activities go to another queue. With
+fair claims on, no task starts eagerly, as on Postgres.
 `harvest_fairness_state` keeps the charges between passes. A queue with no
 `PENDING` task loses its state, as an idle Postgres queue does. The start
 order breaks each tie. The order matters when a cap, a rate limit or a

@@ -507,9 +507,26 @@ pub fn charge_claim(
     now_us: i64,
 ) -> SqliteResult<()> {
     let key = run_fairness_key(conn, exec_id)?;
-    let weight = weight_of_key(conn, queue_name, key.as_deref())?;
-    let key =
-        key.unwrap_or_else(|| autumn_harvest::queue_fairness::DEFAULT_FAIRNESS_KEY.to_owned());
+    charge_key(conn, queue_name, key.as_deref(), now_us)
+}
+
+/// Charge one claim on `queue_name` to `fairness_key`, at the weight of
+/// that key. `None` is the default key. See [`charge_claim`].
+///
+/// A driver calls it for the decision of a run, which a Postgres worker
+/// claims as a workflow task on the queue of the run.
+///
+/// # Errors
+///
+/// Returns a persistence error if a read or the write fails.
+pub fn charge_key(
+    conn: &Connection,
+    queue_name: &str,
+    fairness_key: Option<&str>,
+    now_us: i64,
+) -> SqliteResult<()> {
+    let weight = weight_of_key(conn, queue_name, fairness_key)?;
+    let key = fairness_key.unwrap_or(autumn_harvest::queue_fairness::DEFAULT_FAIRNESS_KEY);
     conn.prepare_cached(
         "INSERT INTO harvest_fairness_state \
          (queue_name, fairness_key, pass, last_start, updated_at) \

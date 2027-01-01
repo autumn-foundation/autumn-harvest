@@ -314,7 +314,7 @@ impl SqliteRuntime {
                 ) => {}
                 Ok(_) => {
                     progress = true;
-                    self.note_charge(&mut order, &queue, &key)?;
+                    self.note_charge(&mut order, &queue, &key, now)?;
                 }
                 Err(err) => {
                     // The error path can still seal the run, as for an
@@ -363,17 +363,30 @@ impl SqliteRuntime {
     }
 
     /// Give `order` the stored state of `key` in `queue` after a drive that
-    /// made progress. A claim in that drive charged it.
+    /// made progress.
+    ///
+    /// A claim in the drive charges the queue of its task. A run with no
+    /// task yet has the lane of its own queue. A drive with no claim on the
+    /// lane charges the lane once. A Postgres workflow task claim on that
+    /// queue does the same. The lane then takes its turn also when the
+    /// activities of the run go to another queue.
     fn note_charge(
         &self,
         order: &mut crate::drive_order::DriveOrder,
         queue: &str,
         key: &str,
+        now_ms: i64,
     ) -> SqliteResult<()> {
         if !self.fair_claims {
             return Ok(());
         }
-        if let Some(pass) = crate::fairness::fair_state_of(&self.conn, queue, key)? {
+        let mut stored = crate::fairness::fair_state_of(&self.conn, queue, key)?;
+        if stored.is_none() || stored == order.pass_of(queue, key) {
+            let named = (!key.is_empty()).then_some(key);
+            crate::fairness::charge_key(&self.conn, queue, named, now_ms.saturating_mul(1_000))?;
+            stored = crate::fairness::fair_state_of(&self.conn, queue, key)?;
+        }
+        if let Some(pass) = stored {
             order.charged(queue, key, pass);
         }
         Ok(())
@@ -426,7 +439,7 @@ impl SqliteRuntime {
                 ) => {}
                 Ok(_) => {
                     progress = true;
-                    self.note_charge(&mut order, &queue, &key)?;
+                    self.note_charge(&mut order, &queue, &key, now)?;
                 }
                 Err(err) => record_fleet_error(exec, err, &mut first_error),
             }

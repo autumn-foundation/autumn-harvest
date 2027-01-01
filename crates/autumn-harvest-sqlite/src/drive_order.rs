@@ -144,6 +144,14 @@ impl DriveOrder {
         }
     }
 
+    /// The state of `fairness_key` in `queue_name` that this order holds.
+    #[must_use]
+    pub fn pass_of(&self, queue_name: &str, fairness_key: &str) -> Option<FairPass> {
+        self.clocks
+            .get(queue_name)
+            .and_then(|clock| clock.keys.get(fairness_key).copied())
+    }
+
     /// Record the stored state of a key after a claim charged it.
     pub fn charged(&mut self, queue_name: &str, fairness_key: &str, pass: FairPass) {
         self.clocks

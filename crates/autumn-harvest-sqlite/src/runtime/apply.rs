@@ -386,10 +386,13 @@ impl SqliteRuntime {
         // The eager start comes last. So `ActivityStarted` follows each event
         // of the batch, as it does after a claim, and no cap counts it. A
         // batch with a local activity ends with no drain. The verdict of a
-        // remote cycle keeps its tasks on the queue.
+        // remote cycle keeps its tasks on the queue. A fair claim charges
+        // each start, so with fair claims on, no task starts eagerly, as on
+        // Postgres.
         let mut eager = None;
         let mut eager_outcome = None;
         if self.eager_activity_start
+            && !self.fair_claims
             && !scheduled.is_empty()
             && local.is_none()
             && recorded.is_none()

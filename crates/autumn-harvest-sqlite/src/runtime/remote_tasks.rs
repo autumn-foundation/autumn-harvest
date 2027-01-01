@@ -41,9 +41,10 @@ impl SqliteRuntime {
     /// `WorkerConfig::fairness_keys` does on Postgres.
     ///
     /// On, a pass drives the runs of one priority by the fair lag of their
-    /// fairness key, and each inline claim charges the key of its run. Off,
-    /// the default, a pass drives the runs of one priority in start order.
-    /// A pass always drives the highest priority first.
+    /// fairness key. Each claim charges the key of its run, and no task
+    /// starts eagerly. Off, the default, a pass drives the runs of one
+    /// priority in start order. A pass always drives the highest priority
+    /// first.
     pub const fn set_fairness_keys(&mut self, on: bool) {
         self.fair_claims = on;
     }
