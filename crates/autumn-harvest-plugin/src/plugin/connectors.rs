@@ -18,7 +18,8 @@ pub struct ConnectorRegistration {
     pub(super) config: Option<crate::connector::ConnectorRuntimeConfig>,
 }
 
-#[cfg(feature = "connectors")]
+/// The SQLite control takeback reads these to rebuild a source.
+#[cfg(all(feature = "connectors", feature = "sqlite"))]
 impl ConnectorRegistration {
     /// The source of the binding.
     pub(crate) fn source(&self) -> &std::sync::Arc<dyn crate::connector::EventSource> {
