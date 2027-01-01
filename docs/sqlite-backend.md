@@ -4599,7 +4599,10 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   expiry can fall back to a reclaim, when a pause or a resume comes between
   its check and its write. The row then still says `expired`, so the
   driver records the attempt and counts the breaker in the fallback, as
-  the expiry does. A give back at a stop that the row took
+  the expiry does. The row keeps the attempt and the reclaims of the claim
+  that the expiry took, also across a new publish. So a body that settles
+  after a fallback reclaim or a retry still reads the expiry, and counts
+  nothing a second time. A give back at a stop that the row took
   still records, with no read, because the driver records nothing for a
   `stopped` row. A post that lost its claim to another path still
   records, as before. The returned row keeps its reason for ten minutes,

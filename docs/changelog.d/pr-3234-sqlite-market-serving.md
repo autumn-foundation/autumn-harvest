@@ -20,7 +20,10 @@ serving process run more than one market claim at once.
   and nobody counted the breaker. The fallback is now the new
   `SqliteRuntime::return_expired_remote_task`. It records the timed-out
   attempt once and counts the breaker of the driver for an admitted
-  claim, as the expiry does.
+  claim, as the expiry does. The market row keeps the claim that the
+  expiry took in the new `expired_attempt` and `expired_reclaims` columns,
+  which a publish keeps. So a body that settles after the task went out
+  again still reads the expiry and counts no second breaker failure.
 - **A serving process runs up to `max_concurrent_activities` claims.** The
   activity serving loop claimed and ran one task at a time. It now keeps up
   to `WorkerConfig::max_concurrent_activities` claims in flight, as a

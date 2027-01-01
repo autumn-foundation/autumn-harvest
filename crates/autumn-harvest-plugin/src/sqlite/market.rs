@@ -181,6 +181,8 @@ CREATE TABLE IF NOT EXISTS harvest_fleet_tasks (
     weight        DOUBLE PRECISION,
     revision      BIGINT,
     return_reason TEXT,
+    expired_attempt BIGINT,
+    expired_reclaims BIGINT,
     PRIMARY KEY (target_key, task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_harvest_fleet_tasks_state
@@ -200,7 +202,7 @@ const HAS_COLUMN_SQL: &str = "SELECT COUNT(*) AS n FROM pragma_table_info('harve
      WHERE name = ?";
 
 /// The columns that a later build added, with the DDL of each add.
-const ADDED_COLUMNS: [(&str, &str); 11] = [
+const ADDED_COLUMNS: [(&str, &str); 13] = [
     (
         "builds",
         "ALTER TABLE harvest_fleet_tasks ADD COLUMN builds TEXT",
@@ -244,6 +246,14 @@ const ADDED_COLUMNS: [(&str, &str); 11] = [
     (
         "return_reason",
         "ALTER TABLE harvest_fleet_tasks ADD COLUMN return_reason TEXT",
+    ),
+    (
+        "expired_attempt",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN expired_attempt BIGINT",
+    ),
+    (
+        "expired_reclaims",
+        "ALTER TABLE harvest_fleet_tasks ADD COLUMN expired_reclaims BIGINT",
     ),
 ];
 
@@ -307,8 +317,8 @@ const FENCE: &str = "target_key = ? AND task_id = ? AND attempt = ? AND reclaims
      AND claimant = ? AND state = 'RUNNING'";
 
 /// The claim fields of the row of one task: `target_key`, then `task_id`.
-const CLAIM_OF_SQL: &str = "SELECT attempt, reclaims, claimant, state, return_reason \
-     FROM harvest_fleet_tasks WHERE target_key = ? AND task_id = ?";
+const CLAIM_OF_SQL: &str = "SELECT attempt, reclaims, claimant, state, return_reason, \
+     expired_attempt, expired_reclaims FROM harvest_fleet_tasks WHERE target_key = ? AND task_id = ?";
 
 /// The most tasks that one pass of a driver publishes.
 const PUBLISH_BATCH: usize = 64;
@@ -596,6 +606,12 @@ struct ClaimOfRow {
     state: String,
     #[diesel(sql_type = Nullable<Text>)]
     return_reason: Option<String>,
+    /// The attempt and the reclaims of the last claim that the market
+    /// expiry took. A publish keeps them, see [`Market::driver_counts`].
+    #[diesel(sql_type = Nullable<BigInt>)]
+    expired_attempt: Option<i64>,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    expired_reclaims: Option<i64>,
 }
 
 /// The claim order of the last candidate of a page. The next page starts
@@ -2309,7 +2325,7 @@ impl Market {
         };
         let sql = format!(
             "UPDATE harvest_fleet_tasks SET state = 'RETURNED', return_reason = 'expired', \
-             updated_at = ? WHERE {FENCE}"
+             expired_attempt = attempt, expired_reclaims = reclaims, updated_at = ? WHERE {FENCE}"
         );
         let query = diesel::sql_query(sql)
             .into_boxed::<autumn_web::db::RuntimeBackend>()
@@ -2335,7 +2351,10 @@ impl Market {
     ///   enforcer does.
     ///
     /// Any other loss leaves the attempt to the claimant. A returned row
-    /// keeps its reason for [`RETURNED_KEEP`], or until a new publish.
+    /// keeps its reason for [`RETURNED_KEEP`], or until a new publish. The
+    /// row keeps the claim that the last expiry took across a publish. A
+    /// fallback reclaim or a retry can publish the task again before the
+    /// old body settles, and the old claim then still reads as an expiry.
     async fn driver_counts(&self, claim: &Claim) -> Result<DriverRecord, String> {
         let fence = claim.fence();
         let mut conn = self.conn().await?;
@@ -2349,6 +2368,14 @@ impl Market {
         let Some(row) = rows.into_iter().next() else {
             return Ok(DriverRecord::Nothing);
         };
+        // The expiry counted the breaker of this claim on the driver, also
+        // when it fell back to a reclaim. A later publish clears the reason,
+        // but it keeps the claim that the expiry took.
+        if row.expired_attempt == Some(i64::from(fence.key.attempt))
+            && row.expired_reclaims == Some(i64::from(fence.key.reclaims))
+        {
+            return Ok(DriverRecord::AttemptAndBreaker);
+        }
         let reclaim = if autumn_harvest_sqlite::reclaim_records_attempt(&claim.task) {
             DriverRecord::Attempt
         } else {
@@ -3799,6 +3826,39 @@ mod tests {
             DriverRecord::Attempt
         );
         assert!(body_owns(None, true));
+    }
+
+    /// The expiry takes a claim, and the driver publishes the task again
+    /// before the old body settles: with one more reclaim after a fallback
+    /// reclaim, or as the next attempt after a retry. The driver counted the
+    /// breaker of the taken claim either way. So a read of the old claim
+    /// still names the expiry, and the body counts nothing a second time.
+    #[tokio::test]
+    async fn a_republished_expired_claim_still_reads_as_an_expiry() {
+        for next in [(0, 1), (1, 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let market = market(dir.path(), 3);
+            market.ready().await.unwrap();
+            let timed = RemoteTask {
+                heartbeat_timeout_ms: Some(1_000),
+                ..task()
+            };
+            market.publish("slot-0", &timed).await.unwrap();
+            let claim = claim_admitted(&market, "live").await;
+            let row = market.rows_of("slot-0").await.unwrap().remove(0);
+            assert!(market.take_for_expiry(&row).await.unwrap());
+            let again = RemoteTask {
+                attempt: timed.attempt + next.0,
+                reclaims: timed.reclaims + next.1,
+                ..timed
+            };
+            market.publish("slot-0", &again).await.unwrap();
+            assert_eq!(
+                market.driver_counts(&claim).await.unwrap(),
+                DriverRecord::AttemptAndBreaker,
+                "publish {next:?}"
+            );
+        }
     }
 
     /// A dead claim that waits for its admission ran no body. The sweep
