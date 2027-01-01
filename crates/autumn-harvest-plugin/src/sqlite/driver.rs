@@ -1701,8 +1701,17 @@ impl PassEnd {
 
 /// Publish the change notes of a pass, then hand the outbox of the file to
 /// the relay, and its remote tasks to the task market. Returns `true` when
-/// the file is fenced, so the loop stops.
+/// the file is fenced, so the loop stops. [`PassEnd`] tells which commits
+/// this function can show.
 fn after_pass(runtime: &mut SqliteRuntime, hub: &StreamHub, relay: Option<&Relayed>) -> bool {
+    match PassEnd::of(runtime.is_fenced(), runtime.has_unsynced_commits()) {
+        PassEnd::Stop => return true,
+        PassEnd::Wait => {
+            tracing::warn!("the commits of a drive pass wait for their sync");
+            return false;
+        }
+        PassEnd::Show => {}
+    }
     publish_notes(runtime, hub);
     if runtime.is_fenced() {
         return true;
@@ -1797,16 +1806,8 @@ async fn drive_loop(
             Ok(pass) => (pass.progressed, pass.error),
             Err(error) => (false, Some(error)),
         };
-        match PassEnd::of(runtime.is_fenced(), runtime.has_unsynced_commits()) {
-            PassEnd::Stop => return fenced_stop(),
-            PassEnd::Wait => {
-                tracing::warn!("the commits of a drive pass wait for their sync");
-            }
-            PassEnd::Show => {
-                if after_pass(runtime, hub, relay) {
-                    return fenced_stop();
-                }
-            }
+        if after_pass(runtime, hub, relay) {
+            return fenced_stop();
         }
         let failed = error.is_some();
         // A broken run fails every pass. Log it once per change. A failed

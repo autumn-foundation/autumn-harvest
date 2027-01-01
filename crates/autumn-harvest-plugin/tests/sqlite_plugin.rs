@@ -406,7 +406,7 @@ struct Pair {
 
 /// Waits up to 2 s for a second body, then reports whether one came.
 #[activity]
-async fn pair_up(ctx: &ActivityContext, _n: i64) -> Result<bool, String> {
+async fn pair_up(ctx: &ActivityContext) -> Result<bool, String> {
     use std::sync::atomic::Ordering::SeqCst;
     let pair = ctx.state::<Pair>().ok_or("no pair state")?;
     let now = pair.now.fetch_add(1, SeqCst) + 1;
@@ -421,10 +421,10 @@ async fn pair_up(ctx: &ActivityContext, _n: i64) -> Result<bool, String> {
 
 /// Runs `pair_up` twice at once.
 #[workflow]
-async fn both_at_once(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+async fn both_at_once(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
     let (a, b) = tokio::join!(
-        ctx.execute_activity_raw("pair_up", json!(1), "default"),
-        ctx.execute_activity_raw("pair_up", json!(2), "default"),
+        ctx.execute_activity_raw("pair_up", input.clone(), "default"),
+        ctx.execute_activity_raw("pair_up", input, "default"),
     );
     Ok(json!([
         a.map_err(|error| error.to_string())?,
