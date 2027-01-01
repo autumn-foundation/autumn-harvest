@@ -13,9 +13,9 @@
 //! - `POST /stored-dags/{name}/rollback` activates the version before the
 //!   last move.
 //!
-//! A document can hold a `schedule`. When its version becomes active
-//! through a publish, an activation or a rollback, the route sends the
-//! settings to the schedule create path of the backend. So the schedule of
+//! A document can hold a `schedule`. A publish, an activation or a rollback
+//! can make its version active. Then the route sends the settings to the
+//! schedule create path of the backend. So the schedule of
 //! `harvest_stored_dag@<name>` follows the active version. A version with no
 //! `schedule` leaves the schedule of the name as it is.
 //!
