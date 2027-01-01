@@ -426,9 +426,8 @@ async fn a_batch_retry_repairs_a_missed_slot_only_with_the_same_submission() {
 }
 
 /// A slot that missed a job keeps the job from reading as ended. The
-/// control file names that slot as waiting, so the job read and the job
-/// list say `Running`, not `Completed`, although each row that exists
-/// completed. A retry with the key repairs the slot, and the job then
+/// control file names that slot as waiting. So the job read and the job
+/// list say `Running`, not `Completed`, although each row completed. A retry with the key repairs the slot, and the job then
 /// completes. Postgres writes one job row that each shard reads.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batch_job_with_a_missed_slot_never_reads_as_completed() {

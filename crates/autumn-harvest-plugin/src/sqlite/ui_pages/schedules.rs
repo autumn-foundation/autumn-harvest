@@ -333,9 +333,9 @@ pub(super) async fn bulk_resume(
 ///
 /// The filters are the shared predicate of the list page, so the action
 /// changes the set that the operator sees. The action reads each file as
-/// the list page reads it: a slot of another host answers through its
-/// owner, and its owner applies each pause or resume. A file that cannot
-/// be read is skipped, as on Postgres.
+/// the list page reads it. A slot of another host answers through its
+/// owner. That owner applies each pause or resume. A file that cannot be
+/// read is skipped, as on Postgres.
 async fn bulk(
     state: &ApiState,
     headers: &HeaderMap,
