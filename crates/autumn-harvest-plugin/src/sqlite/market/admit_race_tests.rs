@@ -286,6 +286,7 @@ async fn serving(market: &Arc<Market>, dir: &Path) -> Serving {
         task_outcomes: Arc::default(),
         write_ledger: None,
         result_caps: HashMap::new(),
+        slots: 1,
     }
 }
 

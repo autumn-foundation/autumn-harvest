@@ -626,6 +626,83 @@ pub async fn run_remote_task_held<'s>(
     serve: &RemoteServe<'s>,
     beat: &mut (dyn FnMut(&Value) + Send),
 ) -> (crate::remote_task::RemoteResult, Option<RemoteRecords<'s>>) {
+    run_remote_task_cut(task, serve, beat, None).await
+}
+
+/// What a serving process reports to the breaker of a remote body that it
+/// cuts, see [`run_remote_task_cuttable`].
+///
+/// A drop of the body future gives the breaker its dispatch back with no
+/// count by default. A stop and a drain cut the body that way, because the
+/// call did not fail. But a sweep can reclaim the claim of a task with a
+/// heartbeat or a start-to-close timeout while the body runs. The reclaim on
+/// the driver records the attempt as timed out and reports nothing to a
+/// breaker. The next fence check of the serving process then cuts the body,
+/// and no records come. So the serving process marks the cut first, and the
+/// drop reports the timeout as a retryable failure.
+#[derive(Debug, Default)]
+pub struct CutReport(std::sync::atomic::AtomicBool);
+
+impl CutReport {
+    /// Report a retryable failure to the breaker when the body drops before
+    /// its end.
+    pub fn fail_on_cut(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether [`fail_on_cut`](Self::fail_on_cut) ran.
+    #[must_use]
+    pub fn fails(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Run one remote attempt of `task`, as [`run_remote_task_held`] does. A
+/// drop of the body before its end reports to the breaker what `cut` says.
+pub async fn run_remote_task_cuttable<'s>(
+    task: &crate::remote_task::RemoteTask,
+    serve: &RemoteServe<'s>,
+    beat: &mut (dyn FnMut(&Value) + Send),
+    cut: &'s CutReport,
+) -> (crate::remote_task::RemoteResult, Option<RemoteRecords<'s>>) {
+    run_remote_task_cut(task, serve, beat, Some(cut)).await
+}
+
+/// The ticket of a running remote body. A drop before the body ends
+/// reports what its [`CutReport`] says.
+struct CutGuard<'s> {
+    ticket: Option<BreakerTicket<'s>>,
+    cut: Option<&'s CutReport>,
+    metrics: &'s dyn MetricsRecorder,
+}
+
+impl<'s> CutGuard<'s> {
+    /// The ticket, for a body that ended. A later drop reports nothing.
+    const fn take(&mut self) -> Option<BreakerTicket<'s>> {
+        self.ticket.take()
+    }
+}
+
+impl Drop for CutGuard<'_> {
+    fn drop(&mut self) {
+        let Some(mut ticket) = self.ticket.take() else {
+            return;
+        };
+        if self.cut.is_some_and(CutReport::fails) {
+            let transition = ticket.report(AttemptOutcome::RetryableFailure);
+            emit_circuit_transition(self.metrics, &ticket.name, transition);
+        }
+        // Else the drop of the ticket gives the dispatch back.
+    }
+}
+
+/// The body of [`run_remote_task_held`] and [`run_remote_task_cuttable`].
+async fn run_remote_task_cut<'s>(
+    task: &crate::remote_task::RemoteTask,
+    serve: &RemoteServe<'s>,
+    beat: &mut (dyn FnMut(&Value) + Send),
+    cut: Option<&'s CutReport>,
+) -> (crate::remote_task::RemoteResult, Option<RemoteRecords<'s>>) {
     use crate::remote_task::RemoteResult;
     let claim_now = Timestamp::now().as_millisecond();
     let stored = task.to_claimed();
@@ -634,8 +711,12 @@ pub async fn run_remote_task_held<'s>(
         build: serve.worker_build,
         outcomes: serve.task_outcomes,
     };
-    let mut ticket = match remote_gate(task, &stored, serve, claim_now) {
-        Ok(ticket) => ticket,
+    let mut guard = match remote_gate(task, &stored, serve, claim_now) {
+        Ok(ticket) => CutGuard {
+            ticket: Some(ticket),
+            cut,
+            metrics: serve.metrics.as_ref(),
+        },
         Err(short_circuit) => return (*short_circuit, None),
     };
     let (claimed, decode_failure) = decode_claimed(serve.codecs, stored);
@@ -652,7 +733,9 @@ pub async fn run_remote_task_held<'s>(
     };
     let (Some(context_headers), None) = (headers, decode_failure.as_ref()) else {
         // The downstream never got the call.
-        ticket.cancel();
+        if let Some(mut ticket) = guard.take() {
+            ticket.cancel();
+        }
         let failed = Err(decode_failure.unwrap_or_else(payload_decode_failure));
         record_attempt(recorder, &claimed, std::time::Duration::ZERO, &failed, true);
         return (
@@ -695,6 +778,10 @@ pub async fn run_remote_task_held<'s>(
     // they record here, as the Postgres worker of the body records them.
     let attempt_overrun = run.silent || start_to_close_exceeded(elapsed, claimed.start_to_close_ms);
     let past_publish_close = !attempt_overrun && timed_out == Some(TimeoutType::ScheduleToClose);
+    // Only the end of the body takes the ticket, so it is always here.
+    let ticket = guard
+        .take()
+        .unwrap_or_else(|| BreakerTicket::untracked(serve.breakers));
     let records = hold_records(
         serve,
         task,

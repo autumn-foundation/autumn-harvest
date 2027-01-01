@@ -383,6 +383,7 @@ async fn a_decider_waits_for_the_admission_of_a_keyed_claim() {
         task_outcomes: Arc::default(),
         write_ledger: None,
         result_caps: HashMap::new(),
+        slots: 1,
     };
     let stop = CancellationToken::new();
     let loops = tokio::spawn(serving.run(stop.clone()));

@@ -487,6 +487,61 @@ impl SqliteRuntime {
         Ok(true)
     }
 
+    /// Put the remote task of `key` back to `PENDING` with one more reclaim.
+    /// The market took its claim for an expiry that then timed out nothing.
+    /// Returns `false` when the claim is no longer current.
+    ///
+    /// The market asks [`remote_task_expires`](Self::remote_task_expires),
+    /// takes the claim with the reason `expired`, and then calls
+    /// [`expire_remote_task`](Self::expire_remote_task). A pause or a resume
+    /// between the ask and the expiry makes the expiry time out nothing.
+    /// The claim row still says `expired`, so a late body of the claimant
+    /// records no attempt and reports nothing to its breaker. So this call
+    /// records them, as the expiry would have. An admitted claim started its
+    /// body, and the take cut it. The call counts one failure on the breaker
+    /// of this runtime and records the timed-out attempt once. A claim that
+    /// no file admitted ran no body, so it records nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn return_expired_remote_task(&mut self, key: &RemoteKey) -> SqliteResult<bool> {
+        let now = (self.now_fn)().as_millisecond();
+        let tx = self.conn.transaction()?;
+        let Some((_, task)) = remote_task::fenced(&tx, key)? else {
+            return Ok(false);
+        };
+        let started_at = remote_task::started_at(&tx, &task.task_id)?;
+        // A claim that another path recorded already records no attempt.
+        let record = match started_at {
+            Some(started_at) if remote_task::mark_unrecorded_attempt(&tx, &task.task_id)? => {
+                Some(started_at)
+            }
+            _ => None,
+        };
+        if !remote_task::give_back(&tx, key)? {
+            return Ok(false);
+        }
+        tx.commit()?;
+        if started_at.is_some() {
+            worker::DriverBreaker {
+                breakers: &self.breakers,
+                metrics: self.metrics.as_ref(),
+                name: &task.name,
+            }
+            .count_failure();
+        }
+        if let Some(started_at) = record {
+            let ran = u64::try_from(now.saturating_sub(started_at)).unwrap_or(0);
+            worker::record_expired_attempt(
+                self.metrics.as_ref(),
+                &task,
+                std::time::Duration::from_millis(ran),
+            );
+        }
+        Ok(true)
+    }
+
     /// Put the remote task of `key` back to `PENDING` with one more reclaim,
     /// and give back the rate token of its admission. Returns `false` when
     /// the claim is no longer current.
