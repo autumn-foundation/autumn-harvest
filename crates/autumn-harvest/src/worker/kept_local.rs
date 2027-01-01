@@ -11,9 +11,26 @@
 //! The `SQLite` driver keeps the verdict of a remote local body in the same
 //! way, and settles it once.
 //!
-//! The store is process memory. A claim of the task in another process
-//! runs the body again. An entry goes after [`KEPT_LOCAL_TTL`], or when the
-//! store holds [`KEPT_LOCAL_CAPACITY`] entries and a new one comes.
+//! The process store is memory. An entry goes after [`KEPT_LOCAL_TTL`], or
+//! when the store holds [`KEPT_LOCAL_CAPACITY`] entries and a new one comes.
+//!
+//! The [`durable`] store writes the same result to
+//! `harvest_kept_local_results`. So a claim of the task in another process
+//! takes it too, and runs no body.
+//!
+//! # Contract
+//!
+//! - The worker keeps a result in both stores. The durable write is best
+//!   effort: a broken connection can fail it, and then only this process has
+//!   the result.
+//! - A durable row does not hold the write ledger entries of the body. The
+//!   keep writes them to the ledger, in the transaction of the row. The
+//!   ledger insert ignores a repeat, so a second write of them adds nothing.
+//! - Only a run that resumes a scheduled local activity reads the durable
+//!   store. A first run of a local activity sends no extra query.
+//! - The append of a taken result deletes its row after the commit. A row
+//!   that stays names an attempt that history already records, so no take
+//!   reads it. Retention and erasure delete it with the run.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -135,6 +152,250 @@ impl KeptLocalAttempts {
     }
 }
 
+/// The durable store of kept results. See the module docs.
+pub mod durable {
+    use diesel::QueryableByName;
+    use diesel::sql_types::{Bool, Int4, Jsonb, Nullable, Text, Uuid as SqlUuid};
+    use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+    use serde_json::{Value, json};
+
+    use super::KeptLocalAttempt;
+    use crate::error::{HarvestError, HarvestResult, database_error};
+    use crate::llm_ledger::LlmCall;
+    use crate::payload_codec::PayloadCodecs;
+    use crate::types::{ActivityExecId, ExecutionId};
+
+    /// Keep one result. A second keep of the same attempt replaces it.
+    const KEEP_QUERY: &str = "\
+        INSERT INTO harvest_kept_local_results \
+            (workflow_exec_id, activity_id, attempt, activity_name, succeeded, \
+             output, error, llm_calls) \
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+        ON CONFLICT (workflow_exec_id, activity_id, attempt) DO UPDATE SET \
+            activity_name = EXCLUDED.activity_name, \
+            succeeded = EXCLUDED.succeeded, \
+            output = EXCLUDED.output, \
+            error = EXCLUDED.error, \
+            llm_calls = EXCLUDED.llm_calls, \
+            kept_at = NOW()";
+
+    /// The kept result of one attempt.
+    const TAKE_QUERY: &str = "\
+        SELECT activity_name, succeeded, output, error, llm_calls \
+          FROM harvest_kept_local_results \
+         WHERE workflow_exec_id = $1 AND activity_id = $2 AND attempt = $3";
+
+    /// Delete the kept result of one attempt.
+    const FORGET_QUERY: &str = "\
+        DELETE FROM harvest_kept_local_results \
+         WHERE workflow_exec_id = $1 AND activity_id = $2 AND attempt = $3";
+
+    /// Delete every kept result of one run.
+    const FORGET_RUN_QUERY: &str = "\
+        DELETE FROM harvest_kept_local_results WHERE workflow_exec_id = $1";
+
+    #[derive(QueryableByName)]
+    struct KeptRow {
+        #[diesel(sql_type = Text)]
+        activity_name: String,
+        #[diesel(sql_type = Bool)]
+        succeeded: bool,
+        #[diesel(sql_type = Nullable<Jsonb>)]
+        output: Option<Value>,
+        #[diesel(sql_type = Nullable<Text>)]
+        error: Option<String>,
+        #[diesel(sql_type = Jsonb)]
+        llm_calls: Value,
+    }
+
+    /// Write `kept` as the result of `attempt` of `activity_id` in `exec`.
+    ///
+    /// The write ledger entries of `kept` go to the ledger in the same
+    /// transaction. Returns `kept` without them, for the process store.
+    ///
+    /// # Errors
+    ///
+    /// A codec error, a write ledger error or a database error. The caller
+    /// keeps the whole result in the process store then.
+    pub async fn keep(
+        conn: &mut AsyncPgConnection,
+        codecs: &PayloadCodecs,
+        exec: ExecutionId,
+        activity_id: ActivityExecId,
+        attempt: u32,
+        kept: KeptLocalAttempt,
+    ) -> HarvestResult<KeptLocalAttempt> {
+        let (output, error) = match &kept.result {
+            Ok(output) => (Some(codecs.encode_payload(output)?), None),
+            Err(error) => (None, Some(error.clone())),
+        };
+        let attempt = attempt_column(attempt)?;
+        let llm_calls = llm_calls_json(&kept.llm_calls);
+        let KeptLocalAttempt {
+            activity_name,
+            result,
+            llm_calls: calls,
+            staged_writes,
+        } = kept;
+        let name = activity_name.as_str();
+        Box::pin(conn.transaction::<(), HarvestError, _>(async |conn| {
+            diesel::sql_query(KEEP_QUERY)
+                .bind::<SqlUuid, _>(exec.as_uuid())
+                .bind::<SqlUuid, _>(activity_id.as_uuid())
+                .bind::<Int4, _>(attempt)
+                .bind::<Text, _>(name)
+                .bind::<Bool, _>(output.is_some())
+                .bind::<Nullable<Jsonb>, _>(output.as_ref())
+                .bind::<Nullable<Text>, _>(error.as_deref())
+                .bind::<Jsonb, _>(&llm_calls)
+                .execute(conn)
+                .await
+                .map_err(database_error)?;
+            if let Some(staged) = &staged_writes {
+                crate::write_ledger::pg::insert_staged(conn, staged.clone()).await?;
+            }
+            Ok(())
+        }))
+        .await?;
+        Ok(KeptLocalAttempt {
+            activity_name,
+            result,
+            llm_calls: calls,
+            staged_writes: None,
+        })
+    }
+
+    /// The kept result of `attempt` of `activity_id` in `exec`, if one is
+    /// there for `activity_name`. The row stays until [`forget`].
+    ///
+    /// # Errors
+    ///
+    /// A database error, or a codec error when the output does not decode.
+    pub async fn take(
+        conn: &mut AsyncPgConnection,
+        codecs: &PayloadCodecs,
+        exec: ExecutionId,
+        activity_id: ActivityExecId,
+        attempt: u32,
+        activity_name: &str,
+    ) -> HarvestResult<Option<KeptLocalAttempt>> {
+        let row: Option<KeptRow> = diesel::sql_query(TAKE_QUERY)
+            .bind::<SqlUuid, _>(exec.as_uuid())
+            .bind::<SqlUuid, _>(activity_id.as_uuid())
+            .bind::<Int4, _>(attempt_column(attempt)?)
+            .get_results(conn)
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .next();
+        let Some(row) = row.filter(|row| row.activity_name == activity_name) else {
+            return Ok(None);
+        };
+        let result = match (row.succeeded, row.output, row.error) {
+            (true, Some(output), _) => Ok(codecs.decode_payload(&output)?),
+            (false, _, Some(error)) => Err(error),
+            _ => {
+                return Err(HarvestError::Database(
+                    "a kept local result has no outcome".to_string(),
+                ));
+            }
+        };
+        Ok(Some(KeptLocalAttempt {
+            activity_name: row.activity_name,
+            result,
+            llm_calls: llm_calls_of(&row.llm_calls),
+            staged_writes: None,
+        }))
+    }
+
+    /// Delete the kept result of `attempt` of `activity_id` in `exec`.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn forget(
+        conn: &mut AsyncPgConnection,
+        exec: ExecutionId,
+        activity_id: ActivityExecId,
+        attempt: u32,
+    ) -> HarvestResult<()> {
+        diesel::sql_query(FORGET_QUERY)
+            .bind::<SqlUuid, _>(exec.as_uuid())
+            .bind::<SqlUuid, _>(activity_id.as_uuid())
+            .bind::<Int4, _>(attempt_column(attempt)?)
+            .execute(conn)
+            .await
+            .map_err(database_error)?;
+        Ok(())
+    }
+
+    /// Delete every kept result of `exec`. Returns the rows deleted.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn forget_run(
+        conn: &mut AsyncPgConnection,
+        exec: ExecutionId,
+    ) -> HarvestResult<usize> {
+        diesel::sql_query(FORGET_RUN_QUERY)
+            .bind::<SqlUuid, _>(exec.as_uuid())
+            .execute(conn)
+            .await
+            .map_err(database_error)
+    }
+
+    /// The attempt as its column type.
+    fn attempt_column(attempt: u32) -> HarvestResult<i32> {
+        i32::try_from(attempt)
+            .map_err(|_| HarvestError::Config(format!("local attempt {attempt} is out of range")))
+    }
+
+    /// The LLM calls as a JSON array.
+    pub(super) fn llm_calls_json(calls: &[LlmCall]) -> Value {
+        Value::Array(
+            calls
+                .iter()
+                .map(|call| {
+                    json!({
+                        "model": call.model(),
+                        "input_tokens": call.input_tokens(),
+                        "output_tokens": call.output_tokens(),
+                        "cost_usd_micros": call.cost_usd_micros(),
+                        "latency_nanos": call
+                            .latency()
+                            .map(|latency| u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX)),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// The LLM calls of a JSON array. An element of another shape gives no
+    /// call.
+    pub(super) fn llm_calls_of(value: &Value) -> Vec<LlmCall> {
+        let Some(calls) = value.as_array() else {
+            return Vec::new();
+        };
+        calls
+            .iter()
+            .filter_map(|call| {
+                let model = call.get("model")?.as_str()?;
+                let input = call.get("input_tokens")?.as_u64()?;
+                let output = call.get("output_tokens")?.as_u64()?;
+                let mut parsed = LlmCall::new(model, input, output);
+                if let Some(cost) = call.get("cost_usd_micros").and_then(Value::as_u64) {
+                    parsed = parsed.with_cost_usd_micros(cost);
+                }
+                if let Some(nanos) = call.get("latency_nanos").and_then(Value::as_u64) {
+                    parsed = parsed.with_latency(std::time::Duration::from_nanos(nanos));
+                }
+                Some(parsed)
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,5 +462,30 @@ mod tests {
         assert_eq!(store.len(), KEPT_LOCAL_CAPACITY);
         assert!(store.take_at(later, first, "charge").is_none());
         assert!(store.take_at(later, last, "charge").is_some());
+    }
+
+    #[test]
+    fn llm_calls_keep_each_field() {
+        let calls = vec![
+            LlmCall::new("model-a", 10, 20)
+                .with_cost_usd_micros(300)
+                .with_latency(Duration::from_millis(1500)),
+            LlmCall::new("model-b", 1, 2),
+        ];
+        let json = durable::llm_calls_json(&calls);
+        assert_eq!(durable::llm_calls_of(&json), calls);
+    }
+
+    #[test]
+    fn llm_calls_of_another_shape_give_none() {
+        let none: Vec<LlmCall> = Vec::new();
+        assert_eq!(
+            durable::llm_calls_of(&serde_json::json!({"model": "x"})),
+            none
+        );
+        assert_eq!(
+            durable::llm_calls_of(&serde_json::json!([{"model": "x"}])),
+            none
+        );
     }
 }

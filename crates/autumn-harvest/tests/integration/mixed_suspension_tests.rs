@@ -1620,16 +1620,22 @@ async fn race_loser_fixture() -> RaceLoserFixture {
     }
 }
 
+fn cancel_loser_commands(
+    loser: autumn_harvest::types::ActivityExecId,
+) -> Vec<autumn_harvest::WorkflowCommand> {
+    vec![autumn_harvest::WorkflowCommand::CancelRaceLosers {
+        reason: autumn_harvest::context::LoserCancelReason::RaceLoser,
+        activities: vec![loser],
+        children: vec![],
+        timers: vec![],
+    }]
+}
+
 async fn cancel_the_loser(
     fixture: &mut RaceLoserFixture,
     next_event_id: &mut i32,
-) -> autumn_harvest::error::HarvestResult<()> {
-    let commands = vec![autumn_harvest::WorkflowCommand::CancelRaceLosers {
-        reason: autumn_harvest::context::LoserCancelReason::RaceLoser,
-        activities: vec![fixture.loser],
-        children: vec![],
-        timers: vec![],
-    }];
+) -> autumn_harvest::error::HarvestResult<autumn_harvest::worker::RaceLoserCancellations> {
+    let commands = cancel_loser_commands(fixture.loser);
     autumn_harvest::worker::apply_race_loser_cancellations(
         &mut fixture.conn,
         fixture.exec_id,
@@ -1638,7 +1644,6 @@ async fn cancel_the_loser(
         &fixture.registry,
     )
     .await
-    .map(|_| ())
 }
 
 /// Issue #1787: race-loser metrics must wait for the synthetic loser append.
@@ -1667,16 +1672,86 @@ async fn race_loser_metrics_wait_for_the_synthetic_loser_append() {
     );
 }
 
-/// The success path still records the loser once, after the append.
+/// The success path records the loser once, when the caller finishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn race_loser_metrics_are_recorded_once_after_a_successful_append() {
     let mut fixture = race_loser_fixture().await;
     // Event id 0 is taken, so the free cursor is 1.
     let mut next_event_id = 1;
 
-    cancel_the_loser(&mut fixture, &mut next_event_id)
+    let race = cancel_the_loser(&mut fixture, &mut next_event_id)
         .await
         .expect("the append at a free cursor succeeds");
+    assert_eq!(
+        fixture.counter.count(),
+        0,
+        "the step itself records nothing"
+    );
+    race.after_commit.finish(&fixture.registry);
 
     assert_eq!(fixture.counter.count(), 1, "one loser, one metric");
+}
+
+/// Issue #3228: race-loser metrics wait for the outer commit.
+///
+/// The caller can fail after the race-loser step returns. The rollback
+/// undoes the cancellation, and the retry cancels the same loser again. A
+/// metric recorded inside the failed transaction would count the loser two
+/// times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn race_loser_metrics_wait_for_the_outer_commit() {
+    use autumn_harvest::error::HarvestError;
+
+    let mut fixture = race_loser_fixture().await;
+    let exec_id = fixture.exec_id;
+    let registry = Arc::clone(&fixture.registry);
+    let commands = cancel_loser_commands(fixture.loser);
+
+    let failed = fixture
+        .conn
+        .transaction::<(), HarvestError, _>(async |conn| {
+            let mut cursor = 1;
+            let _race = autumn_harvest::worker::apply_race_loser_cancellations(
+                conn,
+                exec_id,
+                &commands,
+                &mut cursor,
+                &registry,
+            )
+            .await?;
+            Err(HarvestError::Database(
+                "a later step of the caller".to_string(),
+            ))
+        })
+        .await;
+    assert!(failed.is_err(), "the caller fails after the step");
+    assert_eq!(
+        fixture.counter.count(),
+        0,
+        "a rolled-back cancellation records no loser metric"
+    );
+
+    let after_commit = fixture
+        .conn
+        .transaction::<_, HarvestError, _>(async |conn| {
+            let mut cursor = 1;
+            let race = autumn_harvest::worker::apply_race_loser_cancellations(
+                conn,
+                exec_id,
+                &commands,
+                &mut cursor,
+                &registry,
+            )
+            .await?;
+            Ok(race.after_commit)
+        })
+        .await
+        .expect("the retry cancels the loser again");
+    assert!(
+        !after_commit.metrics.is_empty(),
+        "the rollback reopened the loser, so the retry cancels it"
+    );
+    after_commit.finish(&registry);
+
+    assert_eq!(fixture.counter.count(), 1, "the loser counts once");
 }

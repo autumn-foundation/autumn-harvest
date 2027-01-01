@@ -4765,13 +4765,14 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   driver published, and the older rows go. A row of a closed run is not
   adopted and goes. A verdict that settles nothing, such as a stale one,
   loses its decision, and its row goes in the same sync.
-- **Postgres keeps a result over a failed commit in one process.** A
-  Postgres worker runs a local activity inline. It retries a failed commit
-  of the result in place. A result that outlasts those retries stays in
-  the worker for 10 minutes, and its next claim of the task commits that
-  result with no body. A claim of another worker process, or a claim after
-  a restart, runs the body again. That is a Postgres gap. SQLite keeps the
-  verdict in the market row, so the body runs once.
+- **Postgres keeps a result over a failed commit.** A Postgres worker
+  runs a local activity inline. It retries a failed commit of the result
+  in place. A result that outlasts those retries goes to
+  `harvest_kept_local_results` and stays in the worker for 10 minutes. The
+  next claim of the task commits that result with no body, also in another
+  worker process or after a restart. A broken connection can fail the
+  durable write too. Then only the claims of the same process take the
+  result. SQLite keeps the verdict in the market row, so the body runs once.
 - **A decision of a dead claimant returns.** The sweep returns it as it
   returns an activity claim. At the poison-pill threshold the driver fails
   the run as a poison pill, with a dead letter, as the Postgres reclaimer

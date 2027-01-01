@@ -160,14 +160,15 @@ pub(super) async fn persist_started_timer(
         detached_spawns.persist(conn, commands).await?;
 
         let mut race_next_event_id = next_event_id.saturating_add(events_len);
-        let (deferred, _race_loser_events) = apply_race_loser_cancellations(
+        let deferred = apply_race_loser_cancellations(
             conn,
             exec_id,
             commands,
             &mut race_next_event_id,
             registry,
         )
-        .await?;
+        .await?
+.after_commit;
 
         if is_new {
             let new_timer = NewHarvestTimer {
@@ -277,9 +278,7 @@ pub(super) async fn persist_started_timer(
         .instrument(span)
         .await?;
 
-    for start in deferred {
-        start.spawn();
-    }
+    deferred.finish(registry);
 
     // A wake raced this park and was captured as `wake_requested` (see the
     // read-and-clear above). Re-pend now that the park is committed.
@@ -681,9 +680,10 @@ pub(super) async fn persist_mixed_suspension_batch(
 
         detached_spawns.persist(conn, commands).await?;
 
-        let (deferred, _race_loser_events) =
+        let deferred =
             apply_race_loser_cancellations(conn, exec_id, commands, &mut next_event_id, registry)
-                .await?;
+                .await?
+                .after_commit;
 
         // Lazily register any dynamic per-key rate-limit buckets (issue #699)
         // in the SAME transaction as the enqueue. The fail-closed
@@ -813,9 +813,7 @@ pub(super) async fn persist_mixed_suspension_batch(
         Err(e) => return Err(e),
     };
 
-    for start in deferred {
-        start.spawn();
-    }
+    deferred.finish(registry);
 
     for timer in &batch.timers {
         #[allow(clippy::cast_precision_loss)]

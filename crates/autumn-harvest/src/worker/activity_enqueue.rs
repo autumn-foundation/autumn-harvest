@@ -580,7 +580,11 @@ pub(super) async fn persist_scheduled_activities(
             {
                 let had_wake_requested =
                     append_enqueue_and_park(conn, task_id, sticky, append, batch, start).await?;
-                return Ok((Vec::new(), had_wake_requested, false));
+                return Ok((
+                    super::timer_lifecycle::RaceLoserAfterCommit::default(),
+                    had_wake_requested,
+                    false,
+                ));
             }
             // The batch does not fit in one pipeline, so no row starts here.
             events.truncate(scheduled_events);
@@ -612,14 +616,15 @@ pub(super) async fn persist_scheduled_activities(
         // mechanism and the rare sticky-pin follow-up it still sends per row.
         let activity_task_ids = queue::enqueue_batch(conn, &enqueued).await?;
         let mut race_next_event_id = next_event_id.saturating_add(events_len);
-        let (deferred, _race_loser_events) = apply_race_loser_cancellations(
+        let deferred = apply_race_loser_cancellations(
             conn,
             exec_id,
             commands,
             &mut race_next_event_id,
             registry,
         )
-        .await?;
+        .await?
+        .after_commit;
 
         // Issue #2000: a fork resolves each activity from its record
         // here. It runs before the session check, which skips each
@@ -670,9 +675,7 @@ pub(super) async fn persist_scheduled_activities(
             Box::pin(conn.transaction::<_, HarvestError, _>(body)).await?
         };
 
-    for start in deferred {
-        start.spawn();
-    }
+    deferred.finish(registry);
 
     // The transaction above resolved SessionBroken failures and fork outcomes
     // itself. No external source wakes the workflow for them. So wake it

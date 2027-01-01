@@ -589,3 +589,90 @@ async fn a_result_that_outlasts_the_commit_retries_is_kept_for_the_next_claim() 
     assert_eq!(counted(key), 1, "{events:#?}");
     assert_eq!(local_results(&events), 1, "{events:#?}");
 }
+
+/// The kept results of `exec_id` in the durable store.
+async fn kept_rows(conn: &mut AsyncPgConnection, exec_id: ExecutionId) -> i64 {
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+    let row: Count = diesel::sql_query(
+        "SELECT COUNT(*) AS n FROM harvest_kept_local_results WHERE workflow_exec_id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+    .get_result(conn)
+    .await
+    .expect("count the kept results");
+    row.n
+}
+
+/// The commit of a local result fails past the retries of every claim in
+/// one process. That process stops, and another process claims the task.
+/// The durable store holds the result of the body, so the second process
+/// commits it and runs no body. Then the store forgets the result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_in_another_process_takes_the_durable_kept_result() {
+    let key = "commit-kept-elsewhere";
+    let (url, _c) = setup().await;
+    let mut conn = connect(&url).await;
+    fail_local_results(&mut conn, 1_000_000).await;
+    let exec_id = start(
+        &mut conn,
+        "counted_local_wf",
+        ExecutionId::new_for_shard(ShardId::new(0)),
+        json!(key),
+    )
+    .await;
+    let registry = || {
+        Arc::new(HandlerRegistry::new(
+            vec![wf_info("counted_local_wf", counted_local_wf)],
+            vec![local_info("counted_local_activity", counted_local_activity)],
+        ))
+    };
+
+    let first = Arc::new(make_worker(registry()));
+    let first_handle = run_worker(&first, &url);
+    let mut kept = false;
+    for _ in 0..300 {
+        if kept_rows(&mut conn, exec_id).await == 1 {
+            kept = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    first.shutdown();
+    first_handle.abort();
+    let _ = first_handle.await;
+    assert!(kept, "the first process keeps the result durably");
+    assert_eq!(counted(key), 1, "the first process runs the body once");
+
+    // The database accepts the result now. The second process has its own
+    // process store, so only the durable row can spare the body.
+    conn.batch_execute("DROP TRIGGER test_fail_local_result ON harvest_events")
+        .await
+        .expect("drop the failure trigger");
+    let second = Arc::new(make_worker(registry()));
+    let second_handle = run_worker(&second, &url);
+    let end = wait_for_end(&mut conn, exec_id).await;
+    let events = history(&mut conn, exec_id).await;
+    second.shutdown();
+    second_handle.abort();
+
+    assert_eq!(end, "COMPLETED", "{events:#?}");
+    assert_eq!(counted(key), 1, "no second body runs: {events:#?}");
+    assert_eq!(local_results(&events), 1, "{events:#?}");
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            WorkflowEvent::LocalActivityCompleted { output, .. }
+                if *output == json!(format!("ran:{key}"))
+        )),
+        "the kept output lands: {events:#?}"
+    );
+    assert_eq!(
+        kept_rows(&mut conn, exec_id).await,
+        0,
+        "the store forgets it"
+    );
+}
