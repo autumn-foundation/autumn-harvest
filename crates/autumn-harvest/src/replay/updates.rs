@@ -134,14 +134,25 @@ impl HistoryMatcher {
                     });
             }
         }
-        let found = self
-            .events
-            .iter()
-            .position(|event| update_result_id(event) == Some(update_id));
-        index.walked += found.map_or(self.events.len(), |at| at + 1);
-        found.map_or(HistoryMatch::NoMatch, |at| {
-            Self::update_result(&self.events[at], update_id)
-        })
+        let (result, walked) = Self::scan_update(&self.events, update_id);
+        index.walked += walked;
+        result
+    }
+
+    /// One lookup per loaded history: polling never reuses a replay index.
+    #[cfg(any(feature = "db", test))]
+    pub(crate) fn match_update_once(events: &[WorkflowEvent], update_id: UpdateId) -> HistoryMatch {
+        Self::scan_update(events, update_id).0
+    }
+
+    /// Return the first terminal result and the number of events inspected.
+    fn scan_update(events: &[WorkflowEvent], update_id: UpdateId) -> (HistoryMatch, usize) {
+        for (at, event) in events.iter().enumerate() {
+            if update_result_id(event) == Some(update_id) {
+                return (Self::update_result(event, update_id), at + 1);
+            }
+        }
+        (HistoryMatch::NoMatch, events.len())
     }
 
     /// The match for the result event of `update_id`.

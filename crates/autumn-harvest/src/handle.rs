@@ -2626,7 +2626,7 @@ impl WorkflowHandle {
                     &self.client.inner.payload_codecs,
                 )
                 .await?;
-                match crate::replay::HistoryMatcher::new(h.events).match_update(update_id) {
+                match crate::replay::HistoryMatcher::match_update_once(&h.events, update_id) {
                     crate::replay::HistoryMatch::Matched { output } => Some(Ok(output)),
                     crate::replay::HistoryMatch::Failed { error, .. } => Some(Err(
                         HarvestError::workflow_failed_untyped(target.to_string(), error),
