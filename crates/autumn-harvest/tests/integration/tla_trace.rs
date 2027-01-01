@@ -209,6 +209,21 @@ pub struct TaskTrace {
     pub lines: Vec<Value>,
 }
 
+impl TaskTrace {
+    /// The attempt of each `ActivityStarted` in the trace, in commit order.
+    ///
+    /// A claimed row starts in a `start` line. An eager start inserts the
+    /// row as started, so its `init` line holds the start. Both lines name
+    /// the started worker in `by`, and no other line has that key.
+    pub fn started_attempts(&self) -> Vec<i64> {
+        self.lines
+            .iter()
+            .filter(|line| line["by"].is_string())
+            .filter_map(|line| line["attempt"].as_i64())
+            .collect()
+    }
+}
+
 /// The spec of a task type, or `None` for a type that no spec models.
 fn spec_of(task_type: &str) -> Option<&'static str> {
     match task_type {
@@ -673,6 +688,40 @@ mod tests {
         assert_eq!(ops, ["init", "write", "start", "heartbeat", "write"]);
         assert_eq!(lines[2]["by"], "w");
         assert_eq!(lines[4]["terminal"], 1);
+        assert_eq!(build(&log)[0].started_attempts(), [1]);
+    }
+
+    #[test]
+    fn an_eager_start_counts_as_the_first_started_attempt() {
+        let t = Uuid::new_v4();
+        let log = vec![
+            activity_event(1, "1", "ActivityStarted", Some("w")),
+            claimed(activity(2, "1", "INSERT", t, "RUNNING"), "w", 1),
+            activity(3, "2", "UPDATE", t, "PENDING"),
+            claimed(activity(4, "3", "UPDATE", t, "RUNNING"), "w", 2),
+            activity_event(5, "4", "ActivityStarted", Some("w")),
+            activity_event(6, "5", "ActivityCompleted", None),
+            claimed(activity(7, "5", "UPDATE", t, "COMPLETED"), "w", 2),
+        ];
+        let trace = &build(&log)[0];
+        let ops: Vec<&str> = trace
+            .lines
+            .iter()
+            .filter_map(|l| l["op"].as_str())
+            .collect();
+        assert_eq!(ops, ["init", "write", "write", "start", "write"]);
+        assert_eq!(trace.started_attempts(), [1, 2]);
+    }
+
+    #[test]
+    fn an_eager_row_with_no_start_event_has_no_started_attempt() {
+        let t = Uuid::new_v4();
+        let log = vec![
+            claimed(activity(1, "1", "INSERT", t, "RUNNING"), "w", 1),
+            activity_event(2, "2", "ActivityCompleted", None),
+            claimed(activity(3, "2", "UPDATE", t, "COMPLETED"), "w", 1),
+        ];
+        assert_eq!(build(&log)[0].started_attempts(), [] as [i64; 0]);
     }
 
     #[test]
