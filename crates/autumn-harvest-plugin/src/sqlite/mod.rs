@@ -1698,8 +1698,6 @@ async fn start(
     api_state: &HarvestApiState,
 ) -> autumn_web::AutumnResult<()> {
     let (runtime_config, sqlite_config) = load_start_config(state, api_state)?;
-    // The boot refuses a front with no control database once it knows the
-    // layout. See `front_refusal`.
     let front = runtime_config.worker_enabled == Some(false);
     let (parts, code_path, per_tenant, tenant_replica, code_slots) = take_start_inputs(slot);
     let tenant_replica = tenant_replica.map(|replica| {
@@ -1730,22 +1728,24 @@ async fn start(
             tenant_replica.is_some(),
             state.config().replication.as_deref(),
         );
-        check_shared_control(state, &files, replicated, front)?;
-        check_standby_control_file(state, &files, &path).await?;
+        check_shared_control(state, &files, replicated)?;
+        check_standby_control_file(state, &files, &path, front).await?;
         // No local control file hands its schedules to the slots, so the
         // slots open with the code values.
         if let Some(carried) = files.carried() {
             carried.load_none();
         }
     }
+    let follower = if shared && front {
+        front_follower(state, &files, tenant_replica.clone()).await?
+    } else {
+        None
+    };
     let (gate_store, fleet_gates) =
         gate_stores(state, &files, handles, (&path, Arc::clone(&parts.metrics))).await?;
     let audit = parts.audit_store();
     let load_shedder = load_shedder(api_state, &parts.load_shed);
     let control = control_pool(state, &files, &path)?;
-    if let Some(refusal) = front_refusal(front, control.is_some()) {
-        return Err(refusal);
-    }
     // A front drives no file, so it gets no task market.
     let market_pool = control.as_ref().filter(|_| !front);
     let registry = Arc::new(Registry {
@@ -1808,8 +1808,11 @@ async fn start(
     let inbox = control_inbox(state, control.as_ref(), &path, &registry.codecs, shared).await?;
     handles.keep_inbox(inbox.as_ref());
     // Slot mode gives its relay the inbox when its fleet starts. The market
-    // of a single file wakes at each commit of the inbox from the boot.
-    if let (Files::Single, Some(relay), Some(inbox)) = (&files, &registry.relay, &inbox) {
+    // of a single file or of tenant files wakes at each commit of the inbox
+    // from the boot.
+    if let (Files::Single | Files::Tenant(_), Some(relay), Some(inbox)) =
+        (&files, &registry.relay, &inbox)
+    {
         relay.set_inbox(Arc::clone(inbox));
     }
     // A front opens no control runtime: it drives no file.
@@ -1827,7 +1830,9 @@ async fn start(
         api_state,
     )
     .await?;
-    if shared {
+    // A front never drives the control file, so its extractor reads the
+    // front handle that the boot installs.
+    if shared && !front {
         state.insert_extension(SharedControl(Arc::clone(&handles.control)));
     }
     let boot = ControlBoot {
@@ -1845,6 +1850,7 @@ async fn start(
         spread,
         inbox: inbox.clone(),
         shared,
+        follower,
     };
     let handoff = boot.begin(runtime).await?;
 
@@ -1876,8 +1882,7 @@ async fn start(
 }
 
 /// Refuse a shared control file without the parts that it needs: slot
-/// mode, `[database.fleet.ownership]`, a replica of the slot files and a
-/// worker process.
+/// mode, `[database.fleet.ownership]` and a replica of the slot files.
 ///
 /// # Errors
 ///
@@ -1886,14 +1891,13 @@ fn check_shared_control(
     state: &AppState,
     files: &Files,
     replicated: bool,
-    front: bool,
 ) -> autumn_web::AutumnResult<()> {
     let owned = state
         .config()
         .database
         .fleet
         .is_some_and(|fleet| fleet.ownership.is_some());
-    shared_control_gap(matches!(files, Files::Slots(..)), owned, replicated, front).map_or(
+    shared_control_gap(matches!(files, Files::Slots(..)), owned, replicated).map_or(
         Ok(()),
         |what| {
             Err(AutumnError::service_unavailable_msg(format!(
@@ -1912,7 +1916,8 @@ fn check_shared_control(
 /// `shared_control` off, then turn it on.
 ///
 /// A host that claims the control slot can drive its own file, so the
-/// check passes it.
+/// check passes it. A `front` drives no file, whatever its host claims, so
+/// the check never passes it that way.
 ///
 /// # Errors
 ///
@@ -1921,25 +1926,12 @@ async fn check_standby_control_file(
     state: &AppState,
     files: &Files,
     path: &Path,
+    front: bool,
 ) -> autumn_web::AutumnResult<()> {
     let Some(slot) = control_routing_slot(files) else {
         return Ok(());
     };
-    let claims = state
-        .config()
-        .database
-        .fleet
-        .as_ref()
-        .and_then(|fleet| fleet.ownership.as_ref())
-        .map(autumn_web::config::FleetOwnershipConfig::ranges);
-    // The fleet checks its own ownership config and reports it.
-    let Some(Ok(claims)) = claims else {
-        return Ok(());
-    };
-    if claims
-        .iter()
-        .any(|(start, end)| (*start..=*end).contains(&slot))
-    {
+    if !front && claims_control_slot(state, slot) {
         return Ok(());
     }
     let file = path.to_path_buf();
@@ -1955,6 +1947,27 @@ async fn check_standby_control_file(
     standby_refusal(path, &open).map_or(Ok(()), |message| {
         Err(AutumnError::service_unavailable_msg(message))
     })
+}
+
+/// Whether the ownership config of this host claims the routing slot
+/// `slot`.
+///
+/// A config that does not parse claims it: the fleet checks its own
+/// ownership config and reports it.
+fn claims_control_slot(state: &AppState, slot: u16) -> bool {
+    let claims = state
+        .config()
+        .database
+        .fleet
+        .as_ref()
+        .and_then(|fleet| fleet.ownership.as_ref())
+        .map(autumn_web::config::FleetOwnershipConfig::ranges);
+    let Some(Ok(claims)) = claims else {
+        return true;
+    };
+    claims
+        .iter()
+        .any(|(start, end)| (*start..=*end).contains(&slot))
 }
 
 /// The routing slot of the control slot of `files`, or `None` outside
@@ -2013,6 +2026,46 @@ fn standby_refusal(path: &Path, open: &[autumn_harvest_sqlite::OpenRunCount]) ->
     ))
 }
 
+/// The replica reader of a front that shares the control file, or `None`
+/// outside slot mode.
+///
+/// It reads the replica of the slot fleet, from the plugin builder
+/// (`explicit`) or from `[replication]`. It runs no ship loop: a front
+/// ships nothing.
+///
+/// # Errors
+///
+/// Returns a `503` when the slot fleet has no name, or when no replica
+/// destination reaches the plugin.
+async fn front_follower(
+    state: &AppState,
+    files: &Files,
+    explicit: Option<TenantReplica>,
+) -> autumn_web::AutumnResult<Option<Arc<replica::Replicas>>> {
+    let Some(fleet) = files.fleet() else {
+        return Ok(None);
+    };
+    let name = fleet.name().cloned().ok_or_else(|| {
+        AutumnError::service_unavailable_msg(
+            "the slot fleet has no name, so a front cannot read its replica",
+        )
+    })?;
+    let replica = match explicit {
+        Some(replica) => replica,
+        None => replica_from_config(state).await.ok_or_else(|| {
+            AutumnError::service_unavailable_msg(
+                "harvest.sqlite.shared_control on a front needs a replica that it can read: \
+                 configure [replication]",
+            )
+        })?,
+    };
+    Ok(Some(Arc::new(replica::Replicas::new(
+        replica.for_fleet(&name),
+        autumn_web::db::DbState::clock(state),
+        fleet.clone(),
+    ))))
+}
+
 /// Whether the Harvest files get a replica: from the plugin builder
 /// (`explicit`) or from the `[replication]` section of the app.
 fn has_replica(
@@ -2024,26 +2077,15 @@ fn has_replica(
 
 /// The first part that a shared control file needs and does not have.
 ///
-/// A front does not forward to the host of the control slot yet. It would
-/// serve its own stale copy, so the boot refuses it.
-#[allow(
-    clippy::fn_params_excessive_bools,
-    reason = "each flag is one boot fact, in the order of the checks"
-)]
-const fn shared_control_gap(
-    slots: bool,
-    owned: bool,
-    replicated: bool,
-    front: bool,
-) -> Option<&'static str> {
+/// A front needs the same parts. It sends its writes to the host of the
+/// control slot, and reads a follower copy from the replica.
+const fn shared_control_gap(slots: bool, owned: bool, replicated: bool) -> Option<&'static str> {
     if !slots {
         Some("slot mode: set harvest.sqlite.slots.shard_count")
     } else if !owned {
         Some("[database.fleet.ownership]")
     } else if !replicated {
         Some("a replica of the slot files: configure [replication]")
-    } else if front {
-        Some("a worker process: a front with harvest.worker_enabled = false cannot share it")
     } else {
         None
     }
@@ -3243,6 +3285,9 @@ struct ControlBoot {
     /// Whether the hosts share one control file
     /// (`harvest.sqlite.shared_control`).
     shared: bool,
+    /// The replica reader of a front that shares the control file. It
+    /// ships nothing. It fills the follower copy that the front reads.
+    follower: Option<Arc<replica::Replicas>>,
 }
 
 impl ControlBoot {
@@ -3283,7 +3328,49 @@ impl ControlBoot {
                 self.stand_by();
                 Ok(None)
             }
+            None if self.shared => self.share_as_front().map(|()| None),
             None => self.front().map(|()| None),
+        }
+    }
+
+    /// Serve the shared control file as a front. The host of the control
+    /// slot applies each write. Each read with a closure reads the follower
+    /// copy, which a loop refreshes from the replica each tick. Until a copy
+    /// exists, such a read fails, so no read sees the local file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of a front with no control database.
+    fn share_as_front(&self) -> autumn_web::AutumnResult<()> {
+        let Some(front) = self.share_front() else {
+            return Err(AutumnError::service_unavailable_msg(
+                "harvest.worker_enabled = false on the SQLite backend needs a control database",
+            ));
+        };
+        self.state.insert_extension(front);
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(self.clone().follow_until(stop.clone()));
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .standby = Some((stop, task));
+        tracing::info!(
+            path = %self.path.display(),
+            "the control Harvest file is shared: this front sends its writes to the host of the \
+             control slot"
+        );
+        Ok(())
+    }
+
+    /// The loop of a front that shares the control file. It refreshes the
+    /// follower copy now and at each tick, until `stop` fires.
+    async fn follow_until(self, stop: CancellationToken) {
+        loop {
+            self.refresh_follower().await;
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(self.tick) => {}
+            }
         }
     }
 
@@ -3431,16 +3518,18 @@ impl ControlBoot {
     /// follower copy at [`follower_path`], which each tick of
     /// [`share_until`](Self::share_until) refreshes from the replica. Until
     /// a copy exists, such a read fails, so no read sees the local file.
-    fn share_front(&self) {
-        let Some(front) = self.front_handle_at(follower_path(&self.path)) else {
-            return;
-        };
-        let front = front.of_another_host();
+    ///
+    /// Returns the handle, or `None` with no control database.
+    fn share_front(&self) -> Option<HarvestSqlite> {
+        let front = self
+            .front_handle_at(follower_path(&self.path))?
+            .of_another_host();
         if let Some(relay) = &self.registry.relay {
             relay.set_control_front(front.clone());
         }
         self.api_state.set_sqlite_front(front.clone());
-        self.handles.control.set_front(front);
+        self.handles.control.set_front(front.clone());
+        Some(front)
     }
 
     /// Stand by while a sibling process drives the control file. Each tick
@@ -3463,7 +3552,7 @@ impl ControlBoot {
             );
         }
         if self.shared {
-            self.share_front();
+            let _ = self.share_front();
         } else if let (Some(relay), Some(front)) = (&self.registry.relay, self.front_handle()) {
             relay.set_control_front(front);
         }
@@ -3589,13 +3678,19 @@ impl ControlBoot {
     /// Refresh the follower copy of the shared control file, which the
     /// reads of this host open while another host drives the file. A
     /// failed refresh keeps the old copy and logs a warning.
+    ///
+    /// A front reads the replica through its own reader. A standby reads it
+    /// through the replicas of its slot fleet.
     async fn refresh_follower(&self) {
-        let Some(fleet) = self.handles.fleet.get().cloned() else {
-            return;
-        };
         let follower = follower_path(&self.path);
-        let refreshed =
-            tokio::task::spawn_blocking(move || fleet.refresh_control_follower(&follower)).await;
+        let refreshed = if let Some(replicas) = self.follower.clone() {
+            tokio::task::spawn_blocking(move || replicas.refresh_control_follower(&follower)).await
+        } else {
+            let Some(fleet) = self.handles.fleet.get().cloned() else {
+                return;
+            };
+            tokio::task::spawn_blocking(move || fleet.refresh_control_follower(&follower)).await
+        };
         match refreshed {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
@@ -3934,8 +4029,9 @@ enum DriverCheck {
 /// Warn after [`driver_check`]. Returns whether the process boots as a
 /// front.
 ///
-/// A front writes through the inbox of a control database. The boot checks
-/// that it has one when it knows the layout: see [`front_refusal`].
+/// A front writes through the inbox of a control database. With no app
+/// database, it opens the control file beside the Harvest file: see
+/// [`control_pool`].
 fn apply_driver_check(explicit: Option<bool>, role: &autumn_web::config::Role) -> bool {
     let check = driver_check(
         explicit,
@@ -3977,29 +4073,13 @@ fn apply_driver_check(explicit: Option<bool>, role: &autumn_web::config::Role) -
     }
 }
 
-/// The refusal of a front with no control database, or `None`.
-///
-/// A front writes through the inbox of the control database. A single file
-/// with no `database.url` gets a control file beside it, so only a
-/// per-tenant front can have none. It could not write at all, so the boot
-/// refuses it. Slot mode refuses a missing control database for each
-/// process.
-fn front_refusal(front: bool, control: bool) -> Option<AutumnError> {
-    (front && !control).then(|| {
-        AutumnError::service_unavailable_msg(
-            "harvest.worker_enabled = false with harvest.sqlite per-tenant files needs a \
-             control database: a front process sends its writes through it. Configure \
-             database.url",
-        )
-    })
-}
-
 /// The control database of this process: the app database, or else a
 /// control file beside the single Harvest file `path`.
 ///
 /// The inbox and the task market live there. Each process of a single file
 /// shares the volume of the file, so each one opens the same control file.
-/// A per-tenant layout with no app database gets none.
+/// A fleet needs a control database in autumn-web, so per-tenant files and
+/// slot files always have the app database.
 ///
 /// # Errors
 ///
@@ -4173,18 +4253,17 @@ const fn driver_check(explicit: Option<bool>, worker_default: bool) -> DriverChe
 mod tests {
     use super::*;
 
-    /// A shared control file needs slot mode, the fleet ownership, a
-    /// replica and a worker process. The boot names the first part that is missing.
+    /// A shared control file needs slot mode, the fleet ownership and a
+    /// replica, on a front too. The boot names the first part that is
+    /// missing.
     #[test]
     fn a_shared_control_file_names_the_part_that_it_lacks() {
-        assert_eq!(shared_control_gap(true, true, true, false), None);
-        let gap = |slots, owned, replicated, front| {
-            shared_control_gap(slots, owned, replicated, front).expect("a gap")
-        };
-        assert!(gap(false, true, true, false).contains("slot mode"));
-        assert!(gap(true, false, true, false).contains("ownership"));
-        assert!(gap(true, true, false, false).contains("replica"));
-        assert!(gap(true, true, true, true).contains("worker_enabled"));
+        assert_eq!(shared_control_gap(true, true, true), None);
+        let gap =
+            |slots, owned, replicated| shared_control_gap(slots, owned, replicated).expect("a gap");
+        assert!(gap(false, true, true).contains("slot mode"));
+        assert!(gap(true, false, true).contains("ownership"));
+        assert!(gap(true, true, false).contains("replica"));
     }
 
     /// A replica comes from the plugin builder or from `[replication]`. A
@@ -4518,13 +4597,6 @@ mod tests {
         assert_eq!(driver_check(None, true), DriverCheck::Run);
         let worker = Role::from(ProcessRole::Worker);
         assert!(apply_driver_check(Some(false), &worker));
-        assert!(front_refusal(false, false).is_none(), "a driver needs none");
-        assert!(
-            front_refusal(true, true).is_none(),
-            "a front with one boots"
-        );
-        let refused = front_refusal(true, false).expect("a refusal");
-        assert!(refused.to_string().contains("database.url"), "{refused}");
     }
 
     /// The control file of a single file sits beside it, with a name of

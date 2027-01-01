@@ -1586,3 +1586,192 @@ mod connector {
         b.close_all().await;
     }
 }
+
+// ── A front on a shared control file ────────────────────────────────────────
+
+/// The deployment directory of a front child. A normal run leaves it unset.
+const FRONT_DIR_VAR: &str = "HARVEST_TAKEOVER_FRONT_DIR";
+
+/// The child half of [`a_front_reaches_the_shared_control_file`]. It boots
+/// a front of a shared control file, then runs each request that a line of
+/// stdin names and prints the answer on one line. A request line is a JSON
+/// object with `method`, `path` and `body`. It is a no-op in a normal run.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_control_front_child() {
+    use std::io::BufRead as _;
+    let Some(dir) = std::env::var_os(FRONT_DIR_VAR).map(PathBuf::from) else {
+        return;
+    };
+    let front = boot(
+        &dir,
+        &Options::replicated("host-f")
+            .owning("8192-16383")
+            .sharing_control(),
+    );
+    println!(
+        "PROBE:FRONT:{}",
+        front.client.state().extension::<HarvestSqlite>().is_some()
+    );
+    println!("PROBE:READY");
+    let (sender, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { return };
+            if sender.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    while let Some(line) = lines.recv().await {
+        let Ok(request) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let path = request["path"].as_str().unwrap_or_default();
+        let response = if request["method"] == "GET" {
+            front.client.get(path).send().await
+        } else {
+            front.client.post(path).json(&request["body"]).send().await
+        };
+        let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        let answer = json!({ "status": response.status.as_u16(), "body": body });
+        println!("PROBE:RESP:{answer}");
+    }
+}
+
+/// A front child process of a shared control file.
+struct FrontChild {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl FrontChild {
+    /// Start the front on the deployment in `dir`, and wait until it is
+    /// ready. Returns it, and whether it installed a control handle.
+    fn spawn(dir: &Path) -> (Self, bool) {
+        use std::io::BufRead as _;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "shared_control_front_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(FRONT_DIR_VAR, dir)
+            .env("AUTUMN_HARVEST__WORKER_ENABLED", "false")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (sender, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if let Some(at) = line.find("PROBE:") {
+                    let _ = sender.send(line[at..].trim_end().to_owned());
+                }
+            }
+        });
+        // The drop of the front kills and reaps the child on each path.
+        let front = Self { child, lines };
+        let mut control = false;
+        loop {
+            let line = front
+                .lines
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the front child reports ready");
+            if line == "PROBE:READY" {
+                return (front, control);
+            }
+            if let Some(rest) = line.strip_prefix("PROBE:FRONT:") {
+                control = rest == "true";
+            }
+        }
+    }
+
+    /// Send one request to the front, and return its status and body.
+    fn call(&mut self, method: &str, path: &str, body: &Value) -> (u16, Value) {
+        use std::io::Write as _;
+        let stdin = self.child.stdin.as_mut().expect("the stdin of the child");
+        let request = json!({ "method": method, "path": path, "body": body });
+        writeln!(stdin, "{request}").expect("a request line");
+        stdin.flush().expect("a flush");
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the front answers");
+            if let Some(rest) = line.strip_prefix("PROBE:RESP:") {
+                let answer: Value = serde_json::from_str(rest).expect("an answer");
+                let status = u16::try_from(answer["status"].as_u64().unwrap_or(0)).unwrap();
+                return (status, answer["body"].clone());
+            }
+        }
+    }
+
+    /// Call `path` until the run state in its body is `state`.
+    fn wait_for_state(&mut self, path: &str, state: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (status, body) = self.call("GET", path, &Value::Null);
+            if status == 200 && body["execution"]["state"] == state {
+                return body;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the front never read {path} as {state}: {status} {body}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for FrontChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A front (`harvest.worker_enabled = false`) shares the control file. Host
+/// `a` holds the control slot and drives the file. The front reads a run of
+/// the file from its follower copy, and its signal lands in the file of
+/// host `a`. Postgres serves an API replica of one database in
+/// the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_reaches_the_shared_control_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(
+        dir.path(),
+        &Options::replicated("host-a")
+            .owning("0-8191")
+            .sharing_control(),
+    );
+    let control = a.control().await;
+    let exec = control
+        .start(
+            "takeover_flow",
+            json!({ "token": "front-reach", "wait": true }),
+            StartOptions::default(),
+        )
+        .await
+        .expect("a starts a run in the control file")
+        .exec_id
+        .to_string();
+    wait_for_event(&control, &exec, "ActivityCompleted").await;
+    a.ship().await;
+
+    let (mut front, installed) = FrontChild::spawn(dir.path());
+    assert!(installed, "the front installs a control handle");
+    let run = format!("/harvest/workflows/{exec}");
+    front.wait_for_state(&run, "RUNNING");
+    let (status, body) = front.call("POST", &format!("{run}/signal/go"), &Value::Null);
+    assert_eq!(status, 202, "{body}");
+    wait_for_event(&control, &exec, "WorkflowCompleted").await;
+    a.ship().await;
+    front.wait_for_state(&run, "COMPLETED");
+    drop(front);
+    drop(control);
+    a.close_all().await;
+}
