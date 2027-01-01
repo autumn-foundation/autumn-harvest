@@ -2118,6 +2118,47 @@ fn matcher_treats_reset_fork_marker_as_informational() {
 }
 
 #[test]
+fn matcher_timer_peek_respects_unconsumed_marker_and_preserves_signal() {
+    let mut matcher = HistoryMatcher::new(vec![
+        WorkflowEvent::SignalReceived {
+            signal_name: "approved".into(),
+            payload: Value::Bool(true),
+        },
+        update_done(UpdateId::new(), 1),
+        WorkflowEvent::ExternalSignalDelivered {
+            signal_id: ExternalSignalId::new(),
+        },
+        WorkflowEvent::MarkerRecorded {
+            name: "patch:x".into(),
+            details: serde_json::json!(1),
+        },
+        WorkflowEvent::TimerStarted {
+            timer_id: TimerId::new("deadline"),
+            duration_secs: 30,
+        },
+        WorkflowEvent::TimerFired {
+            timer_id: TimerId::new("deadline"),
+        },
+    ]);
+
+    assert!(!matcher.is_timer_started_next("deadline"));
+    assert!(matcher.deprecate_patch("x"));
+    assert!(!matcher.is_timer_started_next("other"));
+    assert!(matcher.is_timer_started_next("deadline"));
+    assert_eq!(matcher.position(), 0);
+    assert!(matches!(
+        matcher.match_timer("deadline"),
+        HistoryMatch::Matched { .. }
+    ));
+    assert_eq!(
+        matcher.match_signal("approved"),
+        HistoryMatch::Matched {
+            output: Value::Bool(true)
+        }
+    );
+}
+
+#[test]
 fn matcher_timer_started_peek_skips_detached_spawn() {
     let child_id = ExecutionId::new();
     let events = vec![
