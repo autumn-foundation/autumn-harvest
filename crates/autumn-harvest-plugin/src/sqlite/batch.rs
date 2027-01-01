@@ -991,16 +991,23 @@ async fn list_every_file(
 /// The id of each job that the control file of a slot fleet still waits
 /// for a slot to take.
 ///
+/// The read opens the control file as a fan-out does. So a standby process
+/// whose sibling drives the control file reads it through the relay.
+///
 /// # Errors
 ///
 /// Returns the error of the control file, as the list fails on a file.
 async fn waiting_jobs(state: &ApiState) -> Result<std::collections::BTreeSet<String>, AutumnError> {
-    let control = state.handle()?;
-    let rows = control
-        .forward(AwaitingBatchJobs)
-        .await
-        .map_err(map_error)?;
-    Ok(rows.into_iter().map(|(id, _)| id.to_string()).collect())
+    let control = Some(super::fanout::CONTROL_SHARD);
+    let mut files = super::fanout::scoped_files(state, control);
+    let mut waiting = std::collections::BTreeSet::new();
+    while let Some(super::fanout::ShardFile { file, .. }) = files.next().await {
+        if let Some(handle) = file.map_err(map_error)? {
+            let rows = handle.forward(AwaitingBatchJobs).await.map_err(map_error)?;
+            waiting.extend(rows.into_iter().map(|(id, _)| id.to_string()));
+        }
+    }
+    Ok(waiting)
 }
 
 /// One view of each job of `views`, newest first, that the status filter of
