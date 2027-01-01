@@ -181,6 +181,10 @@ pub struct Registry {
     /// `WorkerConfig::max_concurrent_sessions`. `0` turns sessions off, as
     /// on Postgres.
     pub max_sessions: u32,
+    /// `WorkerConfig::fairness_keys`. On, each driver takes the runs of one
+    /// priority by the fair lag of their key, as the Postgres fair claim
+    /// does.
+    pub fairness_keys: bool,
     /// `WorkerConfig::labels`. An activity with `requires` runs only when
     /// they meet it, as on Postgres.
     pub worker_labels: std::collections::HashMap<String, String>,
@@ -333,6 +337,7 @@ impl Registry {
             dags: Vec::new(),
             scheduler_enabled: true,
             max_sessions: 0,
+            fairness_keys: false,
             worker_labels: std::collections::HashMap::new(),
             write_ledger: None,
             cost_hold: None,
@@ -1300,6 +1305,7 @@ impl Driver {
         runtime.share_rate_gauges(&registry.rate_gauges);
         runtime.set_schedules_enabled(registry.scheduler_enabled);
         runtime.set_max_concurrent_sessions(registry.max_sessions);
+        runtime.set_fairness_keys(registry.fairness_keys);
         // With a task market, the driver claims and decides only the served
         // queues. The market takes each other task and decision.
         let market = registry.relay.as_ref().and_then(|relay| relay.market());
@@ -2473,6 +2479,22 @@ mod tests {
         drop(runtime);
         let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
         assert_eq!(runtime.max_concurrent_sessions(), 0, "the default is off");
+    }
+
+    /// The open passes `WorkerConfig::fairness_keys` to the runtime.
+    #[test]
+    fn the_open_sets_the_fair_claim() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            fairness_keys: true,
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert!(runtime.fairness_keys());
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert!(!runtime.fairness_keys(), "the default is off");
     }
 
     /// The open passes the worker labels of the registry to the runtime.

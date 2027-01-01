@@ -1411,6 +1411,7 @@ impl SqliteRuntime {
             metrics: &self.metrics,
             activity_defaults: self.workflow_policies.run_defaults(),
             served_queues: None,
+            fair_claims: self.fair_claims,
             worker_build: &self.worker_build,
             task_outcomes: self.task_outcomes.as_deref(),
             shard_label: 0,

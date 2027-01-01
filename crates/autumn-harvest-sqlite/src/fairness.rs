@@ -413,3 +413,114 @@ mod tests {
         set(&mut conn, "other", "new", 2.0, "ops", at(1)).expect("another queue");
     }
 }
+
+/// The fair claim state of one key of one queue, as the driver stores it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FairState {
+    /// The queue of the claims.
+    pub queue_name: String,
+    /// The fairness key. The default key is the empty string.
+    pub fairness_key: String,
+    /// The pass and the last start of the key.
+    pub pass: autumn_harvest::queue_fairness::FairPass,
+}
+
+/// Delete the fair claim state of each queue with no `PENDING` task. This is
+/// the idle rule of `queue_fairness::FairClock::reset_if_idle`: with no
+/// backlog, no key is behind another.
+///
+/// # Errors
+///
+/// Returns a persistence error if the write fails.
+pub fn reset_idle_fair_state(conn: &Connection) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached(
+            "DELETE FROM harvest_fairness_state WHERE NOT EXISTS \
+             (SELECT 1 FROM harvest_tasks t WHERE t.state = 'PENDING' \
+              AND t.queue = harvest_fairness_state.queue_name)",
+        )?
+        .execute([])?)
+}
+
+/// Each stored fair claim state of the file.
+///
+/// # Errors
+///
+/// Returns a persistence error if the read fails.
+pub fn fair_state_rows(conn: &Connection) -> SqliteResult<Vec<FairState>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT queue_name, fairness_key, pass, last_start FROM harvest_fairness_state",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(FairState {
+            queue_name: row.get(0)?,
+            fairness_key: row.get(1)?,
+            pass: autumn_harvest::queue_fairness::FairPass {
+                pass: row.get(2)?,
+                last_start: row.get(3)?,
+            },
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The stored fair claim state of `fairness_key` in `queue_name`, if any.
+///
+/// # Errors
+///
+/// Returns a persistence error if the read fails.
+pub fn fair_state_of(
+    conn: &Connection,
+    queue_name: &str,
+    fairness_key: &str,
+) -> SqliteResult<Option<autumn_harvest::queue_fairness::FairPass>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT pass, last_start FROM harvest_fairness_state \
+             WHERE queue_name = ?1 AND fairness_key = ?2",
+        )?
+        .query_row(params![queue_name, fairness_key], |row| {
+            Ok(autumn_harvest::queue_fairness::FairPass {
+                pass: row.get(0)?,
+                last_start: row.get(1)?,
+            })
+        })
+        .optional()?)
+}
+
+/// Charge one claim of the run `exec_id` on `queue_name` to the fairness key
+/// of the run, at the weight of that key, as
+/// `queue_fairness::FairClock::charge` does.
+///
+/// A key with no row starts at the clock `V` of its queue, the largest
+/// `last_start`. A key with a row starts at `max(pass, V)`. The new `pass`
+/// is the start plus `1 / weight`. The claim transaction calls it, so a
+/// claim that rolls back charges nothing.
+///
+/// # Errors
+///
+/// Returns a persistence error if a read or the write fails.
+pub fn charge_claim(
+    conn: &Connection,
+    exec_id: &str,
+    queue_name: &str,
+    now_us: i64,
+) -> SqliteResult<()> {
+    let key = run_fairness_key(conn, exec_id)?;
+    let weight = weight_of_key(conn, queue_name, key.as_deref())?;
+    let key =
+        key.unwrap_or_else(|| autumn_harvest::queue_fairness::DEFAULT_FAIRNESS_KEY.to_owned());
+    conn.prepare_cached(
+        "INSERT INTO harvest_fairness_state \
+         (queue_name, fairness_key, pass, last_start, updated_at) \
+         SELECT ?1, ?2, c.v + 1.0 / ?3, c.v, ?4 \
+         FROM (SELECT COALESCE(MAX(last_start), 0.0) AS v FROM harvest_fairness_state \
+               WHERE queue_name = ?1) c WHERE 1 = 1 \
+         ON CONFLICT (queue_name, fairness_key) DO UPDATE \
+         SET last_start = max(harvest_fairness_state.pass, excluded.last_start), \
+             pass = max(harvest_fairness_state.pass, excluded.last_start) + 1.0 / ?3, \
+             updated_at = excluded.updated_at",
+    )?
+    .execute(params![queue_name, key, weight, now_us])?;
+    Ok(())
+}

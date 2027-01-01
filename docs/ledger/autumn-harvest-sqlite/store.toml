@@ -300,13 +300,12 @@ tables = ["harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
-["running_executions"]
+["drive_rows"]
 driver = "per_task"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_executions"]
+tables = ["harvest_executions", "harvest_tasks"]
 measured = "unmeasured"
-plan = "docs/ledger/plans/autumn-harvest-sqlite/store.md"
 
 ["seal_execution"]
 driver = "per_task"

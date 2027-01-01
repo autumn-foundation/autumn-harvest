@@ -52,6 +52,7 @@ mod dispatch_schedule_to_start;
 mod dispatch_support;
 mod docs_start_contract;
 mod drive_clock_refresh;
+mod driver_claim_order;
 mod durability;
 mod durable_stream;
 mod eager_start;

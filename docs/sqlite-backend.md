@@ -1113,10 +1113,20 @@ the priority. With no explicit key, the quota key
 of the run is its key. `SqliteRuntime::set_task_priority` changes the
 priority of a `PENDING` or a `RUNNING` task.
 
-The driver claims its own tasks in FIFO order. A task that goes to the
-task market carries its priority, its key and the weight of that key in
-the file. With `fairness_keys` on, a market claim orders by priority,
-then by the fair lag of the key, as the Postgres fair claim does.
+A driver pass drives the run of the highest priority first, as a Postgres
+claim takes the task of the highest priority first. The priority of a run
+is the highest priority of its `PENDING` tasks, else its start priority.
+With `fairness_keys` on (`SqliteRuntime::set_fairness_keys`), the pass
+takes the runs of one priority by the fair lag of their key, and each
+inline claim charges the key of its run, as the Postgres fair claim does.
+`harvest_fairness_state` keeps the charges between passes. A queue with no
+`PENDING` task loses its state, as an idle Postgres queue does. The start
+order breaks each tie. The order matters when a cap, a rate limit or a
+hold keeps a task back, because a pass runs each inline body to its end.
+
+A task that goes to the task market carries its priority, its key and the
+weight of that key in the file. With `fairness_keys` on, a market claim
+orders by priority, then by the fair lag of the key.
 
 ### Build routing
 
@@ -5094,9 +5104,6 @@ This backend has no non-goals. Every feature runs on both backends. The
 parity guard below lists no refused route, option, field or command shape.
 These differences remain, and each has a follow-up issue:
 
-- **The driver claims its own tasks in FIFO order.** Only the task market
-  claims by priority and fairness key. A driver drives each running run on
-  each pass, so the order matters only when a cap holds tasks back.
 - **A per-tenant deployment has no task market.** Its drivers claim and
   decide each queue with no list. With a list, a run of another queue
   waits for a process that serves it. See [The task market](#the-task-market-issue-2948).

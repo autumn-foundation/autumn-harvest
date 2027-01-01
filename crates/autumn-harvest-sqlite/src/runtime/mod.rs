@@ -353,6 +353,10 @@ pub struct SqliteRuntime {
     /// The served queue list as a JSON array. `None`, the default, serves
     /// each queue. See [`set_served_queues`](Self::set_served_queues).
     served_queues: Option<String>,
+    /// Whether the driver orders runs by the fair lag of their key and a
+    /// claim charges the key. Off by default. See
+    /// [`set_fairness_keys`](Self::set_fairness_keys).
+    fair_claims: bool,
     /// The build id of the worker of this runtime. Empty by default. See
     /// [`set_worker_build`](Self::set_worker_build).
     worker_build: String,

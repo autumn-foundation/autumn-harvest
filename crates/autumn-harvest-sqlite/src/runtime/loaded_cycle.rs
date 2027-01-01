@@ -821,6 +821,7 @@ impl SqliteRuntime {
             metrics: &metrics,
             activity_defaults: &activity_defaults,
             served_queues: served_queues.as_deref(),
+            fair_claims: self.fair_claims,
             worker_build: &worker_build,
             task_outcomes: task_outcomes.as_deref(),
             shard_label: self.shard_label(),

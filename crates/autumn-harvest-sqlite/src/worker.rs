@@ -1297,6 +1297,7 @@ fn remote_owner<'a>(
         metrics: serve.metrics,
         activity_defaults: defaults,
         served_queues: None,
+        fair_claims: false,
         worker_build: serve.worker_build,
         task_outcomes: serve.task_outcomes,
         shard_label: 0,
@@ -1685,6 +1686,7 @@ fn claim_ready<'a>(
         overrides: owner.activity_defaults,
         served: owner.served_queues,
         build: owner.worker_build,
+        fair: owner.fair_claims,
     };
     // The tasks that a committed claim moved to their next rate token.
     let mut deferred = Vec::new();
@@ -1745,6 +1747,8 @@ struct ClaimScan<'a, 'b> {
     served: Option<&'b str>,
     /// The build id of the worker.
     build: &'b str,
+    /// Whether a claim charges the fairness key of its run.
+    fair: bool,
 }
 
 /// One claim transaction: the `RUNNING` flip and the freeze commit together.
@@ -1828,6 +1832,14 @@ fn claim_in_tx<'a>(
         match dispatch::gate(&tx, &task, &gates, scan.claim_now)? {
             dispatch::Verdict::Take => {
                 queue::mark_running(&tx, &task.task_id)?;
+                if scan.fair {
+                    crate::fairness::charge_claim(
+                        &tx,
+                        &scan.exec_id.to_string(),
+                        &task.queue,
+                        scan.claim_now.saturating_mul(1_000),
+                    )?;
+                }
                 tx.commit()?;
                 return Ok(Claimed::Task(Box::new(task), Some(spec)));
             }
@@ -1925,6 +1937,9 @@ pub struct RunOwner<'a> {
     /// The served queue list as a JSON array. A claim takes only the tasks
     /// of these queues and the session tasks. `None` serves each queue.
     pub served_queues: Option<&'a str>,
+    /// Whether a claim charges the fairness key of its run, as
+    /// `WorkerConfig::fairness_keys` turns on the Postgres fair claim.
+    pub fair_claims: bool,
     /// The build id of the worker. A claim takes only the tasks of a run
     /// that this build may run. See [`build_routing`](crate::build_routing).
     pub worker_build: &'a str,
@@ -4935,6 +4950,7 @@ mod tests {
             metrics: &TEST_METRICS,
             activity_defaults: &TEST_RUN_DEFAULTS,
             served_queues: None,
+            fair_claims: false,
             worker_build: "",
             task_outcomes: None,
             shard_label: 0,
@@ -6880,6 +6896,7 @@ mod tests {
             overrides: &TEST_RUN_DEFAULTS,
             served: None,
             build: "",
+            fair: false,
         };
         let relaxed = super::claim_in_tx(&mut conn, &scan, true, &mut Vec::new()).unwrap();
         assert!(matches!(relaxed, super::Claimed::NeedsSync));

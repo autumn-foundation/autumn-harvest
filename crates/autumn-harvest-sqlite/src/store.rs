@@ -900,15 +900,58 @@ pub fn workflow_id_of(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<S
         .query_row(params![exec_id.to_string()], |row| row.get(0))?)
 }
 
-/// The ids of every non-terminal (`RUNNING`) execution, oldest-first.
-pub fn running_executions(conn: &Connection) -> SqliteResult<Vec<ExecutionId>> {
+/// One running run, as a driver pass orders it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveRow {
+    /// The run.
+    pub exec_id: ExecutionId,
+    /// The claim priority: the highest priority of a `PENDING` task of the
+    /// run, else the start priority of the run.
+    pub priority: i32,
+    /// The queue of the next `PENDING` task of the run, else the queue of
+    /// the run.
+    pub queue_name: String,
+    /// The resolved fairness key of the run. The default key is empty.
+    pub fairness_key: String,
+}
+
+/// Every non-terminal (`RUNNING`) execution, in start order.
+///
+/// The row order is the start order, so it breaks each tie of the claim
+/// order. [`crate::drive_order::DriveOrder`] orders the rows for a pass.
+pub fn drive_rows(conn: &Connection) -> SqliteResult<Vec<DriveRow>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT exec_id FROM harvest_executions WHERE state = 'RUNNING' ORDER BY exec_id",
+        "SELECT e.exec_id, \
+                COALESCE((SELECT MAX(t.priority) FROM harvest_tasks t \
+                          WHERE t.exec_id = e.exec_id AND t.state = 'PENDING'), e.priority), \
+                COALESCE((SELECT t.queue FROM harvest_tasks t \
+                          WHERE t.exec_id = e.exec_id AND t.state = 'PENDING' \
+                          ORDER BY t.seq LIMIT 1), e.queue_name), \
+                e.fairness_key, e.quota_key \
+         FROM harvest_executions e WHERE e.state = 'RUNNING' ORDER BY e.rowid",
     )?;
-    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i32>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
     let mut out = Vec::new();
-    for r in rows {
-        out.push(r?.parse().map_err(|_| SqliteError::corrupt("exec_id"))?);
+    for row in rows {
+        let (exec, priority, queue_name, key, quota) = row?;
+        out.push(DriveRow {
+            exec_id: exec.parse().map_err(|_| SqliteError::corrupt("exec_id"))?,
+            priority,
+            queue_name,
+            fairness_key: autumn_harvest::queue_fairness::fairness_key_for(
+                key.as_deref(),
+                quota.as_deref(),
+            )
+            .unwrap_or_default(),
+        });
     }
     Ok(out)
 }
