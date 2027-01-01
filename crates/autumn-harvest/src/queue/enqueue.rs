@@ -288,7 +288,11 @@ pub async fn enqueue(conn: &mut AsyncPgConnection, params: &EnqueueParams) -> Ha
     // agrees with the clock used by `claim_task` and `wake_workflow_task`.
     let sticky = match (params.sticky_worker_id.as_deref(), params.sticky_timeout) {
         (Some(worker), Some(timeout)) => {
-            let chrono_timeout = super::StickyHint::new(worker, timeout).chrono_timeout()?;
+            let chrono_timeout = jiff::SignedDuration::try_from(timeout).map_err(|_| {
+                crate::error::HarvestError::Config(
+                    "sticky_timeout exceeds the duration range".to_string(),
+                )
+            })?;
             Some((worker, chrono_timeout))
         }
         _ => None,
