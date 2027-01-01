@@ -171,6 +171,10 @@ Common reason codes and their fixes:
 - **Meaning**: None of the online workers are subscribed to the queue name.
 - **Fix**: Check the worker configuration and ensure they list this queue name in their queue subscriptions (e.g. `WorkerConfig::with_queues`).
 
+#### `handler_not_registered`
+- **Meaning**: The worker does not register the activity type of the task, so it does not claim the task. Only the SQLite backend reports this code. Its worker registry stores the handler set of each process.
+- **Fix**: Register the activity in the process that serves the queue (`HarvestPlugin::activities`), or start a process that registers it.
+
 #### `wrong_shard_assignment`
 - **Meaning**: The workers are registered on this database, but their configured `shard_assignments` do not include the shard ID of the queue/task.
 - **Fix**: Check worker shard assignment configuration. Ensure worker fleet covers all active shards.

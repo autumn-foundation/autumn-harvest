@@ -1143,8 +1143,12 @@ cannot share the control file yet, so its boot stops too.
   the driver of the file and each loop that works through it, such as the
   outbox relay and the audit export. It ships nothing more. Its control
   routes then go to the host of the control slot, as below. It drives the
-  file again when it gets the slot back.
-  Its connector consumers do not start again until the process restarts.
+  file again when it gets the slot back, and it starts its connector
+  consumers again. A positional source (Kafka) first rebuilds its consumer
+  from the last commit, so a message that the old consumer did not settle
+  is read again. A failed rebuild tries again after a backoff. A
+  positional source that cannot rebuild stays stopped until the process
+  restarts.
 - A host that does not hold the control slot drives no control file.
 - Only the host of the control slot runs the outbox relay. An outbox start
   to a slot of another host goes through the inbox, and the owner of the
@@ -2300,7 +2304,10 @@ cannot drift on a field.
   database. A task that waits in the task market is pending. This backend
   has no sticky worker, and in one file each process may drive the file.
   So no row reports `sticky_owned_by_other_worker`, and one file reports
-  no `wrong_shard_assignment`.
+  no `wrong_shard_assignment`. A driver that claims each queue serves a
+  queue that its row does not list. A process that does not register the
+  activity type of a task reports `handler_not_registered`. A row of an
+  older build stores no handler set, so it counts for each type.
 
 The plugin serves the eight `/admin/build-routing` routes with the Postgres
 bodies, status codes and audit rows. Each write needs an admin, as on

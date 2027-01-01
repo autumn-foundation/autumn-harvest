@@ -1463,10 +1463,12 @@ mod change_stream;
 #[cfg(feature = "connectors")]
 mod connector {
     use autumn_harvest_plugin::connector::{
-        IdempotencyMode, MappedMessage, MappingError, MessageCtx, MockSource, SourceBinding,
+        EventSource, IdempotencyMode, MappedMessage, MappingError, MessageCtx, MockSource,
+        SourceBinding,
     };
     use autumn_harvest_plugin::sqlite::ExecutionFilter;
     use autumn_harvest_sqlite::SqliteReader;
+    use autumn_web::lock::FencingToken;
 
     use super::*;
 
@@ -1584,5 +1586,178 @@ mod connector {
         drop(harvest);
         a.close_all().await;
         b.close_all().await;
+    }
+    /// Wait until `source` acknowledges `count` messages.
+    async fn wait_for_acks(source: &MockSource, count: usize, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while source.acked().len() < count {
+            assert!(
+                source.nacked_for_dead_letter().is_empty(),
+                "{what} went to the dead letters"
+            );
+            assert!(Instant::now() < deadline, "{what} is never acked");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Host `a` holds the shared control slot and runs one connector on
+    /// `source`. It acks one message, loses the control slot to a newer
+    /// epoch, and lets the control file go. `between` runs while its
+    /// connectors are stopped. Then `a` claims the slot again.
+    async fn lose_and_take_back(
+        dir: &Path,
+        source: &Arc<MockSource>,
+        extend: impl FnOnce(HarvestPlugin) -> HarvestPlugin,
+        between: impl AsyncFnOnce(),
+    ) -> Host {
+        let binding = SourceBinding::starts("orders", "orders", "takeover_order")
+            .map_raw(order_mapper)
+            .idempotency_mode(IdempotencyMode::BrokerCoordinates);
+        let a = boot_with(
+            dir,
+            &Options::replicated("host-a").sharing_control(),
+            |plugin| {
+                extend(
+                    plugin
+                        .workflows(workflows![takeover_order])
+                        .connector(binding, Arc::clone(source) as _),
+                )
+            },
+        );
+        let on_a = a.control().await;
+        source.push_kafka(0, 1, json!({ "order_id": "before" }).to_string().as_bytes());
+        wait_for_acks(source, 1, "the first message").await;
+
+        // A replica reports a newer epoch of the control slot. The host lets
+        // the control file go and stops its connectors.
+        let slot = control_key().routing_slot();
+        let epoch = a
+            .ownership()
+            .epoch_for(slot)
+            .expect("a holds the control slot");
+        let newer = FencingToken::try_from(epoch.as_i64() + 1).expect("a newer epoch");
+        assert!(a.ownership().lose(slot, newer));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while on_a
+            .start("takeover_order", json!({}), StartOptions::default())
+            .await
+            .is_ok()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the host never let the control file go"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(on_a);
+        between().await;
+
+        // The host claims the slot again, above the newer epoch.
+        a.ownership().refresh().await;
+        assert!(
+            a.ownership().epoch_for(slot).is_some(),
+            "the host holds the control slot again"
+        );
+        a
+    }
+
+    /// A host that loses the control slot stops its connector consumers.
+    /// When it gets the slot back, it starts them again, so a new broker
+    /// message starts a run without a process restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_that_gets_the_control_slot_back_restarts_its_connectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(MockSource::new("orders"));
+        let a = lose_and_take_back(dir.path(), &source, |plugin| plugin, async || {}).await;
+        source.push_kafka(0, 2, json!({ "order_id": "after" }).to_string().as_bytes());
+        wait_for_acks(&source, 2, "the message after the slot came back").await;
+        assert_eq!(
+            source.recovers(),
+            0,
+            "a source that redelivers needs no rebuild"
+        );
+        a.close_all().await;
+    }
+
+    /// A positional source whose broker is down holds back no other
+    /// binding. Its rebuild fails and tries again, while the binding on a
+    /// source that redelivers starts at once. When its broker comes back,
+    /// the positional binding starts too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_rebuild_holds_back_no_other_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let orders = Arc::new(MockSource::new("orders"));
+        let refunds = Arc::new(MockSource::new("refunds").without_redelivery());
+        let refund_binding = SourceBinding::starts("refunds", "refunds", "takeover_order")
+            .map_raw(order_mapper)
+            .idempotency_mode(IdempotencyMode::BrokerCoordinates);
+        let a = lose_and_take_back(
+            dir.path(),
+            &orders,
+            |plugin| plugin.connector(refund_binding, Arc::clone(&refunds) as _),
+            async || refunds.fail_recovery(true),
+        )
+        .await;
+        orders.push_kafka(
+            0,
+            2,
+            json!({ "order_id": "healthy" }).to_string().as_bytes(),
+        );
+        wait_for_acks(&orders, 2, "the message of the healthy binding").await;
+        refunds.push_kafka(0, 1, json!({ "order_id": "refund" }).to_string().as_bytes());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            refunds.acked().is_empty(),
+            "the broken binding stays stopped"
+        );
+        refunds.fail_recovery(false);
+        wait_for_acks(&refunds, 1, "the message after the broker came back").await;
+        assert_eq!(refunds.recovers(), 1);
+        a.close_all().await;
+    }
+
+    /// On a positional broker (Kafka), the stopped loop forgets the offsets
+    /// that it did not settle. Here the consumer read a message past its
+    /// last commit while the loops were stopped. The host rebuilds the
+    /// consumer before it starts a new loop, so the message is read again
+    /// and starts its run. Without the rebuild, the message is lost.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_takeback_rebuilds_a_positional_source_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(MockSource::new("orders").without_redelivery());
+        let unsettled = json!({ "order_id": "unsettled" }).to_string();
+        let a = lose_and_take_back(
+            dir.path(),
+            &source,
+            |plugin| plugin,
+            async || {
+                source.push_kafka(0, 2, unsettled.as_bytes());
+                let read = source
+                    .receive(1, Duration::ZERO)
+                    .await
+                    .expect("the old consumer reads the message");
+                assert_eq!(read.len(), 1);
+            },
+        )
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !source
+            .acked()
+            .iter()
+            .any(|handle| handle.position == Some(2))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the unsettled message is never read again"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The ack follows a durable start, so the run exists.
+        assert_eq!(
+            source.recovers(),
+            1,
+            "the takeback rebuilt the consumer once"
+        );
+        a.close_all().await;
     }
 }

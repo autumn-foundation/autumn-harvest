@@ -11,10 +11,25 @@ use autumn_harvest::info::WorkflowInfo;
 
 /// One registered broker connector: a binding plus the source that feeds it.
 #[cfg(feature = "connectors")]
+#[derive(Clone)]
 pub struct ConnectorRegistration {
     pub(super) binding: std::sync::Arc<crate::connector::SourceBinding>,
     pub(super) source: std::sync::Arc<dyn crate::connector::EventSource>,
     pub(super) config: Option<crate::connector::ConnectorRuntimeConfig>,
+}
+
+/// The SQLite control takeback reads these to rebuild a source.
+#[cfg(all(feature = "connectors", feature = "sqlite"))]
+impl ConnectorRegistration {
+    /// The source of the binding.
+    pub(crate) fn source(&self) -> &std::sync::Arc<dyn crate::connector::EventSource> {
+        &self.source
+    }
+
+    /// The name of the binding.
+    pub(crate) fn name(&self) -> &str {
+        self.binding.name
+    }
 }
 
 /// A running connector consumer loop.

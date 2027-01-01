@@ -304,6 +304,13 @@ struct Slot {
     /// The running connector loops.
     #[cfg(feature = "connectors")]
     connector_loops: Vec<crate::plugin::ConnectorRuntimeHandle>,
+    /// The task that rebuilds the positional sources and then starts the
+    /// connector loops again, on a host that got the control slot back.
+    #[cfg(feature = "connectors")]
+    connector_restart: Option<Relay>,
+    /// Whether the connector loops ran once in this process.
+    #[cfg(feature = "connectors")]
+    connectors_ran: bool,
 }
 
 /// Whether the app mounts MCP tool or task routes (issue #2488).
@@ -819,6 +826,22 @@ async fn stop_loop(task: Option<Relay>, what: &str) {
     }
 }
 
+/// Stop the connector restart task, then the connector loops.
+///
+/// The restart task sets the loops, so it stops first.
+#[cfg(feature = "connectors")]
+async fn stop_connector_loops(slot: &Mutex<Slot>) {
+    let restart = take_loop(slot, |slot| slot.connector_restart.take());
+    stop_loop(restart, "connector restart").await;
+    let loops = std::mem::take(
+        &mut slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .connector_loops,
+    );
+    crate::plugin::stop_connectors(loops).await;
+}
+
 /// Stop the ramp guard and the load shed sampler.
 ///
 /// Both read the files through the drivers, so they stop before them.
@@ -856,15 +879,7 @@ async fn stop(slot: &Mutex<Slot>) {
         }
     }
     #[cfg(feature = "connectors")]
-    {
-        let loops = std::mem::take(
-            &mut slot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .connector_loops,
-        );
-        crate::plugin::stop_connectors(loops).await;
-    }
+    stop_connector_loops(slot).await;
     let (tls_refresh, inbox_sweep, control_inbox, trigger_sync) = {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         (
@@ -952,15 +967,7 @@ async fn stop(slot: &Mutex<Slot>) {
 /// host that lost the control slot calls it.
 async fn stop_control_parts(slot: &Mutex<Slot>) {
     #[cfg(feature = "connectors")]
-    {
-        let loops = std::mem::take(
-            &mut slot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .connector_loops,
-        );
-        crate::plugin::stop_connectors(loops).await;
-    }
+    stop_connector_loops(slot).await;
     let control_inbox = take_loop(slot, |slot| slot.control_inbox.take());
     stop_loop(control_inbox, "control inbox").await;
     let trigger_sync = take_loop(slot, |slot| slot.trigger_sync.take());
@@ -3658,6 +3665,12 @@ fn start_audit_export(
 /// The handle is installed first, so no message meets a backend that is
 /// not running. Poison messages go to the Harvest file. SQLite has no
 /// telemetry registry, so the loops record no metric.
+///
+/// A host that gets the control slot back calls this again (issue #3241).
+/// The registrations stay in the slot, so it finds them. The old loops
+/// forgot their unsettled offsets. So a positional source (Kafka) first
+/// rebuilds its consumer from the last commit, in a task. Else a new loop
+/// can commit past a message that the old loop did not settle.
 #[cfg(feature = "connectors")]
 fn start_connectors(
     slot: &Arc<Mutex<Slot>>,
@@ -3665,32 +3678,139 @@ fn start_connectors(
     registry: &Registry,
     store: Arc<autumn_harvest_sqlite::SqliteAuthStore>,
 ) {
-    let registrations = std::mem::take(
-        &mut slot
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .connectors,
-    );
+    let mut held = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let registrations = held.connectors.clone();
+    let restart = !registrations.is_empty() && std::mem::replace(&mut held.connectors_ran, true);
+    drop(held);
     if registrations.is_empty() {
         return;
     }
-    let sink: Arc<dyn crate::connector::DeadLetterSink> =
-        Arc::new(crate::connector::SqliteDeadLetterSink::new(store));
-    let metrics = Arc::clone(&registry.metrics);
-    let loops = crate::plugin::spawn_connectors(
-        &registrations,
-        api_state,
-        &metrics,
-        &registry.workflows,
-        &sink,
-    );
+    let start = ConnectorStart {
+        slot: Arc::clone(slot),
+        api_state: api_state.clone(),
+        metrics: Arc::clone(&registry.metrics),
+        workflows: registry.workflows.clone(),
+        sink: Arc::new(crate::connector::SqliteDeadLetterSink::new(store)),
+    };
+    if !restart {
+        start.spawn(&registrations);
+        return;
+    }
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(start.restart(registrations, stop.clone()));
     slot.lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .connector_loops = loops;
-    tracing::info!(
-        bindings = registrations.len(),
-        "harvest connectors run on SQLite"
-    );
+        .connector_restart = Some((stop, task));
+}
+
+/// The longest wait for one rebuild of a connector source.
+#[cfg(feature = "connectors")]
+const CONNECTOR_RECOVER_BUDGET: Duration = Duration::from_secs(30);
+
+/// The longest wait between two rebuild attempts of a connector source.
+#[cfg(feature = "connectors")]
+const CONNECTOR_RECOVER_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// What the connector loops need to start.
+#[cfg(feature = "connectors")]
+struct ConnectorStart {
+    slot: Arc<Mutex<Slot>>,
+    api_state: HarvestApiState,
+    metrics: Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+    workflows: Vec<autumn_harvest::info::WorkflowInfo>,
+    sink: Arc<dyn crate::connector::DeadLetterSink>,
+}
+
+#[cfg(feature = "connectors")]
+impl ConnectorStart {
+    /// Start one loop for each of `registrations`, and add the loops to
+    /// the slot.
+    fn spawn(&self, registrations: &[crate::plugin::ConnectorRegistration]) {
+        let loops = crate::plugin::spawn_connectors(
+            registrations,
+            &self.api_state,
+            &self.metrics,
+            &self.workflows,
+            &self.sink,
+        );
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .connector_loops
+            .extend(loops);
+        tracing::info!(
+            bindings = registrations.len(),
+            "harvest connectors run on SQLite"
+        );
+    }
+
+    /// Start the loops again. A source that redelivers starts at once.
+    /// Each positional source rebuilds on its own, then starts. So a
+    /// source whose broker is down holds back no other binding.
+    async fn restart(
+        self,
+        registrations: Vec<crate::plugin::ConnectorRegistration>,
+        stop: CancellationToken,
+    ) {
+        let (ready, positional): (Vec<_>, Vec<_>) = registrations
+            .into_iter()
+            .partition(|registration| registration.source().abandon_redelivers());
+        if !ready.is_empty() {
+            self.spawn(&ready);
+        }
+        let this = &self;
+        let stop = &stop;
+        futures::future::join_all(positional.into_iter().map(|registration| async move {
+            if rebuild(&registration, stop).await {
+                this.spawn(std::slice::from_ref(&registration));
+            }
+        }))
+        .await;
+    }
+}
+
+/// Rebuild the consumer of the positional source of `registration`. A
+/// failed rebuild tries again after a backoff. Returns `false` when `stop`
+/// fires, or when the source cannot rebuild. Such a source stays stopped:
+/// a new loop on it could skip a message.
+#[cfg(feature = "connectors")]
+async fn rebuild(
+    registration: &crate::plugin::ConnectorRegistration,
+    stop: &CancellationToken,
+) -> bool {
+    let source = registration.source();
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let attempt = tokio::select! {
+            () = stop.cancelled() => return false,
+            attempt = tokio::time::timeout(CONNECTOR_RECOVER_BUDGET, source.recover()) => attempt,
+        };
+        match attempt {
+            Ok(Ok(true)) => return true,
+            Ok(Ok(false)) => {
+                tracing::error!(
+                    binding = registration.name(),
+                    "a positional connector source cannot rebuild its consumer; \
+                     the binding stays stopped until the process restarts"
+                );
+                return false;
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(binding = registration.name(), %error, "a connector source did not rebuild; it tries again");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    binding = registration.name(),
+                    "a connector source rebuild timed out; it tries again"
+                );
+            }
+        }
+        tokio::select! {
+            () = stop.cancelled() => return false,
+            () = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(CONNECTOR_RECOVER_MAX_BACKOFF);
+    }
 }
 
 /// The relay of the outbox and its stop token.
