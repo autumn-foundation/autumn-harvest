@@ -13,6 +13,12 @@
 //! - `POST /stored-dags/{name}/rollback` activates the version before the
 //!   last move.
 //!
+//! A document can hold a `schedule`. When its version becomes active
+//! through a publish, an activation or a rollback, the route sends the
+//! settings to the schedule create path of the backend. So the schedule of
+//! `harvest_stored_dag@<name>` follows the active version. A version with no
+//! `schedule` leaves the schedule of the name as it is.
+//!
 //! A version can run SQL and HTTP steps. So the three writes are in
 //! `ADMIN_SCOPE_ROUTES`, and only an `admin` token reaches them. Each write
 //! that reaches its handler writes one audit row, a refused one included.
@@ -33,6 +39,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::HarvestApiState;
+
+/// The create path of `POST /admin/schedules/workflow` on one backend.
+///
+/// It takes the request headers and the JSON body, and gives the response
+/// of the route. The stored DAG writes and the Vantage schedule form call it.
+pub type ScheduleCreate = std::sync::Arc<
+    dyn Fn(HeaderMap, Value) -> std::pin::Pin<Box<dyn Future<Output = Response> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// The message of each route when the plugin is built without the
 /// `stored-dags` feature.
@@ -100,7 +116,8 @@ pub(crate) mod enabled {
     use autumn_harvest::models::NewAuditRecord;
     use autumn_harvest::stored_dag::store::{ActivateOutcome, PublishOutcome, StoredDagRow};
     use autumn_harvest::stored_dag::{
-        DagVersionStore, ExpectedActive, StoredDagError, check_document, rollback_target,
+        DagVersionStore, ExpectedActive, StoredDagDocument, StoredDagError, check_document,
+        rollback_target, stored_dag_workflow_type,
     };
     use autumn_web::AutumnError;
     use autumn_web::reexports::axum;
@@ -110,7 +127,7 @@ pub(crate) mod enabled {
     use axum::response::{IntoResponse, Response};
     use serde_json::{Value, json};
 
-    use super::{ActivateRequest, PublishRequest, RollbackRequest, VersionSummary};
+    use super::{ActivateRequest, PublishRequest, RollbackRequest, ScheduleCreate, VersionSummary};
     use crate::api::{HarvestApiState, audit_context, map_error};
     use crate::authz::{MAX_AUDITED_SUMMARY_LEN, truncate};
 
@@ -126,6 +143,9 @@ pub(crate) mod enabled {
             })
         }
     }
+
+    /// The largest answer of the schedule create path that a write reads.
+    const MAX_SCHEDULE_BODY: usize = 1 << 20;
 
     const PUBLISH_ROUTE: &str = "POST /stored-dags";
     const ACTIVATE_ROUTE: &str = "POST /stored-dags/{name}/activate";
@@ -321,12 +341,37 @@ pub(crate) mod enabled {
         request_id: Option<String>,
         operation: &'static str,
         route: &'static str,
+        /// The request headers, with the audit source of the write. The
+        /// schedule create path reads them.
+        headers: HeaderMap,
+        schedule: ScheduleCreate,
     }
 
     /// A committed write: its body and its audit summary.
     struct Committed {
         body: Value,
         summary: String,
+        /// The document of the version that is active after the write,
+        /// when the write moved or kept the pointer.
+        active: Option<Active>,
+    }
+
+    /// The version that is active after a write.
+    enum Active {
+        /// Its document.
+        Document(Box<StoredDagDocument>),
+        /// The store did not give its document.
+        Unread(String),
+    }
+
+    /// The schedule step after a committed write.
+    enum Scheduled {
+        /// The active version has no `schedule`.
+        None,
+        /// The schedule of the name now has these settings.
+        Applied(Value),
+        /// The schedule create path refused or failed.
+        Failed(String),
     }
 
     impl Write {
@@ -336,6 +381,7 @@ pub(crate) mod enabled {
             name: String,
             operation: &'static str,
             route: &'static str,
+            schedule: ScheduleCreate,
         ) -> Self {
             let (actor, source, request_id) = audit_context(headers, &api_state);
             let source = if route.starts_with(UI_ROUTE_PREFIX) {
@@ -343,6 +389,10 @@ pub(crate) mod enabled {
             } else {
                 source
             };
+            let mut headers = headers.clone();
+            if let Ok(value) = axum::http::HeaderValue::from_str(&source) {
+                headers.insert(autumn_harvest::audit::HEADER_SOURCE, value);
+            }
             Self {
                 api_state,
                 name,
@@ -351,6 +401,48 @@ pub(crate) mod enabled {
                 request_id,
                 operation,
                 route,
+                headers,
+                schedule,
+            }
+        }
+
+        /// Send the `schedule` of the active version to the schedule create
+        /// path. The create path checks the settings and writes its own
+        /// audit row.
+        async fn apply_schedule(&self, active: Option<Active>) -> Scheduled {
+            let document = match active {
+                None => return Scheduled::None,
+                Some(Active::Unread(error)) => {
+                    return Scheduled::Failed(format!(
+                        "the active version could not be read for its schedule: {error}"
+                    ));
+                }
+                Some(Active::Document(document)) => document,
+            };
+            let Some(schedule) = &document.schedule else {
+                return Scheduled::None;
+            };
+            let body = json!({
+                "workflow_name": stored_dag_workflow_type(&document.name),
+                "schedule_expr": schedule.cron,
+                "timezone": schedule.timezone(),
+                "input": schedule.input(),
+            });
+            let response = (self.schedule)(self.headers.clone(), body).await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), MAX_SCHEDULE_BODY)
+                .await
+                .unwrap_or_default();
+            let answer: Value = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+            if status.is_success() {
+                Scheduled::Applied(answer)
+            } else {
+                let text = ["error", "detail", "message"]
+                    .iter()
+                    .find_map(|key| answer.get(key).and_then(Value::as_str))
+                    .map_or_else(|| answer.to_string(), str::to_owned);
+                Scheduled::Failed(format!("{status}: {text}"))
             }
         }
 
@@ -384,7 +476,21 @@ pub(crate) mod enabled {
         /// `committed: true`, so an operator does not send it again.
         async fn finish(self, outcome: Result<Committed, AutumnError>) -> Response {
             match outcome {
-                Ok(committed) => {
+                Ok(mut committed) => {
+                    let scheduled = self.apply_schedule(committed.active.take()).await;
+                    let failure = match scheduled {
+                        Scheduled::None => None,
+                        Scheduled::Applied(entry) => {
+                            committed.summary.push_str("; schedule set");
+                            committed.body["schedule"] = entry;
+                            None
+                        }
+                        Scheduled::Failed(error) => {
+                            committed.summary.push_str("; schedule failed: ");
+                            committed.summary.push_str(&error);
+                            Some(error)
+                        }
+                    };
                     if let Err(error) = self.audit(Ok(&committed.summary)).await {
                         tracing::error!(
                             error = %error,
@@ -401,6 +507,21 @@ pub(crate) mod enabled {
                             "name": self.name,
                         });
                         return (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response();
+                    }
+                    if let Some(error) = failure {
+                        // The pointer moved, so the write is not a refusal.
+                        // The caller sets the schedule again by hand.
+                        let body = json!({
+                            "error": format!(
+                                "the change {} committed, but the schedule of the DAG \
+                                 failed: {error}. Set it with the schedule routes.",
+                                committed.summary
+                            ),
+                            "committed": true,
+                            "name": self.name,
+                            "result": committed.body,
+                        });
+                        return (StatusCode::BAD_GATEWAY, Json(body)).into_response();
                     }
                     Json(committed.body).into_response()
                 }
@@ -535,6 +656,9 @@ pub(crate) mod enabled {
             }
             None => Value::Null,
         };
+        let active = request
+            .activate
+            .then(|| Active::Document(Box::new(checked.document().clone())));
         Ok(Committed {
             body: json!({
                 "name": name,
@@ -544,6 +668,7 @@ pub(crate) mod enabled {
                 "activation": activation,
             }),
             summary,
+            active,
         })
     }
 
@@ -557,7 +682,24 @@ pub(crate) mod enabled {
         let expected = expectation(request.expected_active)?;
         let store = store(api_state)?;
         let (body, summary) = move_pointer(&*store, name, &request.hash, &expected, actor).await?;
-        Ok(Committed { body, summary })
+        let active = Some(read_active(&*store, name, &request.hash).await);
+        Ok(Committed {
+            body,
+            summary,
+            active,
+        })
+    }
+
+    /// The document of version `hash` of `name`.
+    async fn read_active(store: &dyn DagVersionStore, name: &str, hash: &str) -> Active {
+        match store.get(name, hash).await {
+            Ok(Some(row)) => match StoredDagDocument::from_json(&row.document) {
+                Ok(document) => Active::Document(Box::new(document)),
+                Err(error) => Active::Unread(error.to_string()),
+            },
+            Ok(None) => Active::Unread(format!("the store has no version {hash}")),
+            Err(error) => Active::Unread(error),
+        }
     }
 
     async fn rollback_write(
@@ -584,7 +726,12 @@ pub(crate) mod enabled {
         };
         let expected = ExpectedActive::read(current);
         let (body, summary) = move_pointer(&*store, name, &target, &expected, actor).await?;
-        Ok(Committed { body, summary })
+        let active = Some(read_active(&*store, name, &target).await);
+        Ok(Committed {
+            body,
+            summary,
+            active,
+        })
     }
 
     pub async fn publish(
@@ -592,6 +739,7 @@ pub(crate) mod enabled {
         headers: &HeaderMap,
         request: Result<Json<PublishRequest>, JsonRejection>,
         routes: Routes,
+        schedule: ScheduleCreate,
     ) -> Response {
         // The audit row names the DAG of the document. A body that does not
         // decode names no DAG.
@@ -608,6 +756,7 @@ pub(crate) mod enabled {
             name,
             OP_STORED_DAG_PUBLISH,
             routes.publish,
+            schedule,
         );
         detached(async move {
             let outcome = publish_write(&write.api_state, request, &write.actor).await;
@@ -622,6 +771,7 @@ pub(crate) mod enabled {
         name: String,
         request: Result<Json<ActivateRequest>, JsonRejection>,
         routes: Routes,
+        schedule: ScheduleCreate,
     ) -> Response {
         let write = Write::new(
             api_state,
@@ -629,6 +779,7 @@ pub(crate) mod enabled {
             name,
             OP_STORED_DAG_ACTIVATE,
             routes.activate,
+            schedule,
         );
         detached(async move {
             let outcome =
@@ -644,6 +795,7 @@ pub(crate) mod enabled {
         name: String,
         request: Result<Json<RollbackRequest>, JsonRejection>,
         routes: Routes,
+        schedule: ScheduleCreate,
     ) -> Response {
         let write = Write::new(
             api_state,
@@ -651,6 +803,7 @@ pub(crate) mod enabled {
             name,
             OP_STORED_DAG_ROLLBACK,
             routes.rollback,
+            schedule,
         );
         detached(async move {
             let outcome =
@@ -658,6 +811,136 @@ pub(crate) mod enabled {
             write.finish(outcome).await
         })
         .await
+    }
+
+    #[cfg(test)]
+    mod schedule_tests {
+        use super::*;
+
+        fn write(schedule: ScheduleCreate) -> Write {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                autumn_harvest::audit::HEADER_SOURCE,
+                axum::http::HeaderValue::from_static("cli"),
+            );
+            Write::new(
+                HarvestApiState::new(),
+                &headers,
+                "sweep".to_owned(),
+                OP_STORED_DAG_ACTIVATE,
+                "POST /ui/stored-dags/dag/{name}/activate",
+                schedule,
+            )
+        }
+
+        fn answering(status: StatusCode, body: Value) -> ScheduleCreate {
+            Arc::new(move |headers, request| {
+                let body = body.clone();
+                Box::pin(async move {
+                    let source = headers
+                        .get(autumn_harvest::audit::HEADER_SOURCE)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let answer = json!({ "echo": request, "source": source, "body": body });
+                    (status, Json(answer)).into_response()
+                })
+            })
+        }
+
+        fn document(schedule: Option<Value>) -> Option<Active> {
+            let mut value = json!({
+                "harvest_dag": 1,
+                "name": "sweep",
+                "tasks": [{"activity": "purge"}],
+            });
+            if let Some(schedule) = schedule {
+                value["schedule"] = schedule;
+            }
+            let document = StoredDagDocument::from_json(&value.to_string()).ok()?;
+            Some(Active::Document(Box::new(document)))
+        }
+
+        #[tokio::test]
+        async fn a_version_with_a_schedule_sends_it_to_the_create_path() {
+            let write = write(answering(StatusCode::OK, json!({"id": 7})));
+            let outcome = write
+                .apply_schedule(document(Some(
+                    json!({"cron": "0 3 * * *", "timezone": "Europe/Berlin", "input": {"days": 30}}),
+                )))
+                .await;
+            let Scheduled::Applied(answer) = outcome else {
+                panic!("the schedule should apply");
+            };
+            assert_eq!(answer["echo"]["workflow_name"], "harvest_stored_dag@sweep");
+            assert_eq!(answer["echo"]["schedule_expr"], "0 3 * * *");
+            assert_eq!(answer["echo"]["timezone"], "Europe/Berlin");
+            assert_eq!(answer["echo"]["input"], json!({"days": 30}));
+            // A Vantage write sends the source of its own audit row.
+            assert_eq!(answer["source"], "ui");
+        }
+
+        #[tokio::test]
+        async fn the_defaults_fill_a_bare_schedule() {
+            let write = write(answering(StatusCode::OK, json!({})));
+            let Scheduled::Applied(answer) = write
+                .apply_schedule(document(Some(json!({"cron": "interval:60"}))))
+                .await
+            else {
+                panic!("the schedule should apply");
+            };
+            assert_eq!(answer["echo"]["timezone"], "UTC");
+            assert_eq!(answer["echo"]["input"], json!({}));
+        }
+
+        #[tokio::test]
+        async fn a_version_without_a_schedule_sends_nothing() {
+            let write = write(Arc::new(|_, _| {
+                Box::pin(async { panic!("no schedule call is expected") })
+            }));
+            assert!(matches!(
+                write.apply_schedule(document(None)).await,
+                Scheduled::None
+            ));
+            assert!(matches!(write.apply_schedule(None).await, Scheduled::None));
+        }
+
+        #[tokio::test]
+        async fn a_refused_schedule_is_a_failure_with_its_reason() {
+            let write = write(answering(StatusCode::BAD_REQUEST, json!("unused")));
+            let write = Write {
+                schedule: Arc::new(|_, _| {
+                    Box::pin(async {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": "invalid cron"})),
+                        )
+                            .into_response()
+                    })
+                }),
+                ..write
+            };
+            let Scheduled::Failed(text) = write
+                .apply_schedule(document(Some(json!({"cron": "0 3 * * *"}))))
+                .await
+            else {
+                panic!("the schedule should fail");
+            };
+            assert!(text.contains("400"), "{text}");
+            assert!(text.contains("invalid cron"), "{text}");
+        }
+
+        #[tokio::test]
+        async fn an_unread_version_is_a_failure() {
+            let write = write(answering(StatusCode::OK, json!({})));
+            let Scheduled::Failed(text) = write
+                .apply_schedule(Some(Active::Unread("store down".to_owned())))
+                .await
+            else {
+                panic!("an unread version should fail");
+            };
+            assert!(text.contains("store down"), "{text}");
+        }
     }
 }
 
@@ -765,15 +1048,16 @@ pub async fn check(
 /// `POST /stored-dags`.
 pub async fn publish(
     Extension(api_state): Extension<HarvestApiState>,
+    Extension(schedule): Extension<ScheduleCreate>,
     headers: HeaderMap,
     request: Result<Json<PublishRequest>, JsonRejection>,
 ) -> Response {
     #[cfg(feature = "stored-dags")]
-    return enabled::publish(api_state, &headers, request, enabled::API_ROUTES).await;
+    return enabled::publish(api_state, &headers, request, enabled::API_ROUTES, schedule).await;
     #[cfg(not(feature = "stored-dags"))]
     {
         use axum::response::IntoResponse as _;
-        let _ = (api_state, headers, request);
+        let _ = (api_state, schedule, headers, request);
         off().into_response()
     }
 }
@@ -835,16 +1119,25 @@ pub async fn activations(
 /// `POST /stored-dags/{name}/activate`.
 pub async fn activate(
     Extension(api_state): Extension<HarvestApiState>,
+    Extension(schedule): Extension<ScheduleCreate>,
     Path(name): Path<String>,
     headers: HeaderMap,
     request: Result<Json<ActivateRequest>, JsonRejection>,
 ) -> Response {
     #[cfg(feature = "stored-dags")]
-    return enabled::activate(api_state, &headers, name, request, enabled::API_ROUTES).await;
+    return enabled::activate(
+        api_state,
+        &headers,
+        name,
+        request,
+        enabled::API_ROUTES,
+        schedule,
+    )
+    .await;
     #[cfg(not(feature = "stored-dags"))]
     {
         use axum::response::IntoResponse as _;
-        let _ = (api_state, name, headers, request);
+        let _ = (api_state, schedule, name, headers, request);
         off().into_response()
     }
 }
@@ -852,16 +1145,25 @@ pub async fn activate(
 /// `POST /stored-dags/{name}/rollback`.
 pub async fn rollback(
     Extension(api_state): Extension<HarvestApiState>,
+    Extension(schedule): Extension<ScheduleCreate>,
     Path(name): Path<String>,
     headers: HeaderMap,
     request: Result<Json<RollbackRequest>, JsonRejection>,
 ) -> Response {
     #[cfg(feature = "stored-dags")]
-    return enabled::rollback(api_state, &headers, name, request, enabled::API_ROUTES).await;
+    return enabled::rollback(
+        api_state,
+        &headers,
+        name,
+        request,
+        enabled::API_ROUTES,
+        schedule,
+    )
+    .await;
     #[cfg(not(feature = "stored-dags"))]
     {
         use axum::response::IntoResponse as _;
-        let _ = (api_state, name, headers, request);
+        let _ = (api_state, schedule, name, headers, request);
         off().into_response()
     }
 }

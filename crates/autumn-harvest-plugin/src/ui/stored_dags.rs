@@ -38,9 +38,6 @@ use axum::routing::{get, post};
 use maud::{Markup, html};
 use serde::Deserialize;
 use serde_json::Value;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
 
 use super::common::{layout, pretty_json, url_encode};
 use super::dag_render::render_dag_shape_svg;
@@ -51,11 +48,7 @@ use crate::stored_dag_api::{ActivateRequest, PublishRequest, RollbackRequest};
 /// The largest response body that a page reads from a write.
 const MAX_WRITE_BODY: usize = 1 << 20;
 
-/// The create path of `POST /admin/schedules/workflow` on one backend. It
-/// takes the request headers and the JSON body, and gives the response of
-/// the route.
-pub type ScheduleCreate =
-    Arc<dyn Fn(HeaderMap, Value) -> Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync>;
+pub use crate::stored_dag_api::ScheduleCreate;
 
 /// The stored DAG pages. `prefix` is the mount of Vantage below the router.
 /// On Postgres, it is `""`, because the router is the Vantage router. On
@@ -410,6 +403,7 @@ pub fn render_check(checked: &Value, active: Option<&str>) -> Markup {
 /// `POST ui/stored-dags/publish`. Admin only.
 async fn publish(
     Extension(api_state): Extension<HarvestApiState>,
+    Extension(schedule): Extension<ScheduleCreate>,
     headers: HeaderMap,
     Form(form): Form<PublishForm>,
 ) -> Response {
@@ -423,7 +417,8 @@ async fn publish(
         activate,
         expected_active: activate.then(|| expected_of(&form.expected)),
     };
-    let response = enabled::publish(api_state, &headers, Ok(Json(request)), UI_ROUTES).await;
+    let response =
+        enabled::publish(api_state, &headers, Ok(Json(request)), UI_ROUTES, schedule).await;
     let (status, body) = write_outcome(response).await;
     if !status.is_success() {
         return error_page(status, &refusal(&body), "../");
@@ -606,6 +601,7 @@ fn back_to(name: &str, flash: &str) -> Response {
 /// `POST ui/stored-dags/{name}/activate`. Admin only.
 async fn activate(
     Extension(api_state): Extension<HarvestApiState>,
+    Extension(schedule): Extension<ScheduleCreate>,
     headers: HeaderMap,
     Path(NameParams { name }): Path<NameParams>,
     Form(form): Form<ActivateForm>,
@@ -620,6 +616,7 @@ async fn activate(
         name.clone(),
         Ok(Json(request)),
         UI_ROUTES,
+        schedule,
     )
     .await;
     let (status, body) = write_outcome(response).await;
@@ -632,6 +629,7 @@ async fn activate(
 /// `POST ui/stored-dags/{name}/rollback`. Admin only.
 async fn rollback(
     Extension(api_state): Extension<HarvestApiState>,
+    Extension(schedule): Extension<ScheduleCreate>,
     headers: HeaderMap,
     Path(NameParams { name }): Path<NameParams>,
 ) -> Response {
@@ -641,6 +639,7 @@ async fn rollback(
         name.clone(),
         Ok(Json(RollbackRequest {})),
         UI_ROUTES,
+        schedule,
     )
     .await;
     let (status, body) = write_outcome(response).await;

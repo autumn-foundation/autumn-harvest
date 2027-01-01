@@ -58,6 +58,79 @@ pub struct StoredDagDocument {
     pub default_queue: Option<String>,
     /// The nodes, in declaration order.
     pub tasks: Vec<StoredTask>,
+    /// The schedule of the DAG name. When this version becomes active, the
+    /// schedule of `harvest_stored_dag@<name>` takes these settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<StoredSchedule>,
+}
+
+/// The `schedule` of a [`StoredDagDocument`].
+///
+/// ```yaml
+/// schedule:
+///   cron: "0 3 * * *"
+///   timezone: Europe/Berlin
+///   input: {days: 30}
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredSchedule {
+    /// A cron expression, or `interval:<seconds>`.
+    pub cron: String,
+    /// The IANA timezone of a cron expression. The default is UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// The input of each run. The default is `{}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<serde_json::Value>,
+}
+
+impl StoredSchedule {
+    /// The timezone, or `UTC` when the document sets none.
+    #[must_use]
+    pub fn timezone(&self) -> &str {
+        self.timezone.as_deref().unwrap_or("UTC")
+    }
+
+    /// The input of each run, or `{}` when the document sets none.
+    #[must_use]
+    pub fn input(&self) -> serde_json::Value {
+        self.input
+            .clone()
+            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()))
+    }
+
+    /// The schedule that the scheduler runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong with the expression or the timezone.
+    pub fn to_policy(&self) -> Result<crate::policy::Schedule, String> {
+        use crate::policy::Schedule;
+        let expr = self.cron.trim();
+        let schedule = if let Some(seconds) = expr.strip_prefix("interval:") {
+            let seconds: u64 = seconds
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid interval seconds {seconds:?}"))?;
+            if seconds == 0 {
+                return Err("an interval is at least 1 second".to_owned());
+            }
+            if self.timezone.is_some() {
+                return Err("an interval schedule takes no timezone".to_owned());
+            }
+            Schedule::Interval(Duration::from_secs(seconds))
+        } else if self.timezone() == "UTC" {
+            Schedule::Cron(expr.to_owned())
+        } else {
+            Schedule::CronInTimezone {
+                expr: expr.to_owned(),
+                tz: self.timezone().to_owned(),
+            }
+        };
+        crate::validate_schedule(&schedule)?;
+        Ok(schedule)
+    }
 }
 
 /// One node of a [`StoredDagDocument`].

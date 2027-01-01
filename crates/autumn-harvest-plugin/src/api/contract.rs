@@ -2107,7 +2107,14 @@ pub const fn management_api_response_fields()
         (
             "POST",
             "/stored-dags",
-            Some(&["name", "hash", "stored", "warnings", "activation"]),
+            Some(&[
+                "name",
+                "hash",
+                "stored",
+                "warnings",
+                "activation",
+                "schedule",
+            ]),
         ),
         (
             "GET",
@@ -2135,12 +2142,16 @@ pub const fn management_api_response_fields()
         (
             "POST",
             "/stored-dags/{name}/activate",
-            Some(&["name", "from", "to", "epoch", "changed", "actor"]),
+            Some(&[
+                "name", "from", "to", "epoch", "changed", "actor", "schedule",
+            ]),
         ),
         (
             "POST",
             "/stored-dags/{name}/rollback",
-            Some(&["name", "from", "to", "epoch", "changed", "actor"]),
+            Some(&[
+                "name", "from", "to", "epoch", "changed", "actor", "schedule",
+            ]),
         ),
         ("GET", "/admin/retention", None), // RetentionStatus (external model)
         ("POST", "/admin/retention/run-now", Some(&["ok"])),

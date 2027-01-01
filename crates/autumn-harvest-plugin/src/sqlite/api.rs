@@ -176,6 +176,14 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
     // control file, so their routes are on the control router as well. The
     // agent profile and sampling policy stores are global to the app, so their
     // routes are on the control router only.
+    // The stored DAG writes and the schedule form create schedules on the
+    // control file.
+    let schedule: crate::stored_dag_api::ScheduleCreate = {
+        let control = state.clone();
+        std::sync::Arc::new(move |headers, body| {
+            Box::pin(super::ops::create_json(control.clone(), headers, body))
+        })
+    };
     let admin = crate::api::auth_admin_routes(state.flags.clone())
         .merge(super::audit_export::routes(&state.flags))
         .merge(super::tls_policy::routes(&state.flags))
@@ -183,17 +191,13 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
         .merge(super::type_defaults::routes(&state))
         .merge(crate::api::agent_routes(&state.flags).layer(axum::Extension(state.flags.clone())))
         .merge(
-            crate::api::stored_dag_routes(&state.flags).layer(axum::Extension(state.flags.clone())),
+            crate::api::stored_dag_routes(&state.flags, schedule.clone())
+                .layer(axum::Extension(state.flags.clone())),
         );
     // The stored DAG pages use the same global store, so only the control
     // router serves them (issue #3286).
     #[cfg(feature = "stored-dags")]
     let admin = {
-        let control = state.clone();
-        let schedule: crate::ui::StoredDagScheduleCreate =
-            std::sync::Arc::new(move |headers, body| {
-                Box::pin(super::ops::create_json(control.clone(), headers, body))
-            });
         admin.merge(crate::ui::stored_dag_ui_routes(
             &state.flags,
             "/ui",

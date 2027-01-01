@@ -94,9 +94,7 @@ pub(crate) use schedule_drilldown::{
 #[cfg(feature = "sqlite")]
 pub(crate) use schedules::{ScheduleBulkParams, ScheduleListParams};
 #[cfg(all(feature = "stored-dags", feature = "sqlite"))]
-pub(crate) use stored_dags::{
-    ScheduleCreate as StoredDagScheduleCreate, routes as stored_dag_ui_routes,
-};
+pub(crate) use stored_dags::routes as stored_dag_ui_routes;
 #[cfg(feature = "sqlite")]
 pub(crate) use style::STYLE;
 #[cfg(feature = "sqlite")]

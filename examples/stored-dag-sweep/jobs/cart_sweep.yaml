@@ -1,10 +1,13 @@
 # A nightly job that deletes old carts. Publish it to a running deploy:
 #
 #   harvest dag publish jobs/cart_sweep.yaml --activate
-#   harvest schedule create-workflow --name harvest_stored_dag@cart_sweep \
-#     --cron "0 3 * * *" --input-json '{"days": 30}'
+#
+# The activation also sets the schedule below. No other command is needed.
 harvest_dag: 1
 name: cart_sweep
+schedule:
+  cron: "0 3 * * *"
+  input: {days: 30}
 tasks:
   - id: stale
     activity: harvest_sql

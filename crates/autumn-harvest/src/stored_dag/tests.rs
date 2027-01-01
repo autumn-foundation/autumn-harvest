@@ -734,7 +734,13 @@ prop_compose! {
                 ..StoredTask::default()
             }
         }).collect();
-        StoredDagDocument { harvest_dag: 1, name: "p".to_string(), default_queue: None, tasks }
+        StoredDagDocument {
+            harvest_dag: 1,
+            name: "p".to_string(),
+            default_queue: None,
+            tasks,
+            schedule: None,
+        }
     }
 }
 
@@ -1066,4 +1072,70 @@ async fn resolve_classifies_its_failures() {
         err.non_retryable && err.error_type == "DamagedVersion",
         "{err:?}"
     );
+}
+
+fn with_schedule(schedule: &Value) -> Value {
+    json!({
+        "harvest_dag": 1,
+        "name": "sweep",
+        "tasks": [{"activity": "purge"}],
+        "schedule": schedule,
+    })
+}
+
+/// A document can name the schedule of its DAG name. The field round-trips
+/// through the canonical form, and the defaults fill what it leaves out.
+#[test]
+fn a_document_holds_the_schedule_of_its_name() {
+    let document = doc(&with_schedule(
+        &json!({"cron": "0 3 * * *", "timezone": "Europe/Berlin", "input": {"days": 30}}),
+    ));
+    document.compile().unwrap();
+    let schedule = document.schedule.clone().unwrap();
+    assert_eq!(schedule.timezone(), "Europe/Berlin");
+    assert_eq!(schedule.input(), json!({"days": 30}));
+    let again = StoredDagDocument::from_json(&document.canonical_json().unwrap()).unwrap();
+    assert_eq!(again, document);
+
+    let bare = doc(&with_schedule(&json!({"cron": "interval:60"})));
+    bare.compile().unwrap();
+    let schedule = bare.schedule.unwrap();
+    assert_eq!(schedule.timezone(), "UTC");
+    assert_eq!(schedule.input(), json!({}));
+    assert!(matches!(
+        schedule.to_policy().unwrap(),
+        crate::policy::Schedule::Interval(d) if d == Duration::from_secs(60)
+    ));
+}
+
+/// A document without a schedule keeps its old canonical form, so the
+/// hash of a stored version does not change.
+#[test]
+fn a_document_without_a_schedule_keeps_its_hash() {
+    let document =
+        doc(&json!({"harvest_dag": 1, "name": "sweep", "tasks": [{"activity": "purge"}]}));
+    assert!(!document.canonical_json().unwrap().contains("schedule"));
+}
+
+/// The upload check refuses a schedule that never fires or misfires.
+#[test]
+fn the_check_refuses_a_bad_schedule() {
+    for schedule in [
+        json!({"cron": "not a cron"}),
+        json!({"cron": "0 3 * * *", "timezone": "Mars/Olympus"}),
+        json!({"cron": "interval:0"}),
+        json!({"cron": "interval:abc"}),
+        json!({"cron": "interval:60", "timezone": "UTC"}),
+        json!({"cron": "0 3 * * *", "paused": true}),
+    ] {
+        let outcome = StoredDagDocument::from_json(&with_schedule(&schedule).to_string())
+            .and_then(|document| document.compile());
+        assert!(
+            matches!(
+                outcome,
+                Err(StoredDagError::InvalidSchedule { .. } | StoredDagError::Parse(_))
+            ),
+            "{schedule}: {outcome:?}"
+        );
+    }
 }

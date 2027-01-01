@@ -349,3 +349,48 @@ async fn vantage_schedules_a_stored_dag_on_sqlite() {
         "{schedules}"
     );
 }
+
+/// AC: on SQLite, a publish with activation sets the schedule of the
+/// document, and a rollback restores the settings of the earlier version.
+#[tokio::test(flavor = "multi_thread")]
+async fn activation_sets_the_schedule_of_the_document_on_sqlite() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let client = app(dir.path());
+    let mut v1 = sweep("sweep_v1");
+    v1["schedule"] = json!({"cron": "0 3 * * *", "input": {"days": 30}});
+    let (status, body) = post(
+        &client,
+        "/harvest/stored-dags",
+        &json!({ "document": v1, "activate": true, "expected_active": null }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["schedule"]["name"], "harvest_stored_dag@sweep",
+        "{body}"
+    );
+    let v1_hash = body["hash"].as_str().expect("hash").to_owned();
+    let (_, list) = get(&client, "/harvest/admin/schedules").await;
+    assert!(list.to_string().contains("0 3 * * *"), "{list}");
+
+    let mut v2 = sweep("sweep_v2");
+    v2["schedule"] = json!({"cron": "interval:600"});
+    let (status, body) = post(
+        &client,
+        "/harvest/stored-dags",
+        &json!({ "document": v2, "activate": true, "expected_active": v1_hash }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (_, list) = get(&client, "/harvest/admin/schedules").await;
+    assert!(list.to_string().contains("interval:600"), "{list}");
+
+    let (status, body) = post(&client, "/harvest/stored-dags/sweep/rollback", &json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, list) = get(&client, "/harvest/admin/schedules").await;
+    let text = list.to_string();
+    assert!(
+        text.contains("0 3 * * *") && !text.contains("interval:600"),
+        "{list}"
+    );
+}

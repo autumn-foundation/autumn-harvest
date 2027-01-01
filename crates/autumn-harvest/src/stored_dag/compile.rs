@@ -176,6 +176,11 @@ impl StoredDagDocument {
             });
         }
         check_name("DAG", &self.name)?;
+        if let Some(schedule) = &self.schedule {
+            schedule
+                .to_policy()
+                .map_err(|message| StoredDagError::InvalidSchedule { message })?;
+        }
         if let Some(queue) = &self.default_queue {
             check_name("queue", queue)?;
         }
@@ -390,6 +395,7 @@ impl StoredDagDocument {
             name: name.to_string(),
             default_queue: default_queue.map(str::to_string),
             tasks: out,
+            schedule: None,
         })
     }
 
