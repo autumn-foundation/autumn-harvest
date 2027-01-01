@@ -5,9 +5,10 @@
 //! the `ActivityClaim` trace check has engine traces on any machine.
 //!
 //! The workload covers the claim, the start fence, heartbeats, a retry, an
-//! orphan reclaim and the finalize path. The test asserts the shape of each
-//! trace, so a recorder that logs nothing fails here. `chaos.yml` checks the
-//! traces with TLC.
+//! orphan reclaim and the finalize path. The orphan always starts from the
+//! queue. The retry run can start eagerly, with its decision. The test asserts
+//! the shape of each trace, so a recorder that logs nothing fails here.
+//! `chaos.yml` checks the traces with TLC.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -180,7 +181,13 @@ async fn chaos_trace_real_worker_activities() {
         let last = trace.lines.last().expect("lines");
         assert_eq!(last["state"], "COMPLETED", "{trace:#?}");
         assert_eq!(last["terminal"], 1, "{trace:#?}");
-        assert_eq!(ops(trace, "start"), 2, "two attempts start: {trace:#?}");
+        // The worker can start attempt 1 with the decision that schedules it.
+        // That start is in the init line, so a count of start lines misses it.
+        assert_eq!(
+            trace.started_attempts(),
+            [1, 2],
+            "each attempt starts once: {trace:#?}"
+        );
     }
     assert!(
         activities.iter().any(|t| ops(t, "heartbeat") >= 1),
