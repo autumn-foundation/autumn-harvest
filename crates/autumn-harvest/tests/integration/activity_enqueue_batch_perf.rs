@@ -503,7 +503,22 @@ async fn enqueue_batch_handles_a_batch_past_the_parameter_ceiling() {
     let url = create_fresh_db(&admin, &unique("enqueue_batch_over_ceiling")).await;
     let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
     let exec_id = seed_execution(&mut conn, &unique("enqueue_batch_over_ceiling_wf")).await;
-    let params = build_fanout_params(exec_id, N);
+    let mut params = build_fanout_params(exec_id, N);
+    let original = params[2_184].clone();
+    params[2_184] = original.clone().with_sticky("worker", StdDuration::MAX);
+    let err = queue::enqueue_batch(&mut conn, &params).await.unwrap_err();
+    assert!(
+        matches!(err, autumn_harvest::error::HarvestError::Config(_)),
+        "{err}"
+    );
+    let count: i64 = harvest_task_queue::table
+        .filter(harvest_task_queue::workflow_exec_id.eq(exec_id))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .expect("count after rejected batch");
+    assert_eq!(count, 0, "invalid second chunk must not commit the first");
+    params[2_184] = original;
 
     let ids = queue::enqueue_batch(&mut conn, &params).await.expect(
         "enqueue_batch must not fail once its INSERT is chunked under the parameter ceiling",
