@@ -82,7 +82,7 @@ driver = "per_request"
 backend = ["sqlite"]
 kind = ["write"]
 tables = ["harvest_tasks"]
-measured = "unmeasured"
+measured = "docs/performance-sqlite-step-temp-tables.md"
 
 ["build_eligible"]
 driver = "per_task"
