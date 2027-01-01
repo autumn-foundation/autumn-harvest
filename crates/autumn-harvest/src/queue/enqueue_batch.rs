@@ -180,7 +180,8 @@ pub(super) fn compute_chunk_bounds(params: &[EnqueueParams]) -> Vec<(usize, usiz
 /// # Errors
 ///
 /// Returns [`crate::error::HarvestError::Config`] for an invalid
-/// [`EnqueueParams::fairness_key`], before any row is inserted, and
+/// [`EnqueueParams::fairness_key`] or an out-of-range sticky timeout before
+/// inserting any rows. Returns
 /// [`crate::error::HarvestError::Database`] on insert failure.
 pub async fn enqueue_batch(
     conn: &mut AsyncPgConnection,
@@ -194,6 +195,16 @@ pub async fn enqueue_batch(
     }
 
     let task_ids: Vec<Uuid> = params.iter().map(|_| Uuid::new_v4()).collect();
+
+    // Autocommit can persist a chunk before a later pin fails validation.
+    let mut pins = Vec::new();
+    for (p, &task_id) in params.iter().zip(&task_ids) {
+        if let (Some(worker_id), Some(timeout)) = (p.sticky_worker_id.as_deref(), p.sticky_timeout)
+        {
+            let chrono_timeout = super::StickyHint::new(worker_id, timeout).chrono_timeout()?;
+            pins.push((task_id, worker_id, chrono_timeout));
+        }
+    }
 
     // A chunk returns a stamp only inside the caller's transaction. All chunks
     // share that transaction, so the first stamp serves every note.
@@ -212,25 +223,21 @@ pub async fn enqueue_batch(
 
     // Sticky pin follow-up (rare -- see the doc comment above). Same shape as
     // enqueue()'s own follow-up UPDATE, run once per row that asked for one.
-    for (p, &task_id) in params.iter().zip(&task_ids) {
-        if let (Some(worker_id), Some(timeout)) = (p.sticky_worker_id.as_deref(), p.sticky_timeout)
-        {
-            let chrono_timeout = super::StickyHint::new(worker_id, timeout).chrono_timeout()?;
-            diesel::sql_query(
-                "UPDATE harvest_task_queue \
-                 SET sticky_worker_id = $2, \
-                     sticky_until = NOW() + $3, \
-                     sticky_timeout = $3 \
-                 WHERE id = $1",
-            )
-            .bind::<diesel::sql_types::Uuid, _>(task_id)
-            .bind::<diesel::sql_types::Text, _>(worker_id)
-            .bind::<diesel::sql_types::Interval, _>(chrono_timeout.to_pg_interval())
-            .cache_prepared()
-            .execute(conn)
-            .await
-            .map_err(crate::error::database_error)?;
-        }
+    for (task_id, worker_id, chrono_timeout) in pins {
+        diesel::sql_query(
+            "UPDATE harvest_task_queue \
+             SET sticky_worker_id = $2, \
+                 sticky_until = NOW() + $3, \
+                 sticky_timeout = $3 \
+             WHERE id = $1",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(task_id)
+        .bind::<diesel::sql_types::Text, _>(worker_id)
+        .bind::<diesel::sql_types::Interval, _>(chrono_timeout.to_pg_interval())
+        .cache_prepared()
+        .execute(conn)
+        .await
+        .map_err(crate::error::database_error)?;
     }
 
     announce_tasks(conn, params, &task_ids, stamp).await?;
