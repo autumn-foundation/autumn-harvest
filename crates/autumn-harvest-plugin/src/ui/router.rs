@@ -164,15 +164,7 @@ pub fn harvest_ui_router(api_state: HarvestApiState) -> Router<()> {
 fn stored_dag_pages(api_state: &HarvestApiState) -> Router<()> {
     #[cfg(feature = "stored-dags")]
     {
-        let state = api_state.clone();
-        let schedule: super::stored_dags::ScheduleCreate =
-            std::sync::Arc::new(move |headers, body| {
-                Box::pin(crate::api::create_workflow_schedule_json(
-                    state.clone(),
-                    headers,
-                    body,
-                ))
-            });
+        let schedule = crate::api::pg_schedule_create(api_state);
         super::stored_dags::routes(api_state, "", schedule)
     }
     #[cfg(not(feature = "stored-dags"))]

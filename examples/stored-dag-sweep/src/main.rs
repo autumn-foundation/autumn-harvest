@@ -3,8 +3,8 @@
 //! The binary has no workflow and no activity of its own. It registers the
 //! built-in `harvest_sql` step and names one database, `shop`. Each job is a
 //! stored DAG document: publish it with `harvest dag publish`, or upload it
-//! in Vantage. Then add a schedule of `harvest_stored_dag@<name>`. The
-//! running process takes the job at once.
+//! in Vantage. A document with a `schedule` key sets its cron when it
+//! becomes active. The running process takes the job at once.
 //!
 //! Run it against a local Postgres with:
 //!

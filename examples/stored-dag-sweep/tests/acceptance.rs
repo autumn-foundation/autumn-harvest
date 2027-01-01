@@ -357,25 +357,19 @@ async fn a_running_deploy_takes_new_cron_jobs_with_no_build() {
     )
     .await;
 
-    // The CLI path: publish the document, then schedule its name.
-    let cart_job = job_path("cart_sweep.yaml");
+    // The CLI path: one publish. The document carries its schedule. The copy
+    // fires each second, so the test does not wait for 03:00.
+    let nightly = std::fs::read_to_string(job_path("cart_sweep.yaml")).expect("read the cart job");
+    assert!(nightly.contains(r#"cron: "0 3 * * *""#), "{nightly}");
+    let cart_job = std::env::temp_dir().join(format!("cart_sweep_{}.yaml", suffix()));
+    std::fs::write(
+        &cart_job,
+        nightly.replace(r#"cron: "0 3 * * *""#, r#"cron: "interval:1""#),
+    )
+    .expect("write the cart job copy");
+    let cart_job = cart_job.to_string_lossy().into_owned();
     harvest(&deploy, &["dag", "check", &cart_job]);
     harvest(&deploy, &["dag", "publish", &cart_job, "--activate"]);
-    harvest(
-        &deploy,
-        &[
-            "schedule",
-            "create-workflow",
-            "--name",
-            "harvest_stored_dag@cart_sweep",
-            "--cron",
-            "interval:1",
-            "--jitter-secs",
-            "0",
-            "--input-json",
-            r#"{"days": 30}"#,
-        ],
-    );
     deploy
         .wait_for_zero(
             &url,

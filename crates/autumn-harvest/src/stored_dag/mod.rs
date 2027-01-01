@@ -64,7 +64,7 @@ pub use check::{ActivityCatalog, CheckedDag, check_document, default_linter};
 pub use document::{
     DEFAULT_BACKOFF, DEFAULT_MAX_INTERVAL, DocDuration, MAX_DOCUMENT_BYTES, MAX_NAME_BYTES,
     MAX_TASKS, SCHEMA_VERSION, StoredDagDocument, StoredGate, StoredGateTimeout, StoredInput,
-    StoredJitter, StoredRetry, StoredTask, StoredTriggerRule, hash_text,
+    StoredJitter, StoredRetry, StoredSchedule, StoredTask, StoredTriggerRule, hash_text,
 };
 #[cfg(feature = "db")]
 pub use source::PgDagSource;
@@ -162,6 +162,12 @@ pub enum StoredDagError {
     InvalidRetry {
         /// The node.
         node: String,
+        /// What is wrong.
+        message: String,
+    },
+    /// The `schedule` of the document is not valid.
+    #[error("the schedule is not valid: {message}")]
+    InvalidSchedule {
         /// What is wrong.
         message: String,
     },

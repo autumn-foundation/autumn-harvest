@@ -54,6 +54,7 @@ builder fails the build with `DagBuildError::InvalidCondition`.
 | `name` | The DAG name. The store keys versions by it. |
 | `default_queue` | The queue of each activity node that names no queue. Optional. |
 | `tasks` | The nodes, from 1 to 1000. |
+| `schedule` | The schedule of `harvest_stored_dag@<name>`. It applies when the version becomes active. Optional. See [A schedule in the document](#a-schedule-in-the-document). |
 
 ### Node fields
 
@@ -455,6 +456,48 @@ version, to make the command send one request.
 `harvest dag run` starts `harvest_stored_dag@<name>`. The run reads the
 active version when it starts.
 
+### A schedule in the document
+
+A document can carry the schedule of its name. So one publish adds a cron job:
+
+```yaml
+harvest_dag: 1
+name: sweep
+schedule:
+  cron: "0 3 * * *"
+  timezone: Europe/Berlin
+  input: {days: 30}
+tasks:
+  - ...
+```
+
+```sh
+harvest dag publish sweep.yaml --activate
+```
+
+| Field | Meaning |
+|---|---|
+| `cron` | A cron expression, or `interval:<seconds>`. Required. |
+| `timezone` | An IANA zone for the cron. Defaults to `UTC`. An interval takes no zone. |
+| `input` | The input of each run. Defaults to `{}`. |
+
+- The check refuses a schedule that the schedule routes refuse.
+- The schedule applies when the version becomes active: a publish with
+  `activate`, an activation, or a rollback. A publish without `activate`
+  changes no schedule.
+- The write goes through the create path of `POST /admin/schedules/workflow`.
+  So it has the same checks and its own `schedule.create` audit row.
+- A version without `schedule` leaves the schedule of its name as it is. A
+  schedule that you set with the schedule routes stays.
+- Two activations can run at the same time. After each schedule write, the
+  route reads the active version again. When another version is active, it
+  writes the schedule of that version. So the schedule ends with the settings
+  of the active version.
+- The answer of the write has the schedule entry under `schedule`.
+- If the schedule write fails, the version stays active. The answer is 502,
+  with `committed: true` and the reason. Set the schedule with the schedule
+  routes, or activate the version again.
+
 ## Publish from Vantage
 
 With the `stored-dags` feature, Vantage has a **Stored DAGs** page at
@@ -476,8 +519,8 @@ The forms use the write and the audit of the API routes, with the source
 [`examples/stored-dag-sweep`](../examples/stored-dag-sweep/) is a deploy with
 no workflow or activity of its own. It registers `harvest_sql` and one
 database. Its acceptance test starts the binary once. Then it adds a cart
-sweep with `harvest dag publish` and `harvest schedule create-workflow`, and
-a session sweep with the Vantage forms. Both jobs run in the same process.
+sweep with one `harvest dag publish`, because the document has a
+`schedule`. It adds a session sweep with the Vantage forms. Both jobs run in the same process.
 
 ## From a `#[dag]`
 

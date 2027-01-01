@@ -5,7 +5,7 @@ A Harvest deploy that takes new cron jobs with no build and no restart.
 The binary has no workflow and no activity of its own. It registers the
 built-in `harvest_sql` step and names one database, `shop`. Each job is a
 stored DAG document in [`jobs/`](jobs/). You build and deploy the binary once.
-After that, a new job is a document and a schedule.
+After that, a new job is one document, with its schedule inside.
 
 ## Start the deploy
 
@@ -31,9 +31,10 @@ INSERT INTO carts VALUES (1, 45), (2, 90), (3, 2);
 export HARVEST_URL=http://localhost:3000/api/harvest
 harvest dag check examples/stored-dag-sweep/jobs/cart_sweep.yaml
 harvest dag publish examples/stored-dag-sweep/jobs/cart_sweep.yaml --activate
-harvest schedule create-workflow --name harvest_stored_dag@cart_sweep \
-  --cron "0 3 * * *" --input-json '{"days": 30}'
 ```
+
+The document has a `schedule` key. So the activation also sets the cron of
+`harvest_stored_dag@cart_sweep`. No second command is needed.
 
 At 03:00 UTC each day, the job reads the carts older than 30 days. When it
 finds some, it deletes them. To change the job, edit the file and publish

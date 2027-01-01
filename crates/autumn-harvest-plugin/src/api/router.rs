@@ -574,7 +574,10 @@ pub fn harvest_api_router(api_state: HarvestApiState) -> Router<()> {
         // The agent profile, refine policy and sampling policy routes.
         .merge(agent_routes(&api_state))
         // The stored DAG versions (issue #3269).
-        .merge(stored_dag_routes(&api_state))
+        .merge(stored_dag_routes(
+            &api_state,
+            pg_schedule_create(&api_state),
+        ))
         .route(
             // The TLS key exchange policy of the fleet (issue #2920).
             "/admin/tls/key-exchange-policy",
@@ -1008,12 +1011,28 @@ pub fn agent_routes(api_state: &HarvestApiState) -> Router<()> {
         )
 }
 
+/// The Postgres create path of `POST /admin/schedules/workflow`, for the
+/// stored DAG writes and the Vantage schedule form.
+pub fn pg_schedule_create(api_state: &HarvestApiState) -> crate::stored_dag_api::ScheduleCreate {
+    let state = api_state.clone();
+    std::sync::Arc::new(move |headers, body| {
+        Box::pin(super::create_workflow_schedule_json(
+            state.clone(),
+            headers,
+            body,
+        ))
+    })
+}
+
 /// The stored DAG routes (issue #3269), behind the admin gate.
 ///
 /// The Postgres router and the SQLite control router both mount them. The
 /// three writes are in `ADMIN_SCOPE_ROUTES`, so only an `admin` token
 /// reaches them.
-pub fn stored_dag_routes(api_state: &HarvestApiState) -> Router<()> {
+pub fn stored_dag_routes(
+    api_state: &HarvestApiState,
+    schedule: crate::stored_dag_api::ScheduleCreate,
+) -> Router<()> {
     use crate::stored_dag_api as dags;
     let require_admin = middleware::from_fn_with_state(api_state.clone(), require_harvest_admin);
     Router::new()
@@ -1047,6 +1066,7 @@ pub fn stored_dag_routes(api_state: &HarvestApiState) -> Router<()> {
             "/stored-dags/{name}/rollback",
             post(dags::rollback).route_layer(require_admin),
         )
+        .layer(axum::Extension(schedule))
 }
 
 #[cfg(test)]

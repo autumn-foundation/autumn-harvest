@@ -69,7 +69,6 @@ pub(super) async fn create_workflow_schedule(
 
 /// `POST /admin/schedules/workflow` with a JSON body that is not parsed
 /// yet. A Vantage form calls it, so the form and the route share one path.
-#[cfg(feature = "stored-dags")]
 pub async fn create_workflow_schedule_json(
     api_state: HarvestApiState,
     headers: axum::http::HeaderMap,

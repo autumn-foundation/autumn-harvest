@@ -279,6 +279,8 @@ pub(crate) use reset_fork::reset_error_response;
 #[cfg(feature = "sqlite")]
 pub(crate) use retention_replay::replay_canary_audit;
 pub use router::harvest_api_router;
+#[cfg(feature = "stored-dags")]
+pub(crate) use router::pg_schedule_create;
 #[cfg(feature = "sqlite")]
 pub(crate) use router::{agent_routes, stored_dag_routes};
 #[cfg(feature = "sqlite")]
@@ -297,7 +299,6 @@ pub(crate) use schedule_candidate::{
 };
 #[cfg(feature = "sqlite")]
 pub(crate) use schedule_create::check_override_fields;
-#[cfg(feature = "stored-dags")]
 pub(crate) use schedule_create::create_workflow_schedule_json;
 #[cfg(feature = "sqlite")]
 pub(crate) use schedule_herd::{ScheduleHerdQuery, build_herd_report};

@@ -1021,3 +1021,148 @@ async fn vantage_schedules_a_stored_dag() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+/// The schedule entry of `workflow` in a `GET /admin/schedules` answer.
+fn schedule_of(list: &Value, workflow: &str) -> Option<Value> {
+    match list {
+        Value::Array(items) => items.iter().find_map(|item| schedule_of(item, workflow)),
+        Value::Object(map) => {
+            if map.get("name").and_then(Value::as_str) == Some(workflow) {
+                return Some(list.clone());
+            }
+            map.values().find_map(|value| schedule_of(value, workflow))
+        }
+        _ => None,
+    }
+}
+
+fn scheduled_sweep(activity: &str, schedule: &Value) -> Value {
+    let mut document = sweep(activity);
+    document["schedule"] = schedule.clone();
+    document
+}
+
+/// AC: a document with a `schedule` sets the schedule of its name when it
+/// becomes active. A publish, an activation and a rollback each apply the
+/// settings of the version they make active. A version without a schedule
+/// leaves the schedule as it is. A bad schedule fails the upload check.
+#[tokio::test]
+async fn activation_sets_the_schedule_of_the_document() {
+    let (url, _container) = setup_database().await;
+    let pool = build_pool(&url);
+    let state = api_state(&pool);
+    let api = role_app(&state, ROLE_ADMIN);
+    let workflow = "harvest_stored_dag@sweep";
+
+    let (status, body) = send(
+        &api,
+        "POST",
+        "/stored-dags/check",
+        Some(json!({ "document": scheduled_sweep("sweep_a", &json!({"cron": "nope"})) })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // A publish without activation sets no schedule.
+    let v1 = scheduled_sweep(
+        "sweep_a",
+        &json!({"cron": "0 3 * * *", "timezone": "Europe/Berlin", "input": {"days": 30}}),
+    );
+    let (status, body) = send(
+        &api,
+        "POST",
+        "/stored-dags",
+        Some(json!({ "document": v1 })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v1_hash = body["hash"].as_str().expect("hash").to_owned();
+    assert!(body.get("schedule").is_none(), "{body}");
+    let (_, list) = send(&api, "GET", "/admin/schedules", None, &[]).await;
+    assert!(schedule_of(&list, workflow).is_none(), "{list}");
+
+    // An activation sets it.
+    let (status, body) = send(
+        &api,
+        "POST",
+        "/stored-dags/sweep/activate",
+        Some(json!({ "hash": v1_hash, "expected_active": null })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["schedule"]["name"], workflow, "{body}");
+    let (_, list) = send(&api, "GET", "/admin/schedules", None, &[]).await;
+    let entry = schedule_of(&list, workflow).expect("the schedule exists");
+    let text = entry.to_string();
+    assert!(
+        text.contains("0 3 * * *") && text.contains("Europe/Berlin"),
+        "{entry}"
+    );
+
+    // A publish with activation moves it to the new settings.
+    let v2 = scheduled_sweep("sweep_b", &json!({"cron": "interval:600"}));
+    let (status, body) = send(
+        &api,
+        "POST",
+        "/stored-dags",
+        Some(json!({ "document": v2, "activate": true, "expected_active": v1_hash })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, list) = send(&api, "GET", "/admin/schedules", None, &[]).await;
+    let text = schedule_of(&list, workflow)
+        .expect("the schedule")
+        .to_string();
+    assert!(text.contains("interval:600"), "{text}");
+
+    // A rollback applies the settings of the version it restores.
+    let (status, body) = send(&api, "POST", "/stored-dags/sweep/rollback", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, list) = send(&api, "GET", "/admin/schedules", None, &[]).await;
+    let text = schedule_of(&list, workflow)
+        .expect("the schedule")
+        .to_string();
+    assert!(text.contains("0 3 * * *"), "{text}");
+
+    // A version without a schedule leaves it as it is.
+    let (status, body) = send(
+        &api,
+        "POST",
+        "/stored-dags",
+        Some(json!({ "document": sweep("sweep_b"), "activate": true, "expected_active": v1_hash })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("schedule").is_none(), "{body}");
+    let (_, list) = send(&api, "GET", "/admin/schedules", None, &[]).await;
+    let text = schedule_of(&list, workflow)
+        .expect("the schedule")
+        .to_string();
+    assert!(text.contains("0 3 * * *"), "{text}");
+
+    // Each schedule change wrote its own audit row.
+    assert_eq!(succeeded_schedule_creates(&pool).await, 3);
+}
+
+/// Counts the audit rows of the schedule creates that succeeded.
+async fn succeeded_schedule_creates(pool: &DbPool) -> i64 {
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+    let mut conn = pool.get().await.expect("connection");
+    let rows: Vec<Count> = diesel::sql_query(
+        "SELECT count(*) AS n FROM harvest_audit_log \
+         WHERE operation = 'schedule.create' AND status = 'succeeded'",
+    )
+    .load(&mut conn)
+    .await
+    .expect("audit rows");
+    rows.first().map_or(0, |row| row.n)
+}

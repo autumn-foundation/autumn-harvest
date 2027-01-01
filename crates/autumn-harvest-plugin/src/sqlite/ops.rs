@@ -746,7 +746,6 @@ async fn create(
 
 /// `POST /admin/schedules/workflow` with a JSON body. A Vantage form calls
 /// it, so the form and the route share one path.
-#[cfg(feature = "stored-dags")]
 pub async fn create_json(state: ApiState, headers: HeaderMap, body: Value) -> Response {
     match create(State(state), headers, Bytes::from(body.to_string())).await {
         Ok(response) => response,

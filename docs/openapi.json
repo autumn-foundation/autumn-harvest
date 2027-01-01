@@ -8985,7 +8985,7 @@
         "x-harvest-route-class": "read_only"
       },
       "post": {
-        "description": "Publish a stored DAG version, and activate it on request (issue #3269). The store keeps the canonical JSON under its content hash. A run of harvest_stored_dag@<name> that starts after the activation runs the new version, with no compile and no restart. The route is in ADMIN_SCOPE_ROUTES: only an admin token reaches it, because a version can run SQL and HTTP steps. Audited under stored_dag.publish: the row has the DAG name as target_id and the hash in error_summary.",
+        "description": "Publish a stored DAG version, and activate it on request (issue #3269). The store keeps the canonical JSON under its content hash. A run of harvest_stored_dag@<name> that starts after the activation runs the new version, with no compile and no restart. The route is in ADMIN_SCOPE_ROUTES: only an admin token reaches it, because a version can run SQL and HTTP steps. Audited under stored_dag.publish: the row has the DAG name as target_id and the hash in error_summary. A version with a schedule sets the schedule of harvest_stored_dag@<name> when it becomes active, through the create path of POST /admin/schedules/workflow, and the answer has it under schedule.",
         "operationId": "post_stored_dags",
         "requestBody": {
           "content": {
@@ -9021,6 +9021,7 @@
                     "activation": {},
                     "hash": {},
                     "name": {},
+                    "schedule": {},
                     "stored": {},
                     "warnings": {}
                   },
@@ -9044,6 +9045,9 @@
           },
           "500": {
             "description": "The write committed but its audit row failed. The body holds committed true. Do not send the request again."
+          },
+          "502": {
+            "description": "The version is active, but its schedule failed. The body has committed true and the reason."
           },
           "503": {
             "description": "The stored DAG store is unavailable."
@@ -9156,7 +9160,7 @@
     },
     "/stored-dags/{name}/activate": {
       "post": {
-        "description": "Move the active pointer of a DAG name to a stored version, with a compare-and-swap on the active hash (issue #3269). The next run of harvest_stored_dag@<name> runs the version. A run in flight keeps its own version. The route is in ADMIN_SCOPE_ROUTES: only an admin token reaches it, because a version can run SQL and HTTP steps. Audited under stored_dag.activate: the row has the name as target_id and both hashes in error_summary.",
+        "description": "Move the active pointer of a DAG name to a stored version, with a compare-and-swap on the active hash (issue #3269). The next run of harvest_stored_dag@<name> runs the version. A run in flight keeps its own version. The route is in ADMIN_SCOPE_ROUTES: only an admin token reaches it, because a version can run SQL and HTTP steps. Audited under stored_dag.activate: the row has the name as target_id and both hashes in error_summary. A version with a schedule sets the schedule of harvest_stored_dag@<name> when it becomes active, through the create path of POST /admin/schedules/workflow, and the answer has it under schedule.",
         "operationId": "post_stored_dags_by_name_activate",
         "parameters": [
           {
@@ -9202,6 +9206,7 @@
                     "epoch": {},
                     "from": {},
                     "name": {},
+                    "schedule": {},
                     "to": {}
                   },
                   "type": "object"
@@ -9221,6 +9226,9 @@
           },
           "500": {
             "description": "The move committed but its audit row failed. The body holds committed true. Do not send the request again."
+          },
+          "502": {
+            "description": "The version is active, but its schedule failed. The body has committed true and the reason."
           },
           "503": {
             "description": "The stored DAG store is unavailable."
@@ -9282,7 +9290,7 @@
     },
     "/stored-dags/{name}/rollback": {
       "post": {
-        "description": "Activate the version that was active before the last move of a DAG name (issue #3269). The rollback expects the version of the last move to be active. The route is in ADMIN_SCOPE_ROUTES: only an admin token reaches it, because a version can run SQL and HTTP steps. Audited under stored_dag.rollback, in the form of stored_dag.activate.",
+        "description": "Activate the version that was active before the last move of a DAG name (issue #3269). The rollback expects the version of the last move to be active. The route is in ADMIN_SCOPE_ROUTES: only an admin token reaches it, because a version can run SQL and HTTP steps. Audited under stored_dag.rollback, in the form of stored_dag.activate. A version with a schedule sets the schedule of harvest_stored_dag@<name> when it becomes active, through the create path of POST /admin/schedules/workflow, and the answer has it under schedule.",
         "operationId": "post_stored_dags_by_name_rollback",
         "parameters": [
           {
@@ -9306,6 +9314,7 @@
                     "epoch": {},
                     "from": {},
                     "name": {},
+                    "schedule": {},
                     "to": {}
                   },
                   "type": "object"
@@ -9325,6 +9334,9 @@
           },
           "500": {
             "description": "The move committed but its audit row failed. The body holds committed true. Do not send the request again."
+          },
+          "502": {
+            "description": "The version is active, but its schedule failed. The body has committed true and the reason."
           },
           "503": {
             "description": "The stored DAG store is unavailable."
