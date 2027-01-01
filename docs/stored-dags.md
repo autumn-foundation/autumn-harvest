@@ -469,6 +469,14 @@ input. So a new cron job needs no build, no restart and no script.
 The forms use the write and the audit of the API routes, with the source
 `ui`. They need an admin. See [Vantage UI](vantage-ui.md#stored-dags--stored-dags).
 
+## A worked example
+
+[`examples/stored-dag-sweep`](../examples/stored-dag-sweep/) is a deploy with
+no workflow or activity of its own. It registers `harvest_sql` and one
+database. Its acceptance test starts the binary once. Then it adds a cart
+sweep with `harvest dag publish` and `harvest schedule create-workflow`, and
+a session sweep with the Vantage forms. Both jobs run in the same process.
+
 ## From a `#[dag]`
 
 `StoredDagDocument::from_dag_info(&info)` exports a compiled DAG. The

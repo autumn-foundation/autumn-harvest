@@ -1,0 +1,23 @@
+# A nightly job that deletes old carts. Publish it to a running deploy:
+#
+#   harvest dag publish jobs/cart_sweep.yaml --activate
+#   harvest schedule create-workflow --name harvest_stored_dag@cart_sweep \
+#     --cron "0 3 * * *" --input-json '{"days": 30}'
+harvest_dag: 1
+name: cart_sweep
+tasks:
+  - id: stale
+    activity: harvest_sql
+    with:
+      database: shop
+      statement: SELECT id FROM carts WHERE age_days > $1::int
+      params: ["{{ input.days }}"]
+  - id: purge
+    activity: harvest_sql
+    upstream: [stale]
+    when: stale.row_count > 0
+    with:
+      database: shop
+      mode: execute
+      statement: DELETE FROM carts WHERE age_days > $1::int
+      params: ["{{ input.days }}"]

@@ -1,0 +1,11 @@
+# A second job, for the Vantage walkthrough. Upload it on the Stored DAGs
+# page, publish it, then add a schedule on its page.
+harvest_dag: 1
+name: session_sweep
+tasks:
+  - id: purge
+    activity: harvest_sql
+    with:
+      database: shop
+      mode: execute
+      statement: DELETE FROM sessions WHERE expired

@@ -1,0 +1,29 @@
+[package]
+name = "stored-dag-sweep"
+description = "A Harvest deploy that takes new cron jobs as stored DAG documents, with no build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# `stored-dags` adds the trampoline and the store. `builtin-steps` adds
+# `harvest_sql`, so a document can read and write a database.
+autumn-harvest = { version = "0.12.0", path = "../../crates/autumn-harvest", features = ["db", "stored-dags", "builtin-steps"] }
+autumn-harvest-plugin = { version = "0.12.0", path = "../../crates/autumn-harvest-plugin", features = ["stored-dags"] }
+autumn-web = "0.12"
+
+[dev-dependencies]
+autumn-harvest-cli = { version = "0.12.0", path = "../../crates/autumn-harvest-cli" }
+clap = "4.6"
+diesel = { workspace = true }
+diesel-async = { workspace = true }
+serde-saphyr = "2.0.0"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+testcontainers = { workspace = true }
+testcontainers-modules = { workspace = true }
+
+[lints]
+workspace = true

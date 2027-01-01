@@ -25,7 +25,7 @@
 #     <(grep    -E '^[[:space:]]*#' .github/ci/integration-suites.txt) \
 #     <(grep -vE '^[[:space:]]*(#|$)' .github/ci/integration-suites.txt | LC_ALL=C sort -u)
 #   LC_ALL=C sort -o .github/ci/integration-suites.txt \
-#   crate    = agent-mesh | autumn-harvest | autumn-harvest-agent | autumn-harvest-conformance | autumn-harvest-plugin | autumn-harvest-redis | history-load-gate | standalone-runner
+#   crate    = agent-mesh | autumn-harvest | autumn-harvest-agent | autumn-harvest-conformance | autumn-harvest-plugin | autumn-harvest-redis | history-load-gate | standalone-runner | stored-dag-sweep
 #   features = comma-list passed as `--features <v>`, or `-`.
 #   filter   = positional filter after `--`, or `-` for the whole target. A
 #   osclass   crate                    target       features            filter
@@ -505,6 +505,7 @@ linux        autumn-harvest-redis   tls_redis                        -          
 linux        autumn-harvest-redis   worker_dispatch_e2e              -                          -
 linux        history-load-gate      postgres                         -                          -
 linux        standalone-runner      acceptance                       -                          -
+linux        stored-dag-sweep       acceptance                       -                          -
 linuxpart    autumn-harvest         integration                      -                          activity_history_read_tests
 linuxpart    autumn-harvest         integration                      -                          append_only_guard_tests
 linuxpart    autumn-harvest         integration                      -                          cache_delta_load_tests
