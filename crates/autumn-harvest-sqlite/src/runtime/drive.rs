@@ -311,7 +311,7 @@ impl SqliteRuntime {
                     | RunState::WaitingMutex(_)
                     | RunState::Paused
                     | RunState::QueueHeld(_),
-                ) => {}
+                ) => self.note_claims(&mut order)?,
                 Ok(_) => {
                     progress = true;
                     self.note_charge(&mut order, &queue, &key, now)?;
@@ -392,6 +392,22 @@ impl SqliteRuntime {
         Ok(())
     }
 
+    /// Give `order` the stored state of each key after a drive that made no
+    /// decision.
+    ///
+    /// A run on a held queue, or a run that waits, can still claim tasks of
+    /// another queue in its drive. Those claims charge their keys. The order
+    /// reads the charges and adds none of its own.
+    fn note_claims(&self, order: &mut crate::drive_order::DriveOrder) -> SqliteResult<()> {
+        if !self.fair_claims {
+            return Ok(());
+        }
+        for state in crate::fairness::fair_state_rows(&self.conn)? {
+            order.charged(&state.queue_name, &state.fairness_key, state.pass);
+        }
+        Ok(())
+    }
+
     /// Flag each run past its SLA deadline, after the runs of a pass.
     ///
     /// A run that closes late in the pass is then flagged in the same pass.
@@ -436,7 +452,7 @@ impl SqliteRuntime {
                     | RunState::WaitingMutex(_)
                     | RunState::Paused
                     | RunState::QueueHeld(_),
-                ) => {}
+                ) => self.note_claims(&mut order)?,
                 Ok(_) => {
                     progress = true;
                     self.note_charge(&mut order, &queue, &key, now)?;

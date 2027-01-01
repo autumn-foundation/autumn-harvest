@@ -139,6 +139,40 @@ async fn the_keys_take_turns_when_the_activity_is_on_another_queue() {
     assert_eq!(*seen.lock().unwrap(), [1, 10, 2, 3]);
 }
 
+/// A run on a held queue runs no decision, but its drive still claims its
+/// tasks of another queue. Those claims charge their keys within the pass,
+/// so the keys take turns.
+#[tokio::test]
+async fn the_claims_of_a_held_run_charge_their_keys_in_the_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _path) = file_runtime(&dir);
+    rt.set_fairness_keys(true);
+    rt.register_workflow(&dco_bulk_flow_info());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    rt.register_activity_with_body(&dco_bulk_info(), move |input| {
+        log.lock().unwrap().push(input.as_i64().unwrap());
+        Ok(input)
+    });
+    rt.pause_queue("dco-bulk", "hold the tasks", "ops").unwrap();
+    for (n, key) in [(1, "acme"), (2, "acme"), (3, "acme"), (10, "globex")] {
+        rt.start_workflow_with_options(
+            "dco_bulk_flow",
+            json!(n),
+            StartOptions::new().fairness_key(key),
+        )
+        .unwrap();
+    }
+    while rt.poll_once().await.unwrap() {}
+    assert!(seen.lock().unwrap().is_empty(), "the tasks wait");
+
+    rt.pause_queue("default", "hold the decisions", "ops")
+        .unwrap();
+    rt.resume_queue("dco-bulk", "ops").unwrap();
+    rt.poll_once().await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), [1, 10, 2, 3]);
+}
+
 /// With fair claims on, no task starts in the transaction of its cycle, as
 /// a Postgres worker with fairness keys starts none. A run with the
 /// default key then still pays for its claim.
