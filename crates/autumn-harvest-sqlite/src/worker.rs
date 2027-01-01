@@ -3449,8 +3449,9 @@ fn record_retry(metrics: &dyn MetricsRecorder, task: &ClaimedTask, settled: Fina
     }
 }
 
-/// The clocks of one finalize: the cycle `now`, the finalize time, the real
-/// runtime of the body, the clock seam and the time of the drain.
+/// The clocks of one finalize. These are the cycle `now`, the finalize time
+/// and the real runtime of the body. Then come the clock seam and the time
+/// that the drain held its thread.
 type FinalizeClocks<'a> = (
     i64,
     i64,
