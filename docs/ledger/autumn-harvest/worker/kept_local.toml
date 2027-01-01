@@ -1,0 +1,29 @@
+# Ledger profiles for `crates/autumn-harvest/src/worker/kept_local.rs`. See `docs/ledger/README.md`.
+
+["durable::forget"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_kept_local_results"]
+measured = "unmeasured"
+
+["durable::forget_run"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_kept_local_results"]
+measured = "unmeasured"
+
+["durable::keep"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_kept_local_results", "harvest_workflow_executions", "harvest_write_ledger", "harvest_write_ledger_keys"]
+measured = "unmeasured"
+
+["durable::take"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_kept_local_results"]
+measured = "unmeasured"

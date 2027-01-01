@@ -3175,6 +3175,8 @@ mod db {
         let ledger_rows_deleted = crate::store::delete_llm_ledger(conn, exec_id).await?;
         // Issue #3075: destroy the write ledger digest key of the run.
         destroy_write_ledger_key(conn, exec_id).await?;
+        // A kept local result holds the output of a body.
+        crate::worker::kept_local::durable::forget_run(conn, exec_id).await?;
         // The entity state projection (issue #2259) copies the snapshot
         // payloads of this run.
         let entity_states_scrubbed =

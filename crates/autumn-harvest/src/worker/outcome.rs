@@ -544,13 +544,15 @@ pub(super) enum WorkflowPersistFlow {
         retry_scheduled: bool,
         deferred_checks: Vec<crate::execution::DeferredCheck>,
         /// `ctx.race()` loser-cancellation completion-trigger starts (issue
-        /// #600), gathered from `persist_terminal_outcome_commands` — empty
-        /// when the outcome path did not run `apply_race_loser_cancellations`.
-        /// Must only be spawned **after** this transaction commits (see the doc
-        /// comment of `apply_race_loser_cancellations`). A start spawned before
-        /// commit could run against a cancellation that later rolls back if this
-        /// transaction fails.
-        race_deferred_triggers: Vec<crate::completion_trigger::DeferredTriggerStart>,
+        /// #600) and loser metrics (issue #3228), gathered from
+        /// `persist_terminal_outcome_commands` — empty when the outcome path
+        /// did not run `apply_race_loser_cancellations`. Must only run
+        /// **after** this transaction commits (see the doc comment of
+        /// `apply_race_loser_cancellations`). A start spawned before commit
+        /// could run against a cancellation that later rolls back if this
+        /// transaction fails. A metric recorded before commit would count the
+        /// same loser again on the retry.
+        race_after_commit: super::timer_lifecycle::RaceLoserAfterCommit,
         /// Latest-wins supersede cancellation samples collected while
         /// persisting this outcome (issue #1197, item 1). This whole
         /// transaction may itself be a SAVEPOINT nested inside an even larger
@@ -694,7 +696,7 @@ pub(super) async fn persist_terminal_outcome_commands(
 ) -> HarvestResult<(
     bool,
     Vec<crate::execution::DeferredCheck>,
-    Vec<crate::completion_trigger::DeferredTriggerStart>,
+    super::timer_lifecycle::RaceLoserAfterCommit,
 )> {
     // Re-read the true next event id under the execution row lock this
     // transaction already holds. `persistence.next_event_id` was snapshotted at
@@ -812,17 +814,18 @@ pub(super) async fn persist_terminal_outcome_commands(
     // A ctx.race() that resolves in the same workflow-task cycle as its
     // terminal Complete/Fail (the ≤5-line "race, then return" DX) durably
     // cancels its losers here. That happens in the same transaction that the
-    // caller wraps this whole function in. The returned starts are NOT spawned
-    // here. The caller must only spawn them after that outer transaction
+    // caller wraps this whole function in. The returned starts and metrics do
+    // NOT run here. The caller runs them only after that outer transaction
     // commits (see the doc comment of `apply_race_loser_cancellations`).
-    let (mut race_deferred_triggers, _race_loser_events) = apply_race_loser_cancellations(
+    let mut race_after_commit = apply_race_loser_cancellations(
         conn,
         persistence.exec_id,
         pending_cmds,
         &mut next_event_id,
         registry,
     )
-    .await?;
+    .await?
+    .after_commit;
 
     create_detached_child_executions(
         conn,
@@ -847,8 +850,8 @@ pub(super) async fn persist_terminal_outcome_commands(
         pending_cancel_metrics.extend(terminal_metric.map(|(workflow_name, queue_name)| {
             crate::execution::StartCancelledRun::terminated(workflow_name, queue_name)
         }));
-        race_deferred_triggers.extend(starts);
-        return Ok((false, checks, race_deferred_triggers));
+        race_after_commit.starts.extend(starts);
+        return Ok((false, checks, race_after_commit));
     }
 
     // `persist_search_attrs_from_commands` above wrote the UpsertSearchAttributes
@@ -889,7 +892,7 @@ pub(super) async fn persist_terminal_outcome_commands(
         continue_as_new_verdict,
     )
     .await?;
-    Ok((retry_scheduled, deferred_checks, race_deferred_triggers))
+    Ok((retry_scheduled, deferred_checks, race_after_commit))
 }
 
 /// The number of `UpdateCompleted` or `UpdateFailed` events that `commands`

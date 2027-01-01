@@ -392,6 +392,14 @@ pub const CODEC_COLUMNS: &[CodecColumn] = &[
         rows: ALL_ROWS,
         shape: CellShape::Cell,
     },
+    // The output of a local body whose attempt did not commit.
+    CodecColumn {
+        table: "harvest_kept_local_results",
+        id_column: "id",
+        column: "output",
+        rows: "t.output IS NOT NULL",
+        shape: CellShape::Cell,
+    },
 ];
 
 /// What [`reencrypt_field_under`] found in one stored value.

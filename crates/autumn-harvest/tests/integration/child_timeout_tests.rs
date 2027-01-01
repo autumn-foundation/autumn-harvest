@@ -491,7 +491,9 @@ async fn a_replay_of_many_races_deletes_its_timers_in_one_statement() {
         &mut conn, exec_id, &commands, &mut 0, &registry,
     )
     .await
-    .expect("tear the races down");
+    .expect("tear the races down")
+    .after_commit
+    .finish(&registry);
 
     let statements = statements.lock().expect("statement log").clone();
     assert_eq!(statements.len(), 1, "{statements:?}");
@@ -1270,7 +1272,9 @@ async fn race_loser_child_cancel_materializing_deadline_advances_event_id_past_a
         &registry,
     )
     .await
-    .expect("apply race loser cancellations");
+    .expect("apply race loser cancellations")
+    .after_commit
+    .finish(&registry);
 
     // The cursor must advance past BOTH appended events (materialized
     // TimerFired + ChildWorkflowFailed): entry(3) + 2 = 5. The pre-fix value

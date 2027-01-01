@@ -20,7 +20,7 @@ use crate::error::{CapabilityMissPhase, HarvestError, HarvestResult};
 use crate::event::WorkflowEvent;
 use crate::failure::parse_typed_payload;
 use crate::telemetry::MetricsRecorder;
-use crate::types::{ExecutionId, IdempotencyKey};
+use crate::types::{ActivityExecId, ExecutionId, IdempotencyKey};
 use crate::{queue, store};
 use diesel_async::{AsyncConnection, AsyncPgConnection};
 use std::time::Duration;
@@ -282,6 +282,75 @@ async fn append_frontier_resolution(
         .reset_committed
         .store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(tail)
+}
+
+/// The run, the local activity and the attempt of a kept result.
+type KeptKey = (ExecutionId, ActivityExecId, u32);
+
+/// Keep the result of a body whose attempt did not commit, so the next claim
+/// runs no body. See [`super::kept_local`].
+///
+/// The process store takes the whole result first. A workflow task budget
+/// can drop this future at the durable write, and the result must not be
+/// lost then. After the durable write, the process store holds the result
+/// without its write ledger entries, because the write stored them. A run
+/// that is terminal or erased keeps nothing. When the durable write fails,
+/// only this process can take the result.
+async fn keep_uncommitted(
+    conn: &mut AsyncPgConnection,
+    registry: &HandlerRegistry,
+    (exec_id, activity_id, attempt): KeptKey,
+    kept: KeptLocalAttempt,
+) {
+    let store = registry.kept_local_attempts();
+    let name = kept.activity_name.clone();
+    store.keep(exec_id, activity_id, attempt, kept.clone());
+    match super::kept_local::durable::keep(
+        conn,
+        registry.payload_codecs(),
+        exec_id,
+        activity_id,
+        attempt,
+        kept,
+    )
+    .await
+    {
+        Ok(Some(lean)) => store.keep(exec_id, activity_id, attempt, lean),
+        Ok(None) => {
+            let _closed_run = store.take(exec_id, activity_id, attempt, &name);
+        }
+        Err(error) => {
+            tracing::warn!(
+                execution_id = %exec_id,
+                activity_id = %activity_id,
+                attempt,
+                error = %error,
+                "a local result stays in this process only: the durable keep failed"
+            );
+        }
+    }
+}
+
+/// Delete the durable row of a kept result after the commit of its attempt.
+///
+/// A failed delete leaves a row that no take reads, because history records
+/// the attempt. Retention deletes it with the run.
+async fn forget_kept(conn: &mut AsyncPgConnection, was_kept: bool, key: KeptKey) {
+    if !was_kept {
+        return;
+    }
+    let (exec_id, activity_id, attempt) = key;
+    if let Err(error) =
+        super::kept_local::durable::forget(conn, exec_id, activity_id, attempt).await
+    {
+        tracing::warn!(
+            execution_id = %exec_id,
+            activity_id = %activity_id,
+            attempt,
+            error = %error,
+            "a committed local result keeps its durable row until retention"
+        );
+    }
 }
 
 /// Run one commit of a local attempt, and run it again after Postgres
@@ -685,8 +754,8 @@ pub(super) async fn run_local_activity_inline(
     // history missing them. They are durable in the DB, but invisible to
     // this cycle's replay, which can then diverge from what actually
     // happened live.
-    let (race_loser_deferred, race_loser_events): (
-        Vec<crate::completion_trigger::DeferredTriggerStart>,
+    let (race_loser_after_commit, race_loser_events): (
+        super::timer_lifecycle::RaceLoserAfterCommit,
         Vec<WorkflowEvent>,
     ) = if !prefix_events.is_empty()
         || !detached_commands.is_empty()
@@ -696,59 +765,58 @@ pub(super) async fn run_local_activity_inline(
         let event_start = *next_event_id;
         let events_len = i32::try_from(events.len())
             .map_err(|_| HarvestError::Config("event count overflow".into()))?;
-        let (deferred, loser_events) =
-            Box::pin(conn.transaction::<_, HarvestError, _>(async |conn| {
-                // Issue #2251: the owner fence comes first.
-                crate::replication::assert_decision_fence(conn).await?;
-                store::append_events_with_codecs(
-                    conn,
-                    exec_id,
-                    &events,
-                    event_start,
-                    registry.payload_codecs(),
-                )
-                .await?;
-                detached_spawns.persist(conn, &detached_commands).await?;
-                // Issue #1247: resolve any co-batched CancelRaceLosers in the
-                // SAME transaction as this batch's own events (the winner
-                // marker and LocalActivityScheduled).
-                // apply_race_loser_cancellations documents that requirement
-                // itself. A crash between the two would let replay see a
-                // durably-cancelled loser with no recorded winner, free to
-                // pick a different one.
-                //
-                // Runs LAST, after detached_spawns.persist, not before it.
-                // apply_race_loser_cancellations records telemetry as a
-                // synchronous side effect with no rollback on its own. A
-                // recoverable failure from persist (QuotaExceeded) retries
-                // the whole task. A still-uncommitted cancellation ahead of
-                // it would then re-run and double-count that telemetry once
-                // the retry succeeds. persist carries no such hazard itself:
-                // its own detached-child rows commit or roll back with the
-                // rest of this transaction, atomically.
-                let mut cursor = event_start + events_len;
-                apply_race_loser_cancellations(
-                    conn,
-                    exec_id,
-                    &race_loser_commands,
-                    &mut cursor,
-                    registry,
-                )
-                .await
-            }))
+        let super::timer_lifecycle::RaceLoserCancellations {
+            after_commit,
+            events: loser_events,
+        } = Box::pin(conn.transaction::<_, HarvestError, _>(async |conn| {
+            // Issue #2251: the owner fence comes first.
+            crate::replication::assert_decision_fence(conn).await?;
+            store::append_events_with_codecs(
+                conn,
+                exec_id,
+                &events,
+                event_start,
+                registry.payload_codecs(),
+            )
             .await?;
+            detached_spawns.persist(conn, &detached_commands).await?;
+            // Issue #1247: resolve any co-batched CancelRaceLosers in the
+            // SAME transaction as this batch's own events (the winner
+            // marker and LocalActivityScheduled).
+            // apply_race_loser_cancellations documents that requirement
+            // itself. A crash between the two would let replay see a
+            // durably-cancelled loser with no recorded winner, free to
+            // pick a different one.
+            //
+            // Runs LAST, after detached_spawns.persist. Its metrics
+            // wait for the commit below (issue #3228). A recoverable
+            // failure here (QuotaExceeded) retries the whole task. It
+            // then records nothing for the rolled-back cancellation.
+            let mut cursor = event_start + events_len;
+            apply_race_loser_cancellations(
+                conn,
+                exec_id,
+                &race_loser_commands,
+                &mut cursor,
+                registry,
+            )
+            .await
+        }))
+        .await?;
         let loser_events_len = i32::try_from(loser_events.len())
             .map_err(|_| HarvestError::Config("event count overflow".into()))?;
         *next_event_id = event_start + events_len + loser_events_len;
-        (deferred, loser_events)
+        (after_commit, loser_events)
     } else {
-        (Vec::new(), Vec::new())
+        (
+            super::timer_lifecycle::RaceLoserAfterCommit::default(),
+            Vec::new(),
+        )
     };
-    // Spawn only after the transaction above committed — a rolled-back
-    // cancellation must never start a cross-shard cancel trigger.
-    for start in race_loser_deferred {
-        start.spawn();
-    }
+    // Run only after the transaction above committed. A rolled-back
+    // cancellation must never start a cross-shard cancel trigger, and it
+    // must record no loser metric (issue #3228).
+    race_loser_after_commit.run(registry);
     // Issue #1247: emit update-result metrics now, not after this function
     // returns. Any RecordUpdateResult event in this batch is part of
     // `prefix_events`, already durable at this point. A LATER failure in
@@ -854,10 +922,24 @@ pub(super) async fn run_local_activity_inline(
         // A body of this attempt can have run in an earlier claim of this
         // process, with a commit that failed. Its kept result lands now, and
         // the body does not run again. See `kept_local`.
-        let kept =
+        let mut kept =
             registry
                 .kept_local_attempts()
                 .take(exec_id, run.activity_id, attempt, &run.name);
+        // The claim of another process can have kept it. Only a resumed
+        // activity can have a kept result, so a first run sends no query.
+        if kept.is_none() && run.already_scheduled && attempt == start_attempt {
+            kept = super::kept_local::durable::take(
+                conn,
+                registry.payload_codecs(),
+                exec_id,
+                run.activity_id,
+                attempt,
+                &run.name,
+            )
+            .await?;
+        }
+        let was_kept = kept.is_some();
         let (result, llm_calls, staged_writes) = if let Some(kept) = kept {
             (kept.result, kept.llm_calls, kept.staged_writes)
         } else {
@@ -965,21 +1047,18 @@ pub(super) async fn run_local_activity_inline(
                 (result, Vec::new(), None)
             }
         };
-        let keep = |result: Result<serde_json::Value, String>,
-                    llm_calls: Vec<crate::llm_ledger::LlmCall>,
-                    staged_writes: Option<crate::write_ledger::StagedWrites>| {
-            registry.kept_local_attempts().keep(
-                exec_id,
-                run.activity_id,
-                attempt,
+        let kept_attempt =
+            |result: Result<serde_json::Value, String>,
+             llm_calls: Vec<crate::llm_ledger::LlmCall>,
+             staged_writes: Option<crate::write_ledger::StagedWrites>| {
                 KeptLocalAttempt {
                     activity_name: run.name.clone(),
                     result,
                     llm_calls,
                     staged_writes,
-                },
-            );
-        };
+                }
+            };
+        let attempt_key = (exec_id, run.activity_id, attempt);
 
         match crate::payload_depth::refuse_deep_result(&run.name, result) {
             Ok(output) => {
@@ -1010,11 +1089,13 @@ pub(super) async fn run_local_activity_inline(
                         if let WorkflowEvent::LocalActivityCompleted { output, .. } =
                             completed_event
                         {
-                            keep(Ok(output), llm_calls, staged_writes);
+                            let kept = kept_attempt(Ok(output), llm_calls, staged_writes);
+                            keep_uncommitted(conn, registry, attempt_key, kept).await;
                         }
                         return Err(e);
                     }
                 };
+                forget_kept(conn, was_kept, attempt_key).await;
                 *next_event_id = start_past(*next_event_id, &tail)? + 1;
                 let paused = ends_paused(&tail);
                 all_new_events.extend(tail);
@@ -1092,8 +1173,16 @@ pub(super) async fn run_local_activity_inline(
                             registry.payload_codecs(),
                             metrics,
                         )
-                        .await
-                        .inspect_err(|_| keep(Err(error.clone()), Vec::new(), None))?;
+                        .await;
+                        let tail = match tail {
+                            Ok(tail) => tail,
+                            Err(e) => {
+                                let kept = kept_attempt(Err(error.clone()), Vec::new(), None);
+                                keep_uncommitted(conn, registry, attempt_key, kept).await;
+                                return Err(e);
+                            }
+                        };
+                        forget_kept(conn, was_kept, attempt_key).await;
                         *next_event_id = start_past(*next_event_id, &tail)? + 1;
                         all_new_events.extend(tail);
                         all_new_events.push(failed_event);
@@ -1128,8 +1217,16 @@ pub(super) async fn run_local_activity_inline(
                         None,
                         metrics,
                     )
-                    .await
-                    .inspect_err(|_| keep(Err(error.clone()), Vec::new(), None))?;
+                    .await;
+                    let tail = match tail {
+                        Ok(tail) => tail,
+                        Err(e) => {
+                            let kept = kept_attempt(Err(error.clone()), Vec::new(), None);
+                            keep_uncommitted(conn, registry, attempt_key, kept).await;
+                            return Err(e);
+                        }
+                    };
+                    forget_kept(conn, was_kept, attempt_key).await;
                     *next_event_id = start_past(*next_event_id, &tail)?
                         + i32::try_from(terminal_pair.len())
                             .map_err(|_| HarvestError::Config("event count overflow".into()))?;
@@ -1162,8 +1259,16 @@ pub(super) async fn run_local_activity_inline(
                     registry.payload_codecs(),
                     metrics,
                 )
-                .await
-                .inspect_err(|_| keep(Err(error.clone()), Vec::new(), None))?;
+                .await;
+                let tail = match tail {
+                    Ok(tail) => tail,
+                    Err(e) => {
+                        let kept = kept_attempt(Err(error.clone()), Vec::new(), None);
+                        keep_uncommitted(conn, registry, attempt_key, kept).await;
+                        return Err(e);
+                    }
+                };
+                forget_kept(conn, was_kept, attempt_key).await;
                 *next_event_id = start_past(*next_event_id, &tail)? + 1;
                 let paused = ends_paused(&tail);
                 all_new_events.extend(tail);

@@ -2564,67 +2564,33 @@ pub(super) async fn process_workflow_task(
     // included. The guard also records a transaction that a timeout cancels.
     let persist_timer = PersistTimer::start_decision();
     // Issue #1833: one merged wake per execution, also on the fallback path.
-    let persist_flow = Box::pin(persist_transaction(
-        conn,
-        prepared.exec_id,
-        plain_completion.then_some((task, worker_id)),
-        eager,
-        async |conn, start| {
-            // Issue #2248: the body ends when this guard drops.
-            let _body = PersistBodyEnd;
-            // Issue #2251: in owner mode, the DR generation row and the owner
-            // row come first, before the execution row (ADR 0009 decision 6).
-            crate::replication::assert_decision_fence(conn).await?;
-            // Issue #2252: the rest of this transaction counts as fenced, so
-            // its nested writes send no second fence.
-            let fenced = crate::decision_owner::conn_id(conn);
-            Box::pin(crate::decision_owner::fenced_scope(
-                fenced,
-                crate::notify::coalesced(conn, async |conn| {
-                    let (locked_state, mut completion_reads) = match start {
-                        Some(start) => (start.locked_state, start.completion),
-                        None => (lock_execution_state(conn, exec_uuid).await, None),
-                    };
-                    if park_if_locked_paused(
-                        conn,
-                        locked_state,
-                        task.id,
-                        worker_id,
-                        task.crash_strikes,
-                        task.attempt,
-                        sticky_timeout,
-                    )
-                    .await?
-                    {
-                        // Inline local activities can have appended events already.
-                        record_decision_boundary(
+    // Issue #3228: a savepoint inside the persist transaction holds its
+    // race-loser work in this scope. The work runs only after the commit.
+    let (persist_flow, nested_race_work) =
+        super::timer_lifecycle::after_outer_commit(Box::pin(persist_transaction(
+            conn,
+            prepared.exec_id,
+            plain_completion.then_some((task, worker_id)),
+            eager,
+            async |conn, start| {
+                // Issue #2248: the body ends when this guard drops.
+                let _body = PersistBodyEnd;
+                // Issue #2251: in owner mode, the DR generation row and the owner
+                // row come first, before the execution row (ADR 0009 decision 6).
+                crate::replication::assert_decision_fence(conn).await?;
+                // Issue #2252: the rest of this transaction counts as fenced, so
+                // its nested writes send no second fence.
+                let fenced = crate::decision_owner::conn_id(conn);
+                Box::pin(crate::decision_owner::fenced_scope(
+                    fenced,
+                    crate::notify::coalesced(conn, async |conn| {
+                        let (locked_state, mut completion_reads) = match start {
+                            Some(start) => (start.locked_state, start.completion),
+                            None => (lock_execution_state(conn, exec_uuid).await, None),
+                        };
+                        if park_if_locked_paused(
                             conn,
-                            registry,
-                            prepared.exec_id,
-                            decision_start_event_id,
-                            inline_appends,
-                            true,
-                            worker_id,
-                            build_id,
-                        )
-                        .await?;
-                        return Ok(WorkflowPersistFlow::ParkedPaused);
-                    }
-
-                    // Issue #2079: do not seal a run over a signal it never read.
-                    let signal_can_be_late = match completion_reads.as_mut() {
-                        // Report the error of the read itself. A second read
-                        // in this transaction gives only the aborted error.
-                        Some(reads) => std::mem::replace(&mut reads.signal_pending, Ok(false))?,
-                        None => matches!(
-                            &outcome,
-                            WorkflowOutcome::Completed { .. } | WorkflowOutcome::Failed { .. }
-                        ),
-                    };
-                    if signal_can_be_late
-                        && repend_for_late_signals(
-                            conn,
-                            prepared.exec_id,
+                            locked_state,
                             task.id,
                             worker_id,
                             task.crash_strikes,
@@ -2632,211 +2598,260 @@ pub(super) async fn process_workflow_task(
                             sticky_timeout,
                         )
                         .await?
-                    {
+                        {
+                            // Inline local activities can have appended events already.
+                            record_decision_boundary(
+                                conn,
+                                registry,
+                                prepared.exec_id,
+                                decision_start_event_id,
+                                inline_appends,
+                                true,
+                                worker_id,
+                                build_id,
+                            )
+                            .await?;
+                            return Ok(WorkflowPersistFlow::ParkedPaused);
+                        }
+
+                        // Issue #2079: do not seal a run over a signal it never read.
+                        let signal_can_be_late = match completion_reads.as_mut() {
+                            // Report the error of the read itself. A second read
+                            // in this transaction gives only the aborted error.
+                            Some(reads) => std::mem::replace(&mut reads.signal_pending, Ok(false))?,
+                            None => matches!(
+                                &outcome,
+                                WorkflowOutcome::Completed { .. } | WorkflowOutcome::Failed { .. }
+                            ),
+                        };
+                        if signal_can_be_late
+                            && repend_for_late_signals(
+                                conn,
+                                prepared.exec_id,
+                                task.id,
+                                worker_id,
+                                task.crash_strikes,
+                                task.attempt,
+                                sticky_timeout,
+                            )
+                            .await?
+                        {
+                            record_decision_boundary(
+                                conn,
+                                registry,
+                                prepared.exec_id,
+                                decision_start_event_id,
+                                inline_appends,
+                                true,
+                                worker_id,
+                                build_id,
+                            )
+                            .await?;
+                            return Ok(WorkflowPersistFlow::RependedForSignals);
+                        }
+
+                        // Issue #1833: the boundary follows only rows this decision
+                        // writes. The execution row is locked now, and every history
+                        // writer takes that lock. So a row past this id is this
+                        // transaction's own. A row another writer committed after the
+                        // decision start does not count. Inline steps wrote before
+                        // the lock, so they keep the decision start.
+                        let boundary_floor =
+                            if inline_appends || !registry.history_policy().decision_boundaries() {
+                                decision_start_event_id
+                            } else {
+                                store::next_event_id_for(conn, prepared.exec_id).await?
+                            };
+
+                        // Issue #603: this cycle replayed cleanly (the ND gate above
+                        // did not fire). If the execution was previously blocked on
+                        // replay non-determinism, the offending build has been rolled
+                        // back or fixed. So clear the block marker atomically with the
+                        // persisted outcome of the recovered cycle. The guard is
+                        // `was_nd_blocked`, captured *before* the in-memory mutation
+                        // above. It does not re-read `execution_ref.nd_blocked_at`,
+                        // which is already `None` here. So never-blocked executions
+                        // still pay nothing, and a previously-blocked one still gets
+                        // its DB row cleared.
+                        if was_nd_blocked {
+                            clear_nd_block(conn, persistence.exec_id).await?;
+                        }
+
+                        let mut pending_cancel_metrics = Vec::new();
+                        if let Some(reason) = &deferred_cancel_ends_run {
+                            // The cycle's commands persist as for a terminal cycle:
+                            // update results, race-loser teardown, detached children,
+                            // search attributes, details, logs and progress. The run
+                            // then ends cancelled instead of with its outcome.
+                            let mut redirected = false;
+                            let (_, deferred_checks, race_after_commit) =
+                                persist_terminal_outcome_commands(
+                                    conn,
+                                    registry,
+                                    execution_ref,
+                                    persistence,
+                                    outcome,
+                                    &pending_cmds,
+                                    &recorded_dispatches,
+                                    &execute_span,
+                                    &mut pending_cancel_metrics,
+                                    &mut redirected,
+                                    resolved_router.as_ref(),
+                                    TerminalSeal::DeferredCancel(reason),
+                                )
+                                .await?;
+                            return Ok(WorkflowPersistFlow::Persisted {
+                                retry_scheduled: false,
+                                deferred_checks,
+                                race_after_commit,
+                                pending_cancel_metrics,
+                                continue_as_new_redirected_to_failure: false,
+                                deferred_cancel_ended_run: true,
+                            });
+                        }
+                        // Issue #1161: `false` unless the ContinuedAsNew outcome below
+                        // (reached via either branch) redirects to a terminal failure —
+                        // see `persist_workflow_outcome`'s parameter doc.
+                        let mut continue_as_new_redirected_to_failure = false;
+                        let (retry_scheduled, mut deferred_checks, mut race_after_commit) =
+                            if let Some(reads) = completion_reads
+                                && let WorkflowOutcome::Completed { output, .. } = outcome
+                            {
+                                persist_plain_completion(
+                                    conn,
+                                    task,
+                                    prepared.exec_id,
+                                    &execution_ref.workflow_name,
+                                    persistence.next_event_id,
+                                    worker_id,
+                                    output,
+                                    Some(registry.telemetry().metrics.as_ref()),
+                                    registry.payload_codecs(),
+                                    &mut pending_cancel_metrics,
+                                    reads,
+                                )
+                                .await?;
+                                let check = crate::execution::DeferredCheck::new(
+                                    prepared.exec_id,
+                                    execution_ref.workflow_name.clone(),
+                                );
+                                (
+                                    false,
+                                    vec![check],
+                                    super::timer_lifecycle::RaceLoserAfterCommit::default(),
+                                )
+                            } else if is_terminal_with_commands {
+                                persist_terminal_outcome_commands(
+                                    conn,
+                                    registry,
+                                    execution_ref,
+                                    persistence,
+                                    outcome,
+                                    &pending_cmds,
+                                    &recorded_dispatches,
+                                    &execute_span,
+                                    &mut pending_cancel_metrics,
+                                    &mut continue_as_new_redirected_to_failure,
+                                    resolved_router.as_ref(),
+                                    TerminalSeal::Outcome,
+                                )
+                                .await?
+                            } else {
+                                let (retry_scheduled, deferred_checks) = persist_workflow_outcome(
+                                    conn,
+                                    registry,
+                                    execution_ref,
+                                    persistence,
+                                    outcome,
+                                    &execute_span,
+                                    false,
+                                    // Issue #678: carries any external-op terminal
+                                    // resolved inline this cycle into the Suspended arm
+                                    // so a mixed timer + external op self-wakes.
+                                    resolved_inline_external,
+                                    &mut pending_cancel_metrics,
+                                    &mut continue_as_new_redirected_to_failure,
+                                    resolved_router.as_ref(),
+                                    // This path never computes an abandoned-dispatch
+                                    // decision ahead of time (`is_terminal_with_commands`
+                                    // is false here), so the arm resolves its own verdict.
+                                    None,
+                                )
+                                .await?;
+                                (
+                                    retry_scheduled,
+                                    deferred_checks,
+                                    super::timer_lifecycle::RaceLoserAfterCommit::default(),
+                                )
+                            };
                         record_decision_boundary(
                             conn,
                             registry,
                             prepared.exec_id,
-                            decision_start_event_id,
-                            inline_appends,
-                            true,
+                            boundary_floor,
+                            decision_appends,
+                            stays_running,
                             worker_id,
                             build_id,
                         )
                         .await?;
-                        return Ok(WorkflowPersistFlow::RependedForSignals);
-                    }
-
-                    // Issue #1833: the boundary follows only rows this decision
-                    // writes. The execution row is locked now, and every history
-                    // writer takes that lock. So a row past this id is this
-                    // transaction's own. A row another writer committed after the
-                    // decision start does not count. Inline steps wrote before
-                    // the lock, so they keep the decision start.
-                    let boundary_floor =
-                        if inline_appends || !registry.history_policy().decision_boundaries() {
-                            decision_start_event_id
-                        } else {
-                            store::next_event_id_for(conn, prepared.exec_id).await?
-                        };
-
-                    // Issue #603: this cycle replayed cleanly (the ND gate above
-                    // did not fire). If the execution was previously blocked on
-                    // replay non-determinism, the offending build has been rolled
-                    // back or fixed. So clear the block marker atomically with the
-                    // persisted outcome of the recovered cycle. The guard is
-                    // `was_nd_blocked`, captured *before* the in-memory mutation
-                    // above. It does not re-read `execution_ref.nd_blocked_at`,
-                    // which is already `None` here. So never-blocked executions
-                    // still pay nothing, and a previously-blocked one still gets
-                    // its DB row cleared.
-                    if was_nd_blocked {
-                        clear_nd_block(conn, persistence.exec_id).await?;
-                    }
-
-                    let mut pending_cancel_metrics = Vec::new();
-                    if let Some(reason) = &deferred_cancel_ends_run {
-                        // The cycle's commands persist as for a terminal cycle:
-                        // update results, race-loser teardown, detached children,
-                        // search attributes, details, logs and progress. The run
-                        // then ends cancelled instead of with its outcome.
-                        let mut redirected = false;
-                        let (_, deferred_checks, race_deferred_triggers) =
-                            persist_terminal_outcome_commands(
-                                conn,
-                                registry,
-                                execution_ref,
-                                persistence,
-                                outcome,
-                                &pending_cmds,
-                                &recorded_dispatches,
-                                &execute_span,
-                                &mut pending_cancel_metrics,
-                                &mut redirected,
-                                resolved_router.as_ref(),
-                                TerminalSeal::DeferredCancel(reason),
-                            )
-                            .await?;
-                        return Ok(WorkflowPersistFlow::Persisted {
-                            retry_scheduled: false,
-                            deferred_checks,
-                            race_deferred_triggers,
-                            pending_cancel_metrics,
-                            continue_as_new_redirected_to_failure: false,
-                            deferred_cancel_ended_run: true,
-                        });
-                    }
-                    // Issue #1161: `false` unless the ContinuedAsNew outcome below
-                    // (reached via either branch) redirects to a terminal failure —
-                    // see `persist_workflow_outcome`'s parameter doc.
-                    let mut continue_as_new_redirected_to_failure = false;
-                    let (retry_scheduled, mut deferred_checks, mut race_deferred_triggers) =
-                        if let Some(reads) = completion_reads
-                            && let WorkflowOutcome::Completed { output, .. } = outcome
+                        // Issue #1984: a cancel is pending. When no block is open after
+                        // this cycle, cancel the run in this same transaction.
+                        let mut deferred_cancel_ended_run = false;
+                        if check_deferred_cancel
+                            && let Some((_, starts, checks, terminal_metric)) =
+                                crate::execution::complete_deferred_cancel(
+                                    conn,
+                                    prepared.exec_id,
+                                    &block_markers,
+                                    Some(telemetry.metrics.as_ref()),
+                                )
+                                .await?
                         {
-                            persist_plain_completion(
-                                conn,
-                                task,
-                                prepared.exec_id,
-                                &execution_ref.workflow_name,
-                                persistence.next_event_id,
-                                worker_id,
-                                output,
-                                Some(registry.telemetry().metrics.as_ref()),
-                                registry.payload_codecs(),
-                                &mut pending_cancel_metrics,
-                                reads,
-                            )
-                            .await?;
-                            let check = crate::execution::DeferredCheck::new(
-                                prepared.exec_id,
-                                execution_ref.workflow_name.clone(),
-                            );
-                            (false, vec![check], Vec::new())
-                        } else if is_terminal_with_commands {
-                            persist_terminal_outcome_commands(
-                                conn,
-                                registry,
-                                execution_ref,
-                                persistence,
-                                outcome,
-                                &pending_cmds,
-                                &recorded_dispatches,
-                                &execute_span,
-                                &mut pending_cancel_metrics,
-                                &mut continue_as_new_redirected_to_failure,
-                                resolved_router.as_ref(),
-                                TerminalSeal::Outcome,
-                            )
-                            .await?
-                        } else {
-                            let (retry_scheduled, deferred_checks) = persist_workflow_outcome(
-                                conn,
-                                registry,
-                                execution_ref,
-                                persistence,
-                                outcome,
-                                &execute_span,
-                                false,
-                                // Issue #678: carries any external-op terminal
-                                // resolved inline this cycle into the Suspended arm
-                                // so a mixed timer + external op self-wakes.
-                                resolved_inline_external,
-                                &mut pending_cancel_metrics,
-                                &mut continue_as_new_redirected_to_failure,
-                                resolved_router.as_ref(),
-                                // This path never computes an abandoned-dispatch
-                                // decision ahead of time (`is_terminal_with_commands`
-                                // is false here), so the arm resolves its own verdict.
-                                None,
-                            )
-                            .await?;
-                            (retry_scheduled, deferred_checks, Vec::new())
-                        };
-                    record_decision_boundary(
-                        conn,
-                        registry,
-                        prepared.exec_id,
-                        boundary_floor,
-                        decision_appends,
-                        stays_running,
-                        worker_id,
-                        build_id,
-                    )
-                    .await?;
-                    // Issue #1984: a cancel is pending. When no block is open after
-                    // this cycle, cancel the run in this same transaction.
-                    let mut deferred_cancel_ended_run = false;
-                    if check_deferred_cancel
-                        && let Some((_, starts, checks, terminal_metric)) =
-                            crate::execution::complete_deferred_cancel(
-                                conn,
-                                prepared.exec_id,
-                                &block_markers,
-                                Some(telemetry.metrics.as_ref()),
-                            )
-                            .await?
-                    {
-                        deferred_cancel_ended_run = true;
-                        race_deferred_triggers.extend(starts);
-                        deferred_checks.extend(checks);
-                        if let Some((workflow_name, queue_name)) = terminal_metric {
-                            pending_cancel_metrics.push(
-                                crate::execution::StartCancelledRun::terminated(
-                                    workflow_name,
-                                    queue_name,
-                                ),
-                            );
+                            deferred_cancel_ended_run = true;
+                            race_after_commit.starts.extend(starts);
+                            deferred_checks.extend(checks);
+                            if let Some((workflow_name, queue_name)) = terminal_metric {
+                                pending_cancel_metrics.push(
+                                    crate::execution::StartCancelledRun::terminated(
+                                        workflow_name,
+                                        queue_name,
+                                    ),
+                                );
+                            }
                         }
-                    }
-                    // Chaos: kill/delay inside the persist transaction, after the outcome
-                    // is written but before the outer commit. This is the #367 window: the
-                    // worker dies after claim, before the terminal is durable. A kill
-                    // (owned conn in the reproducer's spawned task) rolls the persist
-                    // back, leaving the task RUNNING with a dead worker (AC4).
-                    crate::chaos_point!(WORKER_PERSIST_BEFORE_COMMIT);
-                    Ok(WorkflowPersistFlow::Persisted {
-                        retry_scheduled,
-                        deferred_checks,
-                        race_deferred_triggers,
-                        pending_cancel_metrics,
-                        continue_as_new_redirected_to_failure,
-                        deferred_cancel_ended_run,
-                    })
-                }),
-            ))
-            .await
-        },
-    ))
-    .await;
+                        // Chaos: kill/delay inside the persist transaction, after the outcome
+                        // is written but before the outer commit. This is the #367 window: the
+                        // worker dies after claim, before the terminal is durable. A kill
+                        // (owned conn in the reproducer's spawned task) rolls the persist
+                        // back, leaving the task RUNNING with a dead worker (AC4).
+                        crate::chaos_point!(WORKER_PERSIST_BEFORE_COMMIT);
+                        Ok(WorkflowPersistFlow::Persisted {
+                            retry_scheduled,
+                            deferred_checks,
+                            race_after_commit,
+                            pending_cancel_metrics,
+                            continue_as_new_redirected_to_failure,
+                            deferred_cancel_ended_run,
+                        })
+                    }),
+                ))
+                .await
+            },
+        )))
+        .await;
     drop(persist_timer);
     // execute_span is moved into and dropped by the transaction closure above,
     // closing the OTel span after all producer spans have been emitted as its
     // children.
 
     match persist_flow {
-        Ok(WorkflowPersistFlow::ParkedPaused) => return Ok(()),
+        Ok(WorkflowPersistFlow::ParkedPaused) => {
+            nested_race_work.run(registry);
+            return Ok(());
+        }
         Ok(WorkflowPersistFlow::RependedForSignals) => {
+            nested_race_work.run(registry);
             // A handler panic marked the cycle failed. The run goes on.
             cycle_failure.discarded();
             return Ok(());
@@ -2844,7 +2859,7 @@ pub(super) async fn process_workflow_task(
         Ok(WorkflowPersistFlow::Persisted {
             retry_scheduled,
             deferred_checks,
-            race_deferred_triggers,
+            mut race_after_commit,
             pending_cancel_metrics,
             continue_as_new_redirected_to_failure,
             deferred_cancel_ended_run,
@@ -2874,6 +2889,16 @@ pub(super) async fn process_workflow_task(
             if pending_workflow_metrics.status == WorkflowStatus::Failed {
                 cycle_failure.failed_terminally();
             }
+
+            // Issue #3228: the race-loser metrics of this cycle, emitted
+            // with no `.await` since the commit, for the reason below. The
+            // starts wait for the dispatch flush further down.
+            race_after_commit.merge(nested_race_work);
+            let super::timer_lifecycle::RaceLoserAfterCommit {
+                starts: race_loser_starts,
+                metrics: race_loser_metrics,
+            } = race_after_commit;
+            race_loser_metrics.emit(registry);
 
             // Issue #1348: call this first in the arm. No `.await` sits
             // between it and the persist commit above. Every later step in
@@ -2936,7 +2961,7 @@ pub(super) async fn process_workflow_task(
             // comment of apply_race_loser_cancellations). A spawn inside the
             // transaction closure could start a trigger workflow for a cancellation
             // that a later error in that same transaction rolls back.
-            for start in race_deferred_triggers {
+            for start in race_loser_starts {
                 start.spawn();
             }
 

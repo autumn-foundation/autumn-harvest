@@ -1866,6 +1866,9 @@ a `JSONB` column has no row here. Each clear column has a reason.
 | `harvest_schedules.retry_policy` | Clear | Engine configuration, not payload. |
 | `harvest_schedule_overrides.workflow_fields` | Clear | Operator schedule settings of a code-declared workflow schedule (#2386): cadence, policies and caps. The run input is in `workflow_input`, not here. |
 | `harvest_schedule_overrides.workflow_input` | Covered | The operator input of a code-declared workflow schedule (#2412). The override API encodes it, and the scheduler decodes it before it converges the schedule row. A cell that does not decode holds back its own schedule only. A new input or a clear replaces it with no decode. A cell stored while column encoding was off stays in clear until the next PATCH. |
+| `harvest_kept_local_results.output` | Covered | The output of a local body whose attempt did not commit. The worker encodes it as a history payload, and the next claim decodes it before the append. The append deletes the row. PII erasure deletes the rows of the run. |
+| `harvest_kept_local_results.error` | Clear | The error text of a failed local body, in the same form as the `error` field of `LocalActivityFailed`. |
+| `harvest_kept_local_results.llm_calls` | Clear | Model names and token counts, as the LLM ledger stores them. |
 | `harvest_agent_overlays.body` | Clear | An agent profile overlay (#2371): prompt text, bounds and a model name. `BYTEA`, not `JSONB`. A run reads it as configuration. Do not put secrets or PII in an overlay. |
 | `harvest_signals.payload` | Covered | The signal payload. Signal ingest decodes it before it records `SignalReceived`. |
 | `harvest_entity_state.snapshot` | Covered | The latest keyed-entity state (#2259). A trigger copies the encoded value of the snapshot event, so it holds the same envelope. Entity reads decode it. Erasure tombstones it. |

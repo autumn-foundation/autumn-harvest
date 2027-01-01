@@ -634,7 +634,9 @@ async fn a_race_loser_cancel_records_the_terminal_of_a_cascaded_grandchild() {
         &registry,
     )
     .await
-    .expect("cancel the losing child");
+    .expect("cancel the losing child")
+    .after_commit
+    .finish(&registry);
 
     assert_eq!(state_of(&mut conn, grandchild).await, "FAILED");
     assert_eq!(

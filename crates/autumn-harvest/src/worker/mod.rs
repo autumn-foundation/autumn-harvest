@@ -43,7 +43,8 @@ mod fleet;
 mod gauge_samplers;
 mod history_cap;
 mod keeper;
-mod kept_local;
+#[doc(hidden)] // exposed for the integration tests; not a stable API
+pub mod kept_local;
 mod local_activity;
 mod monitoring;
 mod outcome;
@@ -158,7 +159,9 @@ pub(crate) use terminal_persist::nd_search_attrs_clear_patch;
 pub use terminal_persist::{
     check_paused_and_park, persist_workflow_completion, persist_workflow_failure,
 };
-pub use timer_lifecycle::apply_race_loser_cancellations;
+pub use timer_lifecycle::{
+    RaceLoserAfterCommit, RaceLoserCancellations, RaceLoserMetrics, apply_race_loser_cancellations,
+};
 pub use wake_ingest::{
     ingest_due_timers_and_signals, ingest_wake_events_or_requeue,
     requeue_workflow_task_after_event_id_conflict,

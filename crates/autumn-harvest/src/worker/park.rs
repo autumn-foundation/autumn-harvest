@@ -78,21 +78,20 @@ pub(super) async fn persist_signal_wait_park(
                 .await?;
             detached_spawns.persist(conn, commands).await?;
             let mut race_next_event_id = next_event_id.saturating_add(events_len);
-            let (deferred, _race_loser_events) = apply_race_loser_cancellations(
+            let deferred = apply_race_loser_cancellations(
                 conn,
                 exec_id,
                 commands,
                 &mut race_next_event_id,
                 registry,
             )
-            .await?;
+            .await?
+            .after_commit;
             let had_wake_requested = queue::park_workflow_task(conn, task_id, sticky).await?;
             Ok((deferred, had_wake_requested))
         }))
         .await?;
-    for start in deferred {
-        start.spawn();
-    }
+    deferred.finish(registry);
 
     if had_wake_requested {
         queue::wake_workflow_task(conn, exec_id).await?;
@@ -319,7 +318,7 @@ pub(super) async fn persist_mutex_acquire_park(
 
     let (deferred, park_outcome) = conn
         .transaction::<(
-            Vec<crate::completion_trigger::DeferredTriggerStart>,
+            super::timer_lifecycle::RaceLoserAfterCommit,
             MutexParkOutcome,
         ), HarvestError, _>(async |conn| {
             // Issue #2251: the owner fence comes first.
@@ -336,14 +335,15 @@ pub(super) async fn persist_mutex_acquire_park(
                 .await?;
             detached_spawns.persist(conn, commands).await?;
             let mut race_next_event_id = next_event_id.saturating_add(events_len);
-            let (deferred, _race_loser_events) = apply_race_loser_cancellations(
+            let deferred = apply_race_loser_cancellations(
                 conn,
                 exec_id,
                 commands,
                 &mut race_next_event_id,
                 registry,
             )
-            .await?;
+            .await?
+            .after_commit;
 
             let outcome = crate::mutex::try_grant_or_enqueue(conn, &key, exec_id, ttl).await?;
             let park_outcome = match outcome {
@@ -388,9 +388,7 @@ pub(super) async fn persist_mutex_acquire_park(
         })
         .await?;
 
-    for start in deferred {
-        start.spawn();
-    }
+    deferred.finish(registry);
 
     match park_outcome {
         MutexParkOutcome::Granted { wait_secs, depth } => {
@@ -480,9 +478,10 @@ pub(super) async fn persist_activity_wait_park(
         let has_terminal = any_activity_wait_already_resolved(&history.events, activity_ids);
 
         let mut next_event_id = history.next_event_id;
-        let (deferred, _race_loser_events) =
+        let deferred =
             apply_race_loser_cancellations(conn, exec_id, commands, &mut next_event_id, registry)
-                .await?;
+                .await?
+                .after_commit;
 
         // `had_wake_requested` closes the residual race window that
         // `has_terminal` cannot cover (PR #901). An already-scheduled activity
@@ -498,9 +497,7 @@ pub(super) async fn persist_activity_wait_park(
     }))
     .await?;
 
-    for start in deferred {
-        start.spawn();
-    }
+    deferred.finish(registry);
     Ok(())
 }
 

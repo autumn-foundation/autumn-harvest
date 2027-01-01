@@ -11,6 +11,7 @@ use crate::{queue, store};
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 /// Resolve the `WorkflowCommand::CancelRaceLosers` bookkeeping commands in
 /// `commands` (issue #600).
@@ -21,17 +22,20 @@ use std::collections::HashSet;
 /// inside its own `conn.transaction`. So a crash between the two can never
 /// leak a row.
 ///
-/// Records the same telemetry as a normal terminal outcome. A cancelled loser
-/// activity gets the `harvest.activity.*` trio. It follows the circuit-breaker
-/// short-circuit convention of `duration_secs = 0.0` and `workflow_type = ""`
-/// when the activity never ran. A cancelled loser child workflow gets
-/// `harvest.workflow.terminal{outcome="cancelled"}`.
+/// Collects the same telemetry as a normal terminal outcome. A cancelled
+/// loser activity gets the `harvest.activity.*` trio. It follows the
+/// circuit-breaker short-circuit convention of `duration_secs = 0.0` and
+/// `workflow_type = ""` when the activity never ran. A cancelled loser child
+/// workflow gets `harvest.workflow.terminal{outcome="cancelled"}`.
 ///
-/// Returns the child-cancellation `DeferredTriggerStart`s that the caller
-/// must spawn **after** its outer transaction commits. This mirrors the
-/// external-cancel delivery pattern of issue #492. Never spawn them before,
-/// so a rolled-back cancellation cannot have already started trigger
-/// workflows. The second vector holds every event that this call appended.
+/// Returns a [`RaceLoserCancellations`]. Its `after_commit` part holds the
+/// child-cancellation `DeferredTriggerStart`s and the metrics above. The
+/// caller runs it **after** its outer transaction commits. This mirrors the
+/// external-cancel delivery pattern of issue #492. A rolled-back
+/// cancellation then cannot have started trigger workflows, and it records
+/// no metric (issue #3228). A retry cancels the same losers again, so a
+/// metric recorded before the commit counts them twice. Its `events` part
+/// holds every event that this call appended.
 ///
 /// # Errors
 ///
@@ -46,11 +50,7 @@ pub async fn apply_race_loser_cancellations(
     commands: &[WorkflowCommand],
     next_event_id: &mut i32,
     registry: &HandlerRegistry,
-) -> HarvestResult<(
-    Vec<crate::completion_trigger::DeferredTriggerStart>,
-    Vec<WorkflowEvent>,
-)> {
-    let mut deferred = Vec::new();
+) -> HarvestResult<RaceLoserCancellations> {
     let mut synthetic_events = Vec::new();
     // Issue #1247: events a child-loser cancellation already appended
     // inline. See the `total_child_events_appended` reload below. Kept
@@ -63,15 +63,9 @@ pub async fn apply_race_loser_cancellations(
     // Issue #1247: entry-point cursor for the single post-loop reload
     // below, and the metrics that reload's success gates.
     let function_entry_next_event_id = *next_event_id;
-    let mut child_terminal_metrics: Vec<(String, String)> = Vec::new();
-    // Issue #1247: same deferral as `child_terminal_metrics`, for the
-    // activity-loser trio below. The post-loop reload and the final append
-    // can fail, and these metrics have no undo either.
-    let mut activity_loser_metrics: Vec<(String, String)> = Vec::new();
-    // The checks of the cancel of each losing child. A check for a detached
-    // grandchild that the cascade of that cancel closed carries its terminal.
-    // The terminals take the same deferral as `child_terminal_metrics`.
-    let mut cascade: Vec<crate::execution::DeferredCheck> = Vec::new();
+    // Issues #1247, #3228: a metric has no undo, so the caller emits these
+    // after its outer commit. See `RaceLoserMetrics`.
+    let mut after_commit = RaceLoserAfterCommit::default();
 
     // A replay emits the teardown of each past race again. One delete for a
     // group of them keeps a decision at one round trip, not one per race.
@@ -104,7 +98,10 @@ pub async fn apply_race_loser_cancellations(
                 // Recording the metric trio now would survive that
                 // rollback and double-count on the retry that re-cancels
                 // the same activity.
-                activity_loser_metrics.push((activity_name, queue_name));
+                after_commit
+                    .metrics
+                    .activities
+                    .push((activity_name, queue_name));
             }
         }
 
@@ -155,8 +152,8 @@ pub async fn apply_race_loser_cancellations(
             .await
             {
                 Ok((_, mut starts, checks, terminal_metric)) => {
-                    deferred.append(&mut starts);
-                    cascade.extend(checks);
+                    after_commit.starts.append(&mut starts);
+                    after_commit.metrics.cascade.extend(checks);
                     if let Some((child_workflow_name, queue_name)) = terminal_metric {
                         // Issue #1247: defer the metric past the reload
                         // below. `emit_workflow_terminal` has no undo.
@@ -164,7 +161,8 @@ pub async fn apply_race_loser_cancellations(
                         // read, would survive a reload failure. The reload
                         // failure rolls back this whole transaction,
                         // cancellation included.
-                        child_terminal_metrics.push((child_workflow_name, queue_name));
+                        let pair = (child_workflow_name, queue_name);
+                        after_commit.metrics.children.push(pair);
                         // A race child is always an *awaited* child of this very execution
                         // (parent_id = exec_id, parent_close_policy = None). So a genuine
                         // (newly-cancelled) cancellation here runs
@@ -228,20 +226,151 @@ pub async fn apply_race_loser_cancellations(
         *next_event_id = next_event_id.saturating_add(i32::try_from(inserted).unwrap_or(0));
     }
 
-    // Issue #1787: the append above is the last step that can fail here. A
-    // unique violation on it rolls back and re-drives the task, and the
-    // re-drive cancels the same losers again. Emit only now, so a failed
-    // attempt records nothing.
-    let losers = (&child_terminal_metrics[..], &activity_loser_metrics[..]);
-    emit_race_loser_metrics(registry, losers, &cascade);
-
     // Issue #1247: return every event this call durably appended. Child
     // terminals come first — appended inline, mid-loop, so they hold the
     // lower ids — then the batched activity terminals just above. A caller
     // re-driving the workflow in-process this same cycle can then extend
     // its in-memory history with them before doing so.
     child_terminal_events.extend(synthetic_events);
-    Ok((deferred, child_terminal_events))
+    Ok(RaceLoserCancellations {
+        after_commit,
+        events: child_terminal_events,
+    })
+}
+
+/// The result of [`apply_race_loser_cancellations`].
+#[doc(hidden)] // exposed for the integration tests; not a stable API
+#[derive(Debug)]
+#[must_use = "run `after_commit` after the outer transaction commits"]
+pub struct RaceLoserCancellations {
+    /// The work that waits for the outer commit.
+    pub after_commit: RaceLoserAfterCommit,
+    /// Every event that the call appended, in history order.
+    pub events: Vec<WorkflowEvent>,
+}
+
+/// The work of a race-loser step that waits for the outer commit.
+#[doc(hidden)] // exposed for the integration tests; not a stable API
+#[derive(Debug, Default)]
+#[must_use = "call `finish` after the outer transaction commits"]
+pub struct RaceLoserAfterCommit {
+    /// The completion-trigger starts of the cancelled children.
+    pub starts: Vec<crate::completion_trigger::DeferredTriggerStart>,
+    /// The terminal metrics of the cancelled losers.
+    pub metrics: RaceLoserMetrics,
+}
+
+impl RaceLoserAfterCommit {
+    /// Emit the metrics, then spawn the starts, now.
+    ///
+    /// Call this only after the outermost transaction commits.
+    pub fn run(self, registry: &HandlerRegistry) {
+        self.metrics.emit(registry);
+        for start in self.starts {
+            start.spawn();
+        }
+    }
+
+    /// Run the work after the transaction that holds it commits.
+    ///
+    /// Call this after the caller's own transaction commits. That
+    /// transaction can be a savepoint inside the persist transaction of a
+    /// workflow task. Then an [`after_outer_commit`] scope is active, and
+    /// this call puts the work in it. The workflow task runs the work after
+    /// its commit, or drops it on a rollback. With no scope, this call runs
+    /// the work now.
+    pub fn finish(self, registry: &HandlerRegistry) {
+        match AFTER_OUTER_COMMIT.try_with(Arc::clone) {
+            Ok(held) => lock(&held).merge(self),
+            Err(_) => self.run(registry),
+        }
+    }
+
+    /// Add the work of another step.
+    pub fn merge(&mut self, other: Self) {
+        self.starts.extend(other.starts);
+        self.metrics.merge(other.metrics);
+    }
+}
+
+tokio::task_local! {
+    /// The race-loser work that waits for the persist transaction of the
+    /// current workflow task.
+    static AFTER_OUTER_COMMIT: Arc<Mutex<RaceLoserAfterCommit>>;
+}
+
+fn lock(held: &Mutex<RaceLoserAfterCommit>) -> std::sync::MutexGuard<'_, RaceLoserAfterCommit> {
+    held.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Run `f` with a scope that holds the race-loser work of its savepoints.
+///
+/// Returns the output of `f` and the work that [`RaceLoserAfterCommit::finish`]
+/// put in the scope. The caller runs the work only when the transaction in
+/// `f` commits (issue #3228). The scope does not nest. When one is already
+/// active, `f` uses it and the returned work is empty.
+pub(super) async fn after_outer_commit<F: std::future::Future>(
+    f: F,
+) -> (F::Output, RaceLoserAfterCommit) {
+    if AFTER_OUTER_COMMIT.try_with(|_| ()).is_ok() {
+        return (f.await, RaceLoserAfterCommit::default());
+    }
+    let held = Arc::new(Mutex::new(RaceLoserAfterCommit::default()));
+    let output = AFTER_OUTER_COMMIT.scope(Arc::clone(&held), f).await;
+    let work = std::mem::take(&mut *lock(&held));
+    (output, work)
+}
+
+/// The terminal metrics of the losers that one race-loser step cancelled.
+///
+/// A rollback undoes the cancellations but not a metric. So the caller emits
+/// these only after its outer transaction commits (issue #3228).
+#[doc(hidden)] // exposed for the integration tests; not a stable API
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[must_use = "emit the metrics after the outer transaction commits"]
+pub struct RaceLoserMetrics {
+    /// The `(workflow, queue)` pair of each losing child.
+    children: Vec<(String, String)>,
+    /// The `(activity, queue)` pair of each losing activity.
+    activities: Vec<(String, String)>,
+    /// The cancel checks of the losing children. A check of a detached
+    /// grandchild that the cascade closed carries its terminal.
+    cascade: Vec<crate::execution::DeferredCheck>,
+}
+
+impl RaceLoserMetrics {
+    /// `true` when the step cancelled no loser that records a metric.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.children.is_empty()
+            && self.activities.is_empty()
+            && self
+                .cascade
+                .iter()
+                .all(|check| check.cascade_terminal.is_none())
+    }
+
+    /// Add the metrics of another step.
+    pub fn merge(&mut self, other: Self) {
+        self.children.extend(other.children);
+        self.activities.extend(other.activities);
+        self.cascade.extend(other.cascade);
+    }
+
+    /// Emit the child-cancellation and activity-loser metrics (issues
+    /// #1247, #1787), and the terminal of each grandchild that the cascade
+    /// of a losing child closed.
+    ///
+    /// Call this only after the outer transaction commits.
+    pub fn emit(self, registry: &HandlerRegistry) {
+        let metrics: &(dyn crate::telemetry::MetricsRecorder + Send + Sync) =
+            registry.telemetry().metrics.as_ref();
+        crate::telemetry::emit_race_loser_metrics(metrics, &self.children, &self.activities);
+        for check in &self.cascade {
+            check.emit_cascade_terminal(Some(metrics));
+        }
+    }
 }
 
 /// The terminal of a losing activity that this cycle cancelled.
@@ -290,35 +419,6 @@ async fn reload_race_loser_events(
         child_terminal_events.extend_from_slice(&history.events[start..]);
     }
     Ok(child_terminal_events)
-}
-
-/// The `(workflow, queue)` pairs of the losing children, then of the losing
-/// activities.
-type LoserMetrics<'a> = (&'a [(String, String)], &'a [(String, String)]);
-
-/// Emit the child-cancellation and activity-loser metrics that
-/// `apply_race_loser_cancellations` deferred (issues #1247, #1787).
-///
-/// The caller runs this after its last fallible step. A failure before
-/// that point rolls back the transaction with no metric recorded.
-///
-/// It also records the terminal of each grandchild that the cascade of a
-/// losing child closed.
-fn emit_race_loser_metrics(
-    registry: &HandlerRegistry,
-    (child_terminal_metrics, activity_loser_metrics): LoserMetrics<'_>,
-    cascade_checks: &[crate::execution::DeferredCheck],
-) {
-    let metrics: &(dyn crate::telemetry::MetricsRecorder + Send + Sync) =
-        registry.telemetry().metrics.as_ref();
-    crate::telemetry::emit_race_loser_metrics(
-        metrics,
-        child_terminal_metrics,
-        activity_loser_metrics,
-    );
-    for check in cascade_checks {
-        check.emit_cascade_terminal(Some(metrics));
-    }
 }
 
 /// Detect a same-batch collision between a LIVE cancellable arm and a classic
@@ -780,4 +880,103 @@ pub(super) async fn delete_local_activity_cancelled_timers(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts the activity attempts that the metrics record.
+    #[derive(Default)]
+    struct Attempts(AtomicUsize);
+
+    impl crate::telemetry::MetricsRecorder for Attempts {
+        fn record_activity_attempt(
+            &self,
+            _activity_name: &str,
+            _queue: &str,
+            _outcome: crate::telemetry::ActivityStatus,
+        ) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counted() -> (Arc<Attempts>, HandlerRegistry) {
+        let attempts = Arc::new(Attempts::default());
+        let telemetry = Arc::new(
+            crate::telemetry::TelemetryConfig::builder()
+                .metrics(Arc::clone(&attempts) as Arc<dyn crate::telemetry::MetricsRecorder>)
+                .build(),
+        );
+        let registry = HandlerRegistry::with_state_and_telemetry(
+            vec![],
+            vec![],
+            crate::context::empty_shared_state(),
+            telemetry,
+        );
+        (attempts, registry)
+    }
+
+    fn one_loser() -> RaceLoserAfterCommit {
+        RaceLoserAfterCommit {
+            starts: Vec::new(),
+            metrics: RaceLoserMetrics {
+                children: Vec::new(),
+                activities: vec![("loser".to_string(), "default".to_string())],
+                cascade: Vec::new(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_with_no_scope_emits_now() {
+        let (attempts, registry) = counted();
+        one_loser().finish(&registry);
+        assert_eq!(attempts.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn finish_inside_a_scope_waits_for_the_outer_commit() {
+        let (attempts, registry) = counted();
+        let ((), held) = after_outer_commit(async {
+            one_loser().finish(&registry);
+            one_loser().finish(&registry);
+        })
+        .await;
+        assert_eq!(
+            attempts.0.load(Ordering::SeqCst),
+            0,
+            "a savepoint inside the outer transaction emits nothing"
+        );
+        assert!(!held.metrics.is_empty());
+
+        held.run(&registry);
+        assert_eq!(attempts.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_scope_records_nothing() {
+        let (attempts, registry) = counted();
+        let ((), held) = after_outer_commit(async { one_loser().finish(&registry) }).await;
+        // The outer transaction rolls back, so the caller drops the work.
+        drop(held);
+        assert_eq!(attempts.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn the_scope_does_not_nest() {
+        let (attempts, registry) = counted();
+        let (inner, outer) = after_outer_commit(async {
+            let ((), inner) = after_outer_commit(async { one_loser().finish(&registry) }).await;
+            inner
+        })
+        .await;
+        assert!(
+            inner.metrics.is_empty(),
+            "the inner call uses the outer scope"
+        );
+        outer.run(&registry);
+        assert_eq!(attempts.0.load(Ordering::SeqCst), 1);
+    }
 }

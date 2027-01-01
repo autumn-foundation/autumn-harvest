@@ -349,14 +349,15 @@ pub(super) async fn persist_all_started_child_workflows(
             store::load_history_with_codecs(conn, parent_exec_id, registry.payload_codecs())
                 .await?
                 .next_event_id;
-        let (race_deferred, _race_loser_events) = apply_race_loser_cancellations(
+        let race_deferred = apply_race_loser_cancellations(
             conn,
             parent_exec_id,
             commands,
             &mut race_next_event_id,
             registry,
         )
-        .await?;
+        .await?
+        .after_commit;
 
         // Insert rows and enqueue tasks for new children.
         // Provenance ref for every child in this fan-out is the parent
@@ -760,9 +761,7 @@ pub(super) async fn persist_all_started_child_workflows(
         Err(e) => return Err(e),
     };
 
-    for start in deferred {
-        start.spawn();
-    }
+    deferred.finish(registry);
     Ok(())
 }
 
@@ -1675,14 +1674,15 @@ pub(super) async fn persist_child_timeout_race(
             // appends above wrote a variable number of events. So the cursor
             // never reuses a consumed id.
             let mut race_next_event_id = store::next_event_id_for(conn, parent_exec_id).await?;
-            let (deferred, _race_loser_events) = apply_race_loser_cancellations(
+            let deferred = apply_race_loser_cancellations(
                 conn,
                 parent_exec_id,
                 commands,
                 &mut race_next_event_id,
                 registry,
             )
-            .await?;
+            .await?
+            .after_commit;
 
             // ── insert the child row + enqueue its task (only when new) ──
             if child_is_new {
@@ -1771,9 +1771,7 @@ pub(super) async fn persist_child_timeout_race(
             Err(e) => return Err(e),
         };
 
-    for start in deferred {
-        start.spawn();
-    }
+    deferred.finish(registry);
 
     // A wake raced this park and was captured as `wake_requested` (see the
     // read-and-clear above). Re-pend now that the park is committed.

@@ -3760,13 +3760,14 @@ const COLUMN_START_MEMO: &str = "column-start-memo";
 const COLUMN_TASK_HEADERS: &str = "column-task-headers";
 const COLUMN_ENTITY_STATE: &str = "column-entity-state";
 const COLUMN_SCHEDULE_OVERRIDE: &str = "column-schedule-override";
+const COLUMN_KEPT_LOCAL: &str = "column-kept-local";
 
 /// The cells one [`seed_codec_columns`] call writes. A workflow task row and
 /// an activity task row each hold an input and an output. The activity row
 /// also holds a heartbeat. The event batch buffer holds one element, and the
 /// census counts its row once. Every other swept column holds one cell.
 /// `the_seed_covers_every_codec_column` pins this to `CODEC_COLUMNS`.
-const CELLS_PER_SEED: usize = 29;
+const CELLS_PER_SEED: usize = 30;
 
 /// Write one envelope under `key_id` into every swept codec column.
 async fn seed_codec_columns(
@@ -3995,6 +3996,19 @@ async fn seed_short_lived_columns(
     .execute(conn)
     .await
     .expect("insert schedule override");
+
+    // The output of a local body whose attempt did not commit.
+    diesel::sql_query(
+        "INSERT INTO harvest_kept_local_results \
+         (workflow_exec_id, activity_id, attempt, activity_name, succeeded, output) \
+         VALUES ($1, $2, 1, 'column_rotation', TRUE, $3)",
+    )
+    .bind::<SqlUuid, _>(exec_id.as_uuid())
+    .bind::<SqlUuid, _>(Uuid::new_v4())
+    .bind::<Jsonb, _>(cell(COLUMN_KEPT_LOCAL))
+    .execute(conn)
+    .await
+    .expect("insert kept local result");
 }
 
 /// Insert one event batch row that buffers `elements` (issue #2043).
@@ -4080,6 +4094,8 @@ async fn codec_cells(conn: &mut AsyncPgConnection) -> Vec<(String, Value)> {
            UNION ALL SELECT 26, id::TEXT, 'entity_state', snapshot FROM harvest_entity_state \
            UNION ALL SELECT 27, id::TEXT, 'schedule_override', workflow_input \
              FROM harvest_schedule_overrides WHERE workflow_input IS NOT NULL \
+           UNION ALL SELECT 28, id::TEXT, 'kept_local', output \
+             FROM harvest_kept_local_results WHERE output IS NOT NULL \
          ) c ORDER BY ord, row_id",
     )
     .load(conn)

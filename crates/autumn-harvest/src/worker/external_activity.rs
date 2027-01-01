@@ -103,14 +103,15 @@ pub(super) async fn persist_scheduled_external_activity(
             let mut race_next_event_id = store::load_history_with_codecs(conn, exec_id, codecs)
                 .await?
                 .next_event_id;
-            let (deferred, _race_loser_events) = apply_race_loser_cancellations(
+            let deferred = apply_race_loser_cancellations(
                 conn,
                 exec_id,
                 commands,
                 &mut race_next_event_id,
                 registry,
             )
-            .await?;
+            .await?
+            .after_commit;
 
             // Park first to clear worker ownership; wake_workflow_task only
             // ever moves parked rows.
@@ -132,9 +133,7 @@ pub(super) async fn persist_scheduled_external_activity(
             Ok(deferred)
         }))
         .await?;
-        for start in deferred {
-            start.spawn();
-        }
+        deferred.finish(registry);
         return Ok(());
     }
 
@@ -189,21 +188,20 @@ pub(super) async fn persist_scheduled_external_activity(
             )
             .await?;
             let mut race_next_event_id = next_event_id.saturating_add(events_len);
-            let (deferred, _race_loser_events) = apply_race_loser_cancellations(
+            let deferred = apply_race_loser_cancellations(
                 conn,
                 exec_id,
                 commands,
                 &mut race_next_event_id,
                 registry,
             )
-            .await?;
+            .await?
+            .after_commit;
             let had_wake_requested = park_until(conn, task_id, sticky, armed_fires_at).await?;
             Ok((deferred, had_wake_requested))
         }))
         .await?;
-    for start in deferred {
-        start.spawn();
-    }
+    deferred.finish(registry);
 
     if had_wake_requested {
         queue::wake_workflow_task(conn, exec_id).await?;
@@ -261,14 +259,15 @@ pub(super) async fn persist_bookkeeping_and_requeue_workflow(
         }
         detached_spawns.persist(conn, commands).await?;
         let mut race_next_event_id = next_event_id.saturating_add(events_len);
-        let (deferred, _race_loser_events) = apply_race_loser_cancellations(
+        let deferred = apply_race_loser_cancellations(
             conn,
             exec_id,
             commands,
             &mut race_next_event_id,
             registry,
         )
-        .await?;
+        .await?
+        .after_commit;
         // Honour `had_wake_requested` (the PR #901 dropped-wake class).
         // A wake can race this park: a signal, admitted update or child
         // completion that lands while the row is still claimed. That is the
@@ -291,8 +290,6 @@ pub(super) async fn persist_bookkeeping_and_requeue_workflow(
     }))
     .await?;
 
-    for start in deferred {
-        start.spawn();
-    }
+    deferred.finish(registry);
     Ok(())
 }
