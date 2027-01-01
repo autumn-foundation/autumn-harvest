@@ -1587,6 +1587,11 @@ reason, and the job goes on. An open job wakes the file.
 - `batch_job`, `list_batch_jobs`, `count_batch_targets` and
   `sample_batch_targets` are the reads of the management routes. The list
   clamps its limit to 1 to 200.
+- `submit_batch_job_awaiting` stores a job with the slots that must take it
+  too, and `take_batch_shards` removes a slot that took it. A reader lists
+  the open slots with `batch_jobs_awaiting_shards`. Slot mode keeps the
+  list on the control file, so a job read does not call the job ended
+  while a slot missed it.
 
 **Batch start.** `batch_start` takes the body of the Postgres
 `POST /workflows/batch_start` route, at most 1000 items. A bad item fails

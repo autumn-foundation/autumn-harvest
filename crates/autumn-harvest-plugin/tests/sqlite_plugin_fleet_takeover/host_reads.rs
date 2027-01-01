@@ -226,6 +226,49 @@ async fn a_by_id_schedule_route_of_one_host_reads_a_schedule_of_another() {
     b.close_all().await;
 }
 
+/// Whether the schedule `id` on `client` is paused, as the owner reads it.
+async fn schedule_paused(client: &TestClient, id: &str) -> bool {
+    let path = format!("/harvest/admin/schedules/{id}");
+    let (status, text) = get(client, &path).await;
+    assert_eq!(status, 200, "{path}: {text}");
+    let entry: Value = serde_json::from_str(&text).expect("a JSON entry");
+    entry["is_paused"]
+        .as_bool()
+        .unwrap_or_else(|| panic!("no is_paused in {text}"))
+}
+
+/// A bulk pause and a bulk resume on host `a` change the schedule in the
+/// slot file of host `b`. The page lists that schedule, so the action
+/// changes it too. The owner applies each write. Postgres writes each
+/// shard that the filters match.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_bulk_action_of_one_host_changes_a_schedule_of_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_hosts(dir.path());
+    let id = schedule_id(&b.client).await;
+    assert!(!schedule_paused(&b.client, &id).await, "active at boot");
+
+    for (path, paused) in [
+        ("/harvest/ui/schedules/bulk-pause", true),
+        ("/harvest/ui/schedules/bulk-resume", false),
+    ] {
+        let response = a.client.post(path).form("kind=Workflow").send().await;
+        let location = response.header("location").unwrap_or_default().to_owned();
+        assert!(
+            response.status.is_redirection(),
+            "{path}: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert!(
+            location.contains("1%20schedule") || location.contains("1+schedule"),
+            "{path} changed no schedule: {location}"
+        );
+        assert_eq!(schedule_paused(&b.client, &id).await, paused, "{path}");
+    }
+    a.close_all().await;
+    b.close_all().await;
+}
+
 /// The unscoped change stream on host `a` hears a run in the slot file of
 /// host `b`. That file is not on the volume of `a`, so no poll of `a`
 /// reads it. Host `b` notes each change in the control database instead.
@@ -317,4 +360,68 @@ async fn the_history_exports_of_one_host_export_a_run_of_another() {
     }
     a.close_all().await;
     b.close_all().await;
+}
+
+/// The slot count of the down-host export test, so host `b` owns several
+/// slots.
+const MANY: u32 = 8;
+
+/// The deadline of one front op, as `front.rs` sets it.
+const DEADLINE: Duration = Duration::from_secs(10);
+
+/// Host `b` is down: its lease row stands, and no process drains the inbox
+/// rows of its slots. Each history export on host `a` waits for one
+/// forward to `b`, then fails each other slot of `b` at once. So each
+/// export answers `partial` in about one deadline, not one for each slot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_export_over_a_down_host_waits_one_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot_with(
+        dir.path(),
+        &Options::replicated("host-a").owning("0-8191"),
+        |plugin| plugin.sqlite_slots(MANY),
+    );
+    let far: Vec<i64> = fleet_slot_shards(MANY)
+        .expect("a slot count")
+        .into_iter()
+        .map(ShardId::as_i32)
+        .filter(|slot| *slot >= 8192)
+        .map(i64::from)
+        .collect();
+    assert_eq!(far.len(), 4, "host b owns four slots");
+    let lease = jiff::Timestamp::now().as_millisecond() + 600_000;
+    rusqlite::Connection::open(dir.path().join("control.db"))
+        .expect("the control database")
+        .execute(
+            "INSERT INTO _autumn_fleet_slot_owners \
+             (range_start, range_end, owner_id, epoch, lease_expires_at) \
+             VALUES (8192, 16383, 'host-b', 1000, ?1)",
+            [lease],
+        )
+        .expect("the lease row of host b");
+
+    for path in [
+        "/harvest/admin/history/exports?states=RUNNING",
+        "/harvest/admin/history/export-sample?states=RUNNING",
+    ] {
+        let began = Instant::now();
+        let (status, text) = get(&a.client, path).await;
+        let took = began.elapsed();
+        assert_eq!(status, 200, "{path}: {text}");
+        let body: Value = serde_json::from_str(&text).expect("a JSON export");
+        assert!(partial(&body), "{path}: {text}");
+        let mut unavailable: Vec<i64> = body["shard_coverage"]["unavailable_shards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|shard| shard["shard_id"].as_i64())
+            .collect();
+        unavailable.sort_unstable();
+        assert_eq!(unavailable, far, "{path}: {text}");
+        assert!(
+            took < DEADLINE * 2,
+            "the {path} export took {took:?}, more than one deadline for host b"
+        );
+    }
+    a.close_all().await;
 }

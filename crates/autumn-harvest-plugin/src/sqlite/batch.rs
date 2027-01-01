@@ -666,12 +666,7 @@ async fn submit_batch_operation(
     let submitted = if super::fanout::slot_mode(&state) {
         submit_every_file(&state, &handle, submission).await
     } else {
-        handle
-            .forward(SubmitBatchJob {
-                submission,
-                id: None,
-            })
-            .await
+        handle.forward(SubmitBatchJob::fresh(submission)).await
     };
     match submitted {
         Ok(id) => {
@@ -813,11 +808,14 @@ async fn preview_every_file(
 
 /// Submit a job to each file of a slot fleet under one id.
 ///
-/// The control file takes the job first and gives the id. A retry with the
-/// same key names the same job there. Each slot file then takes the job
-/// under that id, so its driver runs the job on the runs of the file. A
-/// missing slot file holds no run and takes no job. A slot of another host
-/// takes the job through its owner. A retry with the key reaches a file
+/// The control file takes the job first and gives the id. It also stores
+/// each other file of the fleet as a slot that still waits for the job. A
+/// retry with the same key names the same job there. Each slot file then
+/// takes the job under that id, so its driver runs the job on the runs of
+/// the file. A missing slot file holds no run and takes no job. A slot of
+/// another host takes the job through its owner. The control file then
+/// stops waiting for each slot that took the job. A read does not call the
+/// job ended while a slot still waits. A retry with the key reaches a file
 /// that missed the job.
 ///
 /// # Errors
@@ -830,10 +828,19 @@ async fn submit_every_file(
     submission: BatchSubmission,
 ) -> Result<uuid::Uuid, HarvestSqliteError> {
     let fresh = uuid::Uuid::new_v4();
+    let control_shard = super::fanout::shard_of(state, control);
+    // A new job enrolls each slot, also a slot with no file yet. So a later
+    // retry repairs this set only, and a run that comes later never joins
+    // the job.
+    let enrolled: Vec<i32> = super::fanout::expected(state)
+        .into_iter()
+        .filter(|shard| *shard != control_shard)
+        .collect();
     let id = control
         .forward(SubmitBatchJob {
             submission: submission.clone(),
             id: Some(fresh),
+            awaiting: enrolled.clone(),
         })
         .await?;
     // A retry of the key names the stored job. It repairs a file that missed
@@ -850,10 +857,6 @@ async fn submit_every_file(
             return Ok(id);
         }
     }
-    // A new job enrolls each slot, also a slot with no file yet. So a later
-    // retry repairs this set only, and a run that comes later never joins
-    // the job.
-    let control_shard = super::fanout::shard_of(state, control);
     let applied = super::fanout::write_every_file(state, true, |shard, file| {
         let submission = submission.clone();
         async move {
@@ -863,20 +866,38 @@ async fn submit_every_file(
             file.forward(SubmitBatchJob {
                 submission,
                 id: Some(id),
+                awaiting: Vec::new(),
             })
             .await
         }
     })
     .await;
-    applied.partial().map_or(Ok(id), |failures| {
-        Err(HarvestSqliteError::Remote {
+    // A slot with no file holds no run, so it took the job too.
+    let taken: Vec<i32> = enrolled
+        .into_iter()
+        .filter(|shard| !applied.failed.iter().any(|(failed, _)| failed == shard))
+        .collect();
+    let recorded = control.forward(TakeBatchShards { id, shards: taken }).await;
+    if let Some(failures) = applied.partial() {
+        return Err(HarvestSqliteError::Remote {
             status: 503,
             message: format!(
                 "batch job {id} did not reach each file; retry with the same \
                  idempotency_key: {failures}"
             ),
+        });
+    }
+    // The control file still names each slot as waiting. So the job does
+    // not read as ended, and a retry with the key records the slots.
+    recorded
+        .map(|()| id)
+        .map_err(|error| HarvestSqliteError::Remote {
+            status: 503,
+            message: format!(
+                "batch job {id} reached each file, but the control file did not \
+             record it; retry with the same idempotency_key: {error}"
+            ),
         })
-    })
 }
 
 /// One view of a job from the rows of each file that holds it.
@@ -884,10 +905,17 @@ async fn submit_every_file(
 /// The counts and the errors add up. The job is `Completed` once each file
 /// completed it, and `Failed` once each file ended it and one failed it. A
 /// job that no file began is `Pending`. Any other mix is `Running`.
-fn merge_job_views(views: Vec<BatchJobView>) -> Option<BatchJobView> {
+///
+/// `waits` tells whether the control file still waits for a slot that has
+/// not taken the job. That slot counts as a file that has not begun the
+/// job. So a slot that missed the job never lets it read as ended.
+fn merge_job_views(views: Vec<BatchJobView>, waits: bool) -> Option<BatchJobView> {
     let mut views = views.into_iter();
     let mut merged = views.next()?;
     let mut statuses = vec![merged.status.clone()];
+    if waits {
+        statuses.push(BatchJobStatus::Pending.as_str().to_owned());
+    }
     for view in views {
         merged.total += view.total;
         merged.completed += view.completed;
@@ -945,9 +973,10 @@ async fn list_every_file(
             limit: scan,
         })
         .await?;
+        let waiting = waiting_jobs(state).await?;
         // Each file gave fewer rows than the scan, so no file has more.
         let exhausted = i64::try_from(views.len()).is_ok_and(|read| read < scan);
-        let mut merged = merge_job_list(views, filters);
+        let mut merged = merge_job_list(views, filters, &waiting);
         // A status filter applies to the merged status. So the scan grows
         // until it finds enough jobs, or no file has more, as the Postgres
         // list filters the status before its limit.
@@ -959,17 +988,36 @@ async fn list_every_file(
     }
 }
 
+/// The id of each job that the control file of a slot fleet still waits
+/// for a slot to take.
+///
+/// # Errors
+///
+/// Returns the error of the control file, as the list fails on a file.
+async fn waiting_jobs(state: &ApiState) -> Result<std::collections::BTreeSet<String>, AutumnError> {
+    let control = state.handle()?;
+    let rows = control
+        .forward(AwaitingBatchJobs)
+        .await
+        .map_err(map_error)?;
+    Ok(rows.into_iter().map(|(id, _)| id.to_string()).collect())
+}
+
 /// One view of each job of `views`, newest first, that the status filter of
-/// `filters` keeps.
-fn merge_job_list(views: Vec<BatchJobView>, filters: &ListFilters) -> Vec<BatchJobView> {
+/// `filters` keeps. `waiting` holds each job that still waits for a slot.
+fn merge_job_list(
+    views: Vec<BatchJobView>,
+    filters: &ListFilters,
+    waiting: &std::collections::BTreeSet<String>,
+) -> Vec<BatchJobView> {
     let mut by_id: std::collections::BTreeMap<String, Vec<BatchJobView>> =
         std::collections::BTreeMap::new();
     for view in views {
         by_id.entry(view.id.clone()).or_default().push(view);
     }
     let mut merged: Vec<BatchJobView> = by_id
-        .into_values()
-        .filter_map(merge_job_views)
+        .into_iter()
+        .filter_map(|(id, views)| merge_job_views(views, waiting.contains(&id)))
         .filter(|view| {
             filters
                 .status
@@ -1000,7 +1048,8 @@ async fn get_batch_operation(
         .map_err(|_| AutumnError::bad_request_msg(format!("invalid batch job id '{id}'")))?;
     let view = if super::fanout::slot_mode(&state) {
         let views = super::fanout::gather_owned(&state, |_| ReadBatchJob { id: job }).await?;
-        merge_job_views(views)
+        let waits = waiting_jobs(&state).await?.contains(&job.to_string());
+        merge_job_views(views, waits)
     } else {
         let handle = state.handle()?;
         handle
@@ -1147,6 +1196,11 @@ pub struct SubmitBatchJob {
     /// id that the control file gave it. `None` gives a new id.
     #[serde(default)]
     pub id: Option<uuid::Uuid>,
+    /// The slots that the control file waits for. Only the control file
+    /// of a slot fleet gets a list. See
+    /// [`submit_batch_job_awaiting`](autumn_harvest_sqlite::SqliteRuntime::submit_batch_job_awaiting).
+    #[serde(default)]
+    pub awaiting: Vec<i32>,
 }
 
 impl Forward for SubmitBatchJob {
@@ -1165,12 +1219,65 @@ impl Forward for SubmitBatchJob {
     }
 
     async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
-        let Self { submission, id } = self;
+        let Self {
+            submission,
+            id,
+            awaiting,
+        } = self;
         on_driver(file, move |rt| match id {
-            Some(id) => rt.submit_batch_job_as(&submission, id),
+            Some(id) => rt.submit_batch_job_awaiting(&submission, id, &awaiting),
             None => rt.submit_batch_job(&submission),
         })
         .await
+    }
+}
+
+impl SubmitBatchJob {
+    /// The submission of a job with a new id, outside slot mode.
+    const fn fresh(submission: BatchSubmission) -> Self {
+        Self {
+            submission,
+            id: None,
+            awaiting: Vec::new(),
+        }
+    }
+}
+
+/// The slots that took the job `id`, for the control file of a slot fleet.
+/// The control file then stops waiting for them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TakeBatchShards {
+    pub id: uuid::Uuid,
+    pub shards: Vec<i32>,
+}
+
+impl Forward for TakeBatchShards {
+    type Output = ();
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        let Self { id, shards } = self;
+        on_driver(file, move |rt| rt.take_batch_shards(id, &shards)).await
+    }
+}
+
+/// Each job that the control file of a slot fleet still waits for a slot
+/// to take, as a read-only front op.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AwaitingBatchJobs;
+
+impl Forward for AwaitingBatchJobs {
+    type Output = Vec<(uuid::Uuid, Vec<i32>)>;
+
+    const READ: bool = true;
+
+    /// A missing file holds no job.
+    fn absent(&self) -> Result<Self::Output, HarvestSqliteError> {
+        Ok(Vec::new())
+    }
+
+    async fn apply(self, file: &HarvestSqlite) -> Result<Self::Output, HarvestSqliteError> {
+        file.read(autumn_harvest_sqlite::SqliteReader::batch_jobs_awaiting_shards)
+            .await
     }
 }
 

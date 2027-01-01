@@ -425,6 +425,109 @@ async fn a_batch_retry_repairs_a_missed_slot_only_with_the_same_submission() {
     host.close_all().await;
 }
 
+/// A slot that missed a job keeps the job from reading as ended. The
+/// control file names that slot as waiting, so the job read and the job
+/// list say `Running`, not `Completed`, although each row that exists
+/// completed. A retry with the key repairs the slot, and the job then
+/// completes. Postgres writes one job row that each shard reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_job_with_a_missed_slot_never_reads_as_completed() {
+    const N: u32 = 2;
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", N, None);
+    let submit = job_submission("missed", "nobody");
+    let (status, submitted) = post_json(&host, "/harvest/batch-operations", &submit).await;
+    assert_eq!(status, 202, "{submitted}");
+    let id = submitted["batch_job_id"].as_str().unwrap().to_owned();
+    let path = format!("/harvest/batch-operations/{id}");
+    wait_for(&host.client, &path, |body| body["status"] == "Completed").await;
+
+    // The second slot missed the job: it holds no row, and the control
+    // file still waits for it.
+    let slot = fleet_slot_shards(N).unwrap()[1];
+    let missed = host.slot_file(slot);
+    let conn = rusqlite::Connection::open(&missed).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    conn.execute("DELETE FROM harvest_batch_jobs", []).unwrap();
+    drop(conn);
+    let control = rusqlite::Connection::open(&host.control).unwrap();
+    control.busy_timeout(Duration::from_secs(5)).unwrap();
+    control
+        .execute(
+            "UPDATE harvest_batch_jobs SET awaiting_shards = ?2 WHERE id = ?1",
+            rusqlite::params![id, format!("[{}]", slot.as_i32())],
+        )
+        .unwrap();
+    drop(control);
+
+    let response = host.client.get(&path).send().await;
+    response.assert_ok();
+    let job: Value = response.json();
+    assert_eq!(job["status"], "Running", "{job}");
+    assert_eq!(job["completed_at"], Value::Null, "{job}");
+    for (filter, expected) in [("Completed", 0), ("Running", 1)] {
+        let response = host
+            .client
+            .get(&format!("/harvest/batch-operations?status={filter}"))
+            .send()
+            .await;
+        response.assert_ok();
+        let jobs: Value = response.json();
+        assert_eq!(
+            jobs.as_array().map(Vec::len),
+            Some(expected),
+            "{filter}: {jobs}"
+        );
+    }
+
+    let (status, again) = post_json(&host, "/harvest/batch-operations", &submit).await;
+    assert_eq!(status, 202, "{again}");
+    assert_eq!(again["batch_job_id"], id.as_str(), "a retry names the job");
+    assert_eq!(
+        job_rows(&missed),
+        vec![id.clone()],
+        "the retry repairs the slot"
+    );
+    wait_for(&host.client, &path, |body| body["status"] == "Completed").await;
+    let awaiting: Option<String> = rusqlite::Connection::open(&host.control)
+        .unwrap()
+        .query_row(
+            "SELECT awaiting_shards FROM harvest_batch_jobs WHERE id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(awaiting, None, "the control file waits for no slot");
+    host.close_all().await;
+}
+
+/// A new job waits for no slot once each slot took it. The control file
+/// stores the slot list at the submission and clears it after the fan-out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_job_that_reached_each_slot_waits_for_none() {
+    const N: u32 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let host = boot(dir.path(), "a", N, None);
+    let (status, submitted) = post_json(
+        &host,
+        "/harvest/batch-operations",
+        &job_submission("reached", "nobody"),
+    )
+    .await;
+    assert_eq!(status, 202, "{submitted}");
+    let id = submitted["batch_job_id"].as_str().unwrap().to_owned();
+    let awaiting: Option<String> = rusqlite::Connection::open(&host.control)
+        .unwrap()
+        .query_row(
+            "SELECT awaiting_shards FROM harvest_batch_jobs WHERE id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(awaiting, None, "each slot took the job");
+    host.close_all().await;
+}
+
 /// A status filter of the job list reads past the newest jobs of a file, as
 /// the Postgres list filters the status before its limit.
 #[tokio::test(flavor = "multi_thread")]

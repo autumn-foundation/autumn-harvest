@@ -701,6 +701,11 @@ front_writes! {
     SubmitBatchJob(super::batch::SubmitBatchJob),
     /// The check of a retry of a slot-mode batch job on the control file.
     BatchJobMatches(super::batch::BatchJobMatches),
+    /// The slots that took a slot-mode batch job, on the control file.
+    TakeBatchShards(super::batch::TakeBatchShards),
+    /// The slot-mode batch jobs that still wait for a slot, on the control
+    /// file.
+    AwaitingBatchJobs(super::batch::AwaitingBatchJobs),
     /// `GET /batch-operations/{id}`, for each file of the fleet.
     ReadBatchJob(super::batch::ReadBatchJob),
     /// `GET /batch-operations`, for each file of the fleet.

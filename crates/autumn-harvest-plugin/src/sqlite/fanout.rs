@@ -52,7 +52,6 @@
 //! ```
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fmt::Display;
 use std::future::Future;
 use std::time::Instant;
 
@@ -534,6 +533,33 @@ impl OwnerWatch {
     }
 }
 
+impl OwnerWatch {
+    /// The refusal of a read of the shard `shard` whose owner host stayed
+    /// silent since this watch began. `None` lets the read go, and records
+    /// it. `rest` holds the other shards that the reader can visit. The
+    /// first call pings their owner hosts.
+    ///
+    /// A shard that is not a slot of another host always goes. This is the
+    /// entry of a reader that visits its shards in its own order, such as a
+    /// history export. See [`OwnerWatch`].
+    pub(super) async fn silent_shard(
+        &mut self,
+        state: &ApiState,
+        shard: i32,
+        rest: &[i32],
+    ) -> Option<HarvestSqliteError> {
+        if shard == CONTROL_SHARD {
+            return None;
+        }
+        let fleet = slot_fleet(state)?;
+        let slot = slot_key(fleet, shard)?.routing_slot();
+        if fleet.holds_slot(slot) {
+            return None;
+        }
+        self.silent(state, slot, rest).await
+    }
+}
+
 /// Every file of a fan-out of the request, in ascending shard order. See
 /// [`FanOut`].
 pub(super) fn files(state: &ApiState, create: bool) -> FanOut<'_> {
@@ -822,36 +848,6 @@ async fn held_open(
     }
 }
 
-/// Read each file into one observation of its shard.
-///
-/// A failed open or a failed read is an unavailable shard. A slot with no
-/// file is a read shard with no row.
-pub(super) async fn observe<R, F, Fut, E>(state: &ApiState, mut read: F) -> Vec<ShardObservation<R>>
-where
-    F: FnMut(i32, HarvestSqlite) -> Fut,
-    Fut: Future<Output = Result<Vec<R>, E>>,
-    E: Display,
-{
-    let mut observations = Vec::new();
-    let mut files = files(state, false);
-    while let Some(ShardFile { shard_id, file }) = files.next().await {
-        let (rows, error) = match file {
-            Ok(Some(handle)) => match read(shard_id, handle).await {
-                Ok(rows) => (rows, None),
-                Err(error) => (Vec::new(), Some(error.to_string())),
-            },
-            Ok(None) => (Vec::new(), None),
-            Err(error) => (Vec::new(), Some(error.to_string())),
-        };
-        observations.push(ShardObservation {
-            shard_id,
-            rows,
-            error,
-        });
-    }
-    observations
-}
-
 /// Read each file with the read-only front op that `op` gives for its
 /// shard, and keep the rows of every shard.
 ///
@@ -883,8 +879,8 @@ where
 /// front op that `op` gives for that shard.
 ///
 /// A slot of another host answers through its owner, as Postgres reads
-/// each shard. A file that still fails is an unavailable shard, as for
-/// [`observe`].
+/// each shard. A failed open or a failed read is an unavailable shard. A slot with no
+/// file is a read shard with no row.
 pub(super) async fn observe_owned<W, R>(
     state: &ApiState,
     mut op: impl FnMut(i32) -> W,
@@ -918,7 +914,7 @@ where
 ///
 /// A slot of another host answers through its owner, as Postgres reads
 /// each shard. A file that still fails, or an answer that does not decode
-/// into `R`, is an unavailable shard, as for [`observe`].
+/// into `R`, is an unavailable shard, as for [`observe_owned`].
 pub(super) async fn observe_read<R>(
     state: &ApiState,
     mut read: impl FnMut(i32) -> super::owned_reads::FileRead,

@@ -1497,7 +1497,10 @@ CREATE TABLE IF NOT EXISTS harvest_batch_jobs (
     started_at         INTEGER,
     completed_at       INTEGER,
     idempotency_key    TEXT,
-    created_by         TEXT
+    created_by         TEXT,
+    awaiting_shards    TEXT                        -- slot mode, control file only: a JSON
+                                                   -- array of the slots that have not taken
+                                                   -- the job yet. NULL when none.
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_harvest_batch_jobs_idempotency_key
     ON harvest_batch_jobs (idempotency_key) WHERE idempotency_key IS NOT NULL;
@@ -2212,8 +2215,23 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     add_assigned_build(conn)?;
     add_inbox_applied_target(conn)?;
     add_remote_tasks(conn)?;
-    add_frozen_columns(conn)?;
+    add_frozen_columns(conn).and_then(|()| add_batch_awaiting_shards(conn))?;
     widen_ledger_model_check(conn).and_then(|()| add_row_marks(conn))
+}
+
+/// Add the slots that have not taken a batch job to an older file. An old
+/// job waits for no slot, so its merged status reads as before.
+fn add_batch_awaiting_shards(conn: &Connection) -> SqliteResult<()> {
+    if !table_exists(conn, "harvest_batch_jobs")? {
+        return Ok(());
+    }
+    add_column_if_absent(
+        conn,
+        "harvest_batch_jobs",
+        "awaiting_shards",
+        "ALTER TABLE harvest_batch_jobs ADD COLUMN awaiting_shards TEXT",
+    )?;
+    Ok(())
 }
 
 /// Add the row change count and its triggers to a file. See [`ROW_MARKS`].
@@ -3476,6 +3494,40 @@ mod tests {
             )
             .unwrap();
         assert_eq!(code, None);
+    }
+
+    // An old `harvest_batch_jobs` gets `awaiting_shards`. The old job waits
+    // for no slot.
+    #[test]
+    fn migrate_adds_the_batch_awaiting_shards_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE harvest_batch_jobs (id TEXT PRIMARY KEY, action TEXT NOT NULL, \
+               filter_json TEXT NOT NULL, signal_name TEXT, signal_payload_json TEXT, \
+               status TEXT NOT NULL DEFAULT 'Pending', total INTEGER NOT NULL DEFAULT 0, \
+               completed INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, \
+               errors_json TEXT NOT NULL DEFAULT '[]', \
+               processed_ids_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL, \
+               updated_at INTEGER NOT NULL, started_at INTEGER, completed_at INTEGER, \
+               idempotency_key TEXT, created_by TEXT); \
+             INSERT INTO harvest_batch_jobs (id, action, filter_json, created_at, updated_at) \
+               VALUES ('job', 'Cancel', '{}', 1, 1);",
+        )
+        .unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        assert!(!column_exists(&conn, "harvest_batch_jobs", "awaiting_shards").unwrap());
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let awaiting: Option<String> = conn
+            .query_row(
+                "SELECT awaiting_shards FROM harvest_batch_jobs WHERE id = 'job'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(awaiting, None);
     }
 
     // Issue #2021: an old `harvest_executions` gets `cancel_reason`. The old row

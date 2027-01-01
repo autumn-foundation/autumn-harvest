@@ -201,6 +201,9 @@ pub struct NewJob<'a> {
     pub idempotency_key: Option<&'a str>,
     /// Who submitted the job.
     pub created_by: Option<&'a str>,
+    /// The slots that have not taken the job, as a JSON array. Only the
+    /// control file of a slot fleet sets it.
+    pub awaiting_shards: Option<&'a str>,
     /// The submission time.
     pub now: i64,
 }
@@ -214,8 +217,9 @@ pub struct NewJob<'a> {
 pub fn insert_job(conn: &Connection, job: &NewJob<'_>) -> SqliteResult<()> {
     conn.prepare_cached(
         "INSERT INTO harvest_batch_jobs (id, action, filter_json, signal_name, \
-           signal_payload_json, status, idempotency_key, created_by, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, harvest_encode_column(?5), 'Pending', ?6, ?7, ?8, ?8)",
+           signal_payload_json, status, idempotency_key, created_by, created_at, updated_at, \
+           awaiting_shards) \
+         VALUES (?1, ?2, ?3, ?4, harvest_encode_column(?5), 'Pending', ?6, ?7, ?8, ?8, ?9)",
     )?
     .execute(params![
         job.id,
@@ -225,9 +229,80 @@ pub fn insert_job(conn: &Connection, job: &NewJob<'_>) -> SqliteResult<()> {
         job.signal_payload_json,
         job.idempotency_key,
         job.created_by,
-        job.now
+        job.now,
+        job.awaiting_shards
     ])?;
     Ok(())
+}
+
+/// The slots that have not taken the job `id`. An unknown job and a job
+/// that waits for no slot give an empty list.
+///
+/// # Errors
+///
+/// Returns a persistence error, or [`SqliteError::Corrupt`] for an
+/// unreadable list.
+pub fn awaiting_shards(conn: &Connection, id: &str) -> SqliteResult<Vec<i32>> {
+    let stored: Option<Option<String>> = conn
+        .prepare_cached("SELECT awaiting_shards FROM harvest_batch_jobs WHERE id = ?1")?
+        .query_row(params![id], |r| r.get(0))
+        .optional()?;
+    parse_awaiting(stored.flatten().as_deref())
+}
+
+/// Each job that waits for a slot, with the slots that it waits for.
+///
+/// # Errors
+///
+/// Returns a persistence error, or [`SqliteError::Corrupt`] for an
+/// unreadable list.
+pub fn jobs_awaiting_shards(conn: &Connection) -> SqliteResult<Vec<(String, Vec<i32>)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, awaiting_shards FROM harvest_batch_jobs WHERE awaiting_shards IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut jobs = Vec::new();
+    for row in rows {
+        let (id, stored) = row?;
+        let shards = parse_awaiting(Some(&stored))?;
+        if !shards.is_empty() {
+            jobs.push((id, shards));
+        }
+    }
+    Ok(jobs)
+}
+
+/// Remove `taken` from the slots that the job `id` waits for. The column
+/// goes back to `NULL` when no slot is left. An unknown job changes
+/// nothing.
+///
+/// # Errors
+///
+/// Returns a persistence error, or [`SqliteError::Corrupt`] for an
+/// unreadable list.
+pub fn take_awaiting_shards(conn: &Connection, id: &str, taken: &[i32]) -> SqliteResult<()> {
+    let mut left = awaiting_shards(conn, id)?;
+    let before = left.len();
+    left.retain(|shard| !taken.contains(shard));
+    if left.len() == before {
+        return Ok(());
+    }
+    let stored = if left.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&left)?)
+    };
+    conn.prepare_cached("UPDATE harvest_batch_jobs SET awaiting_shards = ?2 WHERE id = ?1")?
+        .execute(params![id, stored])?;
+    Ok(())
+}
+
+/// The stored list of awaited slots. `None` is an empty list.
+fn parse_awaiting(stored: Option<&str>) -> SqliteResult<Vec<i32>> {
+    stored.map_or_else(
+        || Ok(Vec::new()),
+        |text| serde_json::from_str(text).map_err(|_| SqliteError::corrupt("awaiting_shards")),
+    )
 }
 
 /// The id of the job that holds `idempotency_key`, if any.
