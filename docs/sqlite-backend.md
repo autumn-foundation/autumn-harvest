@@ -83,7 +83,7 @@ None of these is a non-goal. Every feature is meant to run on both backends.
 | Writers | **One** process for each database file | Many (a fleet) |
 | Wake-ups | Deadlines, and a watcher of the control database across processes | `LISTEN`/`NOTIFY` push |
 | Crash recovery | Reopen; a sibling on one volume takes over; a fleet host restores a tenant or slot file from its replica | Multi-server heartbeat/reclaim |
-| Throughput | Modest, single-writer | High, horizontally scaled |
+| Throughput | One writer for each file. Activity bodies overlap while they await | High, horizontally scaled |
 | Schedules, retention | Yes (issue #2031) | Yes |
 | DAGs | Yes (issue #2934) | Yes |
 | Worker sessions | Yes (issue #2935) | Yes |
@@ -304,8 +304,9 @@ refuses it. Examples are a zero `max_concurrent`, a `requires` that does not
 parse, a burst below one token, a `concurrency_key` with no `max_concurrent`,
 and two activities that share a key with different limits.
 
-A drain runs one task at a time, so a cap above one does not add
-parallelism. The cap and the bucket still hold across runs of the file.
+The cap and the bucket hold across runs of the file, and across the bodies
+that one drive overlaps (see
+[Concurrent activity bodies](#concurrent-activity-bodies)).
 `register_activity_raw` sets no dispatch option.
 
 #### Operator controls of breakers and buckets
@@ -753,6 +754,36 @@ A live `ctx.system_now()` returns the clock of its decision cycle, as the
 timers do (issue #2276). A `run_until_blocked_as_of` drive therefore keeps one
 clock: the timers, the activities, the ledger rows and the clock reads all use
 the time that the call names.
+
+### Concurrent activity bodies
+
+`rt.set_max_concurrent_activities(n)` lets one drive run up to `n` activity
+bodies at once. A bare runtime starts with 1. The plugin sets
+`WorkerConfig::max_concurrent_activities`, which is 50 by default, for each
+Harvest file.
+
+- **What overlaps.** Bodies of one fan-out overlap in each driver. Bodies of
+  different runs overlap in `poll_once()` and `run_until_idle()`. All bodies
+  run on the task that awaits the drive. So they overlap while they await, for
+  example on an HTTP call. A body that blocks its thread blocks the others.
+  The start-to-close and heartbeat timeouts of a body do not count that time.
+  They also do not count a commit of another body that waits for the file.
+- **What stays serial.** The branches of an open `ctx.race()`, the members of
+  a worker session, the attempts of a local activity, and each `_as_of` drive.
+- **What the cap does not change.** A concurrency key, a rate limit and a
+  breaker hold over the bodies that overlap. Each run still has one decision
+  at a time, and its deadline ends only its own bodies.
+- **What changes.** Results land in the order in which the bodies end. A
+  crash can leave up to `n` started bodies, and each one runs again. Calls
+  that overlap can pass an LLM budget together, because the check reads the
+  calls that ended.
+
+An activity that must not overlap declares
+`#[activity(max_concurrent = 1, concurrency_key = "..")]`, as on Postgres.
+[ADR 0027](adr/0027-sqlite-grouped-syncs-and-concurrent-bodies.md) has the
+design, and
+[`performance-sqlite-throughput.md`](performance-sqlite-throughput.md) has the
+measured gain.
 
 ### The stack of the caller thread
 
@@ -1358,9 +1389,9 @@ task, a task of an ended run and a task with a result in history return
 is current. So a body that returns after a fail-now writes no second
 result.
 
-**The difference from Postgres.** One runtime runs one body at a time, and
-the plugin driver runs one command or one body at a time. So a fail-now
-through the plugin waits until a body in flight returns. A drive of a run
+**The difference from Postgres.** The plugin driver runs no command while a
+pass runs. So a fail-now through the plugin waits until the bodies in flight
+return. A drive of a run
 hands a `RUNNING` row with no body back to the claim. So a fail-now finds
 a `RUNNING` task in practice only in a paused run.
 
@@ -4085,6 +4116,11 @@ to be idempotent.** `ctx.idempotency_key()` is stable across these re-runs. A
 body that checkpoints with `ctx.heartbeat(..)` resumes from the last stored
 payload through `ctx.heartbeat_details()`.
 
+A power loss can also drop the newest results of a live run. A result shares
+the sync of a later commit. It waits for at most 20 ms, or for one body that
+blocks its thread. The body of a dropped result runs again with the same idempotency key. The end of
+a run, and each commit that a drive call returned, survives.
+
 The [`examples/durability.rs`](../crates/autumn-harvest-sqlite/examples/durability.rs)
 example proves resume-vs-restart with side-effect counters: it runs a workflow to
 a signal block, **drops the runtime**, reopens the same file, delivers the signal,
@@ -4112,10 +4148,38 @@ This backend assumes **one writer process** against **one** SQLite file:
   [§10](#10-durability-and-crash-recovery)).
 
 The runtime opens the database with `journal_mode = WAL`, `synchronous = FULL`
-(fsync on every commit — the crash tests depend on it), and a `busy_timeout` so
+(an fsync on each commit, but for the commits below), and a `busy_timeout` so
 an occasional external *reader* (a monitoring/inspector connection) can coexist.
 
-One commit is not synced: the claim that only sets a task `RUNNING`. Each open
+Some commits of a drive share a sync. These are the result of an activity, a
+fired timer, the first-cycle marker, and the decisions of a pass with more
+than one activity slot. The drive syncs them at these points:
+
+- before an activity body runs, if a decision is not synced
+- before the drive waits for a body
+- before a drive call returns, with a result or with an error
+- when the caller drops a drive that runs bodies
+- 20 ms after the oldest one, or after one body that blocks its thread for
+  longer
+
+So a body never runs under an activity id that a power loss can drop. A start,
+a signal, each other command and the end of a run sync alone. So does a
+decision that another party can act on, such as one with a progress chunk or a
+child start. A file opened
+with `open_replicated`, a file under an ownership epoch and a file that is not
+in WAL mode sync each commit.
+
+A failed sync can lose the commits that wait for it, and a repeat does not
+help. So the runtime then refuses each later write, and `is_fenced()` is true.
+Open the file again. The open first moves the WAL into the database file, so
+it builds on no commit that only the page cache holds. A failure on another
+file of the same process can close this one too. A full disk or a second
+writer loses nothing, so the drive then only tries again.
+`has_unsynced_commits()` tells whether a commit still waits.
+[ADR 0027](adr/0027-sqlite-grouped-syncs-and-concurrent-bodies.md) gives the
+argument.
+
+One commit needs no sync at all: the claim that only sets a task `RUNNING`. Each open
 returns a `RUNNING` task to `PENDING`, so the file after a reopen is the same
 with that commit or without it. The next synced commit also syncs the claim.
 A file opened with `open_replicated` syncs each claim too.
@@ -4127,8 +4191,8 @@ A decision cycle can start its first activity in its own transaction. The
 cycle writes the task `RUNNING` and appends `ActivityStarted` after
 `ActivityScheduled`. The drain of the same drive then runs the body at once.
 There is no claim transaction and no start transaction. One activity of a
-sequential run costs two transactions, the cycle and the result. Both are
-synced.
+sequential run costs two transactions, the cycle and the result. They share
+one sync.
 
 ```text
 queue form   cycle ─► claim ─► start ─► body ─► result ─► empty claim

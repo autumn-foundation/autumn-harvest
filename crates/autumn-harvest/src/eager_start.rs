@@ -8,8 +8,8 @@
 //!
 //! Both backends use this module, so one rule decides which row can start at
 //! once. A backend adds only the facts that it alone knows. Postgres adds
-//! the free permits and the state of the queue. SQLite runs one body at a
-//! time, so it starts at most one row for each decision.
+//! the free permits and the state of the queue. SQLite starts at most one
+//! row for each decision, and the next claims start the others.
 //!
 //! An eager start skips the claim. So it skips each gate of the claim too.
 //! [`StartNeeds`] names those gates. A row that needs one of them goes to the

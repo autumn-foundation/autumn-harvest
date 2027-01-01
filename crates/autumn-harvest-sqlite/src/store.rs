@@ -263,8 +263,8 @@ impl RunConfig {
     /// The first deadline of the run in epoch milliseconds, and its kind.
     /// `None` when the run has neither a run deadline nor a chain deadline.
     ///
-    /// A drive bounds its work by this deadline. A drive awaits its work
-    /// serially, so no later pass can end the run while that work runs.
+    /// A drive bounds its work by this deadline. No other pass starts while
+    /// a drive awaits its work, so none can end the run meanwhile.
     /// The Postgres scan ends the run at either deadline, so this bound
     /// takes the earlier one. The chain wins a tie, as in [`Self::fired_timeout`].
     pub const fn earliest_deadline(&self) -> Option<(i64, TimeoutKind)> {

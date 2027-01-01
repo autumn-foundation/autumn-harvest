@@ -26,6 +26,7 @@ mod dags;
 mod dead_letters;
 mod decision_slots;
 mod dispatch_pause;
+mod drains;
 mod drive;
 mod engine_metrics;
 mod erase;
@@ -75,6 +76,8 @@ mod terminal;
 mod triage;
 mod updates;
 
+#[cfg(test)]
+mod commit_sync_tests;
 #[cfg(test)]
 mod parity;
 #[cfg(test)]
@@ -241,6 +244,21 @@ pub struct SqliteRuntime {
     /// Whether a claim commit is synced. The open sets it from the journal
     /// mode. See [`ClaimSync`].
     claim_sync: ClaimSync,
+    /// The sync state of the connection. See
+    /// [`commit_sync`](crate::commit_sync).
+    commit_sync: crate::commit_sync::CommitSync,
+    /// The most activity bodies that one drive runs at once. See
+    /// [`set_max_concurrent_activities`](Self::set_max_concurrent_activities).
+    activity_slots: usize,
+    /// The slots of the drive that runs now. Each drive sets it at its start.
+    /// An `_as_of` drive has one slot, so a simulation stays deterministic.
+    drive_slots: usize,
+    /// Whether the cycle that runs now drains its own run. See [`drains`].
+    cycle_mode: drains::CycleMode,
+    /// The cycle that decided and did not drain yet. See [`drains`].
+    open_drain: Option<Box<drains::OpenDrain>>,
+    /// The cycles that the pass of now left open. See [`drains`].
+    open_pass: drains::OpenPass,
     /// The warm history of each run that a drive read last. See
     /// [`history_cache`](crate::history_cache).
     history_cache: HistoryCache,
@@ -367,6 +385,11 @@ pub struct SqliteRuntime {
 
 impl Drop for SqliteRuntime {
     fn drop(&mut self) {
+        // A dropped drive can leave a commit unsynced. The close of the file
+        // syncs it only when no other connection is open.
+        if let Err(error) = self.commit_sync.barrier(&self.conn) {
+            tracing::warn!(%error, "the last commits of a Harvest file were not synced");
+        }
         if let Some(lock) = &self.writer_lock {
             lock.release(&self.conn);
         }

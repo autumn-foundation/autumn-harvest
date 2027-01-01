@@ -341,3 +341,10 @@ backend = ["sqlite"]
 kind = ["write"]
 tables = ["harvest_tasks"]
 measured = "unmeasured"
+
+["ready_lanes"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_tasks"]
+measured = "docs/performance-sqlite-throughput.md"

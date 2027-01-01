@@ -10,7 +10,7 @@ use crate::error::SqliteError;
 /// (issue #1069). The schedule path uses it to persist an activity's
 /// `start_to_close_override` onto the task row, on the same millisecond clock as
 /// every other epoch value.
-/// [`worker::drain_ready`](crate::worker::drain_ready) also uses it to resolve an
+/// [`worker::drain_runs`](crate::worker::drain_runs) also uses it to resolve an
 /// activity's `schedule_to_close` deadline at claim time.
 pub fn duration_to_millis_saturating(d: std::time::Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)

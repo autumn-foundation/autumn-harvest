@@ -58,6 +58,7 @@ impl SqliteRuntime {
         let failure_now = move || now_fn().as_millisecond();
         let now_fn = self.now_fn.clone();
         let cycle_now = move || now_fn().as_millisecond();
+        self.drive_slots = self.activity_slots;
         self.drive_until_blocked(exec, &cycle_now, &failure_now)
             .await
     }
@@ -96,6 +97,7 @@ impl SqliteRuntime {
         // So a policy retry's backoff anchor is byte-identical to a wall-clock
         // cycle with an instant body: deterministic and sleep-free (issue #1069).
         let failure_now = move || now;
+        self.drive_slots = 1;
         self.drive_until_blocked(exec, &failure_now, &failure_now)
             .await
     }
@@ -131,7 +133,19 @@ impl SqliteRuntime {
         self.drive_blocked.clear();
         let result = self.drive_stack(root, cycle_now, failure_now).await;
         self.drive_blocked.clear();
-        result
+        self.sync_exit(result)
+    }
+
+    /// Make each commit of a drive durable before the drive returns `result`.
+    ///
+    /// The caller can act on the result in another database or on a remote
+    /// service. So a power loss must not drop what the result states. A drive
+    /// that left no commit unsynced writes nothing here. See
+    /// [`commit_sync`](crate::commit_sync).
+    pub(super) fn sync_exit<T>(&self, result: SqliteResult<T>) -> SqliteResult<T> {
+        let synced = self.commit_sync.barrier(&self.conn);
+        let value = result?;
+        synced.map(|()| value)
     }
 
     /// The loop of [`drive_until_blocked`](Self::drive_until_blocked).
@@ -240,7 +254,8 @@ impl SqliteRuntime {
     /// [`PassReport::error`].
     pub async fn poll_once_reporting(&mut self) -> SqliteResult<PassReport> {
         let mut skip = HashSet::new();
-        let (progressed, error) = self.poll_once_pass(&mut skip, true).await?;
+        let pass = self.poll_once_pass(&mut skip, true).await;
+        let (progressed, error) = self.sync_exit(pass)?;
         Ok(PassReport { progressed, error })
     }
 
@@ -273,6 +288,7 @@ impl SqliteRuntime {
         fire: bool,
     ) -> SqliteResult<(bool, Option<SqliteError>)> {
         self.refresh_own_run_defaults();
+        self.drive_slots = self.activity_slots;
         // Re-read the wall clock per driven cycle (issue #1069). See the
         // rationale on `run_until_blocked`. The `_as_of` variant keeps a fixed
         // caller `now` for deterministic simulation.
@@ -295,33 +311,21 @@ impl SqliteRuntime {
         progress |= self.drive_batch_jobs()?;
         let fire = fire && self.schedules_enabled;
         progress |= fire && self.fire_due_schedules(now, &mut first_error)?;
-        for exec in store::running_executions(&self.conn)? {
-            if skip.contains(&exec) {
-                continue;
+        let runs = store::running_executions(&self.conn)?
+            .into_iter()
+            .filter(|exec| !skip.contains(exec))
+            .collect::<Vec<_>>();
+        if self.drive_slots > 1 && runs.len() > 1 {
+            // The results come in `ExecutionId` order, whichever body ended
+            // first. So the first error of the pass does not depend on it.
+            for (exec, result) in self.drive_runs(&runs, &failure_now).await? {
+                progress |= self.note_run(exec, result, skip, &mut first_error)?;
             }
-            let now = (self.now_fn)().as_millisecond();
-            match self.drive_one_cycle(exec, now, &failure_now).await {
-                Ok(
-                    RunState::WaitingSignal(_)
-                    | RunState::WaitingTimer
-                    | RunState::WaitingExternal(_)
-                    | RunState::WaitingWorkflow(_)
-                    | RunState::WaitingDelivery
-                    | RunState::WaitingMutex(_)
-                    | RunState::Paused
-                    | RunState::QueueHeld(_),
-                ) => {}
-                Ok(_) => progress = true,
-                Err(err) => {
-                    // The error path can still seal the run, as for an
-                    // unsupported command. A sealed run changed state and
-                    // can wake its parent, so the pass made progress.
-                    if store::execution_state(&self.conn, exec)? != "RUNNING" {
-                        progress = true;
-                    }
-                    skip.insert(exec);
-                    record_fleet_error(exec, err, &mut first_error);
-                }
+        } else {
+            for exec in runs {
+                let now = (self.now_fn)().as_millisecond();
+                let result = self.drive_one_cycle(exec, now, &failure_now).await;
+                progress |= self.note_run(exec, result, skip, &mut first_error)?;
             }
         }
         self.scan_sla_breaches((self.now_fn)().as_microsecond())?;
@@ -339,6 +343,39 @@ impl SqliteRuntime {
             self.record_idle_throttles(end);
         }
         Ok((progress, first_error))
+    }
+
+    /// Note the result of one run of a pass. Returns whether the run made
+    /// progress. An error puts the run in `skip`.
+    fn note_run(
+        &self,
+        exec: ExecutionId,
+        result: SqliteResult<RunState>,
+        skip: &mut HashSet<ExecutionId>,
+        first_error: &mut Option<SqliteError>,
+    ) -> SqliteResult<bool> {
+        match result {
+            Ok(
+                RunState::WaitingSignal(_)
+                | RunState::WaitingTimer
+                | RunState::WaitingExternal(_)
+                | RunState::WaitingWorkflow(_)
+                | RunState::WaitingDelivery
+                | RunState::WaitingMutex(_)
+                | RunState::Paused
+                | RunState::QueueHeld(_),
+            ) => Ok(false),
+            Ok(_) => Ok(true),
+            Err(err) => {
+                // The error path can still seal the run, as for an
+                // unsupported command. A sealed run changed state and
+                // can wake its parent, so the pass made progress.
+                let sealed = store::execution_state(&self.conn, exec)? != "RUNNING";
+                skip.insert(exec);
+                record_fleet_error(exec, err, first_error);
+                Ok(sealed)
+            }
+        }
     }
 
     /// Flag each run past its SLA deadline, after the runs of a pass.
@@ -361,6 +398,15 @@ impl SqliteRuntime {
     /// this pass from driving the rest of the fleet (issue #1530).
     #[doc(hidden)]
     pub async fn poll_once_as_of(&mut self, now: Timestamp) -> SqliteResult<bool> {
+        let progress = self.poll_pass_as_of(now).await;
+        self.sync_exit(progress)
+    }
+
+    /// The pass of [`poll_once_as_of`](Self::poll_once_as_of). It drives the
+    /// runs one by one, and the bodies of a run one by one. So a simulation
+    /// stays deterministic.
+    async fn poll_pass_as_of(&mut self, now: Timestamp) -> SqliteResult<bool> {
+        self.drive_slots = 1;
         self.refresh_own_run_defaults();
         let now_us = now.as_microsecond();
         // Millisecond precision — see `run_until_blocked_as_of` (issue #1069).
@@ -432,6 +478,12 @@ impl SqliteRuntime {
     /// indistinguishable from genuine quiescence. Otherwise this returns the
     /// first per-execution error, once quiescent or at the safety bound.
     pub async fn run_until_idle(&mut self) -> SqliteResult<()> {
+        let result = self.drive_until_idle().await;
+        self.sync_exit(result)
+    }
+
+    /// The loop of [`run_until_idle`](Self::run_until_idle).
+    async fn drive_until_idle(&mut self) -> SqliteResult<()> {
         let mut first_error = None;
         let mut skip = HashSet::new();
         for pass in 0..MAX_ITERATIONS {

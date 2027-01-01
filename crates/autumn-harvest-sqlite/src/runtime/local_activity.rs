@@ -44,10 +44,10 @@ impl SqliteRuntime {
         let config = store::run_config(&self.conn, exec)?;
         let deadline = config.earliest_deadline();
         // The first deadline of the run bounds an attempt. That is the run
-        // deadline or the chain deadline. The drive awaits the attempt
-        // serially, so no later pass can end the run while it runs. The
-        // Postgres scan ends the run at either deadline. The seal names the
-        // chain when both deadlines have passed, because the chain wins.
+        // deadline or the chain deadline. No other pass starts while the
+        // drive awaits it, so none can end the run meanwhile. The Postgres
+        // scan ends the run at either deadline. The seal names the chain when
+        // both deadlines have passed, because the chain wins.
         let fired = |(at, kind): (i64, TimeoutKind), now: i64| {
             config.fired_timeout(now).unwrap_or((at, kind))
         };
@@ -66,6 +66,10 @@ impl SqliteRuntime {
                 )),
                 None => None,
             };
+            // The batch that scheduled the activity is durable before the
+            // body can have an effect. So is the count of the attempts. The
+            // drive then waits for the body, so each result is durable too.
+            self.commit_sync.barrier(&self.conn)?;
             let (result, llm_calls, staged_writes) = worker::run_local_attempt(
                 exec,
                 owner,

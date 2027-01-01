@@ -15,8 +15,8 @@
 //!
 //! It then asks the shared rule of both backends,
 //! [`StartNeeds`](autumn_harvest::eager_start::StartNeeds). A row that needs
-//! a gate stays `PENDING`, and the claim applies the gate. One file runs one
-//! body at a time, so a cycle starts at most one row.
+//! a gate stays `PENDING`, and the claim applies the gate. A cycle
+//! starts at most one row, and the claim starts the others.
 //!
 //! # Crash model
 //!
@@ -93,8 +93,16 @@ pub fn start_first(
     // A damaged older row fails this read. The claim after the commit reads
     // the same row and reports the error, so the cycle still commits.
     let next = |served| {
-        queue::next_ready_task(tx, cycle.exec, cycle.now, -1, served, owner.worker_build)
-            .unwrap_or(None)
+        queue::next_ready_task(
+            tx,
+            cycle.exec,
+            cycle.now,
+            -1,
+            served,
+            owner.worker_build,
+            None,
+        )
+        .unwrap_or(None)
     };
     let Some((_, mut task)) = next(owner.served_queues) else {
         // A second read with every queue tells an unserved queue from a hold.

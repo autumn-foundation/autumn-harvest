@@ -62,3 +62,9 @@ OverrideCarry      OverrideCarryOwnerRowWins.cfg       violation:LastWriteWins
 OverrideCarry      OverrideCarryUnserialized.cfg       violation:NothingLostWithoutAClear
 OverrideCarry      OverrideCarryUnfenced.cfg           violation:NoWriteAfterPromotion
 OverrideCarry      OverrideCarryReach.cfg              violation:NoClearOfACopiedRow
+CommitSync         CommitSync.cfg                      pass
+CommitSync         CommitSyncNoBodyBarrier.cfg         violation:BodyHasADurableDecision
+CommitSync         CommitSyncNoExitBarrier.cfg         violation:ReturnedIsDurable
+CommitSync         CommitSyncNoPoison.cfg              violation:BodyHasADurableDecision
+CommitSync         CommitSyncNoOpenCheckpoint.cfg      violation:BodyHasADurableDecision
+CommitSync         CommitSyncReach.cfg                 violation:NoResultIsDropped

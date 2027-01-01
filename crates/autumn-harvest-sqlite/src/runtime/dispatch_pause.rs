@@ -23,9 +23,9 @@ use jiff::Timestamp;
 use crate::dispatch_pause::{self as stored, Hold, HoldRow};
 use crate::error::{SqliteError, SqliteResult};
 use crate::remote_task::{self, PauseScope};
-use crate::worker;
 
 use super::SqliteRuntime;
+use super::drains::{AfterDrain, OpenDrain};
 use super::outcome::RunState;
 
 /// The name that `validate` accepts, or the Postgres refusal as
@@ -266,8 +266,9 @@ impl SqliteRuntime {
         Ok((row, backlog, added))
     }
 
-    /// Run the ready activity tasks of `exec`, a run on a held queue, then
-    /// return `held`.
+    /// Open the drain of the ready activity tasks of `exec`, a run on a held
+    /// queue. The run has the state `held` once the drain ends. Without a
+    /// drain, the call returns `held`.
     ///
     /// A Postgres hold holds the rows of its own queue only. A worker of
     /// another queue claims an activity task of a held run, so that task
@@ -280,16 +281,15 @@ impl SqliteRuntime {
     /// hold. Each branch is a Postgres row that a worker claims while no
     /// workflow task runs. The first deadline of the run bounds the drain,
     /// as in a cycle.
-    pub(super) async fn drain_held_run(
+    pub(super) fn open_held_drain(
         &mut self,
         exec: ExecutionId,
         now: i64,
-        failure_now: &(dyn Fn() -> i64 + Send + Sync),
         row: crate::store::CycleRow,
         held: RunState,
-    ) -> SqliteResult<RunState> {
+    ) -> RunState {
         if self.remote_decisions.waits_for_verdict(exec) {
-            return Ok(held);
+            return held;
         }
         let crate::store::CycleRow {
             config,
@@ -298,76 +298,24 @@ impl SqliteRuntime {
             context_headers,
             ..
         } = row;
-        let context_headers = context_headers.unwrap_or_default();
-        let shard_label = self.shard_label();
-        let activity_defaults = std::sync::Arc::clone(self.run_defaults());
-        let progress = self.activity_progress_sink();
-        let deadline = config.earliest_deadline();
-        let finished = {
-            let owner = worker::RunOwner {
-                workflow_id: &workflow_id,
-                workflow_type: &workflow_name,
-                tenant: config.tenant.as_deref(),
-                context_headers: &context_headers,
-                state: &self.shared_state,
-                codecs: &self.payload_codecs,
-                sessions: crate::session::SessionHost {
-                    worker_id: &self.worker_id,
-                    max_sessions: self.max_sessions,
-                },
-                quota: self
-                    .workflow_policies
-                    .get(&workflow_name)
-                    .and_then(|policy| policy.admission().quota),
-                labels: &self.worker_labels,
-                breakers: &self.breakers,
-                cost_hold: self.cost_hold.as_ref(),
-                result_store: self.payload_offloader.as_deref().map(|offloader| {
-                    worker::ResultStore {
-                        offloader,
-                        codecs: &self.payload_codecs,
-                    }
-                }),
-                metrics: &self.metrics,
-                activity_defaults: &activity_defaults,
-                served_queues: self.served_queues.as_deref(),
-                worker_build: &self.worker_build,
-                task_outcomes: self.task_outcomes.as_deref(),
-                shard_label,
-                fairness_key: config.fairness_key.as_deref(),
-                write_ledger: self.write_ledger.as_ref(),
-                progress,
-            };
-            let drain = worker::drain_ready_tasks(
-                &mut self.conn,
-                exec,
-                &owner,
-                now,
-                failure_now,
-                &self.activities,
-                false,
-                self.claim_sync,
-                None,
-            );
-            match deadline {
-                Some((at, _)) => {
-                    let left = at.saturating_sub(failure_now()).max(0).unsigned_abs();
-                    worker::within_budget(drain, std::time::Duration::from_millis(left)).await
-                }
-                None => Some(drain.await),
-            }
-        };
-        match (finished, deadline) {
-            (Some(drained), _) => drained.map(|_| held),
-            // A body past the bound is dropped, as in a cycle. The seal then
-            // removes its `RUNNING` task.
-            (None, Some((at, kind))) => {
-                let now = failure_now().max(at);
-                let fired = config.fired_timeout(now).unwrap_or((at, kind));
-                self.seal_timed_out(exec, fired, now)
-            }
-            (None, None) => Ok(held),
-        }
+        let parts = self.run_parts(
+            workflow_id,
+            workflow_name,
+            context_headers.unwrap_or_default(),
+            &config,
+        );
+        self.open_drain = Some(Box::new(OpenDrain {
+            exec,
+            parts,
+            now,
+            eager: None,
+            settle_after_first_terminal: false,
+            config,
+            after: AfterDrain::Held(held),
+            facts: None,
+            watch: None,
+        }));
+        RunState::InProgress
     }
 
     /// Take the slot from each admitted local activity of a run on `queue`,

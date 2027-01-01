@@ -31,6 +31,7 @@ use super::cancel_seal::{
 };
 use super::commands::{Applied, is_dispatch};
 use super::completion::Fire;
+use super::drains::{AfterDrain, OpenDrain};
 use super::fork::recorded_fork_refusal;
 use super::local_activity::AttemptEnd;
 use super::outcome::RunState;
@@ -101,6 +102,18 @@ impl SqliteRuntime {
         // future while the workflow body runs.
         self.quarantined_run = None;
         let result = boxed(|| self.drive_open_cycle(exec, now, failure_now, row)).await;
+        if result.is_ok()
+            && let Some(open) = &mut self.open_drain
+        {
+            // The pass records the end of the cycle after its drain.
+            open.facts = Some(super::drains::CycleFacts {
+                workflow_name,
+                queue,
+                started_at,
+                elapsed: began.elapsed(),
+            });
+            return result;
+        }
         let end = super::engine_metrics::CycleEnd {
             elapsed: began.elapsed(),
             started_at,
@@ -214,7 +227,8 @@ impl SqliteRuntime {
             // A queue hold holds the cycles of the run, not its activity
             // tasks of another queue. The drive runs those tasks now.
             if matches!(state, RunState::QueueHeld(_)) {
-                return boxed(|| self.drain_held_run(exec, now, failure_now, row, state)).await;
+                let held = self.open_held_drain(exec, now, row, state);
+                return boxed(|| self.drain_whole_cycle(Ok(held), failure_now)).await;
             }
             return Ok(state);
         }
@@ -260,6 +274,7 @@ impl SqliteRuntime {
         let result =
             boxed(|| self.drive_loaded_cycle(exec, now, failure_now, row, &mut loaded, residence))
                 .await;
+        let result = boxed(|| self.drain_whole_cycle(result, failure_now)).await;
         let state = self.close_open_cycle(exec, now, result, loaded)?;
         self.settle_inline_admission(exec, &state)?;
         Ok(state)
@@ -775,66 +790,16 @@ impl SqliteRuntime {
                 return self.cancel_refused_cycle(exec, refused_cancel, error, failure_now);
             }
         };
-        // A clone of the `Arc`, so the drive can borrow `self` mutably.
-        let shared_state = self.shared_state.clone();
-        // A copy of the worker id, so the drive can borrow `self` mutably.
-        let worker_id = self.worker_id.clone();
-        // Clones of the `Arc`s, so the drive can borrow `self` mutably.
-        let labels = std::sync::Arc::clone(&self.worker_labels);
-        let breakers = std::sync::Arc::clone(&self.breakers);
-        let cost_hold = self.cost_hold.clone();
-        // Clones of the store and the codecs, for the same reason.
-        let offloader = self.payload_offloader.clone();
-        let codecs = self.payload_codecs.clone();
-        let metrics = std::sync::Arc::clone(&self.metrics);
-        // A clone of the `Arc`, so the drive can borrow `self` mutably.
-        let write_ledger = self.write_ledger.clone();
-        // A clone of the `Arc`, so the drive can borrow `self` mutably.
-        let activity_defaults = std::sync::Arc::clone(self.run_defaults());
-        let progress = self.activity_progress_sink();
-        // A clone, so the drive can borrow `self` mutably.
-        let served_queues = self.served_queues.clone();
-        let worker_build = self.worker_build.clone();
-        let task_outcomes = self.task_outcomes.clone();
-        let owner = worker::RunOwner {
-            workflow_id: &workflow_id,
-            workflow_type: &workflow_name,
-            tenant: config.tenant.as_deref(),
-            context_headers: &context_headers,
-            state: &shared_state,
-            codecs: &codecs,
-            sessions: crate::session::SessionHost {
-                worker_id: &worker_id,
-                max_sessions: self.max_sessions,
-            },
-            quota: self
-                .workflow_policies
-                .get(&workflow_name)
-                .and_then(|p| p.admission().quota),
-            labels: &labels,
-            breakers: &breakers,
-            cost_hold: cost_hold.as_ref(),
-            result_store: offloader.as_deref().map(|offloader| worker::ResultStore {
-                offloader,
-                codecs: &codecs,
-            }),
-            metrics: &metrics,
-            activity_defaults: &activity_defaults,
-            served_queues: served_queues.as_deref(),
-            worker_build: &worker_build,
-            task_outcomes: task_outcomes.as_deref(),
-            shard_label: self.shard_label(),
-            fairness_key: config.fairness_key.as_deref(),
-            write_ledger: write_ledger.as_ref(),
-            progress,
-        };
+        // `caps` borrows the name until the batch commits.
+        let parts = self.run_parts(workflow_id, workflow_name.clone(), context_headers, &config);
+        let owner = parts.owner();
         let mut kept = None;
         let parking = Parking {
             residency,
             seen,
             kept: &mut kept,
         };
-        let state = boxed(|| {
+        let suspension = boxed(|| {
             self.drive_suspension(
                 exec,
                 &owner,
@@ -850,9 +815,36 @@ impl SqliteRuntime {
             )
         })
         .await;
-        let state = match state {
+        let state = match suspension {
             Err(error) => self.cancel_refused_cycle(exec, refused_cancel, error, failure_now),
-            settled => settled,
+            Ok(Suspension::Done(state)) => Ok(state),
+            Ok(Suspension::Drain { applied, eager }) => {
+                let settle_after_first_terminal =
+                    worker::activity_race_in_flight(history, &commands);
+                let cancel = cancel_reason.filter(|_| {
+                    autumn_harvest::cancellation_scope::open_non_cancellable_blocks(history) == 0
+                });
+                self.open_drain = Some(Box::new(OpenDrain {
+                    exec,
+                    parts,
+                    now,
+                    eager,
+                    settle_after_first_terminal,
+                    // Issue #2029: the first deadline of the run bounds the
+                    // drain. That is the run deadline or the chain deadline.
+                    // No pass and no command runs while the drain is open, so
+                    // none of them can end the run while a body runs.
+                    config: store::run_config(&self.conn, exec)?,
+                    after: AfterDrain::Suspended {
+                        applied,
+                        commands,
+                        cancel,
+                    },
+                    facts: None,
+                    watch: None,
+                }));
+                Ok(RunState::InProgress)
+            }
         };
         loaded.residence = kept;
         state
@@ -1220,7 +1212,7 @@ impl SqliteRuntime {
     /// Handle a `WorkflowOutcome::Suspended` decision cycle: persist the batch,
     /// drain ready work, and classify the resulting block.
     ///
-    /// `worker::activity_race_in_flight` gates `drain_ready` (issues #600 and
+    /// `worker::activity_race_in_flight` gates `drain_runs` (issues #600 and
     /// #1069). Under an unsettled activity `ctx.race()`, it drains only ONE
     /// branch to terminal. So the workflow re-settles and cancels the losers
     /// before they run. Fan-out and ordinary activities never trip the gate, so
@@ -1245,7 +1237,7 @@ impl SqliteRuntime {
         cancel_reason: Option<&str>,
         parking: Parking<'_>,
         recorded: Option<&Recorded>,
-    ) -> SqliteResult<RunState> {
+    ) -> SqliteResult<Suspension> {
         let now = clock.now;
         let batch = self.apply_commands(
             exec, owner, ingest, history, commands, caps, clock, recorded,
@@ -1273,22 +1265,30 @@ impl SqliteRuntime {
                 // runs at once. An inline drive runs that body now. The
                 // settle admits it for the next decision.
                 match end {
-                    AttemptEnd::Closed(state) => return Ok(state),
+                    AttemptEnd::Closed(state) => return Ok(Suspension::Done(state)),
                     AttemptEnd::Done if ran => {}
                     AttemptEnd::Done | AttemptEnd::Next => {
                         self.remote_decisions.admitting = Some(run.activity_id);
                     }
                 }
-                return Ok(RunState::InProgress);
+                return Ok(Suspension::Done(RunState::InProgress));
             }
             // Issue #2029: run the local activity now, then replay again.
             Applied::Committed {
                 local: Some(run), ..
             } => {
+                // The pass can hold cycles of other runs that decided first.
+                // Their bodies run before this drive waits for the local body.
+                // One of them can end this run, for example its parent.
+                if self.drain_earlier(failure_now).await?
+                    && store::execution_state(&self.conn, exec)? != "RUNNING"
+                {
+                    return Ok(Suspension::Done(RunState::InProgress));
+                }
                 let terminal = self
                     .run_local_activity(exec, owner, run, caps, now, failure_now, cancel_reason)
                     .await?;
-                return Ok(terminal.unwrap_or(RunState::InProgress));
+                return Ok(Suspension::Done(terminal.unwrap_or(RunState::InProgress)));
             }
             // The batch committed, so the next cycle may resume the parked
             // workflow. A local activity replays the run, so it keeps none.
@@ -1302,9 +1302,13 @@ impl SqliteRuntime {
                 // Issue #2021: a pending cancel wins over a cap that its
                 // cleanup reaches. The seal adds only `WorkflowCancelled`.
                 if let Some(cancel) = cancel_reason {
-                    return self.seal_cancelled(exec, cancel, None, clock.decided_at);
+                    return self
+                        .seal_cancelled(exec, cancel, None, clock.decided_at)
+                        .map(Suspension::Done);
                 }
-                return self.fail_for_history_cap(exec, &reason, now, clock.decided_at);
+                return self
+                    .fail_for_history_cap(exec, &reason, now, clock.decided_at)
+                    .map(Suspension::Done);
             }
         };
         // The batch sealed this run (issue #2026). Run none of its work. The
@@ -1315,58 +1319,23 @@ impl SqliteRuntime {
             if eager.is_some() {
                 queue::reclaim_running_for_execution(&self.conn, exec)?;
             }
-            return Ok(RunState::InProgress);
+            return Ok(Suspension::Done(RunState::InProgress));
         }
-        let settle_after_first_terminal = worker::activity_race_in_flight(history, commands);
-        let config = store::run_config(&self.conn, exec)?;
-        let deadline = config.earliest_deadline();
-        let drain = boxed(|| {
-            worker::drain_ready(
-                &mut self.conn,
-                exec,
-                owner,
-                now,
-                failure_now,
-                &self.activities,
-                settle_after_first_terminal,
-                self.claim_sync,
-                eager,
-            )
-        });
-        // Issue #2029: the first deadline of the run bounds the drain. That is
-        // the run deadline or the chain deadline. The drive awaits the drain
-        // serially, so no later pass can end the run while a body runs.
-        // A body past the bound is dropped, as a dropped drive drops it (issue
-        // #2024). The seal then removes its `RUNNING` task.
-        let drained = match deadline {
-            Some((at, kind)) => {
-                // A deadline that passed in the apply leaves no budget.
-                let left = at.saturating_sub(failure_now()).max(0).unsigned_abs();
-                let finished =
-                    worker::within_budget(drain, std::time::Duration::from_millis(left)).await;
-                let Some(drained) = finished else {
-                    let now = failure_now().max(at);
-                    let fired = config.fired_timeout(now).unwrap_or((at, kind));
-                    return self.seal_timed_out(exec, fired, now);
-                };
-                drained?
-            }
-            None => drain.await?,
-        };
-        if applied || drained {
-            return Ok(RunState::InProgress);
-        }
-        // Issue #1984: an open non-cancellable block defers the seal, as it
-        // defers a cancel on Postgres. The block may wait on a signal or a timer.
-        if let Some(reason) = cancel_reason
-            && !queue::has_pending_activity(&self.conn, exec)?
-            && autumn_harvest::cancellation_scope::open_non_cancellable_blocks(history) == 0
-        {
-            // The drain can take time, so read the clock again for the close.
-            return self.seal_cancelled(exec, reason, None, failure_now());
-        }
-        self.classify_block(exec, commands)
+        Ok(Suspension::Drain { applied, eager })
     }
+}
+
+/// How the batch of a suspension left its run.
+enum Suspension {
+    /// The cycle has its state, and the run drains nothing.
+    Done(RunState),
+    /// The batch committed. The run drains its ready tasks next.
+    Drain {
+        /// The commit changed the run.
+        applied: bool,
+        /// The task that the batch started.
+        eager: Option<Box<crate::eager_start::EagerTask>>,
+    },
 }
 
 /// Whether a non-cancellable block stays open once the commands of a cycle

@@ -60,7 +60,7 @@ const fn recorded_cap(frozen: &FrozenActivity) -> u64 {
 ///   It persists beside the frozen retry policy / `max_attempts` /
 ///   `start_to_close` with `defaults_frozen = 1`. A late registration enqueues
 ///   the row UNFROZEN (command overrides only, `defaults_frozen = 0`). Then
-///   [`worker::drain_ready`](crate::worker::drain_ready) resolves and freezes
+///   [`worker::drain_runs`](crate::worker::drain_runs) resolves and freezes
 ///   the deadline and the other defaults from the spec at first claim.
 ///   Freezing keeps an in-flight activity's cross-retry deadline immutable
 ///   across a crash/reopen or a re-registration under a changed spec. This

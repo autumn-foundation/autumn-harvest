@@ -21,8 +21,9 @@
 //! (`docs/adr/0021-sqlite-driver-deadline-wait.md`).
 //!
 //! Exactly one command or one pass runs at a time. That is the single-writer
-//! contract of `autumn-harvest-sqlite`. A long activity body therefore delays
-//! the next command. Reads do not wait: they use a read-only connection.
+//! contract of `autumn-harvest-sqlite`. A pass overlaps up to
+//! `WorkerConfig::max_concurrent_activities` bodies, and it ends with the
+//! last one. A long activity body therefore delays the next command. Reads do not wait: they use a read-only connection.
 //!
 //! The retention pass runs between drive passes, on its own interval (issue
 //! #2471). So it is one more writer turn, never a second writer.
@@ -181,6 +182,9 @@ pub struct Registry {
     /// `WorkerConfig::max_concurrent_sessions`. `0` turns sessions off, as
     /// on Postgres.
     pub max_sessions: u32,
+    /// `WorkerConfig::max_concurrent_activities`. Each driver runs at most
+    /// this many activity bodies of its file at once.
+    pub max_activities: usize,
     /// `WorkerConfig::labels`. An activity with `requires` runs only when
     /// they meet it, as on Postgres.
     pub worker_labels: std::collections::HashMap<String, String>,
@@ -333,6 +337,8 @@ impl Registry {
             dags: Vec::new(),
             scheduler_enabled: true,
             max_sessions: 0,
+            max_activities: autumn_harvest::builder::WorkerConfig::default()
+                .max_concurrent_activities,
             worker_labels: std::collections::HashMap::new(),
             write_ledger: None,
             cost_hold: None,
@@ -1300,6 +1306,7 @@ impl Driver {
         runtime.share_rate_gauges(&registry.rate_gauges);
         runtime.set_schedules_enabled(registry.scheduler_enabled);
         runtime.set_max_concurrent_sessions(registry.max_sessions);
+        runtime.set_max_concurrent_activities(registry.max_activities);
         // With a task market, the driver claims and decides only the served
         // queues. The market takes each other task and decision.
         let market = registry.relay.as_ref().and_then(|relay| relay.market());
@@ -1664,6 +1671,34 @@ async fn drive(
     reply
 }
 
+/// What the driver does with the commits of a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassEnd {
+    /// Each commit is durable, so clients and other files can see them.
+    Show,
+    /// A commit still waits for its sync, for example on a full disk. The
+    /// next pass syncs the file first.
+    Wait,
+    /// A sync failed, and the file takes no later write. So no later sync
+    /// can help, and the file must open again.
+    Stop,
+}
+
+impl PassEnd {
+    /// `fenced` is [`SqliteRuntime::is_fenced`], and `unsynced` is
+    /// [`SqliteRuntime::has_unsynced_commits`].
+    ///
+    /// A fenced file with no unsynced commit still shows its last commits.
+    /// [`after_pass`] then stops the driver.
+    const fn of(fenced: bool, unsynced: bool) -> Self {
+        match (fenced, unsynced) {
+            (_, false) => Self::Show,
+            (false, true) => Self::Wait,
+            (true, true) => Self::Stop,
+        }
+    }
+}
+
 /// Publish the change notes of a pass, then hand the outbox of the file to
 /// the relay, and its remote tasks to the task market. Returns `true` when
 /// the file is fenced, so the loop stops.
@@ -1762,8 +1797,16 @@ async fn drive_loop(
             Ok(pass) => (pass.progressed, pass.error),
             Err(error) => (false, Some(error)),
         };
-        if after_pass(runtime, hub, relay) {
-            return fenced_stop();
+        match PassEnd::of(runtime.is_fenced(), runtime.has_unsynced_commits()) {
+            PassEnd::Stop => return fenced_stop(),
+            PassEnd::Wait => {
+                tracing::warn!("the commits of a drive pass wait for their sync");
+            }
+            PassEnd::Show => {
+                if after_pass(runtime, hub, relay) {
+                    return fenced_stop();
+                }
+            }
         }
         let failed = error.is_some();
         // A broken run fails every pass. Log it once per change. A failed
@@ -1813,14 +1856,15 @@ async fn drive_loop(
     }
 }
 
-/// The exit of a driver whose write fence refused a commit.
+/// The exit of a driver whose write fence refused a commit, or whose file
+/// failed a sync over unsynced commits.
 ///
 /// The driver never retries at the stale epoch. It returns, so the runtime
 /// and its warm history drop. The queued commands drop with the receiver,
 /// and each caller reads the tripped fence as `Fenced`. Only a new open
 /// under a held epoch drives the file again.
 fn fenced_stop() -> Option<oneshot::Sender<()>> {
-    tracing::warn!("the write fence refused a commit: the Harvest driver stops");
+    tracing::warn!("the write fence refused a commit, or a sync failed: the Harvest driver stops");
     None
 }
 
@@ -2325,6 +2369,16 @@ mod tests {
     use super::*;
     use autumn_harvest::prelude::*;
 
+    /// A failed sync closes the file while its commits still wait. The next
+    /// pass cannot sync them, so the driver stops and does not wait.
+    #[test]
+    fn a_pass_over_a_closed_file_stops_the_driver() {
+        assert_eq!(PassEnd::of(true, true), PassEnd::Stop);
+        assert_eq!(PassEnd::of(false, true), PassEnd::Wait);
+        assert_eq!(PassEnd::of(true, false), PassEnd::Show);
+        assert_eq!(PassEnd::of(false, false), PassEnd::Show);
+    }
+
     /// Continues as new forever. Each pass makes progress, and no pass
     /// awaits anything outside the store.
     #[workflow]
@@ -2473,6 +2527,26 @@ mod tests {
         drop(runtime);
         let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
         assert_eq!(runtime.max_concurrent_sessions(), 0, "the default is off");
+    }
+
+    /// The open passes the activity cap of the worker configuration to the
+    /// runtime. The default is the Postgres default.
+    #[test]
+    fn the_open_sets_the_activity_cap() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            max_activities: 3,
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert_eq!(runtime.max_concurrent_activities(), 3);
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert_eq!(
+            runtime.max_concurrent_activities(),
+            autumn_harvest::builder::WorkerConfig::default().max_concurrent_activities
+        );
     }
 
     /// The open passes the worker labels of the registry to the runtime.

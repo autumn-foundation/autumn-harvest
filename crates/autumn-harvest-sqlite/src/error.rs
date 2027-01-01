@@ -1019,6 +1019,7 @@ impl From<rusqlite::Error> for SqliteError {
         if crate::fence::is_refusal(&error) {
             return crate::fence::refused();
         }
+        crate::commit_sync::count_io_fault(&error);
         Self::Sqlite(error)
     }
 }

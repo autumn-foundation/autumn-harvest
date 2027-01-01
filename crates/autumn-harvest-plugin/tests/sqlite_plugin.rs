@@ -397,6 +397,77 @@ async fn a_workflow_runs_end_to_end_over_http() {
     assert_eq!(registered[0]["input_schema"], Value::Null);
 }
 
+/// The bodies of `pair_up` that are in flight, and the most seen at once.
+#[derive(Default)]
+struct Pair {
+    most: std::sync::atomic::AtomicUsize,
+    now: std::sync::atomic::AtomicUsize,
+}
+
+/// Waits up to 2 s for a second body, then reports whether one came.
+#[activity]
+async fn pair_up(ctx: &ActivityContext, _n: i64) -> Result<bool, String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let pair = ctx.state::<Pair>().ok_or("no pair state")?;
+    let now = pair.now.fetch_add(1, SeqCst) + 1;
+    pair.most.fetch_max(now, SeqCst);
+    let end = Instant::now() + Duration::from_secs(2);
+    while pair.most.load(SeqCst) < 2 && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    pair.now.fetch_sub(1, SeqCst);
+    Ok(pair.most.load(SeqCst) >= 2)
+}
+
+/// Runs `pair_up` twice at once.
+#[workflow]
+async fn both_at_once(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    let (a, b) = tokio::join!(
+        ctx.execute_activity_raw("pair_up", json!(1), "default"),
+        ctx.execute_activity_raw("pair_up", json!(2), "default"),
+    );
+    Ok(json!([
+        a.map_err(|error| error.to_string())?,
+        b.map_err(|error| error.to_string())?
+    ]))
+}
+
+/// The driver honors `WorkerConfig::max_concurrent_activities`, as the
+/// Postgres worker does. So the default runs a fan-out at once, and 1 runs
+/// its bodies one by one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_driver_runs_as_many_bodies_as_the_worker_config_allows() {
+    for (cap, met) in [(None, true), (Some(1), false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = autumn_harvest::builder::WorkerConfig::default();
+        if let Some(cap) = cap {
+            worker.max_concurrent_activities = cap;
+        }
+        let client = TestApp::new()
+            .config(config(dir.path()))
+            .profile("dev")
+            .plugin(
+                HarvestPlugin::new()
+                    .workflows(workflows![both_at_once])
+                    .activities(activities![pair_up])
+                    .state(Pair::default())
+                    .worker(worker)
+                    .api("/harvest"),
+            )
+            .build();
+        let started = client
+            .post("/harvest/workflows/both_at_once/start")
+            .json(&json!({ "input": null }))
+            .send()
+            .await;
+        started.assert_status(201);
+        let started: Value = started.json();
+        let exec = started["execution_id"].as_str().unwrap();
+        let ended = wait_completed(&client, exec).await;
+        assert_eq!(ended["output"], json!([met, met]), "cap {cap:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unported_route_answers_501_and_names_the_epic() {
     let dir = tempfile::tempdir().unwrap();
