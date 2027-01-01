@@ -552,6 +552,23 @@ async fn each_row_counts_its_outcome() {
     assert!(outcomes.0.lock().unwrap().is_empty());
 }
 
+/// With fair claims on, no cycle starts a task, and no row counts, as a
+/// Postgres worker with fairness keys starts none. The claim then charges
+/// the key of the run.
+#[tokio::test]
+async fn fair_claims_turn_the_eager_start_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _path) = file_runtime(&dir);
+    register(&mut rt);
+    rt.set_fairness_keys(true);
+    let outcomes = Outcomes::default();
+    rt.set_metrics(Arc::new(outcomes.clone()));
+    let exec = rt.start_workflow("eager_one", one("step")).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    assert!(outcomes.0.lock().unwrap().is_empty());
+    assert_eq!(starts(&rt, exec), 1, "the claim starts the task");
+}
+
 /// A hold and an unserved queue count by their own reason, also when the
 /// runtime has a list of served queues.
 #[tokio::test]

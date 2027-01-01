@@ -900,15 +900,63 @@ pub fn workflow_id_of(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<S
         .query_row(params![exec_id.to_string()], |row| row.get(0))?)
 }
 
-/// The ids of every non-terminal (`RUNNING`) execution, oldest-first.
-pub fn running_executions(conn: &Connection) -> SqliteResult<Vec<ExecutionId>> {
+/// One running run, as a driver pass orders it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveRow {
+    /// The run.
+    pub exec_id: ExecutionId,
+    /// The claim priority: the highest priority of a `PENDING` task of the
+    /// run, else the start priority of the run.
+    pub priority: i32,
+    /// The queue of the next `PENDING` task of the run, else the queue of
+    /// the run.
+    pub queue_name: String,
+    /// The resolved fairness key of the run. The default key is empty.
+    pub fairness_key: String,
+}
+
+/// Every non-terminal (`RUNNING`) execution, in start order.
+///
+/// The priority and the queue of a run come from its next due task at
+/// `now_ms`, the one that its claim takes first. A task that waits for its
+/// `run_at` does not count. A run with no due task has its own priority
+/// and queue.
+///
+/// The row order is the start order, so it breaks each tie of the claim
+/// order. [`crate::drive_order::DriveOrder`] orders the rows for a pass.
+pub fn drive_rows(conn: &Connection, now_ms: i64) -> SqliteResult<Vec<DriveRow>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT exec_id FROM harvest_executions WHERE state = 'RUNNING' ORDER BY exec_id",
+        "SELECT e.exec_id, COALESCE(n.priority, e.priority), COALESCE(n.queue, e.queue_name), \
+                e.fairness_key, e.quota_key \
+         FROM harvest_executions e \
+         LEFT JOIN harvest_tasks n ON n.task_id = ( \
+             SELECT t.task_id FROM harvest_tasks t \
+              WHERE t.exec_id = e.exec_id AND t.state = 'PENDING' AND t.run_at <= ?1 \
+              ORDER BY t.seq LIMIT 1) \
+         WHERE e.state = 'RUNNING' ORDER BY e.rowid",
     )?;
-    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let rows = stmt.query_map([now_ms], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i32>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
     let mut out = Vec::new();
-    for r in rows {
-        out.push(r?.parse().map_err(|_| SqliteError::corrupt("exec_id"))?);
+    for row in rows {
+        let (exec, priority, queue_name, key, quota) = row?;
+        out.push(DriveRow {
+            exec_id: exec.parse().map_err(|_| SqliteError::corrupt("exec_id"))?,
+            priority,
+            queue_name,
+            fairness_key: autumn_harvest::queue_fairness::fairness_key_for(
+                key.as_deref(),
+                quota.as_deref(),
+            )
+            .unwrap_or_default(),
+        });
     }
     Ok(out)
 }
@@ -2035,6 +2083,58 @@ pub fn mark_signal_delivered(conn: &Connection, seq: i64) -> SqliteResult<()> {
 #[cfg(test)]
 mod tests {
     use autumn_harvest::{TimerId, WorkflowEvent};
+
+    /// The drive priority of a run comes from its next due task, the one
+    /// that its claim takes. A task that waits for its `run_at` does not
+    /// raise the run.
+    #[test]
+    fn a_task_that_is_not_due_does_not_raise_the_drive_priority() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::SCHEMA).unwrap();
+        crate::schema::migrate(&conn).unwrap();
+        let run = |n: u128, priority: i32| {
+            let exec = autumn_harvest::ExecutionId::from_uuid(uuid::Uuid::from_u128(n));
+            conn.execute(
+                "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state, priority) \
+                 VALUES (?1, 'w', 'null', 'RUNNING', ?2)",
+                rusqlite::params![exec.to_string(), priority],
+            )
+            .unwrap();
+            exec
+        };
+        let task = |exec: autumn_harvest::ExecutionId,
+                    seq: i64,
+                    priority: i32,
+                    queue: &str,
+                    run_at: i64| {
+            conn.execute(
+                "INSERT INTO harvest_tasks (task_id, exec_id, activity_id, name, input_json, queue, \
+                 state, attempt, run_at, seq, scheduled_at, priority) \
+                 VALUES (?1, ?2, ?1, 'a', 'null', ?3, 'PENDING', 0, ?4, ?5, 0, ?6)",
+                rusqlite::params![format!("{exec}-{seq}"), exec.to_string(), queue, run_at, seq, priority],
+            )
+            .unwrap();
+        };
+        let a = run(1, 0);
+        task(a, 1, 10, "high", 5_000);
+        task(a, 2, -10, "low", 0);
+        let b = run(2, 0);
+        task(b, 3, 0, "mid", 0);
+        let c = run(3, 7);
+
+        let rows = super::drive_rows(&conn, 1_000).unwrap();
+        let seen: Vec<_> = rows
+            .iter()
+            .map(|row| (row.exec_id, row.priority, row.queue_name.as_str()))
+            .collect();
+        assert_eq!(seen, [(a, -10, "low"), (b, 0, "mid"), (c, 7, "default")]);
+
+        let later = super::drive_rows(&conn, 5_000).unwrap();
+        assert_eq!(
+            (later[0].priority, later[0].queue_name.as_str()),
+            (10, "high")
+        );
+    }
 
     use super::pending_timer_arms;
 

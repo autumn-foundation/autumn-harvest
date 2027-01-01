@@ -69,10 +69,10 @@ one shard, and the sample reads every file.
   start provenance, as on the batch export.
 - A `--shard-id` that no file serves reads as unavailable. The body status is then
   `partial`, and the manifest status is `unavailable`.
-- Two cross-shard cases have no slot-mode test yet: the global cap across
-  shards, and a shard that does not answer. Two logical shards on one
-  database and a router shard with no pool do not apply, because each slot
-  is its own file.
+- The per-type cap holds over all slot files together. A slot file that
+  the sample cannot open makes the manifest `partial` and names its shard.
+  Two logical shards on one database and a router shard with no pool do
+  not apply, because each slot is its own file.
 
 ### Why per-type, not a global top-N
 

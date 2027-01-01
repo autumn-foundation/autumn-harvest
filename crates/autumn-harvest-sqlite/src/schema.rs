@@ -1428,6 +1428,19 @@ CREATE TABLE IF NOT EXISTS harvest_fairness_weights (
     updated_at   INTEGER NOT NULL,
     PRIMARY KEY (queue_name, fairness_key)
 );
+-- The fair claim state of the driver, one row per queue and key, as the
+-- Postgres `harvest_fairness_state` holds it. `pass` is the virtual time at
+-- which the key may next claim. `last_start` is the start tag of its last
+-- claim. A queue with no `PENDING` task loses its rows. `updated_at` holds
+-- epoch microseconds.
+CREATE TABLE IF NOT EXISTS harvest_fairness_state (
+    queue_name   TEXT    NOT NULL,
+    fairness_key TEXT    NOT NULL,
+    pass         REAL    NOT NULL,
+    last_start   REAL    NOT NULL,
+    updated_at   INTEGER NOT NULL,
+    PRIMARY KEY (queue_name, fairness_key)
+);
 
 -- The build policy of each queue, as on Postgres. A fresh start takes its
 -- build from this row. `ramp_id` and `ramp_caller_id` name the ramp that a

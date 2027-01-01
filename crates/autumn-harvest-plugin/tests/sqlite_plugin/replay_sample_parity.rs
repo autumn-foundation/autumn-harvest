@@ -12,7 +12,8 @@
 //! `two_logical_shards_sharing_one_database_do_not_double_count`, the two
 //! router tests, `unreachable_shard_degrades_the_manifest_to_partial` and
 //! `a_shard_whose_query_fails_is_not_counted_as_inspected`. The cap and the
-//! unreachable shard apply to slot mode, and have no slot-mode test yet.
+//! unreachable shard apply to slot mode. Their twins are in
+//! `sqlite_plugin_slots/replay_sample_parity.rs`.
 //! The logical shards and the router tests do not apply: each slot is its
 //! own file. The twin of
 //! `exported_fixture_carries_context_headers_for_replay` is in

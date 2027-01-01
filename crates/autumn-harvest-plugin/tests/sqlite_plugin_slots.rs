@@ -118,6 +118,9 @@ mod canary_parity;
 #[path = "sqlite_plugin_slots/preflight_parity.rs"]
 mod preflight_parity;
 
+#[path = "sqlite_plugin_slots/replay_sample_parity.rs"]
+mod replay_sample_parity;
+
 #[path = "support/wire_contract.rs"]
 mod wire_contract;
 

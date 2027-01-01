@@ -2584,10 +2584,11 @@ reads it unchanged.
 - Each file is one shard, and the sample reads every file. A `shard_id`
   that no file serves reads as unavailable. The body status is then
   `partial`, and the manifest status is `unavailable`.
-- Two cross-shard cases of Postgres have no slot-mode test yet: the
-  global cap across shards, and a shard that does not answer. Two logical
-  shards on one database and a router shard with no pool do not apply
-  here, because each slot is its own file.
+- The per-type cap holds over all slot files together. A slot file that
+  the sample cannot open makes the manifest `partial` and names its shard.
+  The other files are still sampled. Two logical shards on one database
+  and a router shard with no pool do not apply here, because each slot is
+  its own file.
 
 ### Payload decode on read
 

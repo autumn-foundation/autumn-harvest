@@ -272,6 +272,11 @@ pub const STALE_CLAIMS: &[(&str, &str, &str)] = &[
         r"Its\s+file\s+is\s+one\s+shard",
         "the SQLite replay sample reads every file of a slot fleet",
     ),
+    (
+        "docs/sqlite-backend.md",
+        r"driver\s+claims\s+its\s+own\s+tasks\s+in\s+FIFO\s+order",
+        "a SQLite driver pass orders its runs by priority and fair lag, see docs/sqlite-backend.md",
+    ),
 ];
 
 /// The compiled patterns of the audit.

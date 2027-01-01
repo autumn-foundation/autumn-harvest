@@ -295,7 +295,8 @@ impl SqliteRuntime {
         progress |= self.drive_batch_jobs()?;
         let fire = fire && self.schedules_enabled;
         progress |= fire && self.fire_due_schedules(now, &mut first_error)?;
-        for exec in store::running_executions(&self.conn)? {
+        let mut order = self.drive_order(now)?;
+        while let Some((exec, queue, key)) = order.next() {
             if skip.contains(&exec) {
                 continue;
             }
@@ -310,8 +311,11 @@ impl SqliteRuntime {
                     | RunState::WaitingMutex(_)
                     | RunState::Paused
                     | RunState::QueueHeld(_),
-                ) => {}
-                Ok(_) => progress = true,
+                ) => self.note_claims(&mut order)?,
+                Ok(_) => {
+                    progress = true;
+                    self.note_charge(&mut order, &queue, &key, now)?;
+                }
                 Err(err) => {
                     // The error path can still seal the run, as for an
                     // unsupported command. A sealed run changed state and
@@ -339,6 +343,70 @@ impl SqliteRuntime {
             self.record_idle_throttles(end);
         }
         Ok((progress, first_error))
+    }
+
+    /// The drive order of one pass: by priority, then by fair lag when the
+    /// fair claim is on.
+    ///
+    /// A queue with no `PENDING` task first loses its fair claim state. See
+    /// [`crate::drive_order`].
+    fn drive_order(&self, now_ms: i64) -> SqliteResult<crate::drive_order::DriveOrder> {
+        let rows = store::drive_rows(&self.conn, now_ms)?;
+        if !self.fair_claims {
+            return Ok(crate::drive_order::DriveOrder::by_priority(rows));
+        }
+        crate::fairness::reset_idle_fair_state(&self.conn)?;
+        Ok(crate::drive_order::DriveOrder::new(
+            rows,
+            crate::fairness::fair_state_rows(&self.conn)?,
+        ))
+    }
+
+    /// Give `order` the stored state of `key` in `queue` after a drive that
+    /// made progress.
+    ///
+    /// A claim in the drive charges the queue of its task. A run with no
+    /// task yet has the lane of its own queue. A drive with no claim on the
+    /// lane charges the lane once. A Postgres workflow task claim on that
+    /// queue does the same. The lane then takes its turn also when the
+    /// activities of the run go to another queue.
+    fn note_charge(
+        &self,
+        order: &mut crate::drive_order::DriveOrder,
+        queue: &str,
+        key: &str,
+        now_ms: i64,
+    ) -> SqliteResult<()> {
+        if !self.fair_claims {
+            return Ok(());
+        }
+        let mut stored = crate::fairness::fair_state_of(&self.conn, queue, key)?;
+        if stored.is_none() || stored == order.pass_of(queue, key) {
+            let named = (!key.is_empty()).then_some(key);
+            crate::fairness::charge_key(&self.conn, queue, named, now_ms.saturating_mul(1_000))?;
+            stored = crate::fairness::fair_state_of(&self.conn, queue, key)?;
+        }
+        if let Some(pass) = stored {
+            order.charged(queue, key, pass);
+        }
+        // A claim of the drive can charge another queue too.
+        self.note_claims(order)
+    }
+
+    /// Give `order` the stored state of each key after a drive that made no
+    /// decision.
+    ///
+    /// A run on a held queue, or a run that waits, can still claim tasks of
+    /// another queue in its drive. Those claims charge their keys. The order
+    /// reads the charges and adds none of its own.
+    fn note_claims(&self, order: &mut crate::drive_order::DriveOrder) -> SqliteResult<()> {
+        if !self.fair_claims {
+            return Ok(());
+        }
+        for state in crate::fairness::fair_state_rows(&self.conn)? {
+            order.charged(&state.queue_name, &state.fairness_key, state.pass);
+        }
+        Ok(())
     }
 
     /// Flag each run past its SLA deadline, after the runs of a pass.
@@ -373,7 +441,8 @@ impl SqliteRuntime {
         progress |= self.auto_resume_expired(now)?;
         progress |= self.drive_batch_jobs()?;
         progress |= self.schedules_enabled && self.fire_due_schedules(now, &mut first_error)?;
-        for exec in store::running_executions(&self.conn)? {
+        let mut order = self.drive_order(now)?;
+        while let Some((exec, queue, key)) = order.next() {
             match self.drive_one_cycle(exec, now, &failure_now).await {
                 Ok(
                     RunState::WaitingSignal(_)
@@ -384,8 +453,11 @@ impl SqliteRuntime {
                     | RunState::WaitingMutex(_)
                     | RunState::Paused
                     | RunState::QueueHeld(_),
-                ) => {}
-                Ok(_) => progress = true,
+                ) => self.note_claims(&mut order)?,
+                Ok(_) => {
+                    progress = true;
+                    self.note_charge(&mut order, &queue, &key, now)?;
+                }
                 Err(err) => record_fleet_error(exec, err, &mut first_error),
             }
         }

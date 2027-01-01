@@ -461,6 +461,7 @@ impl SqliteRuntime {
             change_notes: crate::change_notes::Recording::Off,
             callback_config: None,
             served_queues: None,
+            fair_claims: false,
             worker_build: String::new(),
             task_outcomes: None,
             remote_decisions: super::remote_decisions::Decisions::default(),
@@ -840,6 +841,8 @@ impl SqliteRuntime {
     /// concurrency key, a rate limit, a fairness key, a session, `requires`,
     /// a circuit breaker and an attempt timeout under one second. A held
     /// task, a fork and a decision of another process use the queue too.
+    /// With [`set_fairness_keys`](Self::set_fairness_keys) on, no task starts
+    /// eagerly, as a Postgres worker with fairness keys starts none.
     pub const fn set_eager_activity_start(&mut self, on: bool) {
         self.eager_activity_start = on;
     }

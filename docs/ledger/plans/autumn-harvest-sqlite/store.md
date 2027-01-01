@@ -308,14 +308,6 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT exec_id, parent_close_policy FROM harvest_executions WHERE parent_exec_id = ?1 AND parent_...` | `harvest_executions`: Search on `idx_harvest_executions_parent` |
 
-## `running_executions`
-
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
-
-| # | Statement | Access |
-|---|---|---|
-| 1 | `SELECT exec_id FROM harvest_executions WHERE state = 'RUNNING' ORDER BY exec_id` | `harvest_executions`: full scan of index `sqlite_autoindex_harvest_executions_1` |
-
 ## `seal_execution`
 
 Statements: 1. Backend: SQLite. Tables with no usable index: none.
