@@ -43,7 +43,8 @@ mod fleet;
 mod gauge_samplers;
 mod history_cap;
 mod keeper;
-pub(crate) mod kept_local;
+#[doc(hidden)] // exposed for the integration tests; not a stable API
+pub mod kept_local;
 mod local_activity;
 mod monitoring;
 mod outcome;

@@ -290,26 +290,35 @@ type KeptKey = (ExecutionId, ActivityExecId, u32);
 /// Keep the result of a body whose attempt did not commit, so the next claim
 /// runs no body. See [`super::kept_local`].
 ///
-/// The durable store comes first, so a claim in another process finds the
-/// result too. When that write fails, the process store holds the whole
-/// result, and only this process can take it.
+/// The process store takes the whole result first. A workflow task budget
+/// can drop this future at the durable write, and the result must not be
+/// lost then. After the durable write, the process store holds the result
+/// without its write ledger entries, because the write stored them. A run
+/// that is terminal or erased keeps nothing. When the durable write fails,
+/// only this process can take the result.
 async fn keep_uncommitted(
     conn: &mut AsyncPgConnection,
     registry: &HandlerRegistry,
     (exec_id, activity_id, attempt): KeptKey,
     kept: KeptLocalAttempt,
 ) {
-    let kept = match super::kept_local::durable::keep(
+    let store = registry.kept_local_attempts();
+    let name = kept.activity_name.clone();
+    store.keep(exec_id, activity_id, attempt, kept.clone());
+    match super::kept_local::durable::keep(
         conn,
         registry.payload_codecs(),
         exec_id,
         activity_id,
         attempt,
-        kept.clone(),
+        kept,
     )
     .await
     {
-        Ok(lean) => lean,
+        Ok(Some(lean)) => store.keep(exec_id, activity_id, attempt, lean),
+        Ok(None) => {
+            let _closed_run = store.take(exec_id, activity_id, attempt, &name);
+        }
         Err(error) => {
             tracing::warn!(
                 execution_id = %exec_id,
@@ -318,12 +327,8 @@ async fn keep_uncommitted(
                 error = %error,
                 "a local result stays in this process only: the durable keep failed"
             );
-            kept
         }
-    };
-    registry
-        .kept_local_attempts()
-        .keep(exec_id, activity_id, attempt, kept);
+    }
 }
 
 /// Delete the durable row of a kept result after the commit of its attempt.

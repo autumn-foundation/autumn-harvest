@@ -676,3 +676,47 @@ async fn a_claim_in_another_process_takes_the_durable_kept_result() {
         "the store forgets it"
     );
 }
+
+/// A keep for a terminal or erased run writes nothing. A late keep then
+/// cannot restore the output that an erasure deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_durable_keep_skips_a_closed_run() {
+    use autumn_harvest::worker::kept_local::{KeptLocalAttempt, durable};
+    let (url, _c) = setup().await;
+    let mut conn = connect(&url).await;
+    let exec_id = start(
+        &mut conn,
+        "counted_local_wf",
+        ExecutionId::new_for_shard(ShardId::new(0)),
+        json!("closed"),
+    )
+    .await;
+    let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
+    let kept = || KeptLocalAttempt {
+        activity_name: "counted_local_activity".to_owned(),
+        result: Ok(json!("out")),
+        llm_calls: Vec::new(),
+        staged_writes: None,
+    };
+    let activity = autumn_harvest::types::ActivityExecId::new();
+
+    let open = durable::keep(&mut conn, &codecs, exec_id, activity, 1, kept())
+        .await
+        .expect("keep on an open run");
+    assert!(open.is_some(), "an open run keeps the result");
+    assert_eq!(kept_rows(&mut conn, exec_id).await, 1);
+
+    diesel::sql_query("UPDATE harvest_workflow_executions SET state = 'TERMINATED' WHERE id = $1")
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .execute(&mut conn)
+        .await
+        .expect("end the run");
+    durable::forget_run(&mut conn, exec_id)
+        .await
+        .expect("erase the kept results");
+    let closed = durable::keep(&mut conn, &codecs, exec_id, activity, 2, kept())
+        .await
+        .expect("keep on a closed run");
+    assert!(closed.is_none(), "a terminal run keeps nothing");
+    assert_eq!(kept_rows(&mut conn, exec_id).await, 0);
+}

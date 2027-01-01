@@ -20,9 +20,11 @@
 //!
 //! # Contract
 //!
-//! - The worker keeps a result in both stores. The durable write is best
-//!   effort: a broken connection can fail it, and then only this process has
-//!   the result.
+//! - The worker keeps a result in both stores. The process store comes
+//!   first, so a cancelled keep still leaves the result in this process. The
+//!   durable write is best effort: a broken connection can fail it, and then
+//!   only this process has the result.
+//! - No keep writes a row for a terminal or erased run.
 //! - A durable row does not hold the write ledger entries of the body. The
 //!   keep writes them to the ledger, in the transaction of the row. The
 //!   ledger insert ignores a repeat, so a second write of them adds nothing.
@@ -179,6 +181,12 @@ pub mod durable {
             llm_calls = EXCLUDED.llm_calls, \
             kept_at = NOW()";
 
+    /// The state and input of the run. The lock waits for a terminal write
+    /// and for an erasure, which both hold the row `FOR UPDATE`.
+    const RUN_QUERY: &str = "\
+        SELECT state, input FROM harvest_workflow_executions \
+         WHERE id = $1 FOR KEY SHARE";
+
     /// The kept result of one attempt.
     const TAKE_QUERY: &str = "\
         SELECT activity_name, succeeded, output, error, llm_calls \
@@ -193,6 +201,14 @@ pub mod durable {
     /// Delete every kept result of one run.
     const FORGET_RUN_QUERY: &str = "\
         DELETE FROM harvest_kept_local_results WHERE workflow_exec_id = $1";
+
+    #[derive(QueryableByName)]
+    struct RunRow {
+        #[diesel(sql_type = Text)]
+        state: String,
+        #[diesel(sql_type = Jsonb)]
+        input: Value,
+    }
 
     #[derive(QueryableByName)]
     struct KeptRow {
@@ -213,6 +229,11 @@ pub mod durable {
     /// The write ledger entries of `kept` go to the ledger in the same
     /// transaction. Returns `kept` without them, for the process store.
     ///
+    /// Returns `None` and writes nothing when the run is gone, terminal or
+    /// erased. No claim takes the result of such a run. The keep reads the
+    /// run row `FOR KEY SHARE`, so it waits for a terminal write or an
+    /// erasure, and a late keep cannot restore erased output.
+    ///
     /// # Errors
     ///
     /// A codec error, a write ledger error or a database error. The caller
@@ -224,7 +245,7 @@ pub mod durable {
         activity_id: ActivityExecId,
         attempt: u32,
         kept: KeptLocalAttempt,
-    ) -> HarvestResult<KeptLocalAttempt> {
+    ) -> HarvestResult<Option<KeptLocalAttempt>> {
         let (output, error) = match &kept.result {
             Ok(output) => (Some(codecs.encode_payload(output)?), None),
             Err(error) => (None, Some(error.clone())),
@@ -238,7 +259,21 @@ pub mod durable {
             staged_writes,
         } = kept;
         let name = activity_name.as_str();
-        Box::pin(conn.transaction::<(), HarvestError, _>(async |conn| {
+        let written = Box::pin(conn.transaction::<bool, HarvestError, _>(async |conn| {
+            let run: Option<RunRow> = diesel::sql_query(RUN_QUERY)
+                .bind::<SqlUuid, _>(exec.as_uuid())
+                .get_results(conn)
+                .await
+                .map_err(database_error)?
+                .into_iter()
+                .next();
+            let open = run.is_some_and(|run| {
+                !crate::erase::is_terminal_state(&run.state)
+                    && !crate::erase::execution_input_is_erased(&run.input)
+            });
+            if !open {
+                return Ok(false);
+            }
             diesel::sql_query(KEEP_QUERY)
                 .bind::<SqlUuid, _>(exec.as_uuid())
                 .bind::<SqlUuid, _>(activity_id.as_uuid())
@@ -254,15 +289,15 @@ pub mod durable {
             if let Some(staged) = &staged_writes {
                 crate::write_ledger::pg::insert_staged(conn, staged.clone()).await?;
             }
-            Ok(())
+            Ok(true)
         }))
         .await?;
-        Ok(KeptLocalAttempt {
+        Ok(written.then_some(KeptLocalAttempt {
             activity_name,
             result,
             llm_calls: calls,
             staged_writes: None,
-        })
+        }))
     }
 
     /// The kept result of `attempt` of `activity_id` in `exec`, if one is
