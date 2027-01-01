@@ -1467,6 +1467,7 @@ mod connector {
     };
     use autumn_harvest_plugin::sqlite::ExecutionFilter;
     use autumn_harvest_sqlite::SqliteReader;
+    use autumn_web::lock::FencingToken;
 
     use super::*;
 
@@ -1584,5 +1585,74 @@ mod connector {
         drop(harvest);
         a.close_all().await;
         b.close_all().await;
+    }
+    /// Wait until `source` acknowledges `count` messages.
+    async fn wait_for_acks(source: &MockSource, count: usize, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while source.acked().len() < count {
+            assert!(
+                source.nacked_for_dead_letter().is_empty(),
+                "{what} went to the dead letters"
+            );
+            assert!(Instant::now() < deadline, "{what} is never acked");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A host that loses the control slot stops its connector consumers.
+    /// When it gets the slot back, it starts them again, so a new broker
+    /// message starts a run without a process restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_that_gets_the_control_slot_back_restarts_its_connectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(MockSource::new("orders"));
+        let binding = SourceBinding::starts("orders", "orders", "takeover_order")
+            .map_raw(order_mapper)
+            .idempotency_mode(IdempotencyMode::BrokerCoordinates);
+        let a = boot_with(
+            dir.path(),
+            &Options::replicated("host-a").sharing_control(),
+            |plugin| {
+                plugin
+                    .workflows(workflows![takeover_order])
+                    .connector(binding, Arc::clone(&source) as _)
+            },
+        );
+        let on_a = a.control().await;
+        source.push_kafka(0, 1, json!({ "order_id": "before" }).to_string().as_bytes());
+        wait_for_acks(&source, 1, "the first message").await;
+
+        // A replica reports a newer epoch of the control slot. The host lets
+        // the control file go and stops its connectors.
+        let slot = control_key().routing_slot();
+        let epoch = a
+            .ownership()
+            .epoch_for(slot)
+            .expect("a holds the control slot");
+        let newer = FencingToken::try_from(epoch.as_i64() + 1).expect("a newer epoch");
+        assert!(a.ownership().lose(slot, newer));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while on_a
+            .start("takeover_order", json!({}), StartOptions::default())
+            .await
+            .is_ok()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the host never let the control file go"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(on_a);
+
+        // The host claims the slot again, above the newer epoch.
+        a.ownership().refresh().await;
+        assert!(
+            a.ownership().epoch_for(slot).is_some(),
+            "the host holds the control slot again"
+        );
+        source.push_kafka(0, 2, json!({ "order_id": "after" }).to_string().as_bytes());
+        wait_for_acks(&source, 2, "the message after the slot came back").await;
+        a.close_all().await;
     }
 }

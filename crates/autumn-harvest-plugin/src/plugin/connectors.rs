@@ -11,6 +11,7 @@ use autumn_harvest::info::WorkflowInfo;
 
 /// One registered broker connector: a binding plus the source that feeds it.
 #[cfg(feature = "connectors")]
+#[derive(Clone)]
 pub struct ConnectorRegistration {
     pub(super) binding: std::sync::Arc<crate::connector::SourceBinding>,
     pub(super) source: std::sync::Arc<dyn crate::connector::EventSource>,

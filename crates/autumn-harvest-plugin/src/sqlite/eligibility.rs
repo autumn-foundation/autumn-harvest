@@ -12,6 +12,11 @@
 //! - A registry row is online when its heartbeat is fresh. It covers a
 //!   file as the queue coverage report decides it. In a slot fleet, each
 //!   row covers each slot.
+//! - A row that claims each queue (`every_queue`) serves each queue, also
+//!   a queue that the row does not list.
+//! - A row with a handler set serves only the activity types in it. It
+//!   reports `handler_not_registered` for a task of another type. A row of
+//!   an older build has no handler set and serves each type.
 //! - A task that the driver handed to the task market is pending while it
 //!   waits in the market, as the coverage report counts it.
 //! - A task of this backend is always an activity task. The backend has no
@@ -227,6 +232,8 @@ fn assess_file(
         .map(|row| EligibilityWorker {
             row: &row.row,
             covers_shard: registry.slot_fleet || registry.fleet.covers(row, shard_id),
+            serves_every_queue: row.every_queue,
+            activities: row.handlers.as_ref().map(|handlers| &handlers.activities),
         })
         .collect();
     let (cb_activities, cb_phase) = breakers;

@@ -3665,12 +3665,13 @@ fn start_connectors(
     registry: &Registry,
     store: Arc<autumn_harvest_sqlite::SqliteAuthStore>,
 ) {
-    let registrations = std::mem::take(
-        &mut slot
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .connectors,
-    );
+    // Clone, not take: a host that gets the control slot back calls this
+    // again, and it must find the registrations (issue #3241).
+    let registrations = slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .connectors
+        .clone();
     if registrations.is_empty() {
         return;
     }

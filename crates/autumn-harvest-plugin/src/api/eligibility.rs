@@ -289,7 +289,18 @@ pub struct EligibilityWorker<'a> {
     pub row: &'a autumn_harvest::workers::WorkerRow,
     /// Whether the worker covers the shard of the facts.
     pub covers_shard: bool,
+    /// Whether the worker claims each queue, also a queue that its row
+    /// does not list. A SQLite driver with no queue list does. A Postgres
+    /// worker never does.
+    pub serves_every_queue: bool,
+    /// The activity types that the worker can run. `None` counts for each
+    /// type: a Postgres row, or a SQLite row of an older build.
+    pub activities: Option<&'a std::collections::BTreeSet<String>>,
 }
+
+/// The reason code for a task whose activity type the worker does not
+/// register. The worker claims only the types that it registers.
+const HANDLER_NOT_REGISTERED_REASON_CODE: &str = "handler_not_registered";
 
 /// The facts of one shard that [`assess_shard`] reads.
 #[derive(Debug)]
@@ -327,11 +338,12 @@ pub struct ShardFacts<'a> {
 /// The worker reasons that do not depend on a task.
 fn worker_level_reasons(worker: &EligibilityWorker<'_>, queue_name: &str) -> Vec<String> {
     let mut reasons = Vec::new();
-    let subscribed = worker.row.worker.queues.as_array().is_some_and(|queues| {
-        queues
-            .iter()
-            .any(|value| value.as_str() == Some(queue_name))
-    });
+    let subscribed = worker.serves_every_queue
+        || worker.row.worker.queues.as_array().is_some_and(|queues| {
+            queues
+                .iter()
+                .any(|value| value.as_str() == Some(queue_name))
+        });
     if !subscribed {
         reasons.push("wrong_queue_subscription".to_string());
     }
@@ -359,6 +371,12 @@ fn task_reasons(
         .is_eligible(&row.build_id, task.required_build_id.as_deref())
     {
         reasons.push("build_incompatible".to_string());
+    }
+    if let (Some(registered), Some(name)) = (worker.activities, task.activity_name.as_deref())
+        && task.task_type == autumn_harvest::activity_pause::ACTIVITY_TASK_TYPE
+        && !registered.contains(name)
+    {
+        reasons.push(HANDLER_NOT_REGISTERED_REASON_CODE.to_string());
     }
     if let Some((sticky_worker, sticky_until)) = &task.sticky
         && *sticky_until > facts.now
@@ -946,6 +964,11 @@ async fn evaluate_eligibility_for_shard(
                 &row.worker.shard_assignments,
                 shard_id.as_i32(),
             ),
+            // The Postgres registry lists each queue and stores no handler
+            // set. Each worker claims its listed queues, and the claim does
+            // not filter by handler.
+            serves_every_queue: false,
+            activities: None,
         })
         .collect();
 

@@ -90,6 +90,10 @@ struct Worker<'a> {
     max_concurrency: i64,
     in_flight: i64,
     labels: Value,
+    /// Whether the process claims each queue, also an unlisted one.
+    every_queue: bool,
+    /// The stored handler set, or `None` for a row of an older build.
+    handlers: Option<Value>,
 }
 
 impl Worker<'_> {
@@ -102,6 +106,8 @@ impl Worker<'_> {
             max_concurrency: 10,
             in_flight: 0,
             labels: Value::Null,
+            every_queue: false,
+            handlers: None,
         }
     }
 }
@@ -118,9 +124,10 @@ fn seed_worker(dir: &Path, worker: &Worker<'_>) {
             "INSERT INTO harvest_fleet_workers \
              (worker_id, started_at, last_heartbeat_at, queues, shard_assignments, \
               max_concurrency, in_flight_count, host, version, status, build_id, labels, \
-              max_concurrent_sessions, in_use_sessions, owner, pid, beat) \
+              max_concurrent_sessions, in_use_sessions, owner, pid, beat, every_queue, \
+              handlers) \
              VALUES (?1, ?2, ?2, ?3, '[0]', ?4, ?5, 'elsewhere', '0.0.0', ?6, ?7, ?8, 0, 0, \
-              'elsewhere', 1, 1)",
+              'elsewhere', 1, 1, ?9, ?10)",
             rusqlite::params![
                 worker.id,
                 now_ms(),
@@ -130,6 +137,8 @@ fn seed_worker(dir: &Path, worker: &Worker<'_>) {
                 worker.status,
                 worker.build,
                 labels.to_string(),
+                i32::from(worker.every_queue),
+                worker.handlers.as_ref().map(Value::to_string),
             ],
         )
         .expect("seed a worker row");
@@ -354,6 +363,105 @@ async fn task_eligibility_reports_an_incompatible_build() {
     // The process of the app polls only `default`, so no worker can run
     // the task.
     assert_eq!(body["summary"]["diagnosis"], "no_eligible_workers");
+}
+
+/// A driver that claims each queue serves a queue that its row does not
+/// list. Postgres lists each queue of a worker, so it has no twin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_driver_that_claims_each_queue_serves_an_unlisted_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let task_id = seed_task(dir.path(), &Task::default());
+    seed_worker(
+        dir.path(),
+        &Worker {
+            queues: &["other-queue"],
+            every_queue: true,
+            ..Worker::active("worker-every-queue")
+        },
+    );
+    seed_worker(
+        dir.path(),
+        &Worker {
+            queues: &["other-queue"],
+            ..Worker::active("worker-listed-only")
+        },
+    );
+
+    let (status, body) = get(&client, "/admin/queues/test-queue/eligibility").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        eligible_ids(&body).contains(&"worker-every-queue"),
+        "{body}"
+    );
+    assert_eq!(
+        reasons(&body, "worker-listed-only"),
+        Some(vec!["wrong_queue_subscription"])
+    );
+    assert_eq!(body["summary"]["diagnosis"], "healthy", "{body}");
+
+    let (status, body) = get(&client, &format!("/admin/tasks/{task_id}/eligibility")).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        eligible_ids(&body).contains(&"worker-every-queue"),
+        "{body}"
+    );
+    assert_eq!(body["summary"]["diagnosis"], "healthy", "{body}");
+}
+
+/// A process claims only the activity types that it registers. A row with
+/// a handler set that lacks the type of the backlog cannot run it. A row of
+/// an older build has no handler set and counts for each type. The
+/// Postgres registry stores no handler set, so it has no twin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_without_the_handler_of_the_task_is_not_eligible() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let task_id = seed_task(dir.path(), &Task::default());
+    seed_worker(
+        dir.path(),
+        &Worker {
+            handlers: Some(json!({ "activities": ["ship"], "workflows": [] })),
+            ..Worker::active("worker-other-handler")
+        },
+    );
+
+    // Each online process lacks the handler of `charge`.
+    let (status, body) = get(&client, "/admin/queues/test-queue/eligibility").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        reasons(&body, "worker-other-handler"),
+        Some(vec!["handler_not_registered"])
+    );
+    assert_eq!(
+        body["summary"]["diagnosis"], "no_eligible_workers",
+        "{body}"
+    );
+    let (status, body) = get(&client, &format!("/admin/tasks/{task_id}/eligibility")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        reasons(&body, "worker-other-handler"),
+        Some(vec!["handler_not_registered"])
+    );
+    assert_eq!(
+        body["summary"]["diagnosis"], "no_eligible_workers",
+        "{body}"
+    );
+
+    seed_worker(
+        dir.path(),
+        &Worker {
+            handlers: Some(json!({ "activities": ["charge"], "workflows": [] })),
+            ..Worker::active("worker-charge")
+        },
+    );
+    seed_worker(dir.path(), &Worker::active("worker-older-build"));
+    let (status, body) = get(&client, &format!("/admin/tasks/{task_id}/eligibility")).await;
+    assert_eq!(status, 200, "{body}");
+    let eligible = eligible_ids(&body);
+    assert!(eligible.contains(&"worker-charge"), "{body}");
+    assert!(eligible.contains(&"worker-older-build"), "{body}");
+    assert_eq!(body["summary"]["diagnosis"], "healthy", "{body}");
 }
 
 /// Twin of the `404` and `400` cases of the Postgres task route.
