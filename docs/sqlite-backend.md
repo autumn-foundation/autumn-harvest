@@ -4593,15 +4593,27 @@ driver pass ──► apply the result, fenced by attempt and reclaims
   enforcer does. A post whose claim a sweep returned records nothing when
   the task has a heartbeat or a start-to-close timeout, because the
   reclaim recorded the attempt. The reclaim reports nothing to a breaker,
-  so the serving process reports the timeout there. A give back at a stop that the row took
+  so the serving process reports the timeout there. A fence check that cuts
+  such a body reads the row first, and the cut reports the timeout to the
+  breaker too. A stop, a drain and a cancel cut the body with no count. An
+  expiry can fall back to a reclaim, when a pause or a resume comes between
+  its check and its write. The row then still says `expired`, so the
+  driver records the attempt and counts the breaker in the fallback, as
+  the expiry does. A give back at a stop that the row took
   still records, with no read, because the driver records nothing for a
   `stopped` row. A post that lost its claim to another path still
   records, as before. The returned row keeps its reason for ten minutes,
   so a slow claimant still reads it.
 - **A body whose claim is gone stops.** Each heartbeat flush checks the
   fence of the claim, also with no new details. When a sweep, a close or
-  an expiry took the claim, the body stops, and the serving loop takes the
-  next claim. A Postgres worker cancels the body when its lease is lost.
+  an expiry took the claim, the body stops, and its slot takes the next
+  claim. A Postgres worker cancels the body when its lease is lost.
+- **A process runs up to `max_concurrent_activities` claims at once.** The
+  serving loop claims an activity row while a slot is free, as a Postgres
+  worker runs up to that many activity tasks. A full set of slots claims
+  nothing until one body ends. The bodies run beside each other in the
+  task of the loop, so a body that blocks its thread stops the others too.
+  Decisions run one at a time, on the one decider runtime of the process.
 - **Each payload is sealed.** A market row holds the envelopes that the
   file holds. The driver seals the input, the history, the planned events
   and the context headers with the codecs of its file. The serving process

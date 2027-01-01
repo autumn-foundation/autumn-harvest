@@ -2352,6 +2352,7 @@ impl WorkersBoot {
                 .iter()
                 .filter_map(|info| Some((info.name.to_owned(), info.max_result_bytes?)))
                 .collect(),
+            slots: self.worker_config.max_concurrent_activities,
         };
         let stop = CancellationToken::new();
         let task = tokio::spawn(serving.run(stop.clone()));

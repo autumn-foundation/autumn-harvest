@@ -2611,12 +2611,15 @@ fn orphan_claim(row: &Row, claimant: String) -> OrphanClaim {
 ///
 /// The claimant can no longer post, so a claim that does not time out goes
 /// back with one more reclaim. A pause or a resume between the check and
-/// this call can stop the timeout.
+/// this call can stop the timeout. The row keeps the reason `expired`, so a
+/// late body of the claimant records nothing. The fallback reclaim then
+/// records the attempt and counts the breaker on the driver, as the expiry
+/// does, see `SqliteRuntime::return_expired_remote_task`.
 fn expire_taken(
     runtime: &mut SqliteRuntime,
     key: &RemoteKey,
 ) -> autumn_harvest_sqlite::SqliteResult<bool> {
-    Ok(runtime.expire_remote_task(key, true)? || runtime.return_remote_task(key)?)
+    Ok(runtime.expire_remote_task(key, true)? || runtime.return_expired_remote_task(key)?)
 }
 
 fn fenced<'a>(
@@ -2778,8 +2781,8 @@ async fn flush_progress(
 /// `true`, so a slow control database never stops a live body.
 ///
 /// An expiry, a cancel, a reset, a sweep or an erasure can take the claim
-/// while its body runs. The body then has no use, and the serving loop runs
-/// one claim at a time. So each flush of a body reads the fence. A lost
+/// while its body runs. The body then has no use, and it holds a slot of
+/// the serving loop. So each flush of a body reads the fence. A lost
 /// claim stops the body, as a Postgres worker cancels a body whose claim it
 /// lost.
 async fn claim_alive(market: &Market, claim: &Claim) -> bool {
@@ -2788,6 +2791,74 @@ async fn claim_alive(market: &Market, claim: &Claim) -> bool {
         Err(error) => {
             tracing::warn!(%error, "harvest-sqlite task market read failed");
             true
+        }
+    }
+}
+
+/// One heartbeat flush of the body of `claim`: its live chunks, then its
+/// latest details, or a fence check when no new details came. Answers
+/// whether the claim is still current. A lost claim marks `cut` first, see
+/// [`mark_cut`].
+async fn flush_beat(
+    market: Arc<Market>,
+    claim: Arc<Claim>,
+    relay: Arc<ProgressRelay>,
+    latest: Arc<Mutex<Option<Value>>>,
+    codecs: Arc<PayloadCodecs>,
+    cut: Arc<autumn_harvest_sqlite::CutReport>,
+) -> bool {
+    flush_progress(&market, &claim.fence(), &relay, &codecs).await;
+    let details = latest
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let Some(details) = details else {
+        let alive = claim_alive(&market, &claim).await;
+        if !alive {
+            mark_cut(&market, &claim, &cut).await;
+        }
+        return alive;
+    };
+    match market.heartbeat(&claim, &details, &codecs).await {
+        Ok(false) => {
+            mark_cut(&market, &claim, &cut).await;
+            false
+        }
+        Ok(current) => {
+            // A newer beat of the body waits for the next flush.
+            let _written = latest
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take_if(|held| *held == details);
+            current
+        }
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite task market heartbeat failed");
+            true
+        }
+    }
+}
+
+/// Mark `cut` when a driver recorded the attempt of the lost claim
+/// `claim`, before the fence check drops its body.
+///
+/// A sweep that reclaims a task with a heartbeat or a start-to-close
+/// timeout records its attempt on the driver, and reports nothing to a
+/// breaker, see [`Market::driver_counts`]. The cut body makes no records. So
+/// the drop of the body reports the timeout to the breaker of this process,
+/// as [`RemoteRecords::hand_over_attempt`] does for a body that ended. An
+/// expiry counts the breaker on the driver. Any other loss records nothing
+/// for the cut body, and a stop or a drain cut never comes here. A failed
+/// read counts as no driver record, as [`Serving::settle_records`] counts
+/// it.
+///
+/// [`RemoteRecords::hand_over_attempt`]: autumn_harvest_sqlite::RemoteRecords::hand_over_attempt
+async fn mark_cut(market: &Market, claim: &Claim, cut: &autumn_harvest_sqlite::CutReport) {
+    match market.driver_counts(claim).await {
+        Ok(DriverRecord::Attempt) => cut.fail_on_cut(),
+        Ok(DriverRecord::Nothing | DriverRecord::AttemptAndBreaker) => {}
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite cannot read a lost task market claim");
         }
     }
 }
@@ -2898,6 +2969,10 @@ pub struct Serving {
     /// one, by name. A result carries the cap of its activity, and the
     /// driver checks the result against it.
     pub result_caps: HashMap<String, u64>,
+    /// `WorkerConfig::max_concurrent_activities`: the most activity claims
+    /// that this process runs at once, as a Postgres worker runs up to that
+    /// many activity tasks. `0` counts as `1`.
+    pub slots: usize,
 }
 
 impl Serving {
@@ -3105,32 +3180,46 @@ impl Serving {
         !stop.is_cancelled()
     }
 
-    /// Claim and run one task at a time.
+    /// Claim and run up to [`slots`](Self::slots) activity tasks at once.
+    ///
+    /// The claims run in the task of this loop, beside each other. A claim
+    /// statement and the bodies then take turns, so a slow claim statement
+    /// delays a beat, as a slow beat write never does. A full set of slots
+    /// claims nothing until one claim ends. A drained process claims nothing
+    /// more, and its claims in flight end as their drain rules say. The loop
+    /// returns at `stop` once each claim in flight ended.
     async fn serve(&self, stop: &CancellationToken) {
+        use futures::StreamExt as _;
         let mut names: Vec<String> = self.handlers.keys().cloned().collect();
         names.sort_unstable();
+        let slots = self.slots.max(1);
         let mut wake = self.market.wake();
+        let mut running = futures::stream::FuturesUnordered::new();
         loop {
-            if !self.admits(stop).await {
+            let open = running.len() < slots && !self.market.is_draining() && !stop.is_cancelled();
+            if open {
+                let filter = ClaimFilter {
+                    labels: &self.labels,
+                    cost_hold: self.cost_hold.as_ref(),
+                };
+                match self.market.claim(&names, &self.worker_id, &filter).await {
+                    Ok(Some(claim)) => {
+                        running.push(self.run_claim(claim, stop));
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%error, "harvest-sqlite task market claim failed"),
+                }
+            }
+            if stop.is_cancelled() && running.is_empty() {
                 return;
             }
-            let filter = ClaimFilter {
-                labels: &self.labels,
-                cost_hold: self.cost_hold.as_ref(),
-            };
-            match self.market.claim(&names, &self.worker_id, &filter).await {
-                Ok(Some(claim)) => {
-                    self.run_claim(claim, stop).await;
-                    continue;
-                }
-                Ok(None) => {}
-                Err(error) => tracing::warn!(%error, "harvest-sqlite task market claim failed"),
-            }
             tokio::select! {
-                () = stop.cancelled() => return,
-                () = self.market.draining.cancelled() => {}
-                () = tokio::time::sleep(POLL) => {}
-                () = wake.changed() => {}
+                Some(()) = running.next(), if !running.is_empty() => {}
+                () = stop.cancelled(), if !stop.is_cancelled() => {}
+                () = self.market.draining.cancelled(), if !self.market.is_draining() => {}
+                () = tokio::time::sleep(POLL), if open => {}
+                () = wake.changed(), if open => {}
             }
         }
     }
@@ -3335,11 +3424,15 @@ impl Serving {
             progress: Some(Arc::clone(&relay) as Arc<dyn ActivityProgressSink>),
             max_result_bytes: self.result_caps.get(&claim.task.name).copied(),
         };
+        // A fence check that finds a sweep took the claim marks it before the
+        // body drops, see [`mark_cut`].
+        let cut = Arc::new(autumn_harvest_sqlite::CutReport::default());
         // The body goes on the heap, so the serving loop keeps a small future.
-        let run = Box::pin(autumn_harvest_sqlite::run_remote_task_held(
+        let run = Box::pin(autumn_harvest_sqlite::run_remote_task_cuttable(
             &claim.task,
             &serve,
             &mut beat,
+            &cut,
         ));
         // A flush keeps its details until its write ends. A stop lets a
         // write in flight end, and the give back then still carries the beat.
@@ -3347,35 +3440,14 @@ impl Serving {
         let halt = self.halted(stop);
         let codecs = Arc::new(self.codecs.clone());
         let flushing = beat_beside(run, halt, self.market.flush, || {
-            let market = Arc::clone(&self.market);
-            let claim = Arc::clone(claim);
-            let relay = Arc::clone(&relay);
-            let latest = Arc::clone(&latest);
-            let codecs = Arc::clone(&codecs);
-            async move {
-                flush_progress(&market, &claim.fence(), &relay, &codecs).await;
-                let details = latest
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                let Some(details) = details else {
-                    return claim_alive(&market, &claim).await;
-                };
-                match market.heartbeat(&claim, &details, &codecs).await {
-                    Ok(current) => {
-                        // A newer beat of the body waits for the next flush.
-                        let _written = latest
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .take_if(|held| *held == details);
-                        current
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "harvest-sqlite task market heartbeat failed");
-                        true
-                    }
-                }
-            }
+            flush_beat(
+                Arc::clone(&self.market),
+                Arc::clone(claim),
+                Arc::clone(&relay),
+                Arc::clone(&latest),
+                Arc::clone(&codecs),
+                Arc::clone(&cut),
+            )
         })
         .await;
         let Some((result, records)) = flushing.out else {

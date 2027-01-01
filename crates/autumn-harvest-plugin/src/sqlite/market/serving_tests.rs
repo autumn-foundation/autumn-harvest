@@ -127,6 +127,33 @@ async fn orphaned(_ctx: &ActivityContext, _input: Value) -> Result<Value, String
     Ok(Value::Null)
 }
 
+/// The bodies of [`cut`] that started, and those that stopped. The tests
+/// that run it hold [`CUT_LOCK`].
+static CUT_STARTS: AtomicUsize = AtomicUsize::new(0);
+static CUT_STOPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts a stop of a [`cut`] body when the body drops.
+struct CountCut;
+
+impl Drop for CountCut {
+    fn drop(&mut self) {
+        CUT_STOPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Never answers. It counts its starts, and its stops when the serving
+/// process drops it.
+#[activity(queue = "remote")]
+async fn cut(_ctx: &ActivityContext, _input: Value) -> Result<Value, String> {
+    CUT_STARTS.fetch_add(1, Ordering::SeqCst);
+    let _stop = CountCut;
+    std::future::pending::<()>().await;
+    Ok(Value::Null)
+}
+
+/// Keeps the tests that run [`cut`] one at a time.
+static CUT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Opens [`gated`] bodies, one for each permit.
 static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
 /// The bodies of [`gated`] that started, and those that ended.
@@ -244,6 +271,7 @@ async fn serving(market: &Arc<Market>, dir: &std::path::Path) -> Serving {
             ("beat_once".to_owned(), beat_once_info().handler),
             ("beat_to".to_owned(), beat_to_info().handler),
             ("gated".to_owned(), gated_info().handler),
+            ("cut".to_owned(), cut_info().handler),
         ]),
         state: autumn_harvest::context::empty_shared_state(),
         codecs: PayloadCodecs::default(),
@@ -258,6 +286,7 @@ async fn serving(market: &Arc<Market>, dir: &std::path::Path) -> Serving {
         task_outcomes: Arc::default(),
         write_ledger: None,
         result_caps: HashMap::new(),
+        slots: 1,
     }
 }
 
@@ -1024,4 +1053,239 @@ fn a_taken_give_back_at_a_stop_leaves_the_attempt_to_the_body() {
         !super::body_owns(Some(false), false),
         "a lost post reads the row"
     );
+}
+
+/// What takes the claim of a [`cut`] body while it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// A sweep returns the claim.
+    Sweep,
+    /// The market expiry takes the claim.
+    Expiry,
+    /// A cancel deletes the row.
+    Delete,
+    /// The process stops.
+    Stop,
+}
+
+/// Run one [`cut`] body of `cut_task` behind a breaker, take its claim as
+/// `how` says, and wait for the body to drop. Returns the failures that the
+/// breaker of the serving process counted.
+async fn cut_body(how: Cut, cut_task: RemoteTask) -> u32 {
+    let _one = CUT_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut bare = bare_market(dir.path());
+    bare.flush = Duration::from_millis(50);
+    let market = Arc::new(bare);
+    market.ready().await.unwrap();
+    market.publish("slot-0", &cut_task).await.unwrap();
+    let admit = admit_claims(&market);
+    let mut serving = serving(&market, dir.path()).await;
+    let policy = autumn_harvest::policy::CircuitBreakerPolicy {
+        failure_threshold: 100,
+        window: Duration::from_secs(600),
+        cooldown: Duration::from_secs(600),
+        open_mode: autumn_harvest::policy::CircuitOpenMode::default(),
+    };
+    let breakers = Arc::new(
+        autumn_harvest::circuit_breaker::CircuitBreakerRegistry::new(HashMap::from([(
+            cut_task.name.clone(),
+            policy,
+        )])),
+    );
+    serving.breakers = Arc::clone(&breakers);
+    let started = CUT_STARTS.load(Ordering::SeqCst);
+    let stopped = CUT_STOPS.load(Ordering::SeqCst);
+    let stop = CancellationToken::new();
+    let loops = tokio::spawn(serving.run(stop.clone()));
+    wait_until(Duration::from_secs(10), || {
+        CUT_STARTS.load(Ordering::SeqCst) > started
+    })
+    .await;
+
+    let row = market.rows_of("slot-0").await.unwrap().remove(0);
+    match how {
+        Cut::Sweep => assert!(market.strike(&row, "RETURNED", None).await.unwrap()),
+        Cut::Expiry => assert!(market.take_for_expiry(&row).await.unwrap()),
+        Cut::Delete => market.delete(&row).await.unwrap(),
+        Cut::Stop => stop.cancel(),
+    }
+    wait_until(Duration::from_secs(10), || {
+        CUT_STOPS.load(Ordering::SeqCst) > stopped
+    })
+    .await;
+    stop.cancel();
+    loops.await.unwrap();
+    admit.abort();
+    breakers
+        .snapshot(&cut_task.name, std::time::Instant::now())
+        .map_or(0, |snapshot| snapshot.rolling_failure_count)
+}
+
+/// A sweep reclaims the claim of a task with a heartbeat timeout while its
+/// body runs. The next fence check cuts the body, so no records come. The
+/// reclaim on the driver records the attempt and reports no breaker, so
+/// the cut reports the timeout to the breaker of the serving process. Twin
+/// of `activity_claim_epoch_tests::heartbeat_flusher_cancels_the_token_when_the_lease_is_lost`,
+/// whose timeout enforcer counts the breaker of a lost claim.
+#[tokio::test]
+async fn a_fence_check_that_cuts_a_swept_timed_body_counts_the_breaker() {
+    let timed = RemoteTask {
+        heartbeat_timeout_ms: Some(60_000),
+        ..task("cut")
+    };
+    assert_eq!(cut_body(Cut::Sweep, timed).await, 1);
+}
+
+/// A sweep of a task with a start-to-close timeout counts the same way.
+#[tokio::test]
+async fn a_fence_check_that_cuts_a_swept_start_to_close_body_counts_the_breaker() {
+    let timed = RemoteTask {
+        start_to_close_ms: Some(60_000),
+        ..task("cut")
+    };
+    assert_eq!(cut_body(Cut::Sweep, timed).await, 1);
+}
+
+/// A sweep of a task with no attempt timeout records no attempt on the
+/// driver. So the cut body reports nothing to its breaker.
+#[tokio::test]
+async fn a_fence_check_that_cuts_a_swept_untimed_body_counts_nothing() {
+    assert_eq!(cut_body(Cut::Sweep, task("cut")).await, 0);
+}
+
+/// The market expiry counts the breaker on the driver. So the cut body
+/// reports nothing to the breaker of the serving process.
+#[tokio::test]
+async fn a_fence_check_that_cuts_an_expired_body_counts_nothing() {
+    let timed = RemoteTask {
+        heartbeat_timeout_ms: Some(60_000),
+        ..task("cut")
+    };
+    assert_eq!(cut_body(Cut::Expiry, timed).await, 0);
+}
+
+/// A cancel deletes the row. The call did not fail, so the cut body
+/// reports nothing to its breaker.
+#[tokio::test]
+async fn a_fence_check_that_cuts_a_cancelled_body_counts_nothing() {
+    let timed = RemoteTask {
+        heartbeat_timeout_ms: Some(60_000),
+        ..task("cut")
+    };
+    assert_eq!(cut_body(Cut::Delete, timed).await, 0);
+}
+
+/// A stop cuts the body. The call did not fail, so the body reports
+/// nothing to its breaker.
+#[tokio::test]
+async fn a_stop_that_cuts_a_timed_body_counts_nothing() {
+    let timed = RemoteTask {
+        heartbeat_timeout_ms: Some(60_000),
+        ..task("cut")
+    };
+    assert_eq!(cut_body(Cut::Stop, timed).await, 0);
+}
+
+/// A process runs up to its slot count of claims at once, as a Postgres
+/// worker runs up to `max_concurrent_activities` activity tasks. A full set
+/// of slots claims nothing more. The next claim starts when one body ends.
+/// Twin of `claim_concurrency_tests::concurrent_claims_never_exceed_the_activity_permits`.
+#[tokio::test]
+async fn a_process_runs_up_to_its_slot_count_of_claims_at_once() {
+    let _one = GATED_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let market = market(dir.path());
+    market.ready().await.unwrap();
+    for slot in 0..3 {
+        market
+            .publish(&format!("slot-{slot}"), &task("gated"))
+            .await
+            .unwrap();
+    }
+    let admit = admit_claims(&market);
+    let mut serving = serving(&market, dir.path()).await;
+    serving.slots = 2;
+    let started = GATED_STARTS.load(Ordering::SeqCst);
+    let ended = GATED_ENDS.load(Ordering::SeqCst);
+    let stop = CancellationToken::new();
+    let loops = tokio::spawn(serving.run(stop.clone()));
+    wait_until(Duration::from_secs(10), || {
+        GATED_STARTS.load(Ordering::SeqCst) == started + 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        GATED_STARTS.load(Ordering::SeqCst),
+        started + 2,
+        "a full set of slots claims nothing more"
+    );
+
+    GATE.add_permits(1);
+    wait_until(Duration::from_secs(10), || {
+        GATED_STARTS.load(Ordering::SeqCst) == started + 3
+    })
+    .await;
+    GATE.add_permits(2);
+    wait_until(Duration::from_secs(10), || {
+        GATED_ENDS.load(Ordering::SeqCst) == ended + 3
+    })
+    .await;
+    for slot in 0..3 {
+        let start = Instant::now();
+        loop {
+            let row = market
+                .rows_of(&format!("slot-{slot}"))
+                .await
+                .unwrap()
+                .remove(0);
+            if row.state == "DONE" {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "{row:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    stop.cancel();
+    loops.await.unwrap();
+    admit.abort();
+}
+
+/// A stop with claims in flight gives each claim back, and the loop ends
+/// only after the last one. Twin of
+/// `claim_concurrency_tests::no_claim_starts_after_a_concurrent_worker_stops`.
+#[tokio::test]
+async fn a_stop_gives_back_each_claim_in_flight() {
+    let _one = CUT_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let market = market(dir.path());
+    market.ready().await.unwrap();
+    for slot in 0..2 {
+        market
+            .publish(&format!("slot-{slot}"), &task("cut"))
+            .await
+            .unwrap();
+    }
+    let admit = admit_claims(&market);
+    let mut serving = serving(&market, dir.path()).await;
+    serving.slots = 4;
+    let started = CUT_STARTS.load(Ordering::SeqCst);
+    let stop = CancellationToken::new();
+    let loops = tokio::spawn(serving.run(stop.clone()));
+    wait_until(Duration::from_secs(10), || {
+        CUT_STARTS.load(Ordering::SeqCst) == started + 2
+    })
+    .await;
+    stop.cancel();
+    loops.await.unwrap();
+    admit.abort();
+    for slot in 0..2 {
+        let row = market
+            .rows_of(&format!("slot-{slot}"))
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(row.state, "RETURNED", "{row:?}");
+        assert_eq!(row.return_reason.as_deref(), Some("stopped"), "{row:?}");
+    }
 }

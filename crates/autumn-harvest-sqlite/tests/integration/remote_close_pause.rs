@@ -1407,3 +1407,86 @@ fn timed_out_failure_of(name: &str, timeout_type: TimeoutType) -> String {
     let (error_type, non_retryable, _) = autumn_harvest::failure::parse_error_payload(&error);
     format!("{error_type}/{non_retryable}")
 }
+
+/// Counts each attempt metric on a driver.
+#[derive(Default)]
+struct DriverAttempts(Mutex<Vec<ActivityStatus>>);
+
+impl MetricsRecorder for DriverAttempts {
+    fn record_activity_attempt_for_build(
+        &self,
+        _activity_name: &str,
+        _queue: &str,
+        _build_id: &str,
+        outcome: ActivityStatus,
+    ) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(outcome);
+    }
+}
+
+/// The market took an admitted claim for an expiry, and a pause then came
+/// before the expiry ran. The expiry times out nothing, so the task goes
+/// back with one more reclaim. The claim row still says `expired`, so a
+/// late body of the claimant records nothing. The driver then records the
+/// cut attempt and counts its breaker, as the expiry would have. Twin of
+/// `activity_timeout_retry_tests::a_failed_write_on_a_held_claim_leaves_the_count_to_the_enforcer`.
+#[tokio::test]
+async fn an_expiry_that_falls_back_to_a_reclaim_records_the_attempt_and_the_breaker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, clock) = clocked(&dir);
+    let spy = Arc::new(DriverAttempts::default());
+    rt.set_metrics(Arc::clone(&spy) as Arc<dyn MetricsRecorder>);
+    let (exec, task) = admitted(&mut rt, "paused_guarded").await;
+
+    clock.advance(1_500);
+    assert!(rt.remote_task_expires(&task.key(), true).unwrap());
+    pause(&mut rt, exec);
+    assert!(!rt.expire_remote_task(&task.key(), true).unwrap());
+    assert!(rt.return_expired_remote_task(&task.key()).unwrap());
+    assert!(
+        !rt.return_expired_remote_task(&task.key()).unwrap(),
+        "the reclaim moved the fence"
+    );
+    let driver = driver_breaker(&rt, &task.name);
+    assert_eq!(
+        driver.state, "open",
+        "the fallback counts the cut attempt, and one failure trips: {driver:?}"
+    );
+    assert_eq!(
+        spy.0.lock().unwrap_or_else(PoisonError::into_inner).len(),
+        1,
+        "the fallback records the cut attempt once"
+    );
+    assert_eq!(outcomes(&rt, exec), (vec![], 0), "nothing timed out");
+}
+
+/// The fallback of an expiry records no attempt and counts no breaker for
+/// a claim that the file never admitted. No body started.
+#[tokio::test]
+async fn an_expiry_fallback_of_an_unadmitted_claim_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _clock) = clocked(&dir);
+    let spy = Arc::new(DriverAttempts::default());
+    rt.set_metrics(Arc::clone(&spy) as Arc<dyn MetricsRecorder>);
+    let exec = rt
+        .start_workflow("paused_flow", json!("paused_guarded"))
+        .unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    let task = rt.publish_remote_tasks(16).unwrap().remove(0);
+
+    assert!(rt.return_expired_remote_task(&task.key()).unwrap());
+    let failures = rt
+        .circuit_breakers()
+        .snapshot(&task.name, Instant::now())
+        .map_or(0, |snapshot| snapshot.rolling_failure_count);
+    assert_eq!(failures, 0, "no body started");
+    assert!(
+        spy.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    );
+}
