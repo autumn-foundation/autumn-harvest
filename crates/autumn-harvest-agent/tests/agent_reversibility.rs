@@ -3503,8 +3503,8 @@ mod write_ledger_run {
     /// Issue #3076: the end-to-end case of phase 5 on this backend.
     ///
     /// An opted-in agent calls a write tool twice. The runtime exports both
-    /// rows under the keyed chain. The key-destroy operation stands in for
-    /// erasure until #2945. The export then still verifies, and nobody can
+    /// rows under the keyed chain. The test calls the key destroy that a
+    /// payload erasure runs. The export then still verifies, and nobody can
     /// recompute an old digest. The Postgres twin is in
     /// `agent_reversibility_postgres.rs`.
     #[tokio::test(flavor = "multi_thread")]

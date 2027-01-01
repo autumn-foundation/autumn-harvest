@@ -6,12 +6,15 @@
 //! moves the `started_at` column of the run. The history keeps its own
 //! times.
 //!
-//! This backend has one shard. So the multi-shard Postgres tests have no
-//! twin here. They are `per_workflow_cap_is_global_across_shards`,
+//! The app of this module has one file, so one shard. The multi-shard
+//! Postgres tests have no twin here. They are
+//! `per_workflow_cap_is_global_across_shards`,
 //! `two_logical_shards_sharing_one_database_do_not_double_count`, the two
 //! router tests, `unreachable_shard_degrades_the_manifest_to_partial` and
-//! `a_shard_whose_query_fails_is_not_counted_as_inspected`. They wait for
-//! the shard fan-out of the fleet. The twin of
+//! `a_shard_whose_query_fails_is_not_counted_as_inspected`. The cap and the
+//! unreachable shard apply to slot mode, and have no slot-mode test yet.
+//! The logical shards and the router tests do not apply: each slot is its
+//! own file. The twin of
 //! `exported_fixture_carries_context_headers_for_replay` is in
 //! `context_headers_parity.rs`.
 

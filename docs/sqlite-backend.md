@@ -63,19 +63,19 @@ would write, so it replays unchanged on the core `WorkflowReplayer`.
 
 **Reach for the Postgres core ([`autumn-harvest`](../crates/autumn-harvest)) today
 when** you need many writers on one database, a crash takeover across servers
-that loses no acknowledged write, high throughput on one data set, or a
-management route that this backend does not serve yet. The SQLite plugin
-shards runs over slot files, and its task market shares queues across
-processes. By default its takeover across hosts can lose up to `rpo_secs`
-of acknowledged writes. `ship_before_ack` loses none, at the cost of one
-ship for each write. The control Harvest file has no takeover across hosts
-(#2948).
-`HarvestPlugin` serves the core management routes on this backend: see
-[`sqlite-plugin.md`](sqlite-plugin.md) (epic #2466).
+that loses no acknowledged write by default, or high throughput on one data
+set. The SQLite plugin shards runs over slot files, and its task market
+shares queues across processes. By default its takeover across hosts can
+lose up to `rpo_secs` of acknowledged writes. `ship_before_ack` loses none,
+at the cost of one ship for each write. By default the control Harvest file
+stays on its host. The opt-in shared control file moves it with the control
+slot. See
+[Shared control file](sqlite-plugin.md#shared-control-file).
+`HarvestPlugin` serves every management route of Postgres on this backend:
+see [`sqlite-plugin.md`](sqlite-plugin.md).
 
 None of these is a non-goal. Every feature is meant to run on both backends.
-Each gap has an issue under epic #2019. [§12](#12-gaps-and-follow-ups) lists
-them.
+[§12](#12-gaps-and-follow-ups) lists the differences that remain.
 
 | | SQLite backend | Postgres core |
 | --- | --- | --- |
@@ -87,7 +87,7 @@ them.
 | Schedules, retention | Yes (issue #2031) | Yes |
 | DAGs | Yes (issue #2934) | Yes |
 | Worker sessions | Yes (issue #2935) | Yes |
-| Full mgmt API, sharding | Gaps under epic #2019 | Yes |
+| Full mgmt API, sharding | Yes (slot files) | Yes |
 
 ---
 
@@ -4260,7 +4260,8 @@ A plugin process on the same volume takes over the files of a peer that
 exits, as the next section describes. A fleet host takes over the tenant
 and slot files of a lapsed host from their replica, as
 [The write fence of a fleet file](#the-write-fence-of-a-fleet-file)
-describes. The control Harvest file has no takeover across hosts (#2948).
+describes. By default the control Harvest file has no takeover across
+hosts. The opt-in shared control file moves it with the control slot.
 
 ### Two processes on one volume (issue #2948)
 
@@ -4800,8 +4801,7 @@ A front and a per-tenant deployment have no market. A front drives no
 file. The drivers of a per-tenant deployment claim and decide each queue
 with no list. With a list, they claim and decide only the polled queues,
 as a Postgres worker does. A run of another queue then waits for a
-process that serves it. Issue #3195 tracks the market of a per-tenant
-deployment.
+process that serves it.
 
 #### `[harvest.worker] queues` (issue #2479)
 
@@ -4839,7 +4839,7 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
   lives there too. Each process of the volume opens it, so a front of a single file boots with no app database,
   as a Postgres API replica does. A per-tenant front with no control
   database still fails the boot, because the process could not write at
-  all. Issue #3195 tracks it.
+  all.
 - **The writes are start, signal, signal by workflow id, cancel, terminate
   and update.** Each one runs on the driver through the same call as a
   request there. A signal by workflow id resolves its key on the driver, in
@@ -5090,52 +5090,24 @@ still converges the rest of the fleet in one call (issue #1555). Both report
 the first execution error to the caller. A sealed execution is terminal, so
 later passes skip it.
 
-This backend has no non-goals. Every feature is meant to run on both
-backends, and each gap below has an issue under epic #2019. Most gaps are
-rejected by name until their issue ships. So a partial, silently-wrong
-implementation does not ship. The silent gaps follow the list.
+This backend has no non-goals. Every feature runs on both backends. The
+parity guard below lists no refused route, option, field or command shape.
+These differences remain, and each has a follow-up issue:
 
-- Several workers on one database, the forward of a request to the
-  process that drives its file and the takeover of the control Harvest
-  file across hosts: #2948.
-  The activity tasks and the decisions of a queue go to the processes
-  that serve it, through the task market of slot mode or of a single file. The worker registry records no
-  task statistics, so the workers block of `GET /admin/status` lists no
-  outliers. The driver claims its own
-  tasks in FIFO order. Only the task market claims by priority and
-  fairness key.
-- Sharding: #2949. Each Vantage page serves. The schedule, schedule run
-  history, backfill, DAG, timeline, dead-letter, workers, admission gate
-  and build routing pages serve, with the cancel, terminate, pause,
-  resume, signal, reset, update and agent answer forms. The runtime stores,
-  replays and redrives dead letters, and the plugin serves their routes.
-  Slot mode places each start on a slot file, from each start surface. It
-  routes an exec id and a by-id lookup to their file. A list, the count,
-  the admin views and the reports read every file, and each row names the
-  shard of its file. `GET /admin/shards/health` reports each file as a
-  shard, and `GET /admin/status` merges the reads of each file. A queue
-  or activity hold reaches every file, and so do the dead-letter routes. A
-  `Distributed`, `Shard` or `ResidencyKey` child starts in the file of its
-  slot. A search, a batch operation and a runtime schedule
-  still use the control file only.
+- **The driver claims its own tasks in FIFO order.** Only the task market
+  claims by priority and fairness key. A driver drives each running run on
+  each pass, so the order matters only when a cap holds tasks back.
+- **A per-tenant deployment has no task market.** Its drivers claim and
+  decide each queue with no list. With a list, a run of another queue
+  waits for a process that serves it. See [The task market](#the-task-market-issue-2948).
+- **A per-tenant front needs a control database.** With no `database.url`
+  the boot stops. See [Front processes](#front-processes-issue-2948). A
+  front cannot share the control file either.
+- **A tenant file runs no canary probe.** Each slot file runs one. See the
+  canary section of [`sqlite-plugin.md`](sqlite-plugin.md).
 
-The silent gaps have issues too. Each one has a port issue, #3195:
-
-- **Load shedding does not run.** The plugin accepts the `load_shed`
-  option and stores its config, but no sampler reads the backlog of a
-  SQLite queue. So no start answers `429` for load. A SQLite app accepts
-  each start that the manual admission gates admit. See
-  [Automatic load shedding](operations/load-shedding.md#sqlite).
-- **A dispatched activity retries with no jitter.** A `RetryPolicy` with
-  `JitterPolicy::Full`, `Equal` or `Decorrelated` waits the base delay of
-  the policy on this backend. Postgres applies the seeded jitter. A local
-  activity and a workflow retry take the seeded jitter on both backends.
-  Several plugin processes can share the tasks of one queue, so many
-  failed tasks can retry at one time. See
-  [Retry jitter](retry-jitter.md#sqlite).
-- **A start-to-close timeout is terminal.** Postgres retries a
-  start-to-close timeout per the retry policy. This backend seals the
-  activity with `ActivityTimedOut { StartToClose }` and makes no retry.
+Sharding runs on slot files. Every Vantage page serves, and a list reads
+every file. See [Slot mode](sqlite-plugin.md#slot-mode).
 
 ### The parity guard (issue #2942)
 

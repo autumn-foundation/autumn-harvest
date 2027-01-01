@@ -212,6 +212,66 @@ pub const STALE_CLAIMS: &[(&str, &str, &str)] = &[
         r"SQLite\s+backend\s+refuses\s+a\s+quota\s+policy",
         "the SQLite backend enforces a quota policy, see docs/sqlite-backend.md",
     ),
+    (
+        "docs/sqlite-backend.md",
+        r"Load\s+shedding\s+does\s+not\s+run",
+        "the SQLite plugin sheds load, see docs/operations/load-shedding.md",
+    ),
+    (
+        "docs/sqlite-backend.md",
+        r"dispatched\s+activity\s+retries\s+with\s+no\s+jitter",
+        "a SQLite dispatched activity takes the seeded jitter, see docs/retry-jitter.md",
+    ),
+    (
+        "docs/sqlite-backend.md",
+        r"start-to-close\s+timeout\s+is\s+terminal",
+        "the SQLite backend retries a start-to-close timeout, see ADR 0005",
+    ),
+    (
+        "docs/sqlite-backend.md",
+        r"worker\s+registry\s+records\s+no\s+task\s+statistics",
+        "the SQLite worker registry keeps task statistics for the outlier window",
+    ),
+    (
+        "docs/sqlite-backend.md",
+        r"still\s+use\s+the\s+control\s+file\s+only",
+        "a SQLite search and batch operation read every slot file",
+    ),
+    (
+        "docs/sqlite-backend.md",
+        r"Gaps\s+under\s+epic\s+#2019",
+        "the SQLite plugin serves every management route and shards over slot files",
+    ),
+    (
+        "crates/autumn-harvest-sqlite/README.md",
+        r"still\s+use\s+the\s+control\s+file\s+only",
+        "a SQLite search and batch operation read every slot file",
+    ),
+    (
+        "crates/autumn-harvest-sqlite/README.md",
+        r"Three\s+task\s+routes\s+answer\s+`501`",
+        "the SQLite plugin serves every Postgres route (ROUTE_GAPS is empty)",
+    ),
+    (
+        "crates/autumn-harvest-sqlite/README.md",
+        r"runs\s+a\s+subset\s+of\s+the\s+Postgres\s+checks",
+        "the SQLite preflight runs each Postgres check",
+    ),
+    (
+        "crates/autumn-harvest-sqlite/README.md",
+        r"control\s+Harvest\s+file\s+does\s+not\s+move\s+to\s+another\s+host",
+        "the opt-in shared control file moves across hosts, see docs/sqlite-plugin.md",
+    ),
+    (
+        "docs/adr/0026-sqlite-shards-on-the-fleet.md",
+        r"still\s+use\s+the\s+control\s+file\s+only",
+        "a SQLite search and batch operation read every slot file",
+    ),
+    (
+        "docs/replay-drift-gate.md",
+        r"Its\s+file\s+is\s+one\s+shard",
+        "the SQLite replay sample reads every file of a slot fleet",
+    ),
 ];
 
 /// The compiled patterns of the audit.
