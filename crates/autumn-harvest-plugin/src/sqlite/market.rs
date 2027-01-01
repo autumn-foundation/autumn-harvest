@@ -2354,7 +2354,7 @@ impl Market {
     /// keeps its reason for [`RETURNED_KEEP`], or until a new publish. The
     /// row keeps the claim that the last expiry took across a publish. A
     /// fallback reclaim or a retry can publish the task again before the
-    /// old body settles, and the old claim then still reads as an expiry.
+    /// old body settles. The old claim then still reads as an expiry.
     async fn driver_counts(&self, claim: &Claim) -> Result<DriverRecord, String> {
         let fence = claim.fence();
         let mut conn = self.conn().await?;
@@ -3828,9 +3828,9 @@ mod tests {
         assert!(body_owns(None, true));
     }
 
-    /// The expiry takes a claim, and the driver publishes the task again
-    /// before the old body settles: with one more reclaim after a fallback
-    /// reclaim, or as the next attempt after a retry. The driver counted the
+    /// The expiry takes a claim. The driver then publishes the task again
+    /// before the old body settles. A fallback reclaim publishes it with
+    /// one more reclaim, and a retry publishes the next attempt. The driver counted the
     /// breaker of the taken claim either way. So a read of the old claim
     /// still names the expiry, and the body counts nothing a second time.
     #[tokio::test]
