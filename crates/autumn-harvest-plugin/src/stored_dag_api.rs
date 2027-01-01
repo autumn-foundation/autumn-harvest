@@ -150,6 +150,9 @@ pub(crate) mod enabled {
     const PUBLISH_ROUTE: &str = "POST /stored-dags";
     const ACTIVATE_ROUTE: &str = "POST /stored-dags/{name}/activate";
     const ROLLBACK_ROUTE: &str = "POST /stored-dags/{name}/rollback";
+    /// The most schedule writes that one request adds after its own, when
+    /// other activations keep moving the pointer.
+    const MAX_SCHEDULE_SETTLE: usize = 4;
 
     /// The route prefix of a Vantage form. Its audit row has the source
     /// `ui`.
@@ -446,6 +449,65 @@ pub(crate) mod enabled {
             }
         }
 
+        /// Apply the schedule of the active version, then read the pointer
+        /// again.
+        ///
+        /// Another activation can move the pointer after this move and
+        /// before this schedule write. Then this write sets the schedule of
+        /// the newer active version. Each schedule write is followed by a
+        /// check. So the last writer leaves the settings of the version that
+        /// is active, on any number of servers.
+        async fn settle_schedule(&self, active: Option<Active>) -> Scheduled {
+            let mut applied = match &active {
+                Some(Active::Document(document)) => document
+                    .content_hash()
+                    .ok()
+                    .map(|hash| (document.name.clone(), hash)),
+                _ => None,
+            };
+            let mut outcome = self.apply_schedule(active).await;
+            for _ in 0..MAX_SCHEDULE_SETTLE {
+                if !matches!(outcome, Scheduled::Applied(_)) {
+                    break;
+                }
+                let Some((name, hash)) = applied.take() else {
+                    break;
+                };
+                let row = match store(&self.api_state) {
+                    Ok(store) => store.active(&name).await,
+                    Err(error) => Err(error.to_string()),
+                };
+                let row = match row {
+                    Ok(Some(row)) if row.hash != hash => row,
+                    Ok(_) => break,
+                    Err(error) => {
+                        return Scheduled::Failed(format!(
+                            "the schedule is set, but the active version could not be \
+                             read again: {error}"
+                        ));
+                    }
+                };
+                let current = match StoredDagDocument::from_json(&row.document) {
+                    Ok(document) => document,
+                    Err(error) => {
+                        return Scheduled::Failed(format!(
+                            "the active version {} could not be read for its schedule: {error}",
+                            row.hash
+                        ));
+                    }
+                };
+                if current.schedule.is_none() {
+                    // A version without a schedule leaves the schedule alone.
+                    break;
+                }
+                applied = Some((name, row.hash));
+                outcome = self
+                    .apply_schedule(Some(Active::Document(Box::new(current))))
+                    .await;
+            }
+            outcome
+        }
+
         /// Insert one audit row. Both texts are cut to
         /// [`MAX_AUDITED_SUMMARY_LEN`] bytes.
         async fn audit(&self, outcome: Result<&str, &str>) -> Result<(), AutumnError> {
@@ -477,7 +539,7 @@ pub(crate) mod enabled {
         async fn finish(self, outcome: Result<Committed, AutumnError>) -> Response {
             match outcome {
                 Ok(mut committed) => {
-                    let scheduled = self.apply_schedule(committed.active.take()).await;
+                    let scheduled = self.settle_schedule(committed.active.take()).await;
                     let failure = match scheduled {
                         Scheduled::None => None,
                         Scheduled::Applied(entry) => {
@@ -928,6 +990,72 @@ pub(crate) mod enabled {
             };
             assert!(text.contains("400"), "{text}");
             assert!(text.contains("invalid cron"), "{text}");
+        }
+
+        /// Another activation moves the pointer while this write sets its
+        /// schedule. The write then sets the schedule of the newer version.
+        #[cfg(feature = "sqlite")]
+        #[tokio::test]
+        async fn a_later_activation_keeps_its_schedule() {
+            use autumn_harvest::stored_dag::store::Expected;
+            use autumn_harvest::stored_dag::{ActivityCatalog, check_document};
+
+            let sqlite =
+                Arc::new(autumn_harvest_sqlite::SqliteDagStore::open_in_memory().expect("store"));
+            let catalog = ActivityCatalog::from_names(["purge"]);
+            let version = |cron: &str| {
+                let text = json!({
+                    "harvest_dag": 1,
+                    "name": "sweep",
+                    "tasks": [{"activity": "purge"}],
+                    "schedule": {"cron": cron},
+                })
+                .to_string();
+                check_document(&text, &catalog).expect("the version checks")
+            };
+            let (v1, v2) = (version("0 3 * * *"), version("0 4 * * *"));
+            for checked in [&v1, &v2] {
+                sqlite.publish(checked, "test").expect("publish");
+            }
+            sqlite
+                .activate("sweep", v1.hash(), Expected::Any, "test")
+                .expect("activate v1");
+
+            let sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let racer = (Arc::clone(&sqlite), v2.hash().to_owned(), Arc::clone(&sent));
+            let schedule: ScheduleCreate = Arc::new(move |_, request| {
+                let (sqlite, v2_hash, sent) = racer.clone();
+                Box::pin(async move {
+                    let cron = request["schedule_expr"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let first = {
+                        let mut sent = sent.lock().expect("lock");
+                        sent.push(cron);
+                        sent.len() == 1
+                    };
+                    if first {
+                        // The other request moves the pointer and sets its
+                        // schedule before this first write lands.
+                        sqlite
+                            .activate("sweep", &v2_hash, Expected::Any, "racer")
+                            .expect("activate v2");
+                    }
+                    (StatusCode::OK, Json(json!({}))).into_response()
+                })
+            });
+            let write = write(schedule);
+            write
+                .api_state
+                .install_sqlite_dag_store(Arc::clone(&sqlite));
+
+            let outcome = write
+                .settle_schedule(Some(Active::Document(Box::new(v1.document().clone()))))
+                .await;
+            assert!(matches!(outcome, Scheduled::Applied(_)));
+            let sent = sent.lock().expect("lock").clone();
+            assert_eq!(sent, vec!["0 3 * * *".to_owned(), "0 4 * * *".to_owned()]);
         }
 
         #[tokio::test]

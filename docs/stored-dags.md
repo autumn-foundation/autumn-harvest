@@ -489,6 +489,10 @@ harvest dag publish sweep.yaml --activate
   So it has the same checks and its own `schedule.create` audit row.
 - A version without `schedule` leaves the schedule of its name as it is. A
   schedule that you set with the schedule routes stays.
+- Two activations can run at the same time. After each schedule write, the
+  route reads the active version again. When another version is active, it
+  writes the schedule of that version. So the schedule ends with the settings
+  of the active version.
 - The answer of the write has the schedule entry under `schedule`.
 - If the schedule write fails, the version stays active. The answer is 502,
   with `committed: true` and the reason. Set the schedule with the schedule
