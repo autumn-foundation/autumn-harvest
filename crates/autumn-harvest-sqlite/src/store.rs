@@ -917,20 +917,25 @@ pub struct DriveRow {
 
 /// Every non-terminal (`RUNNING`) execution, in start order.
 ///
+/// The priority and the queue of a run come from its next due task at
+/// `now_ms`, the one that its claim takes first. A task that waits for its
+/// `run_at` does not count. A run with no due task has its own priority
+/// and queue.
+///
 /// The row order is the start order, so it breaks each tie of the claim
 /// order. [`crate::drive_order::DriveOrder`] orders the rows for a pass.
-pub fn drive_rows(conn: &Connection) -> SqliteResult<Vec<DriveRow>> {
+pub fn drive_rows(conn: &Connection, now_ms: i64) -> SqliteResult<Vec<DriveRow>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT e.exec_id, \
-                COALESCE((SELECT MAX(t.priority) FROM harvest_tasks t \
-                          WHERE t.exec_id = e.exec_id AND t.state = 'PENDING'), e.priority), \
-                COALESCE((SELECT t.queue FROM harvest_tasks t \
-                          WHERE t.exec_id = e.exec_id AND t.state = 'PENDING' \
-                          ORDER BY t.seq LIMIT 1), e.queue_name), \
+        "SELECT e.exec_id, COALESCE(n.priority, e.priority), COALESCE(n.queue, e.queue_name), \
                 e.fairness_key, e.quota_key \
-         FROM harvest_executions e WHERE e.state = 'RUNNING' ORDER BY e.rowid",
+         FROM harvest_executions e \
+         LEFT JOIN harvest_tasks n ON n.task_id = ( \
+             SELECT t.task_id FROM harvest_tasks t \
+              WHERE t.exec_id = e.exec_id AND t.state = 'PENDING' AND t.run_at <= ?1 \
+              ORDER BY t.seq LIMIT 1) \
+         WHERE e.state = 'RUNNING' ORDER BY e.rowid",
     )?;
-    let rows = stmt.query_map([], |row| {
+    let rows = stmt.query_map([now_ms], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, i32>(1)?,
@@ -2078,6 +2083,58 @@ pub fn mark_signal_delivered(conn: &Connection, seq: i64) -> SqliteResult<()> {
 #[cfg(test)]
 mod tests {
     use autumn_harvest::{TimerId, WorkflowEvent};
+
+    /// The drive priority of a run comes from its next due task, the one
+    /// that its claim takes. A task that waits for its `run_at` does not
+    /// raise the run.
+    #[test]
+    fn a_task_that_is_not_due_does_not_raise_the_drive_priority() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::SCHEMA).unwrap();
+        crate::schema::migrate(&conn).unwrap();
+        let run = |n: u128, priority: i32| {
+            let exec = autumn_harvest::ExecutionId::from_uuid(uuid::Uuid::from_u128(n));
+            conn.execute(
+                "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state, priority) \
+                 VALUES (?1, 'w', 'null', 'RUNNING', ?2)",
+                rusqlite::params![exec.to_string(), priority],
+            )
+            .unwrap();
+            exec
+        };
+        let task = |exec: autumn_harvest::ExecutionId,
+                    seq: i64,
+                    priority: i32,
+                    queue: &str,
+                    run_at: i64| {
+            conn.execute(
+                "INSERT INTO harvest_tasks (task_id, exec_id, activity_id, name, input_json, queue, \
+                 state, attempt, run_at, seq, scheduled_at, priority) \
+                 VALUES (?1, ?2, ?1, 'a', 'null', ?3, 'PENDING', 0, ?4, ?5, 0, ?6)",
+                rusqlite::params![format!("{exec}-{seq}"), exec.to_string(), queue, run_at, seq, priority],
+            )
+            .unwrap();
+        };
+        let a = run(1, 0);
+        task(a, 1, 10, "high", 5_000);
+        task(a, 2, -10, "low", 0);
+        let b = run(2, 0);
+        task(b, 3, 0, "mid", 0);
+        let c = run(3, 7);
+
+        let rows = super::drive_rows(&conn, 1_000).unwrap();
+        let seen: Vec<_> = rows
+            .iter()
+            .map(|row| (row.exec_id, row.priority, row.queue_name.as_str()))
+            .collect();
+        assert_eq!(seen, [(a, -10, "low"), (b, 0, "mid"), (c, 7, "default")]);
+
+        let later = super::drive_rows(&conn, 5_000).unwrap();
+        assert_eq!(
+            (later[0].priority, later[0].queue_name.as_str()),
+            (10, "high")
+        );
+    }
 
     use super::pending_timer_arms;
 

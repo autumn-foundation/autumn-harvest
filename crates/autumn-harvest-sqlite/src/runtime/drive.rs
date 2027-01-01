@@ -295,7 +295,7 @@ impl SqliteRuntime {
         progress |= self.drive_batch_jobs()?;
         let fire = fire && self.schedules_enabled;
         progress |= fire && self.fire_due_schedules(now, &mut first_error)?;
-        let mut order = self.drive_order()?;
+        let mut order = self.drive_order(now)?;
         while let Some((exec, queue, key)) = order.next() {
             if skip.contains(&exec) {
                 continue;
@@ -350,8 +350,8 @@ impl SqliteRuntime {
     ///
     /// A queue with no `PENDING` task first loses its fair claim state. See
     /// [`crate::drive_order`].
-    fn drive_order(&self) -> SqliteResult<crate::drive_order::DriveOrder> {
-        let rows = store::drive_rows(&self.conn)?;
+    fn drive_order(&self, now_ms: i64) -> SqliteResult<crate::drive_order::DriveOrder> {
+        let rows = store::drive_rows(&self.conn, now_ms)?;
         if !self.fair_claims {
             return Ok(crate::drive_order::DriveOrder::by_priority(rows));
         }
@@ -389,7 +389,8 @@ impl SqliteRuntime {
         if let Some(pass) = stored {
             order.charged(queue, key, pass);
         }
-        Ok(())
+        // A claim of the drive can charge another queue too.
+        self.note_claims(order)
     }
 
     /// Give `order` the stored state of each key after a drive that made no
@@ -440,7 +441,7 @@ impl SqliteRuntime {
         progress |= self.auto_resume_expired(now)?;
         progress |= self.drive_batch_jobs()?;
         progress |= self.schedules_enabled && self.fire_due_schedules(now, &mut first_error)?;
-        let mut order = self.drive_order()?;
+        let mut order = self.drive_order(now)?;
         while let Some((exec, queue, key)) = order.next() {
             match self.drive_one_cycle(exec, now, &failure_now).await {
                 Ok(

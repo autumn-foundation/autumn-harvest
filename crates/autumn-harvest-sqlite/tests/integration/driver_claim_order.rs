@@ -173,6 +173,43 @@ async fn the_claims_of_a_held_run_charge_their_keys_in_the_pass() {
     assert_eq!(*seen.lock().unwrap(), [1, 10, 2, 3]);
 }
 
+/// A decision that claims a task of another queue charges that queue too.
+/// The rest of the pass reads the charge.
+#[tokio::test]
+async fn a_decision_charges_the_queue_of_its_claim_in_the_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, _path) = file_runtime(&dir);
+    rt.set_fairness_keys(true);
+    rt.register_workflow(&dco_bulk_flow_info());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    rt.register_activity_with_body(&dco_bulk_info(), move |input| {
+        log.lock().unwrap().push(input.as_i64().unwrap());
+        Ok(input)
+    });
+    rt.pause_queue("dco-bulk", "hold the tasks", "ops").unwrap();
+    for (n, key) in [(1, "acme"), (10, "globex")] {
+        rt.start_workflow_with_options(
+            "dco_bulk_flow",
+            json!(n),
+            StartOptions::new().fairness_key(key),
+        )
+        .unwrap();
+    }
+    while rt.poll_once().await.unwrap() {}
+    rt.resume_queue("dco-bulk", "ops").unwrap();
+    rt.start_workflow_with_options(
+        "dco_bulk_flow",
+        json!(3),
+        StartOptions::new()
+            .fairness_key("acme")
+            .priority(Priority::High),
+    )
+    .unwrap();
+    rt.poll_once().await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), [3, 10, 1]);
+}
+
 /// With fair claims on, no task starts in the transaction of its cycle, as
 /// a Postgres worker with fairness keys starts none. A run with the
 /// default key then still pays for its claim.
