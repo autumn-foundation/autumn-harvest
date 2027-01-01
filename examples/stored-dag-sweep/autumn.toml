@@ -1,0 +1,10 @@
+[server]
+port = 3000
+
+[database]
+url = "postgres://sweep:sweep@localhost:5432/sweep"
+
+[harvest]
+mode = "embedded"
+worker_enabled = true
+scheduler_enabled = true

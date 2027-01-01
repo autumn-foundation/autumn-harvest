@@ -1327,6 +1327,11 @@ jobs:
       - name: Run standalone-runner example tests
         if: needs.changes.outputs.code == 'true' && matrix.shard == 2
         run: cargo test -p standalone-runner --bins
+      # `--bins` runs the unit tests. The `acceptance` suite needs Postgres,
+      # so it runs from the manifest on `test-db-linux`.
+      - name: Run stored-dag-sweep example tests
+        if: needs.changes.outputs.code == 'true' && matrix.shard == 2
+        run: cargo test -p stored-dag-sweep --bins
       - name: "Run standalone-quickstart example tests (issue #1614)"
         if: needs.changes.outputs.code == 'true' && matrix.shard == 1
         run: cargo test -p standalone-quickstart
@@ -2606,6 +2611,8 @@ jobs:
         run: cargo clippy -p billing-autumn-web --all-targets -- -D warnings
       - name: Clippy standalone-runner example
         run: cargo clippy -p standalone-runner --all-targets -- -D warnings
+      - name: Clippy stored-dag-sweep example
+        run: cargo clippy -p stored-dag-sweep --all-targets -- -D warnings
       - name: "Clippy standalone-quickstart example (issue #1614)"
         run: cargo clippy -p standalone-quickstart --all-targets -- -D warnings
       - name: "Clippy agent-loop-hit-rate example (issue #2007)"

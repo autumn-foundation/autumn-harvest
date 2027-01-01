@@ -79,6 +79,10 @@ Need a real reference instead of the tiny hello-world path? See:
 - [`examples/standalone-runner/`](examples/standalone-runner/) for Harvest on plain Axum. Its
   `Cargo.toml` names no `autumn-web`. It shows the pool, migrations, management API, Vantage,
   API tokens, metrics and webhooks.
+- [`examples/stored-dag-sweep/`](examples/stored-dag-sweep/) for new cron jobs with no build. The
+  deploy registers the built-in `harvest_sql` step and one database. Each job is a YAML document:
+  publish it with `harvest dag publish` or in Vantage, add a schedule, and the running process
+  runs it. Its acceptance test adds two jobs to one running process.
 - [`examples/claude-agent-daemon/`](examples/claude-agent-daemon/) for a local daemon that runs
   Claude agent sessions as durable workflows on the embedded SQLite backend — no Postgres, no
   Docker. Each model call and tool call is an activity, a workspace write parks on an

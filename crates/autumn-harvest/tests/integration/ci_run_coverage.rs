@@ -332,6 +332,8 @@ fn parse_manifest() -> Vec<SuiteRow> {
         "history-load-gate",
         // Issue #1615: the example's live-Postgres acceptance suite.
         "standalone-runner",
+        // The stored DAG sweep example: its live-Postgres acceptance suite.
+        "stored-dag-sweep",
     ];
     let mut out = Vec::new();
     for (n, line) in MANIFEST.lines().enumerate() {
@@ -1009,9 +1011,24 @@ fn claim_budget_gate_has_a_covering_manifest_row() {
 /// test directories, so a deleted row would go unseen.
 #[test]
 fn standalone_runner_test_targets_have_a_running_row() {
+    example_test_targets_have_a_running_row("standalone-runner");
+}
+
+/// The acceptance suite of the `stored-dag-sweep` example needs Postgres,
+/// so it runs from a manifest row. Without one, it never runs in CI.
+#[test]
+fn stored_dag_sweep_test_targets_have_a_running_row() {
+    example_test_targets_have_a_running_row("stored-dag-sweep");
+}
+
+/// Each `tests/*.rs` target of `examples/<krate>` has a whole-target
+/// `linux` manifest row.
+fn example_test_targets_have_a_running_row(krate: &str) {
     let rows = parse_manifest();
-    let dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/standalone-runner/tests");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples")
+        .join(krate)
+        .join("tests");
     let targets: Vec<String> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
         .filter_map(|entry| {
@@ -1022,11 +1039,11 @@ fn standalone_runner_test_targets_have_a_running_row() {
     assert!(!targets.is_empty(), "the example has an acceptance suite");
     for target in targets {
         assert!(
-            rows.iter().any(|r| r.krate == "standalone-runner"
+            rows.iter().any(|r| r.krate == krate
                 && r.target == target
                 && r.osclass == "linux"
                 && r.filter == "-"),
-            "examples/standalone-runner/tests/{target}.rs needs a `linux standalone-runner {target}` row"
+            "examples/{krate}/tests/{target}.rs needs a `linux {krate} {target}` row"
         );
     }
 }
