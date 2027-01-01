@@ -5103,8 +5103,9 @@ These differences remain, and each has a follow-up issue:
 - **A per-tenant front needs a control database.** With no `database.url`
   the boot stops. See [Front processes](#front-processes-issue-2948). A
   front cannot share the control file either.
-- **A tenant file runs no canary probe.** Each slot file runs one. See the
-  canary section of [`sqlite-plugin.md`](sqlite-plugin.md).
+- **A tenant file runs the canary probe only while it is open.** A probe
+  never opens a closed tenant. See the canary section of
+  [`sqlite-plugin.md`](sqlite-plugin.md).
 
 Sharding runs on slot files. Every Vantage page serves, and a list reads
 every file. See [Slot mode](sqlite-plugin.md#slot-mode).

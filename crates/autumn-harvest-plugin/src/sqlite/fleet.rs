@@ -1363,13 +1363,19 @@ impl Shared {
 
     /// Give the runtime of a slot file its router, the occupancy probe and
     /// its code schedules, before its driver runs. Returns the slot that the
-    /// schedule ids of the file name. A tenant file is left as it is.
+    /// schedule ids of the file name. A tenant file gets only the canary
+    /// probes, which it runs while it is open.
     fn place_on_slot(
         &self,
         runtime: &mut autumn_harvest_sqlite::SqliteRuntime,
         registry: &Registry,
         slot: ShardId,
     ) -> Result<Option<ShardId>, HarvestSqliteError> {
+        if matches!(self.placement, Placement::Tenant) {
+            super::canary::sync_tenant_probes(runtime, registry)
+                .map_err(HarvestSqliteError::Tenant)?;
+            return Ok(None);
+        }
         if !self.place_decisions(runtime) {
             return Ok(None);
         }

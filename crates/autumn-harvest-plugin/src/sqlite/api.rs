@@ -172,14 +172,15 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
     // The token, audit, audit export and TLS policy routes use the Harvest
     // file of the control Harvest, so no tenant route serves them (issue
     // #2469). The canary route reads the control file, or each slot file in
-    // slot mode, so it is on the control router too. The run-default overrides live in the
+    // slot mode. The tenant router serves it too, for the probes of one
+    // tenant file. The run-default overrides live in the
     // control file, so their routes are on the control router as well. The
     // agent profile and sampling policy stores are global to the app, so their
     // routes are on the control router only.
     let admin = crate::api::auth_admin_routes(state.flags.clone())
         .merge(super::audit_export::routes(&state.flags))
         .merge(super::tls_policy::routes(&state.flags))
-        .merge(super::canary::routes(&state))
+        .merge(super::canary::routes(&state).with_state(state.clone()))
         .merge(super::type_defaults::routes(&state))
         .merge(crate::api::agent_routes(&state.flags).layer(axum::Extension(state.flags.clone())))
         .merge(
@@ -212,6 +213,7 @@ pub fn router(state: ApiState, auth: &dyn Fn(Router<()>) -> Router<()>) -> Route
     );
     let tenant = auth(
         routes(&state.flags)
+            .merge(super::canary::routes(&state))
             .layer(scope)
             .with_state(state)
             .layer(gate),
