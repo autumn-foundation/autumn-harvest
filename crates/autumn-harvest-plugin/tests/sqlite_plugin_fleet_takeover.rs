@@ -1607,6 +1607,7 @@ mod connector {
     async fn lose_and_take_back(
         dir: &Path,
         source: &Arc<MockSource>,
+        extend: impl FnOnce(HarvestPlugin) -> HarvestPlugin,
         between: impl AsyncFnOnce(),
     ) -> Host {
         let binding = SourceBinding::starts("orders", "orders", "takeover_order")
@@ -1616,9 +1617,11 @@ mod connector {
             dir,
             &Options::replicated("host-a").sharing_control(),
             |plugin| {
-                plugin
-                    .workflows(workflows![takeover_order])
-                    .connector(binding, Arc::clone(source) as _)
+                extend(
+                    plugin
+                        .workflows(workflows![takeover_order])
+                        .connector(binding, Arc::clone(source) as _),
+                )
             },
         );
         let on_a = a.control().await;
@@ -1665,7 +1668,7 @@ mod connector {
     async fn a_host_that_gets_the_control_slot_back_restarts_its_connectors() {
         let dir = tempfile::tempdir().unwrap();
         let source = Arc::new(MockSource::new("orders"));
-        let a = lose_and_take_back(dir.path(), &source, async || {}).await;
+        let a = lose_and_take_back(dir.path(), &source, |plugin| plugin, async || {}).await;
         source.push_kafka(0, 2, json!({ "order_id": "after" }).to_string().as_bytes());
         wait_for_acks(&source, 2, "the message after the slot came back").await;
         assert_eq!(
@@ -1673,6 +1676,43 @@ mod connector {
             0,
             "a source that redelivers needs no rebuild"
         );
+        a.close_all().await;
+    }
+
+    /// A positional source whose broker is down holds back no other
+    /// binding. Its rebuild fails and tries again, while the binding on a
+    /// source that redelivers starts at once. When its broker comes back,
+    /// the positional binding starts too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_rebuild_holds_back_no_other_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let orders = Arc::new(MockSource::new("orders"));
+        let refunds = Arc::new(MockSource::new("refunds").without_redelivery());
+        let refund_binding = SourceBinding::starts("refunds", "refunds", "takeover_order")
+            .map_raw(order_mapper)
+            .idempotency_mode(IdempotencyMode::BrokerCoordinates);
+        let a = lose_and_take_back(
+            dir.path(),
+            &orders,
+            |plugin| plugin.connector(refund_binding, Arc::clone(&refunds) as _),
+            async || refunds.fail_recovery(true),
+        )
+        .await;
+        orders.push_kafka(
+            0,
+            2,
+            json!({ "order_id": "healthy" }).to_string().as_bytes(),
+        );
+        wait_for_acks(&orders, 2, "the message of the healthy binding").await;
+        refunds.push_kafka(0, 1, json!({ "order_id": "refund" }).to_string().as_bytes());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            refunds.acked().is_empty(),
+            "the broken binding stays stopped"
+        );
+        refunds.fail_recovery(false);
+        wait_for_acks(&refunds, 1, "the message after the broker came back").await;
+        assert_eq!(refunds.recovers(), 1);
         a.close_all().await;
     }
 
@@ -1686,14 +1726,19 @@ mod connector {
         let dir = tempfile::tempdir().unwrap();
         let source = Arc::new(MockSource::new("orders").without_redelivery());
         let unsettled = json!({ "order_id": "unsettled" }).to_string();
-        let a = lose_and_take_back(dir.path(), &source, async || {
-            source.push_kafka(0, 2, unsettled.as_bytes());
-            let read = source
-                .receive(1, Duration::ZERO)
-                .await
-                .expect("the old consumer reads the message");
-            assert_eq!(read.len(), 1);
-        })
+        let a = lose_and_take_back(
+            dir.path(),
+            &source,
+            |plugin| plugin,
+            async || {
+                source.push_kafka(0, 2, unsettled.as_bytes());
+                let read = source
+                    .receive(1, Duration::ZERO)
+                    .await
+                    .expect("the old consumer reads the message");
+                assert_eq!(read.len(), 1);
+            },
+        )
         .await;
         let deadline = Instant::now() + Duration::from_secs(20);
         while !source

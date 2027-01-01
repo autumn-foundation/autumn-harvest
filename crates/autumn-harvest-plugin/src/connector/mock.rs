@@ -28,6 +28,9 @@ struct MockState {
     closed: bool,
     /// How many times [`EventSource::recover`] rebuilt the mock.
     recovered: usize,
+    /// Whether [`EventSource::recover`] fails, as a rebuild against a
+    /// broker that is down does.
+    fail_recover: bool,
 }
 
 /// An in-memory message source with observable acknowledgements.
@@ -159,6 +162,12 @@ impl MockSource {
     #[must_use]
     pub fn abandoned(&self) -> Vec<MessageHandle> {
         self.lock().abandoned.clone()
+    }
+
+    /// Make each later [`EventSource::recover`] fail (`true`) or work
+    /// again (`false`).
+    pub fn fail_recovery(&self, fail: bool) {
+        self.lock().fail_recover = fail;
     }
 
     /// How many times [`EventSource::recover`] rebuilt the mock.
@@ -303,6 +312,9 @@ impl EventSource for MockSource {
             return Ok(false);
         }
         let mut state = self.lock();
+        if state.fail_recover {
+            return Err(ConnectorError::Broker("the mock broker is down".to_owned()));
+        }
         let mut uncommitted: Vec<InboundMessage> = state
             .in_flight
             .drain()
@@ -356,6 +368,19 @@ mod tests {
             vec![Some(1), Some(2)],
             "only the uncommitted tail"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failing_rebuild_keeps_the_uncommitted_messages() {
+        let source = MockSource::new("t").without_redelivery();
+        source.push_kafka(0, 0, b"x");
+        let _ = source.receive(1, std::time::Duration::ZERO).await.unwrap();
+        source.fail_recovery(true);
+        assert!(source.recover().await.is_err());
+        assert_eq!(source.recovers(), 0);
+        source.fail_recovery(false);
+        assert!(source.recover().await.unwrap());
+        assert_eq!(source.pending(), 1);
     }
 
     #[tokio::test]

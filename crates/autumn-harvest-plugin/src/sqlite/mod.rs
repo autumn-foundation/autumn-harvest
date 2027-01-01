@@ -3723,7 +3723,7 @@ struct ConnectorStart {
 
 #[cfg(feature = "connectors")]
 impl ConnectorStart {
-    /// Start one loop for each of `registrations`, and keep the loops in
+    /// Start one loop for each of `registrations`, and add the loops to
     /// the slot.
     fn spawn(&self, registrations: &[crate::plugin::ConnectorRegistration]) {
         let loops = crate::plugin::spawn_connectors(
@@ -3736,68 +3736,80 @@ impl ConnectorStart {
         self.slot
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .connector_loops = loops;
+            .connector_loops
+            .extend(loops);
         tracing::info!(
             bindings = registrations.len(),
             "harvest connectors run on SQLite"
         );
     }
 
-    /// Rebuild each positional source, then start the loops. A failed
-    /// rebuild tries again after a backoff, until `stop` fires. A
-    /// positional source that cannot rebuild stays stopped: a new loop on
-    /// it could skip a message.
+    /// Start the loops again. A source that redelivers starts at once.
+    /// Each positional source rebuilds on its own, then starts. So a
+    /// source whose broker is down holds back no other binding.
     async fn restart(
         self,
         registrations: Vec<crate::plugin::ConnectorRegistration>,
         stop: CancellationToken,
     ) {
-        let mut ready = Vec::with_capacity(registrations.len());
-        for registration in registrations {
-            let source = registration.source();
-            if source.abandon_redelivers() {
-                ready.push(registration);
-                continue;
-            }
-            let mut backoff = Duration::from_secs(1);
-            loop {
-                let attempt = tokio::select! {
-                    () = stop.cancelled() => return,
-                    attempt = tokio::time::timeout(CONNECTOR_RECOVER_BUDGET, source.recover()) => attempt,
-                };
-                match attempt {
-                    Ok(Ok(true)) => {
-                        ready.push(registration);
-                        break;
-                    }
-                    Ok(Ok(false)) => {
-                        tracing::error!(
-                            binding = registration.name(),
-                            "a positional connector source cannot rebuild its consumer; \
-                             the binding stays stopped until the process restarts"
-                        );
-                        break;
-                    }
-                    Ok(Err(error)) => {
-                        tracing::warn!(binding = registration.name(), %error, "a connector source did not rebuild; it tries again");
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            binding = registration.name(),
-                            "a connector source rebuild timed out; it tries again"
-                        );
-                    }
-                }
-                tokio::select! {
-                    () = stop.cancelled() => return,
-                    () = tokio::time::sleep(backoff) => {}
-                }
-                backoff = (backoff * 2).min(CONNECTOR_RECOVER_MAX_BACKOFF);
-            }
-        }
+        let (ready, positional): (Vec<_>, Vec<_>) = registrations
+            .into_iter()
+            .partition(|registration| registration.source().abandon_redelivers());
         if !ready.is_empty() {
             self.spawn(&ready);
         }
+        let this = &self;
+        let stop = &stop;
+        futures::future::join_all(positional.into_iter().map(|registration| async move {
+            if rebuild(&registration, stop).await {
+                this.spawn(std::slice::from_ref(&registration));
+            }
+        }))
+        .await;
+    }
+}
+
+/// Rebuild the consumer of the positional source of `registration`. A
+/// failed rebuild tries again after a backoff. Returns `false` when `stop`
+/// fires, or when the source cannot rebuild. Such a source stays stopped:
+/// a new loop on it could skip a message.
+#[cfg(feature = "connectors")]
+async fn rebuild(
+    registration: &crate::plugin::ConnectorRegistration,
+    stop: &CancellationToken,
+) -> bool {
+    let source = registration.source();
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let attempt = tokio::select! {
+            () = stop.cancelled() => return false,
+            attempt = tokio::time::timeout(CONNECTOR_RECOVER_BUDGET, source.recover()) => attempt,
+        };
+        match attempt {
+            Ok(Ok(true)) => return true,
+            Ok(Ok(false)) => {
+                tracing::error!(
+                    binding = registration.name(),
+                    "a positional connector source cannot rebuild its consumer; \
+                     the binding stays stopped until the process restarts"
+                );
+                return false;
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(binding = registration.name(), %error, "a connector source did not rebuild; it tries again");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    binding = registration.name(),
+                    "a connector source rebuild timed out; it tries again"
+                );
+            }
+        }
+        tokio::select! {
+            () = stop.cancelled() => return false,
+            () = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(CONNECTOR_RECOVER_MAX_BACKOFF);
     }
 }
 
