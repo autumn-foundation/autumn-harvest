@@ -114,8 +114,8 @@ pub(super) fn sync_tenant_probes(
 /// `GET /admin/canary`, as on Postgres.
 ///
 /// A disabled canary answers an empty, complete report. Outside slot mode
-/// the probes run in the file of the request, so the report reads that
-/// file as its one shard: a tenant file on a tenant route, else the
+/// the probes run in the file of the request. The report reads that file
+/// as its one shard. It is a tenant file on a tenant route, else the
 /// control file. In slot mode the report reads each slot file. A
 /// failed read reports its shard as unavailable. The route never answers
 /// an error status, as on Postgres.
