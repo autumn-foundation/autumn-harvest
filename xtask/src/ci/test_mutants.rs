@@ -68,7 +68,7 @@ pub enum Step {
     Arm(ArmArgs),
     /// Judge the outcomes that the arms left in a folder.
     Verdict {
-        /// The folder with one `<arm>-<shard>` folder for each job.
+        /// The folder with one `mutants-<arm>-<shard>` folder for each job.
         dir: PathBuf,
         /// The matrix that `plan` wrote.
         #[arg(long)]
@@ -577,7 +577,7 @@ fn read_arm(dir: &Path, jobs: &[Job], arm: Arm) -> Result<(Report, bool)> {
             Arm::Old => "old",
         };
         let path = dir
-            .join(format!("{name}-{}", job.shard))
+            .join(format!("mutants-{name}-{}", job.shard))
             .join("mutants.out/outcomes.json");
         match std::fs::read_to_string(&path) {
             Ok(text) => {
@@ -759,10 +759,17 @@ linuxpart autumn-harvest integration - split_tests
     }
 
     #[test]
+    fn the_workflow_names_each_artifact_as_the_verdict_reads_it() {
+        let text = crate::util::read_repo_file(".github/workflows/test-mutants.yml").unwrap();
+        let name = "name: mutants-${{ matrix.job.arm }}-${{ matrix.job.shard }}\n";
+        assert!(text.contains(name));
+    }
+
+    #[test]
     fn the_verdict_reads_each_shard_and_sees_a_lost_one() {
         let dir = smop::fs::temp_dir().unwrap();
         let jobs = matrix(PER_SHARD + 1, false);
-        let shard = dir.path().join("new-0/mutants.out");
+        let shard = dir.path().join("mutants-new-0/mutants.out");
         std::fs::create_dir_all(&shard).unwrap();
         std::fs::write(
             shard.join("outcomes.json"),
