@@ -631,12 +631,15 @@ pub const CLAIM_COLUMNS: usize = 30;
 /// market never takes them. A Postgres activity claim reads no build. So
 /// a run of a build that this worker may not decide still gets its
 /// session, or its `SessionAcquireTimeout`.
+///
+/// The names are `=` tests, not an `IN` list. `SQLite` fills a temporary
+/// B-tree for an `IN` list of more than two constants, once per claim.
 macro_rules! built_run_sql {
     () => {
         concat!(
             "(session_id IS NOT NULL \
-             OR name IN ('__harvest_session_acquire', '__harvest_session_release', \
-                         '__harvest_session_drop_release') \
+             OR name = '__harvest_session_acquire' OR name = '__harvest_session_release' \
+             OR name = '__harvest_session_drop_release' \
              OR NOT EXISTS (SELECT 1 FROM harvest_executions e WHERE e.exec_id = ?1 AND NOT ",
             crate::build_routing::eligible_build_sql!("?5", "e.assigned_build_id"),
             "))"
@@ -649,12 +652,12 @@ macro_rules! built_run_sql {
 /// `?4` is the served queue list as a JSON array, or `NULL` to serve each
 /// queue. A session task and a reserved session step always pass. Their
 /// session lives on this worker. `remote_task` tests that the three names
-/// match the core constants.
+/// match the core constants. They are `=` tests, as in [`built_run_sql`].
 macro_rules! served_task_sql {
     () => {
         "(?4 IS NULL OR session_id IS NOT NULL \
-         OR name IN ('__harvest_session_acquire', '__harvest_session_release', \
-                     '__harvest_session_drop_release') \
+         OR name = '__harvest_session_acquire' OR name = '__harvest_session_release' \
+         OR name = '__harvest_session_drop_release' \
          OR queue IN (SELECT value FROM json_each(?4)))"
     };
 }
@@ -1868,6 +1871,25 @@ mod tests {
             ephemeral(&opcodes(super::RECLAIM_RUNNING_FOR_EXECUTION_SQL)),
             "the UPDATE no longer builds a temp b-tree, so the probe may be unneeded"
         );
+    }
+
+    /// An `IN` list of more than two constants fills a temporary B-tree on
+    /// each claim. Only the served queue list needs one, and a worker that
+    /// serves each queue never opens it.
+    #[test]
+    fn the_claim_builds_a_temp_b_tree_only_for_the_served_queues() {
+        let conn = open();
+        let opens = conn
+            .prepare(&format!("EXPLAIN {}", super::CLAIM_NEXT_READY_TASK_SQL))
+            .unwrap()
+            .query_map(
+                params![ExecutionId::new().to_string(), 0, -1, None::<String>, ""],
+                |row| row.get::<_, String>(1),
+            )
+            .unwrap()
+            .filter(|op| op.as_deref() == Ok("OpenEphemeral"))
+            .count();
+        assert_eq!(opens, 1);
     }
 
     fn enqueue(conn: &Connection, exec: ExecutionId, name: &str, run_at: i64) {
