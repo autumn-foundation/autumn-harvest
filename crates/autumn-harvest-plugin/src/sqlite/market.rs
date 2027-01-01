@@ -2842,8 +2842,8 @@ async fn flush_beat(
 /// Mark `cut` when a driver recorded the attempt of the lost claim
 /// `claim`, before the fence check drops its body.
 ///
-/// A sweep that reclaims a task with a heartbeat or a start-to-close
-/// timeout records its attempt on the driver, and reports nothing to a
+/// A sweep can reclaim a task with a heartbeat or a start-to-close timeout.
+/// The reclaim records the attempt on the driver, and reports nothing to a
 /// breaker, see [`Market::driver_counts`]. The cut body makes no records. So
 /// the drop of the body reports the timeout to the breaker of this process,
 /// as [`RemoteRecords::hand_over_attempt`] does for a body that ended. An

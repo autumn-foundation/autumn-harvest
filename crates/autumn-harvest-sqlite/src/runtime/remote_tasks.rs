@@ -487,9 +487,9 @@ impl SqliteRuntime {
         Ok(true)
     }
 
-    /// Put the remote task of `key` back to `PENDING` with one more reclaim,
-    /// after the market took its claim for an expiry that then timed out
-    /// nothing. Returns `false` when the claim is no longer current.
+    /// Put the remote task of `key` back to `PENDING` with one more reclaim.
+    /// The market took its claim for an expiry that then timed out nothing.
+    /// Returns `false` when the claim is no longer current.
     ///
     /// The market asks [`remote_task_expires`](Self::remote_task_expires),
     /// takes the claim with the reason `expired`, and then calls
