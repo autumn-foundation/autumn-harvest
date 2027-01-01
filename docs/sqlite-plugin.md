@@ -866,7 +866,9 @@ Each file is one shard, and each row names the shard of its file:
   that names its size, so one answer on the control database stays
   bounded. The default `max_bytes` of an export is 10 MiB, so a usual
   export never meets that bound. A host that does not answer fails the
-  rest of its runs at once, so an export waits one deadline per host.
+  rest of its slots at once. The first forward also pings the other owner
+  hosts, so an export waits about one deadline, however many slots or
+  hosts are down.
 - **An erasure reaches a read answer in the inbox.** A front removes the
   row of a read once it holds the answer. A row can stay when the front
   times out. A read answer can hold payloads of many runs, so an erasure
@@ -971,7 +973,11 @@ Each file is one shard, and each row names the shard of its file:
   a dry run go to the control file and to each slot file, through the
   owner of each slot. A batch job has one id in every file, and its view
   sums the rows of each file. A new job enrolls each slot, also a slot
-  with no file yet, so a run that comes later never joins it. A file that
+  with no file yet, so a run that comes later never joins it. The control
+  file stores each enrolled slot, and forgets a slot once it takes the
+  job. A job that still waits for a slot reads `Running` or `Pending`,
+  never `Completed` or `Failed`, so a slot that missed the job does not
+  hide. A file that
   fails makes the reset `partial`, with `unavailable_shards`. A job that
   misses a file answers `503`. A retry with the same `idempotency_key` and
   the same submission sends it again. A retry with another submission
@@ -3535,7 +3541,9 @@ it under `{path}/tenants/{key}/ui`:
 - `ui/schedules`: the schedules of every file, with the target, kind,
   paused, health and `shard_id` filters. The page has the bulk pause and
   resume, and the pause, resume, delete, trigger-now and preview of one
-  schedule.
+  schedule. A bulk action reads each file as the list does, so it
+  changes a schedule of another host too. The owner of that slot applies
+  the write.
 - `ui/dags`: the registered DAGs and their schedules. `ui/dags/{dag_name}`
   shows the recent runs, the run graph of the selected run and the
   schedule override. The retry confirm and commit need an admin.

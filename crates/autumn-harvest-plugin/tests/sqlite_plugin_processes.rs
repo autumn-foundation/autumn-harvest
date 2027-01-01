@@ -2936,6 +2936,28 @@ async fn a_standby_relays_by_id_requests_between_slot_files() {
     fleet_of(&client).database_fleet().close_all().await;
 }
 
+/// A standby reads the batch jobs. The sibling drives the control file, so
+/// the read of the slots that a job still waits for reaches that file
+/// through the relay. The list answers `200`, and an unknown job `404`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_reads_the_batch_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let _sibling = Sibling::spawn(dir.path(), "drive", &[]);
+    let client = boot(dir.path(), false);
+    assert!(
+        client.state().extension::<HarvestSqlite>().is_none(),
+        "the sibling drives the control file, so this process stands by"
+    );
+    let list = client.get("/harvest/batch-operations").send().await;
+    let text = String::from_utf8_lossy(&list.body).into_owned();
+    assert_eq!(list.status.as_u16(), 200, "{text}");
+    let unknown = format!("/harvest/batch-operations/{}", uuid::Uuid::new_v4());
+    let one = client.get(&unknown).send().await;
+    let text = String::from_utf8_lossy(&one.body).into_owned();
+    assert_eq!(one.status.as_u16(), 404, "{text}");
+    fleet_of(&client).database_fleet().close_all().await;
+}
+
 /// A standby reads the lineage of a slot run in full. The sibling drives
 /// the control file, so each level reads that file through its driver. The
 /// read stays complete. Twin of the Postgres

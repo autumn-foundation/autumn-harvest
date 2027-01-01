@@ -3,8 +3,9 @@
 //! The list reads each file of the fleet, as the Postgres page reads each
 //! shard. The filters, the sort, the paging and the markup are the shared
 //! Postgres rules. A row action reads the file that holds the schedule, and
-//! writes through the driver of that file. A bulk action reads each file and
-//! keeps the `shard_id` filter of the form.
+//! writes through the driver of that file. A bulk action reads each file as
+//! the list does, keeps the `shard_id` filter of the form, and writes
+//! through the owner of each file.
 
 use std::collections::HashMap;
 
@@ -15,7 +16,7 @@ use autumn_harvest::audit::{
 };
 use autumn_harvest::models::{HarvestSchedule, ScheduleDecision};
 use autumn_harvest::types::ShardId;
-use autumn_harvest_sqlite::{DecisionFilter, ScheduleSummary, ScheduleTrigger};
+use autumn_harvest_sqlite::{ScheduleSummary, ScheduleTrigger};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use axum::Form;
@@ -56,8 +57,6 @@ pub(super) fn ui_row(
     stored
 }
 
-/// The schedules of the file of `handle` in the Postgres row shape, and the
-/// recent decisions of each. `shard` is the shard of the file.
 /// The rows and the recent decisions of one file, from the read of its
 /// owner.
 fn file_schedules_of(file: super::super::owned_reads::ScheduleFile, shard: i32) -> FileSchedules {
@@ -72,37 +71,6 @@ fn file_schedules_of(file: super::super::owned_reads::ScheduleFile, shard: i32) 
         harvest_rows.push(ui_row(row, id));
     }
     (harvest_rows, decisions)
-}
-
-async fn file_schedules(handle: &HarvestSqlite, shard: i32) -> Result<FileSchedules, String> {
-    let slot = handle.schedule_slot();
-    let read = handle
-        .read(move |reader| {
-            let rows = reader.list_schedules()?;
-            let mut decided = Vec::with_capacity(rows.len());
-            for row in &rows {
-                let filter = DecisionFilter::new()
-                    .schedule_name(row.workflow_name.clone())
-                    .limit(RECENT_DECISIONS);
-                decided.push(reader.list_schedule_decisions(&filter)?);
-            }
-            Ok((rows, decided))
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-    let (rows, decided) = read;
-    let mut decisions = HashMap::new();
-    let mut harvest_rows = Vec::with_capacity(rows.len());
-    for (row, recent) in rows.iter().zip(decided) {
-        let id = handle.schedule_id(&row.workflow_name);
-        let recent = recent
-            .into_iter()
-            .map(|decision| super::super::schedule_history::decision_of(decision, slot, shard))
-            .collect::<Vec<_>>();
-        decisions.insert(id, recent);
-        harvest_rows.push(ui_row(row, id));
-    }
-    Ok((harvest_rows, decisions))
 }
 
 /// `GET ui/schedules`.
@@ -364,8 +332,10 @@ pub(super) async fn bulk_resume(
 /// Pause or resume each schedule that the filters of the form match.
 ///
 /// The filters are the shared predicate of the list page, so the action
-/// changes the set that the operator sees. A file that cannot be read is
-/// skipped, as on Postgres.
+/// changes the set that the operator sees. The action reads each file as
+/// the list page reads it. A slot of another host answers through its
+/// owner. That owner applies each pause or resume. A file that cannot be
+/// read is skipped, as on Postgres.
 async fn bulk(
     state: &ApiState,
     headers: &HeaderMap,
@@ -376,32 +346,19 @@ async fn bulk(
         Ok(filters) => filters,
         Err(error) => return error.into_response(),
     };
-    let observations = fanout::observe(state, |shard, handle| {
-        let filters = filters.clone();
-        async move {
-            if filters.shard_id.is_some_and(|wanted| wanted != shard) {
-                return Ok::<_, String>(Vec::new());
-            }
-            let (rows, _) = file_schedules(&handle, shard).await?;
-            let mut changed = Vec::new();
-            for row in rows {
-                let candidate = if paused {
-                    !row.is_paused
-                } else {
-                    row.is_paused || row.auto_paused_at.is_some()
-                };
-                if !candidate || !filters.matches(ShardId::new(shard), &row) {
-                    continue;
-                }
-                let name = row.workflow_name.clone().unwrap_or_default();
-                if set_paused(&handle, name, paused).await.is_ok() {
-                    changed.push(row.id.to_string());
-                }
-            }
-            Ok(changed)
+    let mut observations = Vec::new();
+    let mut files = fanout::owner_files(state);
+    while let Some(fanout::ShardFile { shard_id, file }) = files.next().await {
+        if filters.shard_id.is_some_and(|wanted| wanted != shard_id) {
+            continue;
         }
-    })
-    .await;
+        let Ok(Some(handle)) = file else {
+            continue;
+        };
+        let matches = |row: &HarvestSchedule| filters.matches(ShardId::new(shard_id), row);
+        let changed = bulk_file(&handle, matches, paused).await;
+        observations.push((shard_id, changed));
+    }
     let (verb, operation, route) = if paused {
         ("Paused", OP_SCHEDULE_PAUSE, "POST /ui/schedules/bulk-pause")
     } else {
@@ -412,18 +369,52 @@ async fn bulk(
         )
     };
     let mut acted_on = 0usize;
-    for observation in observations {
-        for id in &observation.rows {
+    for (shard_id, changed) in observations {
+        for id in &changed {
             let op = (operation, route, id.as_str());
-            let outcome = (STATUS_SUCCEEDED, None, Some(observation.shard_id));
+            let outcome = (STATUS_SUCCEEDED, None, Some(shard_id));
             audit(state, headers, op, outcome).await;
         }
-        acted_on += observation.rows.len();
+        acted_on += changed.len();
     }
     crate::ui::schedule_bulk_redirect_to(
         params.return_to.as_deref(),
         &format!("{verb} {acted_on} schedule(s)"),
     )
+}
+
+/// Pause or resume each schedule of the file of `handle` that `matches`
+/// accepts. Returns the id of each schedule that changed.
+///
+/// The read and each write go through `forward`, so the owner of a slot of
+/// another host answers them. A file that cannot be read changes nothing.
+async fn bulk_file(
+    handle: &HarvestSqlite,
+    matches: impl Fn(&HarvestSchedule) -> bool,
+    paused: bool,
+) -> Vec<String> {
+    // The read asks for no decision, so it pairs each row with its id only.
+    let Ok(file) = super::super::owned_reads::schedule_file(handle).await else {
+        return Vec::new();
+    };
+    let mut changed = Vec::new();
+    for (stored, id) in file.schedules.iter().zip(file.ids) {
+        let row = ui_row(stored, id);
+        let candidate = if paused {
+            !row.is_paused
+        } else {
+            row.is_paused || row.auto_paused_at.is_some()
+        };
+        if !candidate || !matches(&row) {
+            continue;
+        }
+        // The stored row keeps the DAG name that the page row clears.
+        let name = stored.workflow_name.clone();
+        if set_paused(handle, name, paused).await.is_ok() {
+            changed.push(row.id.to_string());
+        }
+    }
+    changed
 }
 
 /// `GET ui/schedules/{id}/preview`: the next fire times of one schedule.

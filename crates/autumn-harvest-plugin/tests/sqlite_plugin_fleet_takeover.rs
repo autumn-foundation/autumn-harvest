@@ -754,6 +754,54 @@ async fn a_standby_host_reaches_the_shared_control_file() {
     b.close_all().await;
 }
 
+/// A standby host reads the batch jobs of the shared control file. Each job
+/// read asks the control file which slots still owe the job, and a standby
+/// host reaches that file through its relay. Host `a` drives the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_host_reads_the_batch_jobs_of_the_shared_control_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = boot(
+        dir.path(),
+        &Options::replicated("host-a")
+            .owning("0-8191")
+            .sharing_control(),
+    );
+    let b = boot(
+        dir.path(),
+        &Options::replicated("host-b")
+            .owning("8192-16383")
+            .sharing_control(),
+    );
+    let response = a
+        .client
+        .post("/harvest/batch-operations")
+        .json(&json!({
+            "action": "Terminate",
+            "filter": { "workflow_name": "nobody" },
+            "idempotency_key": "standby-read",
+        }))
+        .send()
+        .await;
+    response.assert_status(202);
+    let submitted: Value = response.json();
+    let id = submitted["batch_job_id"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+
+    for path in [
+        "/harvest/batch-operations".to_owned(),
+        format!("/harvest/batch-operations/{id}"),
+    ] {
+        let response = b.client.get(&path).send().await;
+        let text = response.text();
+        assert_eq!(response.status.as_u16(), 200, "{path}: {text}");
+        assert!(text.contains(&id), "{path}: {text}");
+    }
+    a.close_all().await;
+    b.close_all().await;
+}
+
 /// A host that cannot hold the control slot never drives the shared control
 /// file. So a live run in its own control file would stop for good. Its boot
 /// refuses, and the error names the file. Postgres has one default shard, so

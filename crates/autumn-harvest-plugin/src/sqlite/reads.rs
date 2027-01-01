@@ -1549,22 +1549,29 @@ pub(super) async fn history_sample(
 /// load reads the file that its candidate read opened. See
 /// [`HeldFiles`](super::fanout::HeldFiles).
 ///
-/// A slot of another host is read through its owner. A load whose owner does
-/// not answer in time marks the shard down. Each later load of that shard
-/// then fails at once, so the export waits one deadline per host.
+/// A slot of another host is read through its owner. A read whose owner does
+/// not answer in time marks the shard down. Each later read of that shard
+/// then fails at once. An [`OwnerWatch`](super::fanout::OwnerWatch) also
+/// fails each other slot of that owner at once, and pings the other owner
+/// hosts at the first forward. So the export waits about one deadline, not
+/// one for each slot of a host that is down.
 struct SqliteHistorySource<'a> {
+    state: &'a ApiState,
     shards: Vec<i32>,
     files: super::fanout::HeldFiles<'a>,
     down: std::sync::Mutex<HashMap<i32, String>>,
+    owners: tokio::sync::Mutex<super::fanout::OwnerWatch>,
 }
 
 impl<'a> SqliteHistorySource<'a> {
     /// The files of the request.
     fn of(state: &'a ApiState) -> Self {
         Self {
+            state,
             shards: super::fanout::expected(state),
             files: super::fanout::HeldFiles::new(state),
             down: std::sync::Mutex::new(HashMap::new()),
+            owners: tokio::sync::Mutex::new(super::fanout::OwnerWatch::new()),
         }
     }
 
@@ -1581,17 +1588,39 @@ impl<'a> SqliteHistorySource<'a> {
         let Some(handle) = self.file(shard_id).await? else {
             return Ok(None);
         };
+        if handle.is_of_another_host() {
+            let rest: Vec<i32> = self
+                .shards
+                .iter()
+                .copied()
+                .filter(|shard| *shard != shard_id)
+                .collect();
+            let silent = self
+                .owners
+                .lock()
+                .await
+                .silent_shard(self.state, shard_id, &rest)
+                .await;
+            if let Some(error) = silent {
+                return Err(self.mark_down(shard_id, &error));
+            }
+        }
         match super::owned_reads::read_maybe(&handle, read).await {
             Ok(value) => Ok(value),
             Err(error @ super::HarvestSqliteError::FrontTimeout { .. }) => {
-                let text = error.to_string();
-                if let Ok(mut down) = self.down.lock() {
-                    down.insert(shard_id, text.clone());
-                }
-                Err(text)
+                Err(self.mark_down(shard_id, &error))
             }
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    /// Mark `shard_id` down with `error`, and return the text of `error`.
+    fn mark_down(&self, shard_id: i32, error: &super::HarvestSqliteError) -> String {
+        let text = error.to_string();
+        if let Ok(mut down) = self.down.lock() {
+            down.insert(shard_id, text.clone());
+        }
+        text
     }
 
     /// The error of a shard whose owner did not answer in time.

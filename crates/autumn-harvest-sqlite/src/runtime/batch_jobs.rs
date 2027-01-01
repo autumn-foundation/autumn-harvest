@@ -112,6 +112,28 @@ impl SqliteRuntime {
         submission: &BatchSubmission,
         id: Uuid,
     ) -> SqliteResult<Uuid> {
+        self.submit_batch_job_awaiting(submission, id, &[])
+    }
+
+    /// Submit a batch job under the id `id` that waits for the slots
+    /// `awaiting`, and return the id of the job.
+    ///
+    /// The control file of a slot fleet takes the job first, with each slot
+    /// that must take it too. [`take_batch_shards`](Self::take_batch_shards)
+    /// removes a slot once it holds the job. A read merges the rows of the
+    /// files. It does not call the job ended while a slot still waits, so a
+    /// slot that missed the job cannot make it read `Completed`. A file that
+    /// holds `id` already, or a job of the key, keeps its stored slots.
+    ///
+    /// # Errors
+    ///
+    /// As [`submit_batch_job`](Self::submit_batch_job).
+    pub fn submit_batch_job_awaiting(
+        &mut self,
+        submission: &BatchSubmission,
+        id: Uuid,
+        awaiting: &[i32],
+    ) -> SqliteResult<Uuid> {
         // The filter is stored as JSON, and the serializer recurses.
         for pattern in &submission.filter.search_attrs {
             check_depth("search_attribute", pattern)?;
@@ -144,6 +166,11 @@ impl SqliteRuntime {
             }
             _ => None,
         };
+        let awaiting = if awaiting.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(awaiting)?)
+        };
         batch::insert_job(
             &self.conn,
             &NewJob {
@@ -154,10 +181,22 @@ impl SqliteRuntime {
                 signal_payload_json: payload.as_deref(),
                 idempotency_key: submission.idempotency_key.as_deref(),
                 created_by: submission.created_by.as_deref(),
+                awaiting_shards: awaiting.as_deref(),
                 now: micros(self),
             },
         )?;
         Ok(id)
+    }
+
+    /// Record that the slots `taken` hold the job `id`. The job then no
+    /// longer waits for them. An unknown job changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or [`SqliteError::Corrupt`] for an
+    /// unreadable list of slots.
+    pub fn take_batch_shards(&mut self, id: Uuid, taken: &[i32]) -> SqliteResult<()> {
+        batch::take_awaiting_shards(&self.conn, &id.to_string(), taken)
     }
 
     /// The job `id` in the Postgres management view, or `None`.
@@ -459,6 +498,24 @@ impl crate::SqliteReader {
     /// payload.
     pub fn batch_job_matches(&self, id: Uuid, submission: &BatchSubmission) -> SqliteResult<bool> {
         job_matches(&self.conn, id, submission)
+    }
+
+    /// Each job that still waits for a slot, with the slots that it waits
+    /// for. See [`SqliteRuntime::submit_batch_job_awaiting`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error, or [`SqliteError::Corrupt`] for an
+    /// unreadable list of slots.
+    pub fn batch_jobs_awaiting_shards(&self) -> SqliteResult<Vec<(Uuid, Vec<i32>)>> {
+        batch::jobs_awaiting_shards(&self.conn)?
+            .into_iter()
+            .map(|(id, shards)| {
+                id.parse()
+                    .map(|id| (id, shards))
+                    .map_err(|_| SqliteError::corrupt("harvest_batch_jobs.id"))
+            })
+            .collect()
     }
 
     /// The job `id`, as [`SqliteRuntime::batch_job`] reads it. A process

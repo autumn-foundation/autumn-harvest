@@ -573,3 +573,72 @@ async fn an_open_job_wakes_the_file() {
     rt.run_until_idle().await.unwrap();
     assert_eq!(rt.next_wake_at().unwrap(), None);
 }
+
+// ── Awaited slots ────────────────────────────────────────────────────────────
+
+/// The control file of a slot fleet takes a job with the slots that must
+/// take it too. Each slot that takes the job leaves the list, and the
+/// column goes back to empty once no slot is left. A read then knows that
+/// a slot missed the job, so the merged status cannot say `Completed`.
+#[test]
+fn a_job_waits_for_each_slot_until_the_slot_takes_it() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    let id = Uuid::new_v4();
+    let sub = submission(BatchAction::Cancel, by_name("onboarding"));
+
+    let taken = rt
+        .submit_batch_job_awaiting(&sub, id, &[11, 22, 33])
+        .unwrap();
+
+    assert_eq!(taken, id);
+    let reader = autumn_harvest_sqlite::SqliteReader::open(&path).unwrap();
+    assert_eq!(
+        reader.batch_jobs_awaiting_shards().unwrap(),
+        vec![(id, vec![11, 22, 33])]
+    );
+    rt.take_batch_shards(id, &[22, 44]).unwrap();
+    assert_eq!(
+        reader.batch_jobs_awaiting_shards().unwrap(),
+        vec![(id, vec![11, 33])]
+    );
+    rt.take_batch_shards(id, &[11, 33]).unwrap();
+    assert_eq!(reader.batch_jobs_awaiting_shards().unwrap(), Vec::new());
+    let stored: Option<String> = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT awaiting_shards FROM harvest_batch_jobs WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, None, "no slot left clears the column");
+}
+
+/// A plain submission waits for no slot. A retry of the key names the
+/// stored job and keeps its stored slots. A take for an unknown job
+/// changes nothing.
+#[test]
+fn a_retry_keeps_the_awaited_slots_of_the_stored_job() {
+    let (_dir, path) = temp_db();
+    let mut rt = runtime(&path);
+    let plain = rt
+        .submit_batch_job(&submission(BatchAction::Cancel, by_name("billing")))
+        .unwrap();
+    let mut keyed = submission(BatchAction::Cancel, by_name("onboarding"));
+    keyed.idempotency_key = Some("once".to_string());
+    let first = rt
+        .submit_batch_job_awaiting(&keyed, Uuid::new_v4(), &[5])
+        .unwrap();
+
+    let again = rt
+        .submit_batch_job_awaiting(&keyed, Uuid::new_v4(), &[5, 6])
+        .unwrap();
+    rt.take_batch_shards(Uuid::new_v4(), &[5]).unwrap();
+
+    assert_eq!(again, first);
+    let reader = autumn_harvest_sqlite::SqliteReader::open(&path).unwrap();
+    let awaiting = reader.batch_jobs_awaiting_shards().unwrap();
+    assert_eq!(awaiting, vec![(first, vec![5])]);
+    assert!(awaiting.iter().all(|(id, _)| *id != plain));
+}

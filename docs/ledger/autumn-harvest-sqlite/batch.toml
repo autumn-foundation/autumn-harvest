@@ -81,3 +81,24 @@ kind = ["read"]
 tables = ["harvest_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/batch.md"
+
+["awaiting_shards"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_batch_jobs"]
+measured = "unmeasured"
+
+["jobs_awaiting_shards"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_batch_jobs"]
+measured = "unmeasured"
+
+["take_awaiting_shards"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_batch_jobs"]
+measured = "unmeasured"
