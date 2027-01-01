@@ -2,8 +2,8 @@
 //!
 //! The processes share the control database of the fleet. The inbox, the
 //! task market and the worker registry live there. A standby serves a
-//! queue that the driver of the tenant file does not serve, as a second
-//! Postgres worker polls a queue that the first one does not poll.
+//! queue that the driver of the tenant file does not serve. On Postgres, a
+//! second worker polls such a queue in the same way.
 
 use autumn_web::config::DatabaseFleetConfig;
 use autumn_web::db::fleet::DatabaseFleet;

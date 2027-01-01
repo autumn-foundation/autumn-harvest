@@ -307,7 +307,7 @@ impl Registry {
     /// own file. `None` means each queue.
     ///
     /// In slot mode, they are the queues of the task market. A single file
-    /// and a tenant file keep the queues of a driver with no market: with
+    /// and a tenant file keep the queues of a driver with no market. With
     /// no queue list, the driver serves each queue, as before the market.
     /// With a list, the market takes the tasks of each other queue.
     pub(crate) fn driver_queues(&self) -> Option<Vec<String>> {

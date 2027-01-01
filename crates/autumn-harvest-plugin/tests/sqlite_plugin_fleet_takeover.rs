@@ -1593,8 +1593,8 @@ mod connector {
 const FRONT_DIR_VAR: &str = "HARVEST_TAKEOVER_FRONT_DIR";
 
 /// The child half of [`a_front_reaches_the_shared_control_file`]. It boots
-/// a front of a shared control file, then runs each request that a line of
-/// stdin names and prints the answer on one line. A request line is a JSON
+/// a front of a shared control file. It then runs each request that a line
+/// of stdin names, and prints the answer on one line. A request line is a JSON
 /// object with `method`, `path` and `body`. It is a no-op in a normal run.
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_control_front_child() {
