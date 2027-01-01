@@ -154,17 +154,28 @@ pub fn suites(changed: &[&str], manifest: &str) -> Suites {
         let ["linux", CRATE, "integration", features, filter] = fields[..] else {
             continue;
         };
-        let module = filter.split("::").next().unwrap_or_default();
-        if !modules.contains(module) {
+        // libtest matches a filter anywhere in the path of a test. So a bare
+        // filter also runs each module whose name holds it.
+        let hits: Vec<&str> = match filter.split_once("::") {
+            Some((module, _)) => modules.get(module).copied().into_iter().collect(),
+            None => modules
+                .iter()
+                .copied()
+                .filter(|module| module.contains(filter))
+                .collect(),
+        };
+        if hits.is_empty() {
             continue;
         }
-        found.modules.insert(module.to_owned());
-        // A bare module name would also match a longer one.
-        found.filters.insert(if filter == module {
-            format!("{module}::")
-        } else {
-            filter.to_owned()
-        });
+        for module in hits {
+            found.modules.insert(module.to_owned());
+            // Only the changed module runs, and not a longer name.
+            found.filters.insert(if filter.contains("::") {
+                filter.to_owned()
+            } else {
+                format!("{module}::")
+            });
+        }
         if features != "-" {
             found
                 .features
@@ -672,6 +683,30 @@ linuxpart autumn-harvest integration - split_tests
         let changed = ["crates/autumn-harvest/tests/integration/activity_enqueue_batch_perf.rs"];
         let found = suites(&changed, &text);
         assert_eq!(found.filters, names(&["activity_enqueue_batch_perf::"]));
+    }
+
+    /// A filter of a row can be a part of the module name.
+    #[test]
+    fn a_row_with_a_short_filter_covers_its_module() {
+        let text = crate::util::read_repo_file(super::super::run_suites::MANIFEST).unwrap();
+        for module in [
+            "admission_gate_authoritative_tests",
+            "force_fail_tests",
+            "rate_limit_key_tests",
+            "dag_compensation_tests",
+            "nd_block_tests",
+        ] {
+            let path = format!("crates/autumn-harvest/tests/integration/{module}.rs");
+            let found = suites(&[&path], &text);
+            assert!(found.modules.contains(module), "{module}");
+            assert!(
+                found
+                    .filters
+                    .iter()
+                    .all(|f| f.starts_with(&format!("{module}::"))),
+                "{module}"
+            );
+        }
     }
 
     #[test]
