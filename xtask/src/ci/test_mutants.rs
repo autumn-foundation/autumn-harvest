@@ -2,9 +2,9 @@
 //! that its old version misses?
 //!
 //! `test-mutants.yml` runs it on a pull request. The mutant gate of the
-//! coding agents runs on a machine with 8 GB, and one compiler takes 8.7 GB
-//! for the `integration` test with the `db` feature. A hosted runner has
-//! 16 GB and Docker.
+//! coding agents runs on a machine with 8 GB. One compiler takes 8.7 GB for
+//! the `integration` test with the `db` feature. A hosted runner has 16 GB
+//! and Docker.
 //!
 //! The run has three steps:
 //!
