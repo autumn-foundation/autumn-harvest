@@ -3240,6 +3240,10 @@ standalone note rather than part of the claim-path attribution table above:
   each parsed the event: 38.04% of all `Ir` of the short runs was the insert.
   A test of the start of the text answers it now: -23.61% `Ir` and
   -68.34% heap bytes for one short run.
+* [`docs/performance-sqlite-step-temp-tables.md`](performance-sqlite-step-temp-tables.md)
+  — the claim, the first cycle and the close of a run on `SqliteRuntime`.
+  Three statements each fill a temporary B-tree that they do not need:
+  33.28% of all heap bytes of the short runs.
 * [`docs/performance-child-fan-out-drive.md`](performance-child-fan-out-drive.md)
   — a parent that starts N child runs and joins them, on `SqliteRuntime`.
   Each parent cycle checked each open child again, and wrote nothing: up to
