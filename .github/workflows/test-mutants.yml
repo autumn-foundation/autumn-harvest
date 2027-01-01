@@ -1,0 +1,134 @@
+# Mutants against the changed database tests of a pull request.
+#
+# The run answers one question: does a changed database test catch a fault
+# that its old version misses? The mutant gate of the coding agents cannot
+# build these tests. One compiler takes 8.7 GB for the `integration` test with
+# the `db` feature, and the machine of that gate has 8 GB. A hosted runner has
+# 16 GB and Docker, and is free for a public repository.
+#
+# - `plan` lists the mutants of the changed functions. A change without a
+#   database test, or without source, ends here.
+# - `arm` runs the changed test modules on each mutant, once with the tests
+#   of the head and once with the tests of the fork point.
+# - `verdict` compares both and writes the job summary.
+#
+# The run only reports. It fails only when a step breaks, and no job waits
+# for it. `cargo xtask ci test-mutants` holds the logic.
+name: Test mutants
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [trunk-dev]
+    paths:
+      - "crates/autumn-harvest/tests/integration/**"
+      # A change of the run itself. With no test change, the plan ends it.
+      - ".github/workflows/test-mutants.yml"
+      - "xtask/src/ci/test_mutants.rs"
+
+concurrency:
+  group: test-mutants-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Debug info adds memory and disk, and no mutant needs it.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  # Two compilers of this crate at once pass 16 GB.
+  CARGO_BUILD_JOBS: 1
+  PR_BASE: ${{ github.event.pull_request.base.sha }}
+
+jobs:
+  plan:
+    name: Plan the mutants
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      # The head itself, not the merge commit: the diff must match the tree.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Plan the jobs
+        id: plan
+        run: cargo xtask ci test-mutants plan --base "$PR_BASE"
+
+  arm:
+    name: Mutants (${{ matrix.job.arm }} tests, shard ${{ matrix.job.shard }})
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    # A hosted job ends at 6 hours. The step stops the tool before that.
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      ARM: ${{ matrix.job.arm }}
+      SHARD: ${{ matrix.job.shard }}
+      SHARDS: ${{ matrix.job.shards }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - name: Free runner disk before the build
+        run: cargo xtask ci runner free-disk
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Pull the Postgres image
+        timeout-minutes: 10
+        run: cargo xtask ci pull-test-images postgres:16
+      # Each test owns a Postgres container (testcontainers), so the runner
+      # needs only Docker.
+      - name: Run the mutants
+        run: >-
+          cargo xtask ci test-mutants arm --base "$PR_BASE" --arm "$ARM"
+          --shard "$SHARD/$SHARDS" --minutes 300 --out "$RUNNER_TEMP/mutants"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants-${{ matrix.job.arm }}-${{ matrix.job.shard }}
+          path: ${{ runner.temp }}/mutants
+          retention-days: 7
+
+  verdict:
+    name: Test mutants verdict
+    needs: [plan, arm]
+    if: always() && needs.plan.outputs.run == 'true' && needs.arm.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      MATRIX: ${{ needs.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/outcomes
+      - name: Judge the outcomes
+        run: cargo xtask ci test-mutants verdict "$RUNNER_TEMP/outcomes" --matrix "$MATRIX"

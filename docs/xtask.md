@@ -108,6 +108,7 @@ below it.
 | `cargo xtask ci expect-tests` | `xtask/src/ci/gates.rs` | the `tee`/`grep` doctest step of `ci.yml` |
 | `cargo xtask ci dst-seeds` | `xtask/src/ci/dst_seeds.rs` | the "Pick the seeds" steps of `dst-nightly.yml` |
 | `cargo xtask ci fuzz` | `xtask/src/ci/fuzz.rs` | the build, restore, fuzz and minimize steps of `fuzz-nightly.yml` |
+| `cargo xtask ci test-mutants` | `xtask/src/ci/test_mutants.rs` | the plan, arm and verdict steps of `test-mutants.yml` |
 | `cargo xtask ci release` | `xtask/src/ci/release.rs` | the unprivileged steps of `release.yml`: tag gate, version, build, archive, SBOM, client and worker image. The sign, publish and release jobs run no repository code, so their steps stay in the workflow |
 | `cargo xtask ci release-pr` | `xtask/src/ci/release_pr.rs` | the merge, comment hygiene and schema checks of `release-pr.yml` |
 
