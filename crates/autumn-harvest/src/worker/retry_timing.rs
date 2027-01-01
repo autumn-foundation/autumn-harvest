@@ -14,8 +14,7 @@ use std::time::Duration;
 ///
 /// jiff holds a longer one. The activity duration checks keep the old bound,
 /// so a value that `chrono` refused still fails.
-pub(super) const MAX_ACTIVITY_DURATION: jiff::SignedDuration =
-    jiff::SignedDuration::from_millis(i64::MAX);
+pub(super) const MAX_ACTIVITY_DURATION: jiff::SignedDuration = crate::time::CHRONO_MAX_DURATION;
 
 /// Converts `duration` to a [`jiff::SignedDuration`] within
 /// [`MAX_ACTIVITY_DURATION`].
@@ -28,14 +27,11 @@ pub(super) fn bounded_duration_from_std(
     duration: Duration,
     field_name: &str,
 ) -> HarvestResult<jiff::SignedDuration> {
-    jiff::SignedDuration::try_from(duration)
-        .ok()
-        .filter(|duration| *duration <= MAX_ACTIVITY_DURATION)
-        .ok_or_else(|| {
-            HarvestError::Config(format!(
-                "activity {field_name} duration exceeds the duration range"
-            ))
-        })
+    crate::time::from_std_bounded(duration).ok_or_else(|| {
+        HarvestError::Config(format!(
+            "activity {field_name} duration exceeds the duration range"
+        ))
+    })
 }
 
 /// Returns `at + delay`, or the nearest instant that jiff holds.
