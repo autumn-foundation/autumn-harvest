@@ -375,11 +375,13 @@ async fn enqueue_batch_matches_the_per_row_enqueue_loop() {
 
     // "Before": the per-row loop, on the unchanged `pub` `enqueue()`.
     let mut before_params = build_fanout_params(exec_id, 12);
-    // Pin one row, as a worker session does, so both sides run the rare
-    // follow-up `UPDATE`.
+    // Distinct pins expose swapped rows and constant timeouts in the follow-up UPDATE.
     before_params[3] = before_params[3]
         .clone()
         .with_sticky("perf-worker-0", StdDuration::from_secs(5));
+    before_params[8] = before_params[8]
+        .clone()
+        .with_sticky("perf-worker-1", StdDuration::from_millis(1250));
     let mut before_ids = Vec::with_capacity(before_params.len());
     for p in &before_params {
         before_ids.push(queue::enqueue(&mut conn, p).await.expect("enqueue"));
@@ -397,11 +399,7 @@ async fn enqueue_batch_matches_the_per_row_enqueue_loop() {
         .expect("clear before rows");
 
     // "After": one `enqueue_batch` call over the same params.
-    let mut after_params = build_fanout_params(exec_id, 12);
-    after_params[3] = after_params[3]
-        .clone()
-        .with_sticky("perf-worker-0", StdDuration::from_secs(5));
-    let after_ids = queue::enqueue_batch(&mut conn, &after_params)
+    let after_ids = queue::enqueue_batch(&mut conn, &before_params)
         .await
         .expect("enqueue_batch");
     assert_eq!(after_ids.len(), 12);
@@ -427,9 +425,8 @@ async fn enqueue_batch_matches_the_per_row_enqueue_loop() {
         assert_eq!(b.start_to_close, a.start_to_close);
         assert_eq!(b.context_headers, a.context_headers);
         assert_eq!(b.state, a.state);
-        // Both sides pin the same sorted position and leave the rest NULL.
         assert_eq!(b.sticky_worker_id, a.sticky_worker_id);
-        assert_eq!(b.sticky_timeout.is_some(), a.sticky_timeout.is_some());
+        assert_eq!(b.sticky_timeout, a.sticky_timeout, "{:?}", b.activity_name);
         assert_eq!(
             b.sticky_until.is_some(),
             a.sticky_until.is_some(),
@@ -503,7 +500,22 @@ async fn enqueue_batch_handles_a_batch_past_the_parameter_ceiling() {
     let url = create_fresh_db(&admin, &unique("enqueue_batch_over_ceiling")).await;
     let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
     let exec_id = seed_execution(&mut conn, &unique("enqueue_batch_over_ceiling_wf")).await;
-    let params = build_fanout_params(exec_id, N);
+    let mut params = build_fanout_params(exec_id, N);
+    let original = params[2_184].clone();
+    params[2_184] = original.clone().with_sticky("worker", StdDuration::MAX);
+    let err = queue::enqueue_batch(&mut conn, &params).await.unwrap_err();
+    assert!(
+        matches!(err, autumn_harvest::error::HarvestError::Config(_)),
+        "{err}"
+    );
+    let count: i64 = harvest_task_queue::table
+        .filter(harvest_task_queue::workflow_exec_id.eq(exec_id))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .expect("count after rejected batch");
+    assert_eq!(count, 0, "invalid second chunk must not commit the first");
+    params[2_184] = original;
 
     let ids = queue::enqueue_batch(&mut conn, &params).await.expect(
         "enqueue_batch must not fail once its INSERT is chunked under the parameter ceiling",
