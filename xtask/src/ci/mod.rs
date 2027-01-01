@@ -18,6 +18,7 @@ pub mod release_pr;
 pub mod run_suites;
 pub mod runner;
 pub mod smoke;
+pub mod test_mutants;
 pub mod tools;
 
 /// Each subcommand of `cargo xtask ci`.
@@ -80,6 +81,10 @@ pub enum Command {
     /// comment hygiene ratchet, or the schema acknowledgement.
     #[command(subcommand)]
     ReleasePr(release_pr::Step),
+    /// Run mutants against the changed database tests of a pull request:
+    /// plan the jobs, run one shard, or judge the outcomes.
+    #[command(subcommand)]
+    TestMutants(test_mutants::Step),
 }
 
 /// Runs one subcommand of `cargo xtask ci`.
@@ -106,5 +111,6 @@ pub fn run(command: Command) -> Result<ExitCode> {
         Command::Fuzz(step) => fuzz::run(step),
         Command::Release(step) => release::run(step),
         Command::ReleasePr(step) => release_pr::run(step),
+        Command::TestMutants(step) => test_mutants::run(step),
     }
 }

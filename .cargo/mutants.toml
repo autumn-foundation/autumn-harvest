@@ -1,0 +1,7 @@
+# Settings of cargo-mutants.
+#
+# The tool does not see that `HarvestResult` is an alias of `Result`. It
+# replaces a function body with `HarvestResult::new(...)` and two more calls
+# that no `Result` has. Those mutants never compile, and each one costs a
+# build. They are a third of all mutants of `autumn-harvest`.
+exclude_re = ['HarvestResult::(new|from|from_iter)\(']
