@@ -13,7 +13,6 @@ use crate::telemetry::TraceContextCarrier;
 use crate::time::sql::ToPgInterval;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
-use jiff::SignedDuration;
 use uuid::Uuid;
 
 /// Postgres's hard ceiling on bound parameters in one statement (`u16::MAX`,
@@ -216,11 +215,7 @@ pub async fn enqueue_batch(
     for (p, &task_id) in params.iter().zip(&task_ids) {
         if let (Some(worker_id), Some(timeout)) = (p.sticky_worker_id.as_deref(), p.sticky_timeout)
         {
-            let chrono_timeout = SignedDuration::try_from(timeout).map_err(|_| {
-                crate::error::HarvestError::Config(
-                    "sticky_timeout exceeds the duration range".to_string(),
-                )
-            })?;
+            let chrono_timeout = super::StickyHint::new(worker_id, timeout).chrono_timeout()?;
             diesel::sql_query(
                 "UPDATE harvest_task_queue \
                  SET sticky_worker_id = $2, \
