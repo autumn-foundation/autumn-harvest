@@ -26,6 +26,8 @@ struct MockState {
     abandoned: Vec<MessageHandle>,
     nacked_for_dead_letter: Vec<MessageHandle>,
     closed: bool,
+    /// How many times [`EventSource::recover`] rebuilt the mock.
+    recovered: usize,
 }
 
 /// An in-memory message source with observable acknowledgements.
@@ -159,6 +161,12 @@ impl MockSource {
         self.lock().abandoned.clone()
     }
 
+    /// How many times [`EventSource::recover`] rebuilt the mock.
+    #[must_use]
+    pub fn recovers(&self) -> usize {
+        self.lock().recovered
+    }
+
     /// Number of messages still queued.
     #[must_use]
     pub fn pending(&self) -> usize {
@@ -284,6 +292,37 @@ impl EventSource for MockSource {
         Ok(())
     }
 
+    /// Rebuild the consumer of a positional mock, as the Kafka adapter does.
+    ///
+    /// A rebuilt consumer reads again from the last commit. So each message
+    /// that the mock delivered and did not commit goes back to the head of
+    /// the queue, in partition and position order. A mock that redelivers
+    /// has no rebuild and returns `false`, as the default does.
+    async fn recover(&self) -> Result<bool, ConnectorError> {
+        if self.abandon_redelivers {
+            return Ok(false);
+        }
+        let mut state = self.lock();
+        let mut uncommitted: Vec<InboundMessage> = state
+            .in_flight
+            .drain()
+            .map(|(_, message)| message)
+            .collect();
+        uncommitted.sort_by(|a, b| {
+            (a.handle.partition, a.handle.position, &a.handle.token).cmp(&(
+                b.handle.partition,
+                b.handle.position,
+                &b.handle.token,
+            ))
+        });
+        for message in uncommitted.into_iter().rev() {
+            state.pending.push_front(message);
+        }
+        state.recovered += 1;
+        drop(state);
+        Ok(true)
+    }
+
     async fn lag(&self) -> Option<i64> {
         *self
             .lag
@@ -295,6 +334,39 @@ impl EventSource for MockSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_positional_rebuild_reads_again_from_the_last_commit() {
+        let source = MockSource::new("t").without_redelivery();
+        for offset in 0..3 {
+            source.push_kafka(0, offset, b"x");
+        }
+        let batch = source.receive(3, std::time::Duration::ZERO).await.unwrap();
+        assert_eq!(batch.len(), 3);
+        source.commit_position(0, 0).await.unwrap();
+        assert_eq!(source.pending(), 0);
+
+        assert!(source.recover().await.unwrap());
+
+        assert_eq!(source.recovers(), 1);
+        let again = source.receive(10, std::time::Duration::ZERO).await.unwrap();
+        let positions: Vec<_> = again.iter().map(|m| m.handle.position).collect();
+        assert_eq!(
+            positions,
+            vec![Some(1), Some(2)],
+            "only the uncommitted tail"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redelivering_mock_has_no_rebuild() {
+        let source = MockSource::new("t");
+        source.push_kafka(0, 0, b"x");
+        let _ = source.receive(1, std::time::Duration::ZERO).await.unwrap();
+        assert!(!source.recover().await.unwrap());
+        assert_eq!(source.recovers(), 0);
+        assert_eq!(source.pending(), 0);
+    }
 
     #[tokio::test]
     async fn receive_drains_up_to_max_in_fifo_order() {

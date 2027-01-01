@@ -18,6 +18,19 @@ pub struct ConnectorRegistration {
     pub(super) config: Option<crate::connector::ConnectorRuntimeConfig>,
 }
 
+#[cfg(feature = "connectors")]
+impl ConnectorRegistration {
+    /// The source of the binding.
+    pub(crate) fn source(&self) -> &std::sync::Arc<dyn crate::connector::EventSource> {
+        &self.source
+    }
+
+    /// The name of the binding.
+    pub(crate) fn name(&self) -> &str {
+        self.binding.name
+    }
+}
+
 /// A running connector consumer loop.
 #[cfg(feature = "connectors")]
 pub struct ConnectorRuntimeHandle {

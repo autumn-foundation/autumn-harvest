@@ -1144,7 +1144,11 @@ cannot share the control file yet, so its boot stops too.
   outbox relay and the audit export. It ships nothing more. Its control
   routes then go to the host of the control slot, as below. It drives the
   file again when it gets the slot back, and it starts its connector
-  consumers again.
+  consumers again. A positional source (Kafka) first rebuilds its consumer
+  from the last commit, so a message that the old consumer did not settle
+  is read again. A failed rebuild tries again after a backoff. A
+  positional source that cannot rebuild stays stopped until the process
+  restarts.
 - A host that does not hold the control slot drives no control file.
 - Only the host of the control slot runs the outbox relay. An outbox start
   to a slot of another host goes through the inbox, and the owner of the
