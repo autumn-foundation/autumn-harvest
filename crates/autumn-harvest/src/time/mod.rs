@@ -334,6 +334,10 @@ mod tests {
         let max_ms = std::time::Duration::from_millis(u64::try_from(i64::MAX).unwrap());
         assert_eq!(from_std_bounded(max_ms), Some(CHRONO_MAX_DURATION));
         assert_eq!(
+            from_std_bounded(max_ms + std::time::Duration::from_nanos(1)),
+            None
+        );
+        assert_eq!(
             from_std_bounded(max_ms + std::time::Duration::from_millis(1)),
             None
         );

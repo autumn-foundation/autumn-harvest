@@ -5,7 +5,7 @@ use super::execution_state::{
     update_workflow_execution_completed, workflow_execution_transition_error,
 };
 use super::registry::HandlerRegistry;
-use super::retry_timing::{MAX_ACTIVITY_DURATION, saturating_fire_at};
+use super::retry_timing::saturating_fire_at;
 use super::strikes::nd_block_backoff_jittered;
 use crate::cached_stmt::CachePreparedDsl as _;
 use crate::error::{HarvestError, HarvestResult};
@@ -1045,12 +1045,8 @@ pub async fn persist_workflow_failure(
         jiff::Timestamp,
         Option<jiff::SignedDuration>,
     )> = retry_plan.as_ref().map(|(rid, policy, attempt, delay)| {
-        // A delay that does not convert, or that exceeds
-        // `MAX_ACTIVITY_DURATION`, reads as zero.
-        let delay_duration = jiff::SignedDuration::try_from(*delay)
-            .ok()
-            .filter(|delay| *delay <= MAX_ACTIVITY_DURATION)
-            .unwrap_or_default();
+        // Use zero for delays outside the legacy range.
+        let delay_duration = crate::time::from_std_bounded(*delay).unwrap_or_default();
         let fire_at = saturating_fire_at(jiff::Timestamp::now(), delay_duration);
         let start_delay = (!delay.is_zero()).then_some(delay_duration);
         (*rid, policy.clone(), *attempt, fire_at, start_delay)
