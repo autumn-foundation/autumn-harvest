@@ -154,7 +154,8 @@ the heap bytes of the short runs in memory after the change:
 - `store::take_start_pending`: 5.6%.
 - `remote_task::close_running`: 5.6%.
 
-Their causes are not measured yet.
+[`performance-sqlite-step-temp-tables.md`](performance-sqlite-step-temp-tables.md)
+measures their causes and removes the three tables.
 
 ## Reproduce
 

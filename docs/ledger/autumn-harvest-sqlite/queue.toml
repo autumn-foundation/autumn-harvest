@@ -205,7 +205,7 @@ driver = "per_task"
 backend = ["sqlite"]
 kind = ["read"]
 tables = ["harvest_activity_pauses", "harvest_build_compat", "harvest_executions", "harvest_queue_pauses", "harvest_tasks"]
-measured = "unmeasured"
+measured = "docs/performance-sqlite-step-temp-tables.md"
 
 ["next_task_seq"]
 driver = "per_task"

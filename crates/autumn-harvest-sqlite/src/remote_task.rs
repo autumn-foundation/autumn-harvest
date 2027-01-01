@@ -895,12 +895,18 @@ pub(crate) fn running(conn: &Connection) -> SqliteResult<Vec<RemoteRunning>> {
 /// Returns a persistence error.
 pub(crate) fn has_running(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<bool> {
     Ok(conn
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM harvest_tasks \
-             WHERE exec_id = ?1 AND state = 'RUNNING' AND remote_at IS NOT NULL)",
-        )?
+        .prepare_cached(HAS_RUNNING_SQL)?
         .query_row(params![exec_id.to_string()], |row| row.get(0))?)
 }
+
+/// The read of [`has_running`]. `?1` is the run.
+const HAS_RUNNING_SQL: &str = "SELECT EXISTS (SELECT 1 FROM harvest_tasks \
+     WHERE exec_id = ?1 AND state = 'RUNNING' AND remote_at IS NOT NULL)";
+
+/// The write of [`close_running`]. `?1` is the run and `?2` the error.
+const CLOSE_RUNNING_SQL: &str = "UPDATE harvest_tasks SET state = 'FAILED', last_error = ?2, \
+     heartbeat_details = NULL, remote_at = NULL \
+     WHERE exec_id = ?1 AND state = 'RUNNING' AND remote_at IS NOT NULL";
 
 /// Fail each remote task of `exec_id` that is `RUNNING`, inside the
 /// transaction of a close. Returns the count of tasks that it failed.
@@ -914,12 +920,14 @@ pub(crate) fn has_running(conn: &Connection, exec_id: ExecutionId) -> SqliteResu
 ///
 /// Returns a persistence error.
 pub(crate) fn close_running(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<usize> {
+    // Almost every close finds no remote task. The `UPDATE` changes a column
+    // of the index that it searches, so it opens a temporary B-tree first.
+    // The probe seeks an index and opens none.
+    if !has_running(conn, exec_id)? {
+        return Ok(0);
+    }
     Ok(conn
-        .prepare_cached(
-            "UPDATE harvest_tasks SET state = 'FAILED', last_error = ?2, \
-             heartbeat_details = NULL, remote_at = NULL \
-             WHERE exec_id = ?1 AND state = 'RUNNING' AND remote_at IS NOT NULL",
-        )?
+        .prepare_cached(CLOSE_RUNNING_SQL)?
         .execute(params![exec_id.to_string(), CLOSED_RUN_ERROR])?)
 }
 
@@ -1128,6 +1136,86 @@ mod tests {
             plan.contains("idx_harvest_tasks_remote_running"),
             "expected the partial index: {plan}"
         );
+    }
+
+    /// Almost every close finds no remote task. The probe must seek an index
+    /// and build no temporary B-tree. The `UPDATE` builds one.
+    #[test]
+    fn the_close_probe_seeks_an_index_and_builds_no_temp_b_tree() {
+        let conn = open();
+        let run = "run";
+        let plan = plan_of(&conn, super::HAS_RUNNING_SQL, [run]);
+        assert!(
+            plan.contains("SEARCH harvest_tasks USING"),
+            "expected a seek: {plan}"
+        );
+        let builds = |sql: &str, params: &[&str]| {
+            conn.prepare(&format!("EXPLAIN {sql}"))
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(params), |row| {
+                    row.get::<_, String>(1)
+                })
+                .unwrap()
+                .any(|op| op.unwrap() == "OpenEphemeral")
+        };
+        assert!(!builds(super::HAS_RUNNING_SQL, &[run]));
+        assert!(
+            builds(super::CLOSE_RUNNING_SQL, &[run, "error"]),
+            "the UPDATE no longer builds a temp B-tree, so the probe may be unneeded"
+        );
+    }
+
+    /// A close fails each remote task that runs, and no task of another run.
+    #[test]
+    fn a_close_fails_only_the_running_remote_tasks_of_its_run() {
+        let conn = open();
+        crate::codec::install_identity(&conn).unwrap();
+        let (run, other) = (super::ExecutionId::new(), super::ExecutionId::new());
+        for (task, exec, state, remote_at) in [
+            ("remote", run, "RUNNING", Some(1)),
+            ("local", run, "RUNNING", None),
+            ("pending", run, "PENDING", None),
+            ("foreign", other, "RUNNING", Some(1)),
+        ] {
+            let id = autumn_harvest::ActivityExecId::new();
+            crate::queue::enqueue_activity(
+                &conn,
+                exec,
+                id,
+                task,
+                &serde_json::Value::Null,
+                "default",
+                0,
+                None,
+                None,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE harvest_tasks SET state = ?2, remote_at = ?3 WHERE name = ?1",
+                rusqlite::params![task, state, remote_at],
+            )
+            .unwrap();
+        }
+        assert_eq!(super::close_running(&conn, run).unwrap(), 1);
+        assert_eq!(super::close_running(&conn, run).unwrap(), 0);
+        let states: Vec<(String, String)> = conn
+            .prepare("SELECT name, state FROM harvest_tasks ORDER BY name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let expected = [
+            ("foreign", "RUNNING"),
+            ("local", "RUNNING"),
+            ("pending", "PENDING"),
+            ("remote", "FAILED"),
+        ]
+        .map(|(name, state)| (name.to_owned(), state.to_owned()));
+        assert_eq!(states, expected);
     }
 
     /// The served filter and the publish name the reserved session steps
