@@ -3243,7 +3243,8 @@ standalone note rather than part of the claim-path attribution table above:
 * [`docs/performance-sqlite-step-temp-tables.md`](performance-sqlite-step-temp-tables.md)
   — the claim, the first cycle and the close of a run on `SqliteRuntime`.
   Three statements each fill a temporary B-tree that they do not need:
-  33.28% of all heap bytes of the short runs.
+  33.28% of all heap bytes of the short runs. None of them fills one now:
+  -34.12% heap bytes and -3.19% `Ir` for one short run.
 * [`docs/performance-child-fan-out-drive.md`](performance-child-fan-out-drive.md)
   — a parent that starts N child runs and joins them, on `SqliteRuntime`.
   Each parent cycle checked each open child again, and wrote nothing: up to

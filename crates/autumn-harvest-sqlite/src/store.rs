@@ -488,22 +488,31 @@ pub fn copy_context_headers(
 /// this call cleared the marker.
 ///
 /// Only one call clears the marker of a run, so the start metric of the run
-/// is recorded once. The metric names the queue of the run, so the write
-/// returns it. A run of an older file has no marker and returns `None`.
+/// is recorded once. The metric names the queue of the run, so the call
+/// that cleared the marker reads it. A run of an older file has no marker
+/// and returns `None`.
 ///
 /// # Errors
 ///
-/// Returns [`SqliteError::Sqlite`] if the update fails.
+/// Returns [`SqliteError::Sqlite`] if the update or the read fails.
 pub fn take_start_pending(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<Option<String>> {
+    let exec_id = exec_id.to_string();
+    let cleared = conn
+        .prepare_cached(CLEAR_START_PENDING_SQL)?
+        .execute(params![exec_id])?;
+    if cleared == 0 {
+        return Ok(None);
+    }
     Ok(conn
-        .prepare_cached(
-            "UPDATE harvest_executions SET start_pending = 0 \
-             WHERE exec_id = ?1 AND start_pending = 1 \
-             RETURNING queue_name",
-        )?
-        .query_row(params![exec_id.to_string()], |r| r.get(0))
+        .prepare_cached("SELECT queue_name FROM harvest_executions WHERE exec_id = ?1")?
+        .query_row(params![exec_id], |r| r.get(0))
         .optional()?)
 }
+
+/// The write of [`take_start_pending`]. It has no `RETURNING`, because
+/// `SQLite` keeps the returned rows in a temporary B-tree.
+const CLEAR_START_PENDING_SQL: &str = "UPDATE harvest_executions SET start_pending = 0 \
+     WHERE exec_id = ?1 AND start_pending = 1";
 
 /// The history length that a stored `cancel_from_seq` names.
 fn cancel_from_seq(from: Option<i64>) -> usize {
@@ -2261,6 +2270,46 @@ mod tests {
 
         let (empty_next, none) = super::stored_tail(&conn, exec, 9, i64::MAX).unwrap();
         assert_eq!((empty_next, none), (9, 0), "no row at or after the start");
+    }
+
+    /// The first cycle of each run clears its marker. The write must build
+    /// no temporary B-tree, as a `RETURNING` clause does.
+    #[test]
+    fn the_start_marker_write_builds_no_temp_b_tree() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::SCHEMA).unwrap();
+        crate::schema::migrate(&conn).unwrap();
+        let builds = conn
+            .prepare(&format!("EXPLAIN {}", super::CLEAR_START_PENDING_SQL))
+            .unwrap()
+            .query_map(["run"], |row| row.get::<_, String>(1))
+            .unwrap()
+            .any(|op| op.unwrap() == "OpenEphemeral");
+        assert!(!builds);
+    }
+
+    /// Only the first call for a run clears its marker and names its queue.
+    #[test]
+    fn the_start_marker_is_taken_once_with_its_queue() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE harvest_executions \
+             (exec_id TEXT PRIMARY KEY, queue_name TEXT NOT NULL, start_pending INTEGER NOT NULL);",
+        )
+        .unwrap();
+        let (run, other) = (super::ExecutionId::new(), super::ExecutionId::new());
+        for (exec, queue) in [(run, "billing"), (other, "mail")] {
+            conn.execute(
+                "INSERT INTO harvest_executions VALUES (?1, ?2, 1)",
+                [exec.to_string().as_str(), queue],
+            )
+            .unwrap();
+        }
+        let take = |exec| super::take_start_pending(&conn, exec).unwrap();
+        assert_eq!(take(run).as_deref(), Some("billing"));
+        assert_eq!(take(run), None);
+        assert_eq!(take(super::ExecutionId::new()), None);
+        assert_eq!(take(other).as_deref(), Some("mail"));
     }
 
     /// The earliest deadline takes the earlier one, and its kind. The chain
