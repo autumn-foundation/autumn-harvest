@@ -285,7 +285,9 @@ pub struct Registry {
     pub completion_callbacks:
         Option<Arc<autumn_harvest::completion_callback::CallbackRuntimeConfig>>,
     /// The relay of the external requests between the files of slot mode.
-    /// `None` outside slot mode, where one file resolves each request.
+    /// A single file and tenant files get a relay for the task market only,
+    /// because one file resolves each of their requests. `None` with no
+    /// control database and on a front.
     pub relay: Option<Arc<super::relay::Relay>>,
     /// The queues that `[harvest.worker] queues` names, when it names them.
     /// A driver with no task market decides and claims only these, as a
@@ -305,9 +307,9 @@ impl Registry {
     /// own file. `None` means each queue.
     ///
     /// In slot mode, they are the queues of the task market. A single file
-    /// keeps the queues of a driver with no market: with no queue list,
-    /// its driver serves each queue, as before the market. With a list,
-    /// the market takes the tasks of each other queue.
+    /// and a tenant file keep the queues of a driver with no market. With
+    /// no queue list, the driver serves each queue, as before the market.
+    /// With a list, the market takes the tasks of each other queue.
     pub(crate) fn driver_queues(&self) -> Option<Vec<String>> {
         match self.relay.as_ref() {
             Some(relay) if relay.routes() => relay

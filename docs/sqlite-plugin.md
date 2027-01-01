@@ -1120,7 +1120,7 @@ code. It is off by default. It needs slot mode, `[database.fleet.ownership]`
 and a replica of the slot files: an enabled `[replication]` section or
 `HarvestPlugin::sqlite_tenant_replica`. Without one of them, the boot stops
 and names the missing part. A front (`harvest.worker_enabled = false`)
-cannot share the control file yet, so its boot stops too.
+needs the same parts.
 
 - The host that holds the control slot drives the control file. The
   control slot is the default slot, the first slot of the set.
@@ -1169,8 +1169,16 @@ control file:
   its own control file, because that file is not the file that the driver
   writes.
 
+A front shares the control file in the same way. It never drives the
+file, so it never takes the control slot and never restores the file. It
+reads the replica of the slot fleet with its own reader, which ships
+nothing, and it fills its follower copy from it at each tick. Its boot
+stops while its own control file holds a run that is not terminal, as the
+boot of a host without the control slot does.
+
 The `HarvestSqlite` extractor gives only the control Harvest of a driver.
-On a host without the control slot it answers `503`. The code schedules of a control file
+On a host without the control slot it answers `503`. A front has no
+driver, so its extractor gives the front handle. The code schedules of a control file
 from before slot mode keep no pause state when this setting is on.
 
 ##### Turn on the shared control file in a fleet that runs

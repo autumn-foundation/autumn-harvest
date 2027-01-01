@@ -75,8 +75,8 @@ const BEAT_VAR: &str = "HARVEST_PROCESSES_CHILD_BEAT_MS";
 const QUEUES_VAR: &str = "HARVEST_PROCESSES_CHILD_QUEUES";
 
 /// The layout of the child: `single` drives one file with no slots, and
-/// `bare` drives one file with no slots and no control database. The
-/// default is slot mode.
+/// `bare` drives one file with no slots and no control database. `tenant`
+/// and `tenant-market` drive a file per tenant. The default is slot mode.
 const LAYOUT_VAR: &str = "HARVEST_PROCESSES_CHILD_LAYOUT";
 
 /// How long each body of [`pid_step`] sleeps in the child, in milliseconds.
@@ -1189,6 +1189,9 @@ async fn process_child() {
     }
     if tenant_triggers::in_tenant_child() {
         return tenant_triggers::front_child(&dir).await;
+    }
+    if tenant_market::in_market_child() {
+        return tenant_market::child(&dir).await;
     }
     let client = boot(&dir, mode == "schedule" || mode == "handoff");
     if mode == "front" {
@@ -7940,6 +7943,9 @@ async fn a_front_reads_no_breaker_as_the_block_of_a_run() {
 
 #[path = "sqlite_plugin_processes/tenant_triggers.rs"]
 mod tenant_triggers;
+
+#[path = "sqlite_plugin_processes/tenant_market.rs"]
+mod tenant_market;
 
 #[path = "sqlite_plugin_processes/change_stream_parity.rs"]
 mod change_stream_parity;

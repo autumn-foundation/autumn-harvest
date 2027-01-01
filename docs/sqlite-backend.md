@@ -4797,11 +4797,17 @@ it hands each other task and decision to the market. A standby process
 claims from the market the rows of its own polled queues. So a second
 process of the file can serve a queue that the driver does not serve.
 
-A front and a per-tenant deployment have no market. A front drives no
-file. The drivers of a per-tenant deployment claim and decide each queue
-with no list. With a list, they claim and decide only the polled queues,
-as a Postgres worker does. A run of another queue then waits for a
-process that serves it.
+A per-tenant deployment has a market too, with the queue rule of a single
+file. It lives on the control database, which every fleet has. The driver
+of each tenant file claims and
+decides each queue when no list narrows it. With a list, it claims and
+decides only the polled queues, and it hands each other task and decision
+to the market. A standby process claims them, and its remote body runs in
+the tenant scope of its run. A tenant file resolves each external request
+in its own file, so the market is the only part of the relay that a
+tenant file uses.
+
+A front has no market, because it drives no file.
 
 #### `[harvest.worker] queues` (issue #2479)
 
@@ -4836,10 +4842,11 @@ write ──► post (front id, file key, op) to harvest_fleet_inbox: PENDING
 - **It needs a control database.** The inbox lives there. A single file
   with no `database.url` gets a control file beside the Harvest file:
   `app.harvest.db` gives `app.harvest.control.db`. The worker registry
-  lives there too. Each process of the volume opens it, so a front of a single file boots with no app database,
-  as a Postgres API replica does. A per-tenant front with no control
-  database still fails the boot, because the process could not write at
-  all.
+  lives there too. Each process of the volume opens it, so a front of a
+  single file boots with no app database, as a Postgres API replica does.
+  Per-tenant files and slot files always have a control database, because
+  autumn-web refuses `[database.fleet]` without a file-backed SQLite
+  `database.url`. So a front of each layout boots.
 - **The writes are start, signal, signal by workflow id, cancel, terminate
   and update.** Each one runs on the driver through the same call as a
   request there. A signal by workflow id resolves its key on the driver, in
@@ -5097,12 +5104,6 @@ These differences remain, and each has a follow-up issue:
 - **The driver claims its own tasks in FIFO order.** Only the task market
   claims by priority and fairness key. A driver drives each running run on
   each pass, so the order matters only when a cap holds tasks back.
-- **A per-tenant deployment has no task market.** Its drivers claim and
-  decide each queue with no list. With a list, a run of another queue
-  waits for a process that serves it. See [The task market](#the-task-market-issue-2948).
-- **A per-tenant front needs a control database.** With no `database.url`
-  the boot stops. See [Front processes](#front-processes-issue-2948). A
-  front cannot share the control file either.
 - **A tenant file runs no canary probe.** Each slot file runs one. See the
   canary section of [`sqlite-plugin.md`](sqlite-plugin.md).
 

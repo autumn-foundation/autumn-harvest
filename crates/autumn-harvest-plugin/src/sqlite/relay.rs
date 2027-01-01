@@ -316,10 +316,11 @@ impl Relay {
     ///
     /// Slot mode gets a relay that routes requests and children between
     /// files. A driving process with the control database `pool` also gets
-    /// the task market, with the queues of `config`. A single file gets a
-    /// relay only for the market, so with no `pool` it gets none. A front
-    /// drives no file, so it gets no market. A per-tenant layout gets no
-    /// relay.
+    /// the task market, with the queues of `config`. A single file and a
+    /// per-tenant layout get a relay only for the market, so with no `pool`
+    /// they get none. A tenant file resolves each external request in its
+    /// own file, so the relay routes nothing there. A front drives no file,
+    /// so it gets no market.
     pub(super) fn of_files(
         files: &super::Files,
         handles: &super::Handles,
@@ -330,7 +331,7 @@ impl Relay {
     ) -> Option<Arc<Self>> {
         let routes = match files {
             super::Files::Slots(..) => true,
-            super::Files::Single if pool.is_some() => false,
+            super::Files::Single | super::Files::Tenant(_) if pool.is_some() => false,
             _ => return None,
         };
         let mut relay = Self::new(

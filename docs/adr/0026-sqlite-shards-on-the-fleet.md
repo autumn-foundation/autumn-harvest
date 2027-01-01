@@ -10,8 +10,8 @@ the opt-in shared control file, as the last paragraph of this section
 states. Decision 9 is built as amendment 1 states it.
 
 Tenant mode builds each decision that applies to a tenant file, with the
-limits of decision 9. A per-tenant deployment has no task market, so its
-drivers claim and decide their queues inline.
+limits of decision 9. A per-tenant deployment has a task market on its
+control database, with the queue rule of a single file.
 
 Slot mode places each start on a slot file, from each start surface. It
 routes an exec id, a by-id lookup and a route of one schedule to their
