@@ -721,7 +721,7 @@ mod tests {
             activity_event(2, "2", "ActivityCompleted", None),
             claimed(activity(3, "2", "UPDATE", t, "COMPLETED"), "w", 1),
         ];
-        assert!(build(&log)[0].started_attempts().is_empty());
+        assert_eq!(build(&log)[0].started_attempts(), [] as [i64; 0]);
     }
 
     #[test]
