@@ -42,21 +42,14 @@ you need:
   default it loses up to `rpo_secs` of acknowledged writes, and Postgres
   loses none. The plugin option `ship_before_ack` loses none. Without
   a replica, the new owner starts from its own copy of each file, or from
-  none. The control Harvest file does not move to another host (#2948).
+  none. By default the control Harvest file stays on its host. The
+  opt-in shared control file moves it with the control slot.
 - **High throughput** — a single writer with `BEGIN IMMEDIATE` is not built for
   a fleet claiming thousands of tasks per second.
-- **The rest of sharding and of the management API.** A search, a batch
-  operation and a runtime schedule still use the control file only. Some
-  fleet reads, such as the run list, read only the slot files of their own
-  host (#2949). Three task routes answer `501` (#2948).
-- **The retry jitter of a dispatched activity, the retry of a
-  start-to-close timeout and the full preflight.** A dispatched activity
-  retries at the base delay of its policy. A start-to-close timeout is
-  terminal, and
-  `GET /admin/preflight` runs a subset of the Postgres checks (#3195).
 
-These are gaps, not non-goals: each has an issue under epic #2019 (see
-below).
+These are limits of one writer for each file, not missing features. The
+plugin serves every management route of Postgres, and slot mode shards
+runs over files.
 
 A `#[dag]` runs here too: `register_dag` and `trigger_dag` (issue #2934).
 So does a worker session: `ctx.create_session(..)` pins its members to this
@@ -241,22 +234,9 @@ A complete, runnable version is in
 
 ## Gaps
 
-Every feature is meant to run on both backends. Each gap has an issue under
-epic #2019, and `docs/sqlite-backend.md` §12 lists them. Until its issue
-ships, a gap is rejected by name:
-
-- Distributed / multi-writer workers; the takeover of the control Harvest
-  file across hosts (#2948). A fleet host takes over the tenant and slot
-  files of a lapsed host from their replica.
-- Sharding (#2949). `HarvestPlugin` serves the management API of
-  Postgres since issue #2941. Slot mode places runs and code schedules on
-  slot files. An `all_writable_shards` schedule fires on each slot file.
-  A `Distributed`, `Shard` or `ResidencyKey` child starts in the file of
-  its slot through the relay.
-
-Some gaps are silent, not rejected: the retry jitter of a
-dispatched activity, the terminal start-to-close timeout and the preflight
-subset (#3195). `docs/sqlite-backend.md` §12 states each one.
+Every feature runs on both backends. No feature is rejected by name. A
+few differences remain, such as the task market of a per-tenant
+deployment. `docs/sqlite-backend.md` §12 lists each one.
 
 A batch that breaks a solo rule is not a gap. Postgres refuses it too: a
 mutex acquire or an external activity beside another awaitable, or a local

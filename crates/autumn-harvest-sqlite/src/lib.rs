@@ -353,14 +353,12 @@
 //! shard, and the shard 0 for any other file.
 //! [`admission_producer_contract`] lists the producers of this backend.
 //!
-//! # Gaps (epic #2019)
+//! # Gaps
 //!
-//! This backend has no non-goals. Some features do not run here yet, and
-//! each has an issue:
-//!
-//! - multi-writer workers and the takeover of the control file across hosts (#2948);
-//! - sharding (#2949). Slot mode places runs and code schedules on slot
-//!   files, and an `all_writable_shards` schedule fires on each one.
+//! This backend has no non-goals, and it rejects no feature by name. One
+//! writer process drives each file. The plugin shares a queue across
+//! processes through its task market, and shards runs over slot files.
+//! `docs/sqlite-backend.md` §12 lists the differences that remain.
 //!
 //! Schedules, retention and worker sessions run here. See
 //! [`SqliteRuntime::set_worker_id`]. The audit export runs here too. See

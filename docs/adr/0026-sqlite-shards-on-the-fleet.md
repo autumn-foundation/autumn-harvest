@@ -5,9 +5,9 @@
 Accepted. The owner accepted it on 2026-12-27. Issues #2949 and #2948,
 epic #2019. It replaces the shared-file draft of the earlier plan for issue
 #2948. Acceptance sets the design, not the build. Slot mode builds each
-decision below, with two limits. Decision 8 does not cover the control file across
-hosts, as the last paragraph of this section states. Decision 9 is built
-as amendment 1 states it.
+decision below. Decision 8 covers the control file across hosts only with
+the opt-in shared control file, as the last paragraph of this section
+states. Decision 9 is built as amendment 1 states it.
 
 Tenant mode builds each decision that applies to a tenant file, with the
 limits of decision 9. A per-tenant deployment has no task market, so its
@@ -17,13 +17,17 @@ Slot mode places each start on a slot file, from each start surface. It
 routes an exec id, a by-id lookup and a route of one schedule to their
 file. Code schedules run on the slot files. A list, the count, the admin
 views and the reports read every file. A hold, the dead-letter routes and
-the admin writes reach every file. A search, a batch operation and a
-runtime schedule still use the control file only.
+the admin writes reach every file, and so does a batch operation. A search
+reads every file. A runtime schedule lives on the control file, as
+Postgres keeps an operator schedule on the default shard.
 
 `HarvestPlugin::sqlite_tenant_replica` ships the slot files and the tenant
-files, so a new owner restores a slot file from its replica. The control
-Harvest file has no takeover across hosts yet. Issue #2948 tracks it.
-`docs/sqlite-backend.md` lists each open gap with its issue.
+files, so a new owner restores a slot file from its replica. By default
+the control Harvest file has no takeover across hosts. With
+`shared_control = true`, one control file follows the control slot, and
+its new owner restores it from the replica (`docs/sqlite-plugin.md`,
+Shared control file). `docs/sqlite-backend.md` §12 lists the differences
+that remain.
 
 ## Context
 

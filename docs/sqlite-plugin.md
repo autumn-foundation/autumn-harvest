@@ -1098,9 +1098,11 @@ redelivery of the message, or a retry with the same idempotency key, starts
 no second run. A signal-with-start or an update-with-start for a slot of
 another host answers `503`.
 
-The control Harvest file does not move with a slot. Each host drives the
-control file of its own volume (#2948). So the admission gates of a fleet
-live on the control database, which every host shares, as Postgres keeps
+By default the control Harvest file does not move with a slot. Each host
+drives the control file of its own volume. The opt-in
+[shared control file](#shared-control-file) changes that. The admission
+gates of a fleet live on the control database, which every host shares, as
+Postgres keeps
 them on the default shard. A gate that one host creates binds the slot
 files of every host, and each host lists the same gates with the same ids.
 A host that is down reads the gates at its boot. A create or a lift that
@@ -1882,8 +1884,9 @@ the Postgres status codes. Both backends run `run_event_stream` of
 - A stopped driver closes the hub, and each open stream then ends with no
   frame, as a failed `LISTEN` reconnect does on Postgres.
 - In slot mode, an exec id routes the stream to the file of its slot.
-- The shard cutover tests of `authz_integration.rs` have no SQLite twin
-  yet. They wait for the shard moves of #2949.
+- The shard cutover tests of `authz_integration.rs` have no SQLite twin.
+  This backend moves a whole slot file to another host, never one run to
+  another file, so no run changes its file during a stream.
 
 ### Stall diagnosis
 
@@ -2064,7 +2067,7 @@ file is a writable shard, as on Postgres:
 - The report has one probe for each configured queue on each slot. It
   reads a slot of another host through its owner. A slot that does not
   answer is in `unavailable_shards`.
-- A tenant file runs no probe yet (#3195).
+- A tenant file runs no probe yet.
 
 On each backend the probe run starts on its probe queue, and the probe
 input names that queue too. A process decides the probe run only when it
@@ -2581,9 +2584,10 @@ reads it unchanged.
 - Each file is one shard, and the sample reads every file. A `shard_id`
   that no file serves reads as unavailable. The body status is then
   `partial`, and the manifest status is `unavailable`.
-- The cross-shard cases of Postgres wait for the shard fan-out of the
-  fleet (#2949). These are the global cap across shards, two logical
-  shards on one database, and a router shard with no pool.
+- Two cross-shard cases of Postgres have no slot-mode test yet: the
+  global cap across shards, and a shard that does not answer. Two logical
+  shards on one database and a router shard with no pool do not apply
+  here, because each slot is its own file.
 
 ### Payload decode on read
 
@@ -3718,7 +3722,7 @@ no-op would let an app believe a protection or a feature is on.
 | `harvest.sqlite.path`, `sqlite_per_tenant()` or `sqlite_slots` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_slots` together with `sqlite_per_tenant()` | both modes write slot keys to one wake table. See [Slot mode](#slot-mode) |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |
-| `harvest.worker_enabled = false` with per-tenant files and no control database (no `database.url`) | [#3195](https://github.com/autumn-foundation/autumn-harvest/issues/3195): the boot fails with an error that names `database.url`. A front sends each write through the inbox of the control database, so it cannot run without one. Postgres has no such refusal. A single file with no `database.url` keeps its inbox in a control file beside the Harvest file, so its front boots. A role that turns off `harvest.worker`, `web` included, does not stop the driver ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)): only `harvest.worker_enabled = false` makes a front |
+| `harvest.worker_enabled = false` with per-tenant files and no control database (no `database.url`) | the boot fails with an error that names `database.url`. A front sends each write through the inbox of the control database, so it cannot run without one. Postgres has no such refusal. A single file with no `database.url` keeps its inbox in a control file beside the Harvest file, so its front boots. A role that turns off `harvest.worker`, `web` included, does not stop the driver ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)): only `harvest.worker_enabled = false` makes a front |
 
 The `sqlite::parity` unit tests fail while the build refuses an option that
 `OPTION_GAPS` does not list with its issue. They cover the options of the

@@ -61,17 +61,18 @@ appended, no task claimed. Running it against production is safe.
 
 ### On SQLite
 
-The SQLite plugin serves the same route with the same body. Its file is
-one shard, `0`.
+The SQLite plugin serves the same route with the same body. Each file is
+one shard, and the sample reads every file.
 
 - A run with no start time sorts at the Unix epoch.
-- A fixture carries no context headers, no queue name and no start
-  provenance. The SQLite drive feeds none of them to a workflow.
-- Another `--shard-id` reads as unavailable. The body status is then
+- A fixture carries the context headers and the queue of the run, but no
+  start provenance, as on the batch export.
+- A `--shard-id` that no file serves reads as unavailable. The body status is then
   `partial`, and the manifest status is `unavailable`.
-- The cross-shard cases wait for the shard fan-out of the SQLite fleet
-  (issue #2949). These are the global cap across shards, two logical shards
-  on one database, and a router shard with no pool.
+- Two cross-shard cases have no slot-mode test yet: the global cap across
+  shards, and a shard that does not answer. Two logical shards on one
+  database and a router shard with no pool do not apply, because each slot
+  is its own file.
 
 ### Why per-type, not a global top-N
 
