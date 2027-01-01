@@ -141,7 +141,7 @@ them from a copy.
 ## Consequences
 
 - A run of 3 activities makes 5.2 syncs, not 9.2. In a pass with 50 slots it
-  makes 2.4. See
+  makes 2.3. See
   [the throughput page](../performance-sqlite-throughput.md).
 - 200 runs with 5 ms bodies end 10 times as fast.
 - A start and each other command still sync alone. A group of queued commands

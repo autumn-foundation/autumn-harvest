@@ -2839,7 +2839,7 @@ standalone note rather than part of the claim-path attribution table above:
   the `SqliteRuntime` drive path.
 * [`docs/performance-sqlite-throughput.md`](performance-sqlite-throughput.md)
   — grouped commit syncs and overlapping activity bodies. A run syncs 43% to
-  74% less often, and bodies that wait on I/O no longer wait for each other.
+  75% less often, and bodies that wait on I/O no longer wait for each other.
 * [`docs/performance-sqlite-reclaim-probe.md`](performance-sqlite-reclaim-probe.md)
   — the run reclaim of each drive cycle probes before its `UPDATE`, so it
   builds no ephemeral b-tree. A short run allocates 42% fewer bytes.

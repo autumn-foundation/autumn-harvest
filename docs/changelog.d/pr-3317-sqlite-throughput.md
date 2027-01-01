@@ -25,8 +25,8 @@ closes the runtime to each later write, `is_fenced()` is true and the driver
 stops. Open the file again. The new `has_unsynced_commits()` tells whether a
 commit still waits for its sync.
 
-Measured with runs of 3 activities: 5.2 syncs per run, not 9.2, and 2.4 in a
-pass with 50 slots. 200 runs with 5 ms bodies go from 45 to 486 runs per
+Measured with runs of 3 activities: 5.2 syncs per run, not 9.2, and 2.3 in a
+pass with 50 slots. 200 runs with 5 ms bodies go from 44 to 467 runs per
 second. See `docs/performance-sqlite-throughput.md` and ADR 0027.
 
 No new event. The SQLite schema gains the table `harvest_sync_barrier`, which
