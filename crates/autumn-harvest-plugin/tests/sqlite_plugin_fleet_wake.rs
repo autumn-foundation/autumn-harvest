@@ -695,3 +695,134 @@ async fn a_host_wakes_only_the_tenants_it_owns() {
     host_a.fleet.close_all().await;
     host_b.fleet.close_all().await;
 }
+
+/// The probe workflow of the `default` queue.
+const PROBE: &str = "__harvest_canary_probe__default";
+
+/// Boot one host, as [`boot`] does, with a synthetic canary of `interval`.
+fn boot_with_canary(dir: &Path, fleet: DatabaseFleet, interval: Duration) -> Host {
+    let mut config = AutumnConfig::default();
+    config.database.url = Some(control_url(dir));
+    let plugin = HarvestPlugin::new()
+        .workflows(workflows![napper, beat])
+        .synthetic_canary(autumn_harvest_plugin::canary::CanaryConfig::new(interval))
+        .sqlite_per_tenant()
+        .sqlite_path(dir.join("a.harvest.db"))
+        .api("/harvest");
+    let client = TestApp::new()
+        .config(config)
+        .profile("dev")
+        .with_db(control_pool(dir))
+        .with_fleet(fleet.clone())
+        .plugin(plugin)
+        .build();
+    Host { fleet, client }
+}
+
+/// The schedule names in the Harvest file, read only.
+fn schedule_names(file: &Path) -> Vec<String> {
+    let conn =
+        rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open the Harvest file");
+    let mut stmt = conn
+        .prepare("SELECT workflow_name FROM harvest_schedules ORDER BY workflow_name")
+        .expect("prepare");
+    stmt.query_map([], |row| row.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+/// An open tenant file fires the canary probe. The tenant route reports
+/// the probe of that file fresh on its one shard.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_tenant_runs_the_canary_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("fleet");
+    let host = boot_with_canary(dir.path(), fleet_at(&root), Duration::from_secs(10));
+    drop(
+        host.fleet
+            .provision(&key(&host.fleet, "acme"))
+            .await
+            .expect("provision"),
+    );
+    start(&host.client, "acme", "beat", json!(1)).await;
+    assert_eq!(
+        schedule_names(&harvest_file(&host.fleet, "acme")),
+        vec![PROBE.to_owned()],
+        "the tenant file holds the probe schedule"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let probe = loop {
+        let response = host
+            .client
+            .get("/harvest/tenants/acme/admin/canary")
+            .send()
+            .await;
+        response.assert_ok();
+        let body: Value = response.json();
+        let probe = body["probes"]
+            .as_array()
+            .and_then(|probes| probes.iter().find(|p| p["queue"] == "default"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if probe["stale"] == false {
+            assert_eq!(body["status"], "complete", "{body}");
+            break probe;
+        }
+        assert!(Instant::now() < deadline, "no probe completed: {body}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert_eq!(probe["shard"], 0, "{probe}");
+    assert!(
+        runs(&harvest_file(&host.fleet, "acme"), PROBE)
+            .iter()
+            .any(|run| state(run) == "COMPLETED"),
+        "the probe ran in the tenant file"
+    );
+    host.fleet.close_all().await;
+}
+
+/// A probe is no wake deadline of a tenant file. So a tenant with no other
+/// work records no wake, and the sweep never opens it for a probe.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_canary_probe_never_wakes_a_closed_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("fleet");
+    let host = boot_with_canary(dir.path(), fleet_at(&root), Duration::from_secs(10));
+    drop(
+        host.fleet
+            .provision(&key(&host.fleet, "acme"))
+            .await
+            .expect("provision"),
+    );
+    start(&host.client, "acme", "beat", json!(1)).await;
+    let acme = key(&host.fleet, "acme");
+    let file = harvest_file(&host.fleet, "acme");
+    eventually(Duration::from_secs(10), "the beat completes", || {
+        runs(&file, "beat")
+            .iter()
+            .any(|run| state(run) == "COMPLETED")
+    })
+    .await;
+    assert_eq!(schedule_names(&file), vec![PROBE.to_owned()]);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while wake_row(dir.path(), &acme).await != Some(None) {
+        assert!(
+            Instant::now() < deadline,
+            "the probe is a wake deadline: {:?}",
+            wake_row(dir.path(), &acme).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    close(&host, "acme").await;
+    tokio::time::sleep(Duration::from_secs(11) + SLACK).await;
+    assert!(
+        host.fleet.get_open(&acme).is_none(),
+        "no sweep opened the tenant for its probe"
+    );
+    assert!(runs(&file, PROBE).is_empty(), "no probe ran while closed");
+    host.fleet.close_all().await;
+}

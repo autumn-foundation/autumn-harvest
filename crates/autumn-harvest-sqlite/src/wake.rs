@@ -144,6 +144,7 @@ SELECT MIN(at) FROM (
     UNION ALL
     SELECT COALESCE(due_at, next_run_at) FROM harvest_schedules
      WHERE ?2 AND paused = 0 AND auto_paused_at IS NULL AND exhausted_at IS NULL
+       AND NOT (?7 AND substr(workflow_name, 1, length(?8)) = ?8)
     UNION ALL
     SELECT effective_fire_at FROM harvest_debounce
     UNION ALL
@@ -186,6 +187,9 @@ pub struct Wake<'a> {
     /// `false` while the scheduler is off. A slot then fires nothing, so it
     /// is no deadline.
     pub schedules: bool,
+    /// `true` leaves the canary probe schedules out. A probe is then no
+    /// deadline, so it never opens a closed tenant.
+    pub skip_canary: bool,
     /// Only a deadline after this time counts. Pass `i64::MIN` for every
     /// deadline.
     pub after: i64,
@@ -218,7 +222,9 @@ pub fn next_wake_after(conn: &Connection, wake: &Wake<'_>) -> SqliteResult<Optio
             wake.after,
             wake.now,
             wake.pause_ceiling_ms,
-            names_json(wake.cost_held)
+            names_json(wake.cost_held),
+            wake.skip_canary,
+            autumn_harvest::canary::CANARY_WORKFLOW_NAME_PREFIX
         ],
         |row| row.get(0),
     )?)
@@ -278,7 +284,7 @@ mod tests {
             .prepare(&format!("EXPLAIN QUERY PLAN {NEXT_WAKE_AT_SQL}"))
             .unwrap()
             .query_map(
-                params![0_i64, true, 0_i64, 0_i64, 60_000_i64, "[]"],
+                params![0_i64, true, 0_i64, 0_i64, 60_000_i64, "[]", false, "p"],
                 |row| row.get::<_, String>(3),
             )
             .unwrap()

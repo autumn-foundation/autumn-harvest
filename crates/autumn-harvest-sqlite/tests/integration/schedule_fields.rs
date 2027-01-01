@@ -877,3 +877,34 @@ async fn a_manual_trigger_past_end_at_starts_no_run() {
     assert!(runs(&rt, "tick").is_empty(), "the trigger starts no run");
     assert_eq!(summary(&rt, "tick").runs_started, 0);
 }
+
+/// A canary probe schedule is a wake deadline, unless the runtime leaves
+/// the probes out. A tenant file leaves them out, so a probe never opens a
+/// closed tenant. A drive still fires the due probe.
+#[tokio::test]
+async fn a_tenant_wake_skips_the_canary_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let mut rt = runtime_at(&dir.path().join("canary.db"), &clock);
+    let name: &'static str = Box::leak(
+        format!("{}__q", autumn_harvest::canary::CANARY_WORKFLOW_NAME_PREFIX).into_boxed_str(),
+    );
+    let mut probe = tick_info();
+    probe.name = name;
+    rt.register_workflow(&probe);
+    rt.upsert_schedule(&every_minute(name)).unwrap();
+    assert_eq!(rt.next_wake_at().unwrap(), Some(T0 + MINUTE));
+
+    rt.set_wake_skips_canary(true);
+    assert_eq!(rt.next_wake_at().unwrap(), None, "the probe is no deadline");
+    rt.upsert_schedule(&every_minute("tick")).unwrap();
+    assert_eq!(
+        rt.next_wake_at().unwrap(),
+        Some(T0 + MINUTE),
+        "another schedule still counts"
+    );
+
+    poll_at(&mut rt, &clock, T0 + MINUTE).await;
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(runs(&rt, name).len(), 1, "a drive still fires the probe");
+}

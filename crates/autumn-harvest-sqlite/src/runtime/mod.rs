@@ -233,6 +233,9 @@ pub struct SqliteRuntime {
     /// `false` fires no schedule (issue #2471). The plugin sets it from
     /// `harvest.scheduler_enabled`.
     schedules_enabled: bool,
+    /// `true` leaves the canary probe schedules out of the wake deadline.
+    /// A tenant file sets it, so a probe never opens a closed tenant.
+    wake_skips_canary: bool,
     /// The registered `#[dag]` definitions, by name (issue #2934).
     dags: BTreeMap<String, DagInfo>,
     /// The names of the registered local activities. A DAG node must not

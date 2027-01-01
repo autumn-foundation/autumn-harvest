@@ -419,6 +419,7 @@ impl SqliteRuntime {
             workflow_infos: autumn_harvest::workflow_table::WorkflowTable::new(),
             signal_handlers: HashMap::new(),
             schedules_enabled: true,
+            wake_skips_canary: false,
             dags: BTreeMap::new(),
             local_activities: HashSet::new(),
             claim_sync,
@@ -491,6 +492,16 @@ impl SqliteRuntime {
         self.schedules_enabled = enabled;
     }
 
+    /// Leave the schedules of the synthetic canary out of
+    /// [`next_wake_at`](Self::next_wake_at). It is off by default.
+    ///
+    /// A drive still fires a due probe. Only the wake deadline skips it.
+    /// The SQLite plugin turns it on for a tenant file, so a probe runs
+    /// while the tenant is open and never opens a closed tenant.
+    pub const fn set_wake_skips_canary(&mut self, skip: bool) {
+        self.wake_skips_canary = skip;
+    }
+
     /// The earliest time, in epoch milliseconds, at which a drive has due
     /// work. `None` when nothing is due at a known time.
     ///
@@ -537,6 +548,7 @@ impl SqliteRuntime {
         let wake = crate::wake::Wake {
             consumed,
             schedules: self.schedules_enabled,
+            skip_canary: self.wake_skips_canary,
             after: i64::MIN,
             now,
             pause_ceiling_ms: self.pause_ceiling_ms(),
@@ -562,6 +574,7 @@ impl SqliteRuntime {
         let wake = crate::wake::Wake {
             consumed: after,
             schedules: self.schedules_enabled,
+            skip_canary: self.wake_skips_canary,
             after,
             now,
             pause_ceiling_ms: self.pause_ceiling_ms(),

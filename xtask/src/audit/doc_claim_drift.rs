@@ -272,6 +272,16 @@ pub const STALE_CLAIMS: &[(&str, &str, &str)] = &[
         r"Its\s+file\s+is\s+one\s+shard",
         "the SQLite replay sample reads every file of a slot fleet",
     ),
+    (
+        "docs/sqlite-plugin.md",
+        r"tenant\s+file\s+runs\s+no\s+(canary\s+)?probe",
+        "an open SQLite tenant file runs the canary probes",
+    ),
+    (
+        "docs/sqlite-backend.md",
+        r"tenant\s+file\s+runs\s+no\s+(canary\s+)?probe",
+        "an open SQLite tenant file runs the canary probes",
+    ),
 ];
 
 /// The compiled patterns of the audit.

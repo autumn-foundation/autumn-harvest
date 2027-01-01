@@ -12,13 +12,18 @@
 //! probe queue. A process that serves that queue decides it, through the
 //! task market.
 //!
+//! A tenant file runs the probes while it is open. A probe is no wake
+//! deadline there, so it never opens a closed tenant. The tenant route
+//! `{api}/tenants/{key}/admin/canary` reads the probes of that tenant file
+//! as its one shard. The control route reads the control file.
+//!
 //! The probe queue is the part of the workflow name after the reserved
 //! prefix, as `register_canary_on` names the probe. A run of an older file
 //! can be on the `default` queue, so the route reads the name, not the
 //! queue column.
 
-use autumn_harvest::canary::probe_queue;
-use autumn_harvest_sqlite::CanaryRun;
+use autumn_harvest::canary::{is_canary_workflow, probe_queue};
+use autumn_harvest_sqlite::{CanaryRun, SqliteError, SqliteRuntime};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use axum::extract::State;
@@ -29,6 +34,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::api::ApiState;
+use super::driver::Registry;
 use super::fanout::CONTROL_SHARD;
 use super::front::Forward;
 use super::{HarvestSqlite, HarvestSqliteError};
@@ -42,19 +48,75 @@ const QUEUE: &str = "default";
 const ROW_CAP: u32 = 500;
 
 /// The canary route. It needs harvest admin, as on Postgres.
-pub(super) fn routes(state: &ApiState) -> Router<()> {
+///
+/// The control router and the tenant router both serve it. On a tenant
+/// route the report reads the file of that tenant.
+pub(super) fn routes(state: &ApiState) -> Router<ApiState> {
     let admin =
         middleware::from_fn_with_state(state.flags.clone(), crate::api::require_harvest_admin);
-    Router::new()
-        .route("/admin/canary", get(canary).route_layer(admin))
-        .with_state(state.clone())
+    Router::new().route("/admin/canary", get(canary).route_layer(admin))
+}
+
+/// Give the runtime of a tenant file the probe schedules, before its
+/// driver runs.
+///
+/// The file fires each probe while the tenant is open. A probe is no wake
+/// deadline, so the wake sweep never opens a closed tenant for a probe. A
+/// probe schedule that the canary no longer has leaves the file. A disabled
+/// scheduler registers none, as for the control file.
+///
+/// # Errors
+///
+/// Returns a message that names the probe and the refusal.
+pub(super) fn sync_tenant_probes(
+    runtime: &mut SqliteRuntime,
+    registry: &Registry,
+) -> Result<(), String> {
+    runtime.set_wake_skips_canary(true);
+    if !registry.scheduler_enabled {
+        return Ok(());
+    }
+    let probes: Vec<_> = registry
+        .schedules
+        .iter()
+        .filter(|schedule| is_canary_workflow(&schedule.workflow_name))
+        .collect();
+    let stored = runtime
+        .list_schedules()
+        .map_err(|error| format!("cannot read the probe schedules: {error}"))?;
+    for old in stored.iter().filter(|row| {
+        is_canary_workflow(&row.workflow_name)
+            && !probes
+                .iter()
+                .any(|probe| probe.workflow_name == row.workflow_name)
+    }) {
+        match runtime.delete_schedule(&old.workflow_name) {
+            Ok(()) | Err(SqliteError::ScheduleNotFound(_)) => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot delete the old probe schedule {}: {error}",
+                    old.workflow_name
+                ));
+            }
+        }
+    }
+    for probe in probes {
+        runtime.upsert_schedule(probe).map_err(|error| {
+            format!(
+                "cannot register the probe schedule of {} on SQLite: {error}",
+                probe.workflow_name
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// `GET /admin/canary`, as on Postgres.
 ///
 /// A disabled canary answers an empty, complete report. Outside slot mode
 /// the probes run in the file of the request, so the report reads that
-/// file as its one shard. In slot mode the report reads each slot file. A
+/// file as its one shard: a tenant file on a tenant route, else the
+/// control file. In slot mode the report reads each slot file. A
 /// failed read reports its shard as unavailable. The route never answers
 /// an error status, as on Postgres.
 async fn canary(State(state): State<ApiState>) -> Result<Json<CanaryReport>, AutumnError> {
@@ -166,10 +228,11 @@ impl Forward for ReadCanaryRuns {
 
 /// Read the canary runs of the file of the request as one shard observation.
 ///
-/// A driver that is not running yet, and a failed read, give an observation
+/// The file of a tenant route is the tenant file, else the control file. A
+/// driver that is not running yet, and a failed read, give an observation
 /// with an error. The merge then names the shard as unavailable.
 async fn observe(state: &ApiState, shard_id: i32) -> ShardObservation<CanaryRow> {
-    let read = match state.handle.get() {
+    let read = match super::api::request_file().or_else(|| state.handle.get()) {
         Some(handle) => handle
             .read(|reader| reader.canary_rows(ROW_CAP))
             .await

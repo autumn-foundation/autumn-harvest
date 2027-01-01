@@ -2067,7 +2067,22 @@ file is a writable shard, as on Postgres:
 - The report has one probe for each configured queue on each slot. It
   reads a slot of another host through its owner. A slot that does not
   answer is in `unavailable_shards`.
-- A tenant file runs no probe yet.
+
+With a Harvest per tenant, the control file and each open tenant file
+run the probes:
+
+- A tenant file gets each probe schedule when it opens, and fires it
+  while the tenant is open. A probe schedule that the canary no longer
+  has leaves the file at its next open.
+- A probe is no wake deadline. So the wake sweep never opens a closed
+  tenant for a probe, and the fleet can still close an idle tenant. A
+  probe run that is in flight at the close keeps its run deadline, so the
+  sweep can open the tenant once to end it.
+- `GET {api}/admin/canary` reads the control file.
+  `GET {api}/tenants/{key}/admin/canary` reads the probes of that tenant
+  file, as its one shard `0`. The request opens the tenant. A tenant that
+  was closed for longer than the staleness window reads `stale` until its
+  first probe completes, one interval after the open.
 
 On each backend the probe run starts on its probe queue, and the probe
 input names that queue too. A process decides the probe run only when it
