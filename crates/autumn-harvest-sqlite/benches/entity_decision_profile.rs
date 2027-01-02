@@ -2,9 +2,8 @@
 //! `SqliteRuntime`.
 //!
 //! A keyed entity runs for a long time and gets one op at a time. Each op is
-//! one decision. An entity parks on a signal wait, and a resident future does
-//! not resume a lone signal wait (`ResumeDeclined::NoResolution`). So each
-//! decision replays the run from its start, or from its last checkpoint.
+//! one decision. An entity parks on a signal wait. Its resident future stays
+//! in memory between two ops, so each decision runs its own op alone.
 //!
 //! Wall-clock timing is unreliable on this machine. Run this binary under
 //! `valgrind --tool=callgrind` or `valgrind --tool=dhat`, which count
@@ -18,8 +17,8 @@
 //! blocks. So each op is one decision, as a steady trickle of ops makes. Each op adds a number and a note of about 60 bytes to the state.
 //! The state keeps the last 8 notes, so the snapshot stays near 600 bytes.
 //!
-//! The harness asserts that each decision replayed every earlier op, that
-//! the run is still live, and that its projected state holds the expected
+//! The harness asserts that no decision replayed an earlier op, that the run
+//! is still live, and that its projected state holds the expected
 //! total.
 //!
 //! # Running
@@ -152,11 +151,11 @@ fn main() {
         );
     }
 
-    // Each drive handles its op live, then replays all `i + 1` ops.
+    // Only the first decision of a run is cold, and it has no earlier op.
     assert_eq!(
         HANDLED.load(Ordering::Relaxed),
-        n * (n + 3) / 2,
-        "each decision replays the whole run"
+        n,
+        "no decision replays an earlier op"
     );
     let row = rt
         .entity_state(NAME, KEY)

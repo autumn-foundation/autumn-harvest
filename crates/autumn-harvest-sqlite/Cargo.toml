@@ -121,5 +121,11 @@ required-features = ["stored-dags"]
 name = "composition_drive_profile"
 harness = false
 
+# An app of cron jobs, with or without parked runs. See
+# `benches/cron_fleet_profile.rs`.
+[[bench]]
+name = "cron_fleet_profile"
+harness = false
+
 [lints]
 workspace = true

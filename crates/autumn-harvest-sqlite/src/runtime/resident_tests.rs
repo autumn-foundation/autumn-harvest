@@ -276,6 +276,47 @@ async fn a_resumed_body_reads_the_clock_of_its_cycle() {
     assert_eq!(output, json!(resumed_at.as_millisecond()));
 }
 
+/// A drive with nothing new keeps a run that waits for a signal in memory.
+/// It writes nothing and does not run the body again. The signal then
+/// resumes the same body, and the run ends as a cold run ends.
+#[tokio::test]
+async fn an_idle_drive_keeps_a_signal_wait_resident() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut warm = runtime(&dir, "warm.db");
+    let mut cold = runtime(&dir, "cold.db");
+    cold.set_resident_workflows(false);
+    let outcomes = Arc::new(Outcomes::default());
+    warm.set_metrics(outcomes.clone());
+    let mut ends = Vec::new();
+    for rt in [&mut warm, &mut cold] {
+        let exec = rt.start_workflow("act_wait_act", json!(139)).unwrap();
+        rt.run_until_idle().await.unwrap();
+        let parked = stored_form(rt, exec);
+        for _ in 0..3 {
+            let blocked = rt.run_until_blocked(exec).await.unwrap();
+            assert!(matches!(blocked, RunState::WaitingSignal(_)), "{blocked:?}");
+        }
+        assert_eq!(
+            stored_form(rt, exec),
+            parked,
+            "an idle drive writes nothing"
+        );
+        if ends.is_empty() {
+            assert_eq!(body_runs(139), 1, "an idle drive resumed");
+        }
+        rt.send_signal(exec, "go", json!("now")).unwrap();
+        ends.push((exec, rt.run_until_blocked(exec).await.unwrap()));
+        if ends.len() == 1 {
+            assert_eq!(body_runs(139), 1, "the signal resumed the same body");
+        }
+    }
+    let seen = outcomes.0.lock().unwrap().clone();
+    assert!(!seen.contains(&ResidentOutcome::Declined), "{seen:?}");
+    assert!(matches!(ends[0].1, RunState::Completed(_)), "{ends:?}");
+    assert_eq!(format!("{:?}", ends[0].1), format!("{:?}", ends[1].1));
+    assert_eq!(stored_form(&warm, ends[0].0), stored_form(&cold, ends[1].0));
+}
+
 /// A cancel after the park reaches the body. The body sees the cancel only
 /// in a cold replay, so the decision replays.
 #[tokio::test]
