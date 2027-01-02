@@ -916,8 +916,8 @@ const DIAGNOSE_ROUTE: &str = "GET /workflows/{id}/diagnose";
 
 /// How long the diagnosis waits for the driver to give its breakers.
 ///
-/// The driver runs each activity body in its own turn. A long body keeps the
-/// driver busy, and a diagnosis must not wait for that body. A busy driver
+/// The driver answers no command while a pass runs its activity bodies. A
+/// long body keeps the driver busy, and a diagnosis must not wait for that body. A busy driver
 /// still runs, so its rows keep their live worker. The report then reads no
 /// breaker.
 const DRIVER_ANSWER_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);

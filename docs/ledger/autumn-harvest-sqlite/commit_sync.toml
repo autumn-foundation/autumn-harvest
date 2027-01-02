@@ -1,0 +1,29 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/commit_sync.rs`. See `docs/ledger/README.md`.
+
+["CommitSync::barrier"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_sync_barrier"]
+measured = "docs/performance-sqlite-throughput.md"
+
+["CommitSync::relax"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = []
+measured = "docs/performance-sqlite-throughput.md"
+
+["RelaxedSync::restore_level"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = []
+measured = "docs/performance-sqlite-throughput.md"
+
+["CommitSync::group"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"

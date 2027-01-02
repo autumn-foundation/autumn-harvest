@@ -2205,6 +2205,38 @@ fn a_launcher_dropped_with_leftover_cgroups_keeps_its_lease() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A fork of another thread copies the descriptor of a lease until the child
+/// calls `exec`. The copy must not keep the lock of a dropped owner.
+#[test]
+fn a_copied_descriptor_does_not_keep_a_dropped_lease_locked() {
+    let dir = temp_dir();
+    let config = jailed(&dir);
+    let parent = cgroup_parent(&config);
+    let launcher = new_launcher(config).unwrap();
+    let left = fake_cgroup(&parent, launcher.owner(), 'e');
+    launcher.tenancy.keep_if_left(&left);
+    let copy = launcher.tenancy.lease.lock.copy();
+    let other = new_launcher(jailed(&dir)).unwrap();
+    std::fs::write(left.join("cgroup.kill"), b"").unwrap();
+    other.sweep_stale();
+    assert_eq!(
+        std::fs::read(left.join("cgroup.kill")).unwrap(),
+        b"",
+        "the sweep killed the cgroup of a live owner"
+    );
+    drop(launcher);
+    // The drop also kills the cgroup, so clear the mark of that kill.
+    std::fs::write(left.join("cgroup.kill"), b"").unwrap();
+    other.sweep_stale();
+    assert_eq!(
+        std::fs::read(left.join("cgroup.kill")).unwrap(),
+        b"1",
+        "the copy kept the lock"
+    );
+    drop((copy, other));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_cgroup_that_cannot_be_checked_is_kept() {
     let dir = temp_dir();

@@ -1085,14 +1085,19 @@ mod replicated_open_tests {
             .unwrap()
     }
 
-    /// A shipped file has one checkpointer: the replicator.
+    /// A shipped file has one checkpointer: the replicator. A plain file
+    /// checkpoints through the hook of its [`CommitSync`], which replaces the
+    /// default hook.
+    ///
+    /// [`CommitSync`]: crate::commit_sync::CommitSync
     #[test]
     fn a_replicated_open_turns_the_auto_checkpoint_off() {
         let dir = tempfile::tempdir().unwrap();
         let plain = SqliteRuntime::open(dir.path().join("plain.db")).unwrap();
-        assert_ne!(autocheckpoint(&plain), 0, "the default stays");
+        assert!(plain.commit_sync.grouped(), "its hook checkpoints");
         let shipped = SqliteRuntime::open_replicated(dir.path().join("shipped.db")).unwrap();
         assert_eq!(autocheckpoint(&shipped), 0);
+        assert!(!shipped.commit_sync.grouped());
     }
 
     /// The runtime records its fleet epoch and never lowers it.

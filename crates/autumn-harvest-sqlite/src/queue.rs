@@ -566,7 +566,7 @@ pub fn defer_task(conn: &Connection, task_id: &str, run_at: i64) -> SqliteResult
 /// Freeze the four resolved-default scalars onto a task row and set
 /// `defaults_frozen = 1` (issue #1068).
 ///
-/// [`drain_ready`](crate::worker::drain_ready) calls it at CLAIM time for a task
+/// [`drain_runs`](crate::worker::drain_runs) calls it at CLAIM time for a task
 /// scheduled before its activity was registered (`defaults_frozen == 0`). The
 /// worker resolves `retry_policy_json`, `max_attempts`, `start_to_close_ms` and the
 /// absolute `schedule_to_close_at` from the registered spec. It persists them here
@@ -684,6 +684,9 @@ const CLAIM_NEXT_READY_TASK_SQL: &str = concat!(
     " FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND seq > ?3 \
      AND run_at <= ?2 \
      AND (parked = 0 OR schedule_to_start_at <= ?2 OR schedule_to_close_at <= ?2) \
+     AND (?6 IS NULL OR concurrency_key IS NULL OR concurrency_cap IS NULL \
+       OR schedule_to_start_at <= ?7 OR schedule_to_close_at <= ?7 \
+       OR concurrency_cap || ':' || concurrency_key NOT IN (SELECT value FROM json_each(?6))) \
      AND (schedule_to_close_at <= ?2 OR NOT ",
     crate::dispatch_pause::held_task_sql!("harvest_tasks"),
     ") AND ",
@@ -709,6 +712,54 @@ fn parse_json_column<T: serde::de::DeserializeOwned>(
     Ok(text.map(serde_json::from_str).transpose()?)
 }
 
+/// The concurrency keys that a claim scan found full.
+///
+/// Two tasks can give one key two caps. So an entry is a key with a cap, and
+/// a full entry says nothing of another cap.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FullKeys {
+    keys: Vec<(String, u32)>,
+    /// The entries as `cap:key` in a JSON array, for the claim query.
+    json: Option<String>,
+}
+
+impl FullKeys {
+    /// Add `key`, which is full at `cap`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the key does not encode.
+    pub fn add(&mut self, key: &str, cap: u32) -> SqliteResult<()> {
+        self.keys.push((key.to_owned(), cap));
+        let names = self.keys.iter().map(|(key, cap)| format!("{cap}:{key}"));
+        self.json = Some(serde_json::to_string(&names.collect::<Vec<_>>())?);
+        Ok(())
+    }
+
+    /// Whether no key is full.
+    pub const fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    fn json(&self) -> Option<&str> {
+        self.json.as_deref()
+    }
+
+    /// Whether one of the keys has room now.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error.
+    pub fn have_room(&self, conn: &Connection) -> SqliteResult<bool> {
+        for (key, cap) in &self.keys {
+            if crate::dispatch::running_with_key(conn, key)? < i64::from(*cap) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// Read the first ready task of `exec_id` after `after_seq`, with its `seq`.
 ///
 /// A ready task is `PENDING`, due at `now`, and not parked. A parked task
@@ -717,6 +768,10 @@ fn parse_json_column<T: serde::de::DeserializeOwned>(
 /// `served` is the served queue list as a JSON array. `None` serves each
 /// queue. See [`served_task_sql`]. `build` is the build id of the worker.
 /// A run that it may not run has no ready task.
+///
+/// `full` names the concurrency keys that the scan found full. The read
+/// passes over their tasks. So one wide fan-out on a full key does not parse
+/// each of its rows.
 pub fn next_ready_task(
     tx: &Connection,
     exec_id: ExecutionId,
@@ -724,11 +779,21 @@ pub fn next_ready_task(
     after_seq: i64,
     served: Option<&str>,
     build: &str,
+    full: Option<(&FullKeys, i64)>,
 ) -> SqliteResult<Option<(i64, ClaimedTask)>> {
+    let (full, claim_now) = full.map_or((None, now), |(keys, at)| (keys.json(), at));
     let row = tx
         .prepare_cached(CLAIM_NEXT_READY_TASK_SQL)?
         .query_row(
-            params![exec_id.to_string(), now, after_seq, served, build],
+            params![
+                exec_id.to_string(),
+                now,
+                after_seq,
+                served,
+                build,
+                full,
+                claim_now
+            ],
             read_claim_row,
         )
         .optional()?;
@@ -936,7 +1001,7 @@ pub fn claim_next_ready_task_tx(
     now: i64,
 ) -> SqliteResult<Option<(Transaction<'_>, ClaimedTask)>> {
     let tx = begin_claim(conn)?;
-    let Some((_, task)) = next_ready_task(&tx, exec_id, now, -1, None, "")? else {
+    let Some((_, task)) = next_ready_task(&tx, exec_id, now, -1, None, "", None)? else {
         // No ready task — commit the empty read tx to release the lock cleanly.
         tx.commit()?;
         return Ok(None);
@@ -991,7 +1056,7 @@ pub fn task_state(conn: &Connection, task_id: &str) -> SqliteResult<Option<Strin
 /// The driver's [`classify_block`](crate::SqliteRuntime) calls it when the
 /// workflow suspended and no command or drain made progress this cycle. Any
 /// `PENDING` task is then one BACKING OFF with a future `run_at`. This cycle's
-/// `drain_ready` pass already offered each task with `run_at <= now` to the
+/// `drain_runs` pass already offered each task with `run_at <= now` to the
 /// claim scan. A task that a dispatch gate holds back stays `PENDING` too.
 ///
 /// A delayed retry (`run_at = now + backoff`, issue #1069) is therefore a real
@@ -1270,6 +1335,38 @@ pub fn arm_awaited_timer(
     Ok(true)
 }
 
+/// How many lanes of a drain the ready tasks of `exec_id` can fill, at most
+/// `cap`. `None` when any session task is ready, because the session orders
+/// its members.
+///
+/// The count reads no gate. A lane that finds no task to claim ends.
+pub fn ready_lanes(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    now: i64,
+    cap: usize,
+) -> SqliteResult<Option<usize>> {
+    let (ready, session): (i64, bool) = conn
+        .prepare_cached(
+            "SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM harvest_tasks \
+               WHERE state = 'PENDING' AND exec_id = ?1 AND run_at <= ?2 LIMIT ?3)), \
+             EXISTS (SELECT 1 FROM harvest_tasks \
+               WHERE state = 'PENDING' AND exec_id = ?1 AND run_at <= ?2 \
+                 AND (session_id IS NOT NULL OR name = '__harvest_session_acquire' \
+                   OR name = '__harvest_session_release' \
+                   OR name = '__harvest_session_drop_release'))",
+        )?
+        .query_row(
+            params![
+                exec_id.to_string(),
+                now,
+                i64::try_from(cap).unwrap_or(i64::MAX)
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+    Ok((!session).then(|| usize::try_from(ready).unwrap_or(0)))
+}
+
 /// Return the ids of all unfired timers for `exec_id` whose deadline has passed.
 pub fn due_timers(conn: &Connection, exec_id: ExecutionId, now: i64) -> SqliteResult<Vec<String>> {
     // The secondary `arm_seq` key fires equal-deadline timers in `TimerStarted`
@@ -1297,7 +1394,7 @@ pub fn due_timers(conn: &Connection, exec_id: ExecutionId, now: i64) -> SqliteRe
 /// ahead of the `SignalReceived`, so a late signal cannot flip the race (issue
 /// #476). Ties go to the timer, as in the Postgres `merge_wake_events` rule. A due
 /// deadline after the signal arrival fires after it, in
-/// [`drain_ready`](crate::worker::drain_ready).
+/// [`fire_due_timers`](crate::worker::fire_due_timers).
 pub fn due_timers_with_deadlines(
     conn: &Connection,
     exec_id: ExecutionId,
@@ -1702,7 +1799,7 @@ mod tests {
             let plan = plan_of(
                 &conn,
                 super::CLAIM_NEXT_READY_TASK_SQL,
-                params![exec, 0, -1, served, "v1"],
+                params![exec, 0, -1, served, "v1", None::<String>, 0],
             );
 
             assert!(
@@ -1874,22 +1971,31 @@ mod tests {
     }
 
     /// An `IN` list of more than two constants fills a temporary B-tree on
-    /// each claim. Only the served queue list needs one, and a worker that
-    /// serves each queue never opens it.
+    /// each claim. Only the served queue list and the list of the full keys
+    /// need one. A worker that serves each queue never opens the first one,
+    /// and a claim that met no full key never opens the second one.
     #[test]
-    fn the_claim_builds_a_temp_b_tree_only_for_the_served_queues() {
+    fn the_claim_builds_a_temp_b_tree_only_for_its_two_lists() {
         let conn = open();
         let opens = conn
             .prepare(&format!("EXPLAIN {}", super::CLAIM_NEXT_READY_TASK_SQL))
             .unwrap()
             .query_map(
-                params![ExecutionId::new().to_string(), 0, -1, None::<String>, ""],
+                params![
+                    ExecutionId::new().to_string(),
+                    0,
+                    -1,
+                    None::<String>,
+                    "",
+                    None::<String>,
+                    0
+                ],
                 |row| row.get::<_, String>(1),
             )
             .unwrap()
             .filter(|op| op.as_deref() == Ok("OpenEphemeral"))
             .count();
-        assert_eq!(opens, 1);
+        assert_eq!(opens, 2);
     }
 
     fn enqueue(conn: &Connection, exec: ExecutionId, name: &str, run_at: i64) {
@@ -2113,6 +2219,25 @@ mod tests {
     // `enqueue_timer` assigns a strictly increasing `arm_seq` in call order. So two
     // timers armed in one batch (the `join!` case) fire in `TimerStarted` order. A
     // re-arm of the same id gets a fresh, higher `arm_seq`, not the spent value.
+    /// A session orders its members. So one ready session task keeps the run
+    /// on one lane, also behind more other tasks than there are lanes.
+    #[test]
+    fn a_session_task_behind_the_cap_still_counts() {
+        let conn = open();
+        let exec = ExecutionId::new();
+        for name in ["a", "b", "member"] {
+            enqueue(&conn, exec, name, 0);
+        }
+        assert_eq!(super::ready_lanes(&conn, exec, 0, 2).unwrap(), Some(2));
+        assert_eq!(super::ready_lanes(&conn, exec, 0, 9).unwrap(), Some(3));
+        conn.execute(
+            "UPDATE harvest_tasks SET session_id = 's' WHERE name = 'member'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(super::ready_lanes(&conn, exec, 0, 2).unwrap(), None);
+    }
+
     #[test]
     fn enqueue_timer_assigns_monotonic_arm_seq_including_on_rearm() {
         let conn = open();

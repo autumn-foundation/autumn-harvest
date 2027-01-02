@@ -1526,6 +1526,16 @@ CREATE TABLE IF NOT EXISTS harvest_admission_gates (
 CREATE INDEX IF NOT EXISTS idx_harvest_admission_gates_open
     ON harvest_admission_gates (created_at) WHERE lifted_at IS NULL;
 
+-- The barrier row of a grouped sync. A synced write of this row makes each
+-- earlier commit of the file durable. The count has no meaning. It changes so
+-- that each barrier writes a page. Postgres groups the syncs of its commits
+-- itself, so it has no such table. The table is new, so `CREATE TABLE IF NOT
+-- EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_sync_barrier (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    n  INTEGER NOT NULL
+);
+
 -- The cursor of the codec re-encryption sweep, as on Postgres. A file is one
 -- shard, so the table holds one row at most. `last_event_id` is the last
 -- `harvest_events` rowid that the pass examined. A cursor of another key is

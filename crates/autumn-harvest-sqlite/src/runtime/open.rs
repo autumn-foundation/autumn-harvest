@@ -11,6 +11,7 @@ use jiff::Timestamp;
 use rusqlite::Connection;
 use rusqlite::config::DbConfig;
 
+use crate::commit_sync::CommitSync;
 use crate::error::SqliteResult;
 use crate::history_cache::{DEFAULT_HISTORY_CACHE_BYTES, HistoryCache};
 use crate::lock::WriterLock;
@@ -46,7 +47,7 @@ impl SqliteRuntime {
     pub fn open(path: impl AsRef<Path>) -> SqliteResult<Self> {
         let conn = Connection::open(path.as_ref())?;
         let writer_lock = lock::acquire(&conn, path.as_ref())?;
-        Self::from_connection(conn, writer_lock, Checkpointer::Sqlite)
+        Self::from_connection(conn, writer_lock, Checkpointer::Sqlite, None)
     }
 
     /// As [`open`](Self::open), for a file that an external replicator ships.
@@ -64,7 +65,7 @@ impl SqliteRuntime {
     pub fn open_replicated(path: impl AsRef<Path>) -> SqliteResult<Self> {
         let conn = Connection::open(path.as_ref())?;
         let writer_lock = lock::acquire(&conn, path.as_ref())?;
-        Self::from_connection(conn, writer_lock, Checkpointer::External)
+        Self::from_connection(conn, writer_lock, Checkpointer::External, None)
     }
 
     /// As [`open`](Self::open), behind a write fence. See
@@ -133,8 +134,7 @@ impl SqliteRuntime {
             }
         };
         let epoch = state.epoch();
-        let mut runtime = Self::from_connection(conn, writer_lock, checkpointer)?;
-        runtime.fence = Some(state);
+        let runtime = Self::from_connection(conn, writer_lock, checkpointer, Some(state))?;
         if let Some(epoch) = epoch {
             runtime.raise_fleet_epoch(epoch)?;
         }
@@ -146,12 +146,28 @@ impl SqliteRuntime {
     ///
     /// A refusal is final. The runtime then refuses each write with
     /// [`SqliteError::Fenced`](crate::SqliteError::Fenced). Reads still
-    /// serve. An unfenced runtime is never fenced.
+    /// serve.
+    ///
+    /// A failed sync closes the runtime in the same way, with a fence or
+    /// without one. The sync can lose commits that it was the barrier of, so
+    /// no later commit may land on top of them. Open the file again.
     #[must_use]
     pub fn is_fenced(&self) -> bool {
         self.fence
             .as_ref()
             .is_some_and(crate::fence::FenceState::refused)
+            || self.commit_sync.is_closed()
+    }
+
+    /// Whether a commit of this runtime waits for its sync.
+    ///
+    /// Each drive syncs its commits before it returns. That sync can fail,
+    /// for example on a full disk, and the drive then returns an error. Do
+    /// not copy the state of the file to another system while this is `true`,
+    /// because a power loss can still drop it. The next commit syncs the file.
+    #[must_use]
+    pub fn has_unsynced_commits(&self) -> bool {
+        self.commit_sync.is_unsynced()
     }
 
     /// Calls `observe` after each statement that the connection of this
@@ -282,7 +298,7 @@ impl SqliteRuntime {
     pub fn open_in_memory() -> SqliteResult<Self> {
         let conn = Connection::open_in_memory()?;
         let writer_lock = lock::acquire(&conn, Path::new(":memory:"))?;
-        Self::from_connection(conn, writer_lock, Checkpointer::Sqlite)
+        Self::from_connection(conn, writer_lock, Checkpointer::Sqlite, None)
     }
 
     /// Apply the pragmas and the schema, and reclaim orphaned tasks. Returns
@@ -308,10 +324,11 @@ impl SqliteRuntime {
         // that a committed transaction survives a crash or power loss. The
         // crash-then-reopen tests depend on it, so set it explicitly instead of
         // leaning on driver defaults:
-        // - `synchronous = FULL`: fsync on every COMMIT. WAL + FULL is fully
-        //   durable (every commit is flushed), just reader-friendly. The claim
-        //   that only sets a task `RUNNING` is the one exception. See
-        //   [`ClaimSync`].
+        // - `synchronous = FULL`: fsync on each COMMIT. A claim that only sets
+        //   a task `RUNNING` never needs its sync, see [`ClaimSync`]. Some
+        //   commits of a drive share a later sync. The drive syncs them before
+        //   an effect depends on them, see
+        //   [`commit_sync`](crate::commit_sync).
         // - `journal_mode = WAL`: the idiomatic embedded choice for a single
         //   writer plus an occasional external reader (a monitoring/inspector
         //   connection coexists with the writer without an immediate
@@ -368,10 +385,34 @@ impl SqliteRuntime {
         })
     }
 
+    /// Group the syncs of `conn` when its file allows it. See
+    /// [`commit_sync`](crate::commit_sync).
+    ///
+    /// The file must defer its claim syncs too, because both need the same
+    /// journal. A file under an ownership epoch syncs each commit. Its next
+    /// owner can open it on another host, and that host reads only what the
+    /// disk holds.
+    fn group_syncs(
+        conn: &mut Connection,
+        claim_sync: ClaimSync,
+        fence: Option<&crate::fence::FenceState>,
+    ) -> SqliteResult<CommitSync> {
+        let owned = fence.is_some_and(|fence| fence.epoch().is_some());
+        if claim_sync == ClaimSync::Full || owned {
+            return Ok(CommitSync::each_commit().clone());
+        }
+        let refusal = match fence {
+            Some(fence) => fence.refusal(),
+            None => crate::fence::install_refusal(conn)?,
+        };
+        CommitSync::group(conn, refusal)
+    }
+
     fn from_connection(
         mut conn: Connection,
         writer_lock: Option<WriterLock>,
         checkpointer: Checkpointer,
+        fence: Option<crate::fence::FenceState>,
     ) -> SqliteResult<Self> {
         // Each transaction takes the write lock when it begins (issue #2469).
         // A second writer, such as the auth store, can share the file. A
@@ -381,9 +422,12 @@ impl SqliteRuntime {
         conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         // A failed setup builds no runtime, so `Drop` never runs. Release the
         // lock here, or an in-memory owner row would outlive the failed open.
-        let prepared = Self::prepare(&conn, checkpointer)
-            .and_then(|claim_sync| Ok((claim_sync, crate::shard_identity::read(&conn)?)));
-        let (claim_sync, shard_identity) = match prepared {
+        let prepared = Self::prepare(&conn, checkpointer).and_then(|claim_sync| {
+            let identity = crate::shard_identity::read(&conn)?;
+            let sync = Self::group_syncs(&mut conn, claim_sync, fence.as_ref())?;
+            Ok((claim_sync, sync, identity))
+        });
+        let (claim_sync, commit_sync, shard_identity) = match prepared {
             Ok(prepared) => prepared,
             Err(err) => {
                 if let Some(lock) = &writer_lock {
@@ -411,7 +455,7 @@ impl SqliteRuntime {
             cycle_watch: None,
             now_fn: Arc::new(Timestamp::now),
             writer_lock,
-            fence: None,
+            fence,
             history_policy: WorkflowHistoryPolicy::default(),
             drive_blocked: HashSet::new(),
             query_timeout: DEFAULT_QUERY_TIMEOUT,
@@ -422,6 +466,12 @@ impl SqliteRuntime {
             dags: BTreeMap::new(),
             local_activities: HashSet::new(),
             claim_sync,
+            commit_sync,
+            activity_slots: 1,
+            drive_slots: 1,
+            cycle_mode: super::drains::CycleMode::Whole,
+            open_drain: None,
+            open_pass: super::drains::OpenPass::default(),
             history_cache: HistoryCache::new(DEFAULT_HISTORY_CACHE_BYTES),
             resident_workflows: true,
             metrics: std::sync::Arc::new(autumn_harvest::telemetry::NoOpMetrics),

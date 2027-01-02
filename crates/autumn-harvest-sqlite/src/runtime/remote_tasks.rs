@@ -217,7 +217,7 @@ impl SqliteRuntime {
         };
         match dispatch::gate(&tx, &rated, &gates, now)? {
             dispatch::Verdict::Take => {}
-            dispatch::Verdict::Park | dispatch::Verdict::Skip => {
+            dispatch::Verdict::Park | dispatch::Verdict::Skip | dispatch::Verdict::KeyFull => {
                 remote_task::withdraw(&tx, &task.task_id)?;
                 tx.commit()?;
                 return Ok(RemoteAdmit::Withdrawn);
@@ -780,7 +780,9 @@ impl Publisher<'_> {
         };
         match dispatch::gate(tx, &unlabelled, &gates, now)? {
             dispatch::Verdict::Take => {}
-            dispatch::Verdict::Park | dispatch::Verdict::Skip => return Ok(None),
+            dispatch::Verdict::Park | dispatch::Verdict::Skip | dispatch::Verdict::KeyFull => {
+                return Ok(None);
+            }
             dispatch::Verdict::Defer(run_at) => {
                 queue::postpone_task(tx, &task.task_id, run_at)?;
                 deferred.push(task.name);

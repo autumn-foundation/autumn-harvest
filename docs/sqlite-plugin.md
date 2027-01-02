@@ -1270,7 +1270,9 @@ flowchart LR
 - **One writer.** One task on the app's Tokio runtime owns the
   `SqliteRuntime`. Writes reach it over a channel and run one at a time. An
   activity runs on the app's runtime, so a task that it spawns, such as a
-  fleet open, lives there too. A long activity delays the next write.
+  fleet open, lives there too. Up to
+  `WorkerConfig::max_concurrent_activities` bodies of one file overlap while
+  they await. A long activity delays the next write.
 - **A deadline instead of `LISTEN`/`NOTIFY`.** The driver drives every run
   after each batch of at most 32 commands. The batch bound keeps a steady
   stream of requests from starving the runs. After an idle pass, the driver
@@ -2922,8 +2924,8 @@ the handoff bodies, so a field cannot drift.
 - A handoff read reads every file and names the shard of each row. A
   `shard_id` filter that no file serves answers `status: "unavailable"`.
 
-The driver runs one activity body or one command at a time. A fail-now
-thus waits until a body in flight returns, and cannot stop a hung body.
+The driver runs no command while a pass runs its activity bodies. A fail-now
+thus waits until the bodies in flight return, and cannot stop a hung body.
 On Postgres a fail-now from another process stops the wait at once. A
 drive of a run also hands a `RUNNING` row with no body back to the claim.
 So a fail-now finds a `RUNNING` task in practice only in a paused run.
@@ -3609,8 +3611,8 @@ JSON route behind the page.
 - A run chain gives each run its execution id as `run_id`. This backend
   has no separate run id. A key with more than 256 runs answers the queried
   run alone, with `head_unknown: true`. Postgres reads the whole chain.
-- A fail-now waits for an activity body in flight. The driver runs one
-  body or one command at a time, so a fail-now cannot stop a hung body.
+- A fail-now waits for the activity bodies in flight. The driver runs no
+  command while a pass runs them, so a fail-now cannot stop a hung body.
   A drive hands a `RUNNING` row with no body back to the claim, so a
   fail-now finds a `RUNNING` task in practice only in a paused run. See
   [Activity routes](#activity-routes).
@@ -3737,7 +3739,7 @@ that adds one. See
 
 These options do nothing on SQLite, because they tune Postgres machinery that
 this backend does not have: `worker(..)` other than
-`max_concurrent_sessions`, `labels`, `cost_hold`, `build_id`,
+`max_concurrent_activities`, `max_concurrent_sessions`, `labels`, `cost_hold`, `build_id`,
 `workflow_task_timeout`, `poison_pill_threshold`,
 `max_workflow_pause_duration`, the durable-route limits, the status
 thresholds and `harvest.outbox.claim_ttl_ms`.

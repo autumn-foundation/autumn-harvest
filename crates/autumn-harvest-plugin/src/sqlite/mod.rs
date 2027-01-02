@@ -1761,6 +1761,7 @@ async fn start(
         scheduler_enabled: sqlite_scheduler(runtime_config.scheduler_enabled),
         retention: parts.retention,
         max_sessions: parts.max_sessions,
+        max_activities: parts.worker_config.max_concurrent_activities,
         worker_labels: parts.worker_labels,
         write_ledger: parts.write_ledger,
         cost_hold: parts.worker_config.cost_hold.clone(),

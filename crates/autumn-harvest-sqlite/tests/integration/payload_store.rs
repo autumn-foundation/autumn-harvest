@@ -643,6 +643,43 @@ async fn a_start_to_close_budget_that_the_upload_overruns_times_out() {
     );
 }
 
+/// The bodies of other items block the thread while a result uploads. The
+/// upload had its answer in time, so its item completes.
+#[tokio::test]
+async fn an_upload_does_not_pay_for_the_bodies_of_other_items() {
+    let store = SlowStore {
+        inner: MemStore::default(),
+        clock: Arc::new(AtomicI64::new(1_800_000_000_000)),
+        advance_ms: 0,
+        delay: Duration::from_millis(20),
+    };
+    let mut info = make_blob_info();
+    info.default_start_to_close = Some(Duration::from_secs(1));
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.set_payload_codecs(xor_codecs()).unwrap();
+    rt.set_payload_offloader(Some(Arc::new(PayloadOffloader::new(
+        Arc::new(store),
+        1024 * 1024,
+        Arc::new(NoOpMetrics),
+    ))))
+    .unwrap();
+    rt.set_max_concurrent_activities(4);
+    rt.register_workflow(&writer_fan_out_info());
+    rt.register_activity_with_context(&info, |_ctx, input| {
+        Box::pin(async move {
+            if input["i"].as_u64() > Some(0) {
+                std::thread::sleep(Duration::from_millis(600));
+            }
+            Ok(input["i"].clone())
+        })
+    });
+    let (exec, output) = run_fan_out(&mut rt, json!({ "n": 3, "size": 1, "writer": true })).await;
+    assert_eq!(output["stored"], json!(3), "{output}");
+    let history = rt.load_history(exec).unwrap();
+    let timed_out = |event: &WorkflowEvent| matches!(event, WorkflowEvent::ActivityTimedOut { .. });
+    assert!(!history.iter().any(timed_out), "{history:?}");
+}
+
 // ── Retention ────────────────────────────────────────────────────────────────
 
 /// A purge removes the reference rows of its runs and names each blob that

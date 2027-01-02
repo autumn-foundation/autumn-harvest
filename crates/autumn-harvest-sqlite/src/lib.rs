@@ -51,6 +51,10 @@
 //!   execution is **at-least-once**. A crash *after a body runs but before its
 //!   result commits* re-runs the body on resume. Write activity bodies to be
 //!   idempotent.
+//! - **Bodies overlap on one task.**
+//!   [`SqliteRuntime::set_max_concurrent_activities`] sets how many bodies one
+//!   drive runs at once. They overlap while they await. The decisions and the
+//!   commits stay serial.
 //! - **Durable timers use the real wall clock, at millisecond precision.** A
 //!   timer stores its absolute deadline at arm time (`now + duration`) in epoch
 //!   MILLISECONDS (issue #1069). So a fractional-second arm never fires before
@@ -181,6 +185,8 @@
 //! The only residual crash window is **mid activity body**. A crash while a body
 //! executes leaves the task `RUNNING`. The orphan reclaim on the next
 //! [`open`](SqliteRuntime::open) recovers it and re-runs the body, at-least-once.
+//! A power loss can also drop the newest results of a live run, and their
+//! bodies re-run. It never drops a commit that a drive call returned.
 //! A runtime has no heartbeat-timeout / poison-pill reclaimer for a *live* peer.
 //! The plugin hands the files of a peer process that exits to a survivor on the
 //! same volume. A fleet host takes over the tenant and slot files of a lapsed
@@ -1083,6 +1089,7 @@ pub mod change_notes;
 mod codec;
 pub mod codec_keys;
 pub mod codec_rotation;
+mod commit_sync;
 mod completion_callback;
 pub mod completion_trigger;
 mod composition;

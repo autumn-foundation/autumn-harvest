@@ -19,6 +19,7 @@ use autumn_harvest::telemetry::{
 use autumn_harvest::timeout_rules::TimeoutKind;
 use autumn_harvest::{ExecutionId, WorkflowEvent};
 
+use crate::commit_sync::Relaxed;
 use crate::error::SqliteResult;
 use crate::store;
 
@@ -59,24 +60,55 @@ impl SqliteRuntime {
     /// before its first cycle. That seal records a terminal, so it records
     /// the start first. Each run then has one start for its terminal.
     ///
+    /// The write shares the sync of the next commit. A power loss that drops
+    /// it also drops the process that counted the run.
+    ///
     /// A canary probe clears its marker and counts nothing, as on Postgres.
     ///
     /// # Errors
     ///
     /// Returns an error if the write of the marker fails.
     pub(super) fn record_first_cycle(
-        &self,
+        &mut self,
         exec: ExecutionId,
         workflow_name: &str,
         start_pending: bool,
     ) -> SqliteResult<()> {
-        if start_pending
-            && let Some(queue) = store::take_start_pending(&self.conn, exec)?
+        if !start_pending {
+            return Ok(());
+        }
+        let relaxed = self.commit_sync.relax(&mut self.conn, Relaxed::Result)?;
+        let taken = store::take_start_pending(relaxed.conn, exec);
+        relaxed.restore()?;
+        self.count_start(workflow_name, taken?);
+        Ok(())
+    }
+
+    /// Record the start of a run that is sealed before its first cycle, as
+    /// [`record_first_cycle`](Self::record_first_cycle) does.
+    ///
+    /// A command can seal a run outside a drive, so this write is synced.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the write of the marker fails.
+    pub(super) fn record_sealed_start(
+        &self,
+        exec: ExecutionId,
+        workflow_name: &str,
+    ) -> SqliteResult<()> {
+        let taken = store::take_start_pending(&self.conn, exec)?;
+        self.count_start(workflow_name, taken);
+        Ok(())
+    }
+
+    /// Count the start of a run whose marker gave the queue `taken`.
+    fn count_start(&self, workflow_name: &str, taken: Option<String>) {
+        if let Some(queue) = taken
             && !is_canary_workflow(workflow_name)
         {
             self.metrics.record_workflow_started(workflow_name, &queue);
         }
-        Ok(())
     }
 
     /// Record the timeout counter of a run that a deadline of `kind` ended.
@@ -281,7 +313,7 @@ impl SqliteRuntime {
         queue: &str,
         status: WorkflowStatus,
     ) {
-        if let Err(error) = self.record_first_cycle(exec, workflow_name, true) {
+        if let Err(error) = self.record_sealed_start(exec, workflow_name) {
             tracing::warn!(%exec, %error, "the start marker of a cascaded child could not be cleared");
         }
         self.record_closed(exec, workflow_name, queue, status);
@@ -294,7 +326,7 @@ impl SqliteRuntime {
     fn record_seal_start(&self, exec: ExecutionId) -> Option<(String, String)> {
         match store::name_and_queue_of(&self.conn, exec) {
             Ok((workflow_name, queue)) => {
-                if let Err(error) = self.record_first_cycle(exec, &workflow_name, true) {
+                if let Err(error) = self.record_sealed_start(exec, &workflow_name) {
                     tracing::warn!(%exec, %error, "the start marker of a sealed run could not be cleared");
                 }
                 Some((workflow_name, queue))

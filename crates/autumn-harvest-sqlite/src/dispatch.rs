@@ -822,6 +822,8 @@ pub enum Verdict {
     Park,
     /// Leave the row ready, and read the next one.
     Skip,
+    /// As [`Self::Skip`], because the concurrency key of the row is full.
+    KeyFull,
     /// Move the row to the epoch millisecond, and read the next one.
     Defer(i64),
 }
@@ -857,7 +859,7 @@ pub fn gate<S: std::hash::BuildHasher>(
     if let (Some(key), Some(cap)) = (&dispatch.concurrency_key, dispatch.concurrency_cap)
         && running_with_key(conn, key)? >= i64::from(cap)
     {
-        return Ok(Verdict::Skip);
+        return Ok(Verdict::KeyFull);
     }
     if let Some(key) = &dispatch.rate_limit_key {
         if gates.take_token
@@ -1096,7 +1098,10 @@ mod tests {
             None,
         );
         let none = HashMap::new();
-        assert_eq!(gate(&conn, &task, &gates(&none), 0).unwrap(), Verdict::Skip);
+        assert_eq!(
+            gate(&conn, &task, &gates(&none), 0).unwrap(),
+            Verdict::KeyFull
+        );
     }
 
     #[test]

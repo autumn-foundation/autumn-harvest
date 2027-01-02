@@ -160,7 +160,7 @@ impl SqliteRuntime {
             // terminal. A later drive reads the stored outcome and records
             // nothing.
             let workflow_name = store::workflow_name_of(&self.conn, exec)?;
-            self.record_first_cycle(exec, &workflow_name, true)?;
+            self.record_sealed_start(exec, &workflow_name)?;
             self.seal_timed_out(exec, fired, now)?;
             self.record_sealed_terminal(exec, &workflow_name, config.queue());
         }

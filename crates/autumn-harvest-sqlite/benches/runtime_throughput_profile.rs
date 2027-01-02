@@ -26,6 +26,10 @@
 //!   the fleet with `run_until_idle`.
 //! - `SQLITE_THROUGHPUT_EAGER` (default `1`): `0` turns the eager activity
 //!   start off, so each activity costs a claim and a start transaction.
+//! - `SQLITE_THROUGHPUT_SLOTS` (default `1`): the most activity bodies that
+//!   run at once. The plugin sets 50 by default.
+//! - `SQLITE_THROUGHPUT_BODY_US` (default `0`): the microseconds that each
+//!   body awaits, as a body does on an HTTP call. `0` is a body with no wait.
 //!
 //! See `docs/performance-sqlite-hot-path.md` for the measured results.
 
@@ -67,6 +71,30 @@ async fn order_workflow(ctx: &WorkflowContext, n: i64) -> Result<Value, String> 
     Ok(last)
 }
 
+/// Returns its input after the wait that `SQLITE_THROUGHPUT_BODY_US` sets.
+// The macro needs an `async fn`, and the registration replaces the body.
+#[activity]
+#[allow(clippy::unused_async)]
+async fn waits(_ctx: &ActivityContext, input: Value) -> Result<Value, String> {
+    Ok(input)
+}
+
+/// Register the activity `name`, whose body awaits for `wait`.
+fn register_activity(engine: &mut SqliteRuntime, name: &'static str, wait: Duration) {
+    if wait.is_zero() {
+        engine.register_activity_raw(name, ActivitySpec::new(1, |input: Value| Ok(input)));
+        return;
+    }
+    let mut info = waits_info();
+    info.name = name;
+    engine.register_activity_with_context(&info, move |_ctx, input| {
+        Box::pin(async move {
+            tokio::time::sleep(wait).await;
+            Ok(input)
+        })
+    });
+}
+
 fn env_usize(key: &str, default: usize) -> usize {
     std::env::var(key)
         .ok()
@@ -101,6 +129,9 @@ fn main() {
     let mode = std::env::var("SQLITE_THROUGHPUT_MODE").unwrap_or_else(|_| "blocked".to_string());
 
     let eager = env_usize("SQLITE_THROUGHPUT_EAGER", 1) != 0;
+    let slots = env_usize("SQLITE_THROUGHPUT_SLOTS", 1);
+    let body = env_usize("SQLITE_THROUGHPUT_BODY_US", 0);
+    let body = Duration::from_micros(u64::try_from(body).unwrap_or(u64::MAX));
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -109,9 +140,10 @@ fn main() {
 
     let (mut engine, path) = open_engine(&db);
     engine.set_eager_activity_start(eager);
+    engine.set_max_concurrent_activities(slots);
     engine.register_workflow(&order_workflow_info());
     for name in ACTIVITY_NAMES {
-        engine.register_activity_raw(name, ActivitySpec::new(1, |input: Value| Ok(input)));
+        register_activity(&mut engine, name, body);
     }
     let input = json!(i64::try_from(activities).unwrap_or(i64::MAX));
 
@@ -163,7 +195,7 @@ fn main() {
     let rate = runs / elapsed.as_secs_f64().max(f64::EPSILON);
     println!(
         "sqlite_runtime_throughput_profile: db={} mode={mode} workflows={workflows} \
-         activities={activities} eager={eager}",
+         activities={activities} eager={eager} slots={slots} body={body:?}",
         if db == "memory" { "memory" } else { "file" },
     );
     println!(

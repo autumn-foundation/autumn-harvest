@@ -137,6 +137,11 @@ A complete, runnable version is in
   deterministic replay. Activity execution is therefore **at-least-once** — write
   activity bodies to be idempotent. See
   [`examples/durability.rs`](examples/durability.rs).
+- **Concurrent activity bodies.** `set_max_concurrent_activities(n)` lets one
+  drive run up to `n` bodies at once while they await, for example on HTTP
+  calls. The default of a bare runtime is 1. The plugin sets
+  `WorkerConfig::max_concurrent_activities`. See
+  [Concurrent activity bodies](../../docs/sqlite-backend.md#concurrent-activity-bodies).
 - **Updates (issue #2025).** `update(exec, name, input)` runs a registered
   update handler and returns its result. A validator rejection writes no event.
   An accepted update writes `UpdateAdmitted` and then `UpdateCompleted` or

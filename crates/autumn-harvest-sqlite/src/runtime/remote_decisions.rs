@@ -640,7 +640,7 @@ impl SqliteRuntime {
         // parked run wakes at its timer, and the decision reads the event.
         // A decision that waits keeps its tail, so its verdict can settle.
         if !self.remote_decisions.outstanding.contains_key(&exec) {
-            worker::fire_due_timers(&mut self.conn, exec, now)?;
+            worker::fire_due_timers(&mut self.conn, exec, now, &self.commit_sync)?;
         }
         let mut loaded = self.history_cache.load(&self.conn, exec)?;
         self.record_first_cycle(exec, &row.workflow_name, row.start_pending)?;
@@ -850,6 +850,7 @@ impl SqliteRuntime {
             after,
             self.served_queues.as_deref(),
             &self.worker_build,
+            None,
         )? {
             after = seq;
             let gates = crate::dispatch::Gates {
@@ -858,9 +859,10 @@ impl SqliteRuntime {
                 take_token: false,
                 cost_held: crate::dispatch::cost_holds(self.cost_hold.as_ref(), &task.name),
             };
-            if crate::dispatch::gate(&self.conn, &task, &gates, now)?
-                != crate::dispatch::Verdict::Skip
-            {
+            if !matches!(
+                crate::dispatch::gate(&self.conn, &task, &gates, now)?,
+                crate::dispatch::Verdict::Skip | crate::dispatch::Verdict::KeyFull
+            ) {
                 return Ok(true);
             }
         }
@@ -1418,6 +1420,8 @@ impl SqliteRuntime {
             // The local body sends its live chunks here, as an inline local
             // body sends them to the sink of its runtime.
             progress: progress.cloned(),
+            // This body has no connection, so it commits nothing.
+            sync: crate::commit_sync::CommitSync::each_commit(),
         };
         record_local_attempt(
             decision.exec_id,
@@ -1453,6 +1457,15 @@ impl SqliteRuntime {
     /// Returns a persistence error, or [`SqliteError::Fenced`] when the
     /// write fence refuses a commit of the settle.
     pub async fn apply_remote_decision(&mut self, verdict: RemoteVerdict) -> SqliteResult<bool> {
+        // The settle can run activity bodies. The caller deletes the row of
+        // the verdict next, so each commit is durable first.
+        let applied = self.settle_verdict(verdict).await;
+        self.sync_exit(applied)
+    }
+
+    /// The settle of [`apply_remote_decision`](Self::apply_remote_decision).
+    async fn settle_verdict(&mut self, verdict: RemoteVerdict) -> SqliteResult<bool> {
+        self.drive_slots = self.activity_slots;
         let Some(outstanding) = self.remote_decisions.take(&verdict.decision_id) else {
             return Ok(false);
         };
@@ -1814,8 +1827,13 @@ impl SqliteRuntime {
         };
         let now = failure_now();
         self.remote_decisions.admitting = None;
+        // The market deletes the verdict after this settle. So the settle
+        // runs the whole cycle, and its decision is synced.
+        self.open_drain = None;
+        self.cycle_mode = super::drains::CycleMode::Whole;
         let result =
             boxed(|| self.settle_cycle(exec, now, failure_now, &mut loaded, decided, lent)).await;
+        let result = boxed(|| self.drain_whole_cycle(result, failure_now)).await;
         let admitting = self.remote_decisions.admitting.take();
         // A rolled-back settle, such as a child over its quota, waits for
         // its backoff and then runs again. So it parks no key.

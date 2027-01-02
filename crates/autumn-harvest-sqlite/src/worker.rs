@@ -1,6 +1,6 @@
 //! The single-writer worker pass.
 //!
-//! [`drain_ready`] is the embedded analog of the Postgres poll/dispatch loop.
+//! [`drain_runs`] is the embedded analog of the Postgres poll/dispatch loop.
 //! It claims each ready activity task, runs its body, and applies the retry
 //! policy. It also fires each due timer and appends the terminal
 //! [`WorkflowEvent`]s to the canonical history.
@@ -25,8 +25,12 @@
 //! before the body leaves the same `RUNNING` row. See
 //! [`eager_start`](crate::eager_start).
 //!
-//! The finalize commit is always synced. The claim commit of a frozen task is
-//! not: it only sets `RUNNING`, and each open undoes that. See [`ClaimSync`].
+//! The claim commit of a frozen task is not synced: it only sets `RUNNING`,
+//! and each open undoes that. See [`ClaimSync`]. The commit of a result
+//! shares the sync of a later commit. See
+//! [`commit_sync`](crate::commit_sync).
+//!
+//! One drive can overlap several bodies. See [`lanes`].
 //!
 //! # Retry model
 //!
@@ -63,112 +67,98 @@ use rusqlite::Connection;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+mod lanes;
+mod stall;
+
+use crate::commit_sync::{CommitSync, Relaxed};
 use crate::dispatch;
 use crate::eager_start::EagerTask;
 use crate::error::SqliteResult;
 use crate::queue::{self, ClaimedTask};
 use crate::runtime::{ActivityRunner, ActivitySpec, ContextFn, LedgerActivityBody};
 use crate::{session, store};
+use lanes::ConnCell;
+pub use lanes::{DrainEnd, DrainSetup, Drained, RunDrain, drain_runs};
 
-/// Run all ready work for `exec_id` at logical time `now`.
-///
-/// It drains ready activity tasks (bodies and retries) and fires due timers.
-///
-/// `failure_now` reads the crate clock seam at *finalize* time, when a body
-/// returns (#1069). A policy retry's backoff thus anchors to the failure time,
-/// not to the cycle-start `now`. With the stale `now`, a slow body would make
-/// its retry ready too early, or at once if the body outran the delay. The
-/// Postgres path also computes the delay after it handles the result. The loop
-/// reads the seam once per activity. In `_as_of` simulation the seam returns
-/// the fixed epoch, so `failure_now() == now` and behavior does not change.
-///
-/// Returns `true` if any terminal event was appended, so the workflow may have
-/// made progress and should be re-run.
-///
-/// # Race settling — drain ONE branch at a time (issue #600, #1069)
-///
-/// An activity `ctx.race()` schedules all N branches in one suspension batch.
-/// A drain-all pass would finish each branch before the workflow re-polls.
-/// Then, when `settle_race` picks a winner and emits `CancelRaceLosers`, each
-/// loser is already `DONE`. Its body already ran, for example a second
-/// provider charge. That breaks the race contract: only the winner runs, and
-/// pending losers are cancelled. It also diverges from Postgres. There, each
-/// completion wakes the workflow (one NOTIFY, one poll), so the race settles
-/// while the siblings are still pending.
-///
-/// The caller sets `settle_after_first_terminal` when an activity race is in
-/// flight (see [`history_has_unsettled_activity_race`] and
-/// [`commands_open_activity_race`]). The pass then stops at the first terminal
-/// event. The outer `drive_one_cycle` loop re-polls the workflow before the
-/// siblings drain. `settle_race` picks that branch as the winner and emits
-/// `CancelRaceLosers`. That cancels the `PENDING` losers with a synthetic
-/// `ActivityFailed`, and their bodies never run. A retry requeue appends no
-/// terminal event, so it does not stop the pass. `false` keeps the drain-all
-/// default. Fan-out (wait-all) and single or sequential activities never set
-/// the flag, so their behavior does not change.
-///
-/// # The eager task
-///
-/// `eager` is the task that the cycle transaction of this drive started. It
-/// is the first task that a claim would take, so its body runs first. See
-/// [`eager_start`](crate::eager_start).
+/// Drain one run on one slot, then fire its due timers.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub async fn drain_ready(
+async fn drain_ready(
     conn: &mut Connection,
     exec_id: ExecutionId,
     owner: &RunOwner<'_>,
     now: i64,
-    // `+ Send + Sync` keeps the async `drive_one_cycle` future `Send` (clippy
-    // `future_not_send`). The driver closures capture only a `Send + Sync`
-    // `NowFn` `Arc` (wall clock) or a `Copy` `i64` (`_as_of`).
     failure_now: &(dyn Fn() -> i64 + Send + Sync),
     activities: &HashMap<String, ActivitySpec>,
     settle_after_first_terminal: bool,
     claim_sync: ClaimSync,
     eager: Option<Box<EagerTask>>,
 ) -> SqliteResult<bool> {
-    let produced = drain_ready_tasks(
-        conn,
+    let setup = DrainSetup {
+        failure_now,
+        activities,
+        claim_sync,
+        slots: 1,
+        sync: owner.sync,
+    };
+    let run = RunDrain {
         exec_id,
         owner,
         now,
-        failure_now,
-        activities,
         settle_after_first_terminal,
-        claim_sync,
         eager,
-    )
-    .await?;
-    Ok(fire_due_timers(conn, exec_id, now)? || produced)
+        deadline_at: None,
+        recheck: false,
+    };
+    let drained = drain_runs(conn, setup, vec![run]).await?.pop();
+    let Some(DrainEnd::Ended(produced)) = drained.map(|drained| drained.end) else {
+        panic!("a drain with no deadline ends");
+    };
+    let produced = produced?;
+    Ok(fire_due_timers(conn, exec_id, now, owner.sync)? || produced)
 }
 
-/// Run each ready activity task of `exec_id` at logical time `now`, with
-/// the rules of [`drain_ready`]. It fires no timer.
+/// Run ready tasks of `run` one by one until none is left. One lane of a
+/// drain, see [`lanes`].
 ///
-/// A drive of a run on a held queue calls it. That run runs no cycle, so
-/// its timers wait for the resume. Its activity tasks of another queue run,
-/// as a Postgres worker of that queue claims them in the hold.
+/// `eager` is the task that the cycle started, and `slot` is its slot.
 ///
-/// Returns `true` if any terminal event was appended.
+/// Returns `true` if the lane appended a terminal event.
 ///
 /// # Errors
 ///
 /// Returns a persistence error.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub async fn drain_ready_tasks(
-    conn: &mut Connection,
-    exec_id: ExecutionId,
-    owner: &RunOwner<'_>,
-    now: i64,
-    failure_now: &(dyn Fn() -> i64 + Send + Sync),
-    activities: &HashMap<String, ActivitySpec>,
-    settle_after_first_terminal: bool,
-    claim_sync: ClaimSync,
+#[allow(clippy::too_many_lines)]
+// The slot covers the claim, the body and the finalize.
+#[allow(clippy::significant_drop_tightening)]
+async fn drain_lane(
+    floor: &lanes::Floor<'_, '_>,
+    run: &lanes::LaneRun<'_>,
     mut eager: Option<Box<EagerTask>>,
+    mut slot: Option<tokio::sync::SemaphorePermit<'_>>,
 ) -> SqliteResult<bool> {
+    let lanes::LaneRun {
+        exec_id,
+        owner,
+        now,
+        settle_after_first_terminal,
+        ..
+    } = *run;
+    let lanes::DrainSetup {
+        failure_now,
+        activities,
+        claim_sync,
+        sync: commits,
+        ..
+    } = floor.setup;
+    let cell = floor.cell;
     let mut produced = false;
     // The run had no other `PENDING` task when the cycle committed.
     let alone = eager.as_ref().is_some_and(|eager| eager.alone);
+    // A body ran, so the other lanes take their turn before the next claim.
+    let mut ran = false;
+    // This lane waits for a concurrency key for each waiting lane of the run.
+    let mut turn = None;
 
     // A retry requeues at `run_at = now`, so this loop re-claims it at once.
     // The whole retry sequence thus converges in one drain pass.
@@ -177,9 +167,26 @@ pub async fn drain_ready_tasks(
     // at the first terminal event (see the fn doc). A retry never breaks.
     loop {
         // The only task of the run ended, so a claim would find nothing.
-        if alone && produced {
+        if (alone && produced) || run.has_failed() {
             break;
         }
+        if std::mem::take(&mut ran) {
+            floor.breathe().await;
+        }
+        // The last claim of the run found no task that it can take. A claim
+        // would read the same rows again.
+        if slot.is_none() && eager.is_none() && floor.is_blocked(run)? {
+            if floor.wait_for_key(run, &mut turn).await? {
+                continue;
+            }
+            break;
+        }
+        // The slot covers the claim, the body and the finalize. So a claimed
+        // task never waits for a slot.
+        let held = match slot.take() {
+            Some(slot) => Some(slot),
+            None => floor.slot().await,
+        };
         // Claim the next ready task and freeze its resolved defaults in ONE
         // `BEGIN IMMEDIATE` transaction (issue #1068, #1080). Separate
         // transactions left a committed `RUNNING` row with no frozen defaults.
@@ -211,14 +218,36 @@ pub async fn drain_ready_tasks(
             let spec = crate::runtime::activity_spec(activities, &task.name);
             Some((task, spec, claim_sync))
         } else {
-            claim_ready(conn, exec_id, now, claim_now, activities, owner, claim_sync)?
+            let mut full = queue::FullKeys::default();
+            let claimed = cell.with(|conn| {
+                claim_ready(
+                    conn, exec_id, now, claim_now, activities, owner, claim_sync, &mut full,
+                )
+            })?;
+            if claimed.is_none() {
+                run.block_on(full);
+            }
+            claimed
         };
         let Some((task, spec, sync)) = claimed else {
+            // A lane that waits for a key must not keep its slot from the
+            // body that frees the key.
+            drop(held);
+            if floor.wait_for_key(run, &mut turn).await? {
+                continue;
+            }
             break;
         };
+        // The claim can have left room in the key, so the next lane looks.
+        if turn.take().is_none() {
+            run.wake_next();
+        }
+        let mut busy = floor.busy(run);
+        let _held = held;
         owner.metrics.record_shard_dispatched(owner.shard_label);
         let (task, decode_failure) = decode_claimed(owner.codecs, task);
-        let gate = session_gate(conn, exec_id, &task, spec, owner, failure_now)?;
+        let gate =
+            cell.with(|conn| session_gate(conn, exec_id, &task, spec, owner, failure_now))?;
         let (session::Gate::Admit, Some(spec)) = (gate, spec) else {
             let settled = gate == session::Gate::Settled(true);
             produced |= settled;
@@ -244,7 +273,7 @@ pub async fn drain_ready_tasks(
             passed_bound(&task, claim_now)
         };
         if let Some(bound) = bound {
-            finalize_activity_timeout(conn, exec_id, &task, bound)?;
+            cell.with(|conn| finalize_activity_timeout(conn, exec_id, &task, bound))?;
             produced = true;
             if settle_after_first_terminal {
                 break;
@@ -257,9 +286,9 @@ pub async fn drain_ready_tasks(
         // circuit record a start here. No other task does. See
         // [`breaker_admit`]. A started task has no breaker and has its start.
         let admitted = if is_started {
-            admit_started(conn, &task, owner)?
+            cell.with(|conn| admit_started(conn, &task, owner))?
         } else {
-            breaker_admit(conn, exec_id, &task, spec, owner, claim_now, sync)?
+            cell.with(|conn| breaker_admit(conn, exec_id, &task, spec, owner, claim_now, sync))?
         };
         let mut ticket = match admitted {
             BreakerAdmit::Run(ticket) => ticket,
@@ -291,7 +320,11 @@ pub async fn drain_ready_tasks(
             ticket.cancel();
             BodyRun::refused(failure)
         } else {
-            let run = run_body(conn, exec_id, owner, &task, spec, claim_now, max_attempts).await?;
+            // The decision that scheduled the task is durable before the body
+            // can have an effect. See [`commit_sync`](crate::commit_sync).
+            cell.with(|conn| commits.before_body(conn))?;
+            ran = true;
+            let run = run_body(floor, exec_id, owner, &task, spec, claim_now, max_attempts).await?;
             // Each attempt that ran counts a contained panic once, before any
             // write of its result, as on Postgres. It names the queue of the
             // task.
@@ -305,14 +338,16 @@ pub async fn drain_ready_tasks(
             ticket.finish_and_record(AttemptOutcome::RetryableFailure, owner.metrics.as_ref());
             record_timed_out_attempt(owner.recorder(), &task, elapsed, TimeoutType::Heartbeat);
             let finalize_now = failure_now();
-            let settled = finalize_silent_attempt(
-                conn,
-                exec_id,
-                &task,
-                max_attempts,
-                (now, finalize_now),
-                Opening::Inline,
-            )?;
+            let settled = cell.with(|conn| {
+                finalize_silent_attempt(
+                    conn,
+                    exec_id,
+                    &task,
+                    max_attempts,
+                    (now, finalize_now),
+                    Opening::Inline,
+                )
+            })?;
             record_retry(owner.metrics.as_ref(), &task, settled);
             if settled.produced() {
                 produced = true;
@@ -367,15 +402,17 @@ pub async fn drain_ready_tasks(
         if let Some(timeout) = post_body_timeout(elapsed, &task, finalize_now) {
             ticket.finish_and_record(AttemptOutcome::RetryableFailure, owner.metrics.as_ref());
             record_timed_out_attempt(owner.recorder(), &task, elapsed, timeout.clone());
-            let settled = finalize_timed_out_attempt(
-                conn,
-                exec_id,
-                &task,
-                max_attempts,
-                (now, finalize_now),
-                timeout,
-                Opening::Inline,
-            )?;
+            let settled = cell.with(|conn| {
+                finalize_timed_out_attempt(
+                    conn,
+                    exec_id,
+                    &task,
+                    max_attempts,
+                    (now, finalize_now),
+                    timeout,
+                    Opening::Inline,
+                )
+            })?;
             record_retry(owner.metrics.as_ref(), &task, settled);
             if settled.produced() {
                 produced = true;
@@ -390,15 +427,15 @@ pub async fn drain_ready_tasks(
         // The attempt counts after the finalize, which can refuse a result.
         let body = result.as_ref().map(|_| Value::Null).map_err(Clone::clone);
         let finalized = finalize_body_result(
-            conn,
+            cell,
             exec_id,
             owner.result_store,
             &task,
             max_attempts,
-            (now, finalize_now, elapsed, failure_now),
+            (now, finalize_now, elapsed, failure_now, &floor.time),
             result,
             &llm_calls,
-            (staged_writes, Opening::Inline),
+            (staged_writes, Opening::Inline, commits),
         )
         .await?;
         let counted = finalized.counted(&body);
@@ -407,6 +444,7 @@ pub async fn drain_ready_tasks(
         record_retry(owner.metrics.as_ref(), &task, settled);
         if settled.produced() {
             produced = true;
+            busy.ended();
             // Under an unsettled race, stop at a terminal event so the workflow
             // cancels the losers before they drain (issue #600). A retryable
             // failure returns `false` and keeps the pass draining.
@@ -432,6 +470,7 @@ pub fn fire_due_timers(
     conn: &mut Connection,
     exec_id: ExecutionId,
     now: i64,
+    sync: &CommitSync,
 ) -> SqliteResult<bool> {
     // A run that waits for a mutex fires no timer. Its `MutexGranted` must
     // land at a clean replay cursor, so a `TimerFired` cannot come first.
@@ -439,13 +478,19 @@ pub fn fire_due_timers(
     if crate::mutex::is_waiting(conn, exec_id)? {
         return Ok(false);
     }
-    let mut fired = false;
-    // Each timer append and mark is atomic (see `fire_timer`).
-    for timer_id in queue::due_timers(conn, exec_id, now)? {
-        fire_timer(conn, exec_id, &timer_id)?;
-        fired = true;
+    let due = queue::due_timers(conn, exec_id, now)?;
+    if due.is_empty() {
+        return Ok(false);
     }
-    Ok(fired)
+    // A lost fire is due again after the reopen, so it needs no sync of its
+    // own. See [`commit_sync`](crate::commit_sync).
+    let relaxed = sync.relax(conn, Relaxed::Result)?;
+    // Each timer append and mark is atomic (see `fire_timer`).
+    let fired = due
+        .iter()
+        .try_for_each(|timer_id| fire_timer(relaxed.conn, exec_id, timer_id));
+    relaxed.restore()?;
+    fired.map(|()| true)
 }
 
 /// What a serving process runs one remote attempt with.
@@ -671,15 +716,18 @@ pub async fn run_remote_task_held<'s>(
         None => ctx,
     };
     let mut last = None;
-    let started = std::time::Instant::now();
+    // One remote body runs in its own task, so no other body stalls it.
+    let alone = stall::DrainTime::default();
+    let mut clock = stall::BodyClock::start(&alone);
     let run = {
         let mut sink = |details: &Value| {
             last = Some(details.clone());
             beat(details);
         };
-        run_handler(&mut sink, serve.handler, (ctx, heartbeats), &claimed).await
+        let attempt = (ctx, heartbeats);
+        run_handler(&mut sink, serve.handler, attempt, &claimed, &mut clock).await
     };
-    let elapsed = started.elapsed();
+    let elapsed = clock.elapsed();
     // Each attempt that ran counts a contained panic once, as inline.
     emit_activity_panic(serve.metrics.as_ref(), &task.name, &task.queue, &run.result);
     let outcome = autumn_harvest::payload_depth::refuse_deep_result(&task.name, run.result);
@@ -1023,16 +1071,17 @@ pub async fn apply_remote(
         ),
         &result.staged_writes,
     );
+    // The market deletes its row after this apply, so the result is synced.
     let finalized = finalize_body_result(
-        conn,
+        &ConnCell::new(conn),
         exec_id,
         store,
         &task,
         max_attempts,
-        (now, now, elapsed, failure_now),
+        (now, now, elapsed, failure_now, &stall::DrainTime::default()),
         result.outcome.clone(),
         &llm_calls,
-        (staged_writes, opening),
+        (staged_writes, opening, CommitSync::each_commit()),
     )
     .await?;
     let settled = finalized.settled;
@@ -1302,6 +1351,8 @@ fn remote_owner<'a>(
         shard_label: 0,
         fairness_key: None,
         progress: serve.progress.clone(),
+        // A remote body has no connection, so it commits nothing.
+        sync: CommitSync::each_commit(),
     }
 }
 
@@ -1549,7 +1600,8 @@ fn emit_attempt_of(
 ///
 /// The `ActivityStarted` of a deferred claim is not synced either. It is
 /// later in the WAL than the claim, so it is never durable without the
-/// claim. The synced finalize of the attempt makes both durable.
+/// claim. The sync that covers the finalize of the attempt makes both
+/// durable.
 ///
 /// A claim that also freezes the defaults of a late-registered task stays
 /// synced (issue #1068). A lost freeze would let a changed registration set
@@ -1564,8 +1616,8 @@ pub enum ClaimSync {
 
 /// The result of one claim transaction.
 enum Claimed<'a> {
-    /// No task is ready.
-    Idle,
+    /// No task is ready. The keys are full, and their tasks wait.
+    Idle(queue::FullKeys),
     /// The task is `RUNNING`, and its defaults are frozen. A reserved session
     /// task has no spec.
     Task(Box<ClaimedTask>, Option<&'a ActivitySpec>),
@@ -1663,6 +1715,9 @@ fn session_gate(
 ///
 /// The returned [`ClaimSync`] tells how the claim commit reached the disk.
 /// The start of the attempt uses the same level. See [`record_start`].
+///
+/// A claim that takes no task puts the full concurrency keys that it met in
+/// `full`.
 #[allow(clippy::too_many_arguments)]
 fn claim_ready<'a>(
     conn: &mut Connection,
@@ -1672,6 +1727,7 @@ fn claim_ready<'a>(
     activities: &'a HashMap<String, ActivitySpec>,
     owner: &RunOwner<'_>,
     claim_sync: ClaimSync,
+    full: &mut queue::FullKeys,
 ) -> SqliteResult<Option<(ClaimedTask, Option<&'a ActivitySpec>, ClaimSync)>> {
     // A cost hold reads its signal once per claim, as on Postgres.
     let scan = ClaimScan {
@@ -1689,12 +1745,13 @@ fn claim_ready<'a>(
     // The tasks that a committed claim moved to their next rate token.
     let mut deferred = Vec::new();
     if claim_sync == ClaimSync::Deferred {
-        let mut relaxed = RelaxedSync::begin(conn)?;
+        let relaxed = owner.sync.relax(conn, Relaxed::Claim)?;
         let claimed = claim_in_tx(relaxed.conn, &scan, true, &mut deferred);
         // Restore the sync level first, so an error below cannot skip it.
         relaxed.restore()?;
         match claimed? {
-            Claimed::Idle => {
+            Claimed::Idle(keys) => {
+                *full = keys;
                 record_rate_deferrals(owner, &deferred);
                 return Ok(None);
             }
@@ -1709,7 +1766,11 @@ fn claim_ready<'a>(
     record_rate_deferrals(owner, &deferred);
     match claimed {
         Claimed::Task(task, spec) => Ok(Some((*task, spec, ClaimSync::Full))),
-        Claimed::Idle | Claimed::NeedsSync => Ok(None),
+        Claimed::Idle(keys) => {
+            *full = keys;
+            Ok(None)
+        }
+        Claimed::NeedsSync => Ok(None),
     }
 }
 
@@ -1771,6 +1832,7 @@ fn claim_in_tx<'a>(
     deferred.clear();
     let tx = queue::begin_claim(conn)?;
     let mut after_seq = -1;
+    let mut full = queue::FullKeys::default();
     loop {
         let Some((seq, mut task)) = queue::next_ready_task(
             &tx,
@@ -1779,10 +1841,11 @@ fn claim_in_tx<'a>(
             after_seq,
             scan.served,
             scan.build,
+            Some((&full, scan.claim_now)),
         )?
         else {
             tx.commit()?;
-            return Ok(Claimed::Idle);
+            return Ok(Claimed::Idle(full));
         };
         after_seq = seq;
         // A reserved session task has no body and no spec. The schedule froze
@@ -1833,48 +1896,16 @@ fn claim_in_tx<'a>(
             }
             dispatch::Verdict::Park => queue::park_task(&tx, &task.task_id)?,
             dispatch::Verdict::Skip => {}
+            dispatch::Verdict::KeyFull => {
+                let keyed = &task.dispatch;
+                if let (Some(key), Some(cap)) = (&keyed.concurrency_key, keyed.concurrency_cap) {
+                    full.add(key, cap)?;
+                }
+            }
             dispatch::Verdict::Defer(run_at) => {
                 queue::postpone_task(&tx, &task.task_id, run_at)?;
                 deferred.push(task.name.clone());
             }
-        }
-    }
-}
-
-/// A connection whose commits are not synced until [`restore`](Self::restore).
-///
-/// `PRAGMA synchronous` takes effect when it compiles, so each change is a
-/// new statement and never a cached one.
-struct RelaxedSync<'c> {
-    conn: &'c mut Connection,
-    restored: bool,
-}
-
-impl<'c> RelaxedSync<'c> {
-    fn begin(conn: &'c mut Connection) -> SqliteResult<Self> {
-        conn.execute_batch("PRAGMA synchronous = NORMAL")?;
-        Ok(Self {
-            conn,
-            restored: false,
-        })
-    }
-
-    /// Sync each later commit again.
-    fn restore(&mut self) -> SqliteResult<()> {
-        self.conn.execute_batch("PRAGMA synchronous = FULL")?;
-        self.restored = true;
-        Ok(())
-    }
-}
-
-impl Drop for RelaxedSync<'_> {
-    /// An unwind or a failed [`restore`](Self::restore) must not leave later
-    /// commits without a sync.
-    fn drop(&mut self) {
-        if !self.restored
-            && let Err(error) = self.conn.execute_batch("PRAGMA synchronous = FULL")
-        {
-            tracing::error!(%error, "the commit sync level was not restored after a claim");
         }
     }
 }
@@ -1943,6 +1974,9 @@ pub struct RunOwner<'a> {
     /// Postgres.
     pub progress:
         Option<std::sync::Arc<dyn autumn_harvest::activity_progress::ActivityProgressSink>>,
+    /// The sync state of the connection. A claim and a result commit relax
+    /// their sync through it. See [`commit_sync`](crate::commit_sync).
+    pub sync: &'a CommitSync,
 }
 
 /// Decode the stored input and checkpoint of `task`, as the Postgres worker
@@ -2202,6 +2236,9 @@ struct HandlerRun {
 /// so the late drain does not hide a silent span. A silent span drops a
 /// pending body at once.
 ///
+/// `clock` counts the time of the body. The time that other bodies take is no
+/// silent span, because this body had no turn to send a heartbeat.
+///
 /// It also returns the LLM calls that the body recorded on its context
 /// (issue #2275). The finalize writes them only for a completion.
 async fn run_handler(
@@ -2209,16 +2246,15 @@ async fn run_handler(
     handler: &ContextFn,
     (ctx, mut heartbeats): (ActivityContext, Heartbeats),
     task: &ClaimedTask,
+    clock: &mut stall::BodyClock<'_>,
 ) -> HandlerRun {
     let panicked = |payload| {
         Err(handler_panic_activity_envelope(
             autumn_harvest::error::panic_message(payload),
         ))
     };
-    let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        handler(&ctx, task.input.clone())
-    }));
-    let mut body = match call {
+    let call = std::panic::AssertUnwindSafe(|| handler(&ctx, task.input.clone()));
+    let mut body = match clock.turn(|_| std::panic::catch_unwind(call)) {
         Ok(body) => body,
         Err(payload) => {
             return HandlerRun {
@@ -2239,8 +2275,16 @@ async fn run_handler(
     // `move` takes the `&mut` sink itself. A shared capture needs the sink
     // to be `Sync`, so the drive future would not be `Send`.
     let result = std::future::poll_fn(move |cx| {
-        let polled =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body.as_mut().poll(cx)));
+        let (polled, stall) = clock.turn(|stall| {
+            let poll = std::panic::AssertUnwindSafe(|| body.as_mut().poll(cx));
+            (std::panic::catch_unwind(poll), stall)
+        });
+        if let (Some(timeout), false) = (timeout, stall.is_zero()) {
+            *beat += stall;
+            if let Some(dog) = watchdog.as_mut() {
+                dog.reset_from(*beat, timeout);
+            }
+        }
         let wake = timeout.is_some().then_some(&mut *cx);
         let sent = persist_heartbeats(sink, &mut unsaved, &task.task_id, &mut heartbeats, wake);
         schedule_checkpoint_retry(&mut retry, unsaved.is_some(), cx);
@@ -2474,7 +2518,7 @@ fn breaker_admit<'a>(
                 exec_id,
                 task,
                 owner.sessions.worker_id,
-                sync,
+                (owner.sync, sync),
                 claim_now,
             )? {
                 return Ok(BreakerAdmit::Lost);
@@ -2623,11 +2667,11 @@ fn record_start(
     exec_id: ExecutionId,
     task: &ClaimedTask,
     worker_id: &str,
-    sync: ClaimSync,
+    (commits, sync): (&CommitSync, ClaimSync),
     claim_now: i64,
 ) -> SqliteResult<bool> {
     if sync == ClaimSync::Deferred {
-        let mut relaxed = RelaxedSync::begin(conn)?;
+        let relaxed = commits.relax(conn, Relaxed::Claim)?;
         let recorded = record_start_tx(relaxed.conn, exec_id, task, worker_id, claim_now);
         // Restore the sync level first, so an error below cannot skip it.
         relaxed.restore()?;
@@ -2807,17 +2851,20 @@ impl<F: FnMut(&Value)> PutHeartbeat for F {
 }
 
 /// The heartbeat sink of an inline attempt: the task row of `task_id`.
-struct RowSink<'a> {
-    conn: &'a mut Connection,
+struct RowSink<'a, 'c> {
+    cell: &'a ConnCell<'c>,
     task_id: &'a str,
 }
 
-impl PutHeartbeat for RowSink<'_> {
+impl PutHeartbeat for RowSink<'_, '_> {
     /// A failed write logs a warning and keeps the attempt alive, as the
     /// Postgres flusher does. It returns `false`, so the checkpoint waits
     /// for the next try.
     fn put(&mut self, details: &Value) -> bool {
-        match queue::record_heartbeat(self.conn, self.task_id, details) {
+        let stored = self
+            .cell
+            .with(|conn| queue::record_heartbeat(conn, self.task_id, details));
+        match stored {
             Ok(()) => true,
             Err(err) => {
                 tracing::warn!(
@@ -2829,11 +2876,6 @@ impl PutHeartbeat for RowSink<'_> {
             }
         }
     }
-}
-
-/// The heartbeat sink of an inline attempt: the task row of `task_id`.
-const fn row_sink<'a>(conn: &'a mut Connection, task_id: &'a str) -> RowSink<'a> {
-    RowSink { conn, task_id }
 }
 
 /// True when a span with no heartbeat passes `timeout`.
@@ -2887,7 +2929,7 @@ fn silent_between(
 ///   `scheduled_at` is the schedule `now`. So the deadline is the pre-#1068
 ///   value, byte for byte.
 ///
-/// [`drain_ready`] calls this **inside the `BEGIN IMMEDIATE` transaction of the
+/// [`drain_runs`] calls this **inside the `BEGIN IMMEDIATE` transaction of the
 /// `RUNNING` claim** (issue #1068, #1080). `conn` is that open transaction. So
 /// the freeze `UPDATE` and the `RUNNING` flip commit together. Separate commits
 /// left a gap: a crash between them left a `RUNNING` unfrozen row. A reopen
@@ -2994,7 +3036,7 @@ pub fn freeze_defaults_at_claim(
 /// `__signal_timeout:` timer-id convention. The timer and signal race
 /// (`race_timer_signal_impl`) records NO `race:` marker. It has no
 /// multi-branch drain to gate, so it is correctly not detected here.
-/// `drive_one_cycle` uses this to decide whether [`drain_ready`] settles after
+/// `drive_one_cycle` uses this to decide whether [`drain_runs`] settles after
 /// the first terminal. The committed open marker stays in history. So this also
 /// covers backoff cycles, whose commands carry only `WaitForActivity`.
 #[must_use]
@@ -3036,7 +3078,7 @@ pub fn commands_open_activity_race(commands: &[WorkflowCommand]) -> bool {
 /// Either `history` has an unsettled open marker
 /// ([`history_has_unsettled_activity_race`]), or this cycle's `commands` open
 /// one ([`commands_open_activity_race`]) before it reaches history. This gates
-/// `settle_after_first_terminal` of [`drain_ready`].
+/// `settle_after_first_terminal` of [`drain_runs`].
 #[must_use]
 pub fn activity_race_in_flight(history: &[WorkflowEvent], commands: &[WorkflowCommand]) -> bool {
     history_has_unsettled_activity_race(history) || commands_open_activity_race(commands)
@@ -3171,7 +3213,7 @@ impl SignalIngest {
     /// #476). So a late signal cannot win a signal-or-deadline race, also when
     /// several races share the name. Each deadline fires at most once.
     ///
-    /// An unrelated due timer stays for [`drain_ready`]. A `TimerFired` ahead
+    /// An unrelated due timer stays for [`fire_due_timers`]. A `TimerFired` ahead
     /// of a `SignalReceived` that it does not race wedges replay (issue #1071).
     ///
     /// The plan stops when it fills `budget`. Later signals stay staged.
@@ -3407,13 +3449,15 @@ fn record_retry(metrics: &dyn MetricsRecorder, task: &ClaimedTask, settled: Fina
     }
 }
 
-/// The clocks of one finalize: the cycle `now`, the finalize time, the real
-/// runtime of the body and the clock seam.
-type BodyClock<'a> = (
+/// The clocks of one finalize. These are the cycle `now`, the finalize time
+/// and the real runtime of the body. Then come the clock seam and the time
+/// that the drain held its thread.
+type FinalizeClocks<'a> = (
     i64,
     i64,
     std::time::Duration,
     &'a (dyn Fn() -> i64 + Send + Sync),
+    &'a stall::DrainTime,
 );
 
 /// Read the total deadline in force into `task`, see
@@ -3450,7 +3494,7 @@ fn post_body_timeout(
 }
 
 /// Finalize the body result of `task`, through the result writer when the
-/// task has one. See [`BodyClock`] for `clock`.
+/// task has one. See [`FinalizeClocks`] for `clock`.
 ///
 /// The upload of a writer result runs after the post-body deadline checks.
 /// The upload can take any time. So the checks run again after the upload,
@@ -3459,73 +3503,93 @@ fn post_body_timeout(
 /// whatever its result. This backend has no scanner, so it seals the timeout
 /// inline. A timeout writes no reference row. The orphan sweep reclaims the
 /// blob, as it does for a lost claim.
+///
+/// The upload holds no connection, so another body can finalize during it.
+///
+/// `sync` relaxes the sync of a completion, see
+/// [`commit_sync`](crate::commit_sync). Each other outcome is synced. A lost
+/// requeue would run more attempts than the policy allows.
 #[allow(clippy::too_many_arguments)]
 async fn finalize_body_result(
-    conn: &mut Connection,
+    cell: &ConnCell<'_>,
     exec_id: ExecutionId,
     store: Option<ResultStore<'_>>,
     task: &ClaimedTask,
     max_attempts: u32,
-    clock: BodyClock<'_>,
+    clock: FinalizeClocks<'_>,
     result: Result<Value, String>,
     llm_calls: &[LlmCall],
-    (staged_writes, opening): (Option<StagedWrites>, Opening<'_>),
+    (staged_writes, opening, sync): (Option<StagedWrites>, Opening<'_>, &CommitSync),
 ) -> SqliteResult<BodyFinalized> {
-    let (now, mut finalize_now, elapsed, failure_now) = clock;
+    let (now, mut finalize_now, elapsed, failure_now, time) = clock;
     let succeeded = result.is_ok();
     let uploads = store.is_some() && task.result_writer && result.is_ok();
-    let upload_started = std::time::Instant::now();
-    let (result, stored) = store_writer_result(store, task, result).await;
+    let mut upload = stall::BodyClock::start(time);
+    let (result, stored) = upload.run(store_writer_result(store, task, result)).await;
     if uploads {
         finalize_now = failure_now();
-        let attempt = elapsed.saturating_add(upload_started.elapsed());
+        let attempt = elapsed.saturating_add(upload.elapsed());
         if let Some(timeout) = post_body_timeout(attempt, task, finalize_now) {
-            return finalize_timed_out_attempt(
+            return cell
+                .with(|conn| {
+                    finalize_timed_out_attempt(
+                        conn,
+                        exec_id,
+                        task,
+                        max_attempts,
+                        (now, finalize_now),
+                        timeout,
+                        opening,
+                    )
+                })
+                .map(|settled| BodyFinalized {
+                    settled,
+                    refused: None,
+                });
+        }
+    }
+    cell.with(|conn| {
+        let result = match stored {
+            Some(_) => result,
+            None => refuse_oversized_result(conn, task, result)?,
+        };
+        let refused = match &result {
+            Err(error) if succeeded => Some(error.clone()),
+            _ => None,
+        };
+        let finalize = |conn: &mut Connection, result: Result<Value, String>| match stored {
+            Some(stored) => finalize_stored_result(
+                conn,
+                exec_id,
+                task,
+                finalize_now,
+                &stored,
+                llm_calls,
+                (staged_writes, opening),
+            )
+            .map(Finalized::from_terminal),
+            None => finalize_attempt(
                 conn,
                 exec_id,
                 task,
                 max_attempts,
                 (now, finalize_now),
-                timeout,
-                opening,
-            )
-            .map(|settled| BodyFinalized {
-                settled,
-                refused: None,
-            });
-        }
-    }
-    let result = match stored {
-        Some(_) => result,
-        None => refuse_oversized_result(conn, task, result)?,
-    };
-    let refused = match &result {
-        Err(error) if succeeded => Some(error.clone()),
-        _ => None,
-    };
-    let settled = match stored {
-        Some(stored) => finalize_stored_result(
-            conn,
-            exec_id,
-            task,
-            finalize_now,
-            &stored,
-            llm_calls,
-            (staged_writes, opening),
-        )
-        .map(Finalized::from_terminal),
-        None => finalize_attempt(
-            conn,
-            exec_id,
-            task,
-            max_attempts,
-            (now, finalize_now),
-            result,
-            llm_calls,
-            (staged_writes, opening),
-        ),
-    }?;
-    Ok(BodyFinalized { settled, refused })
+                result,
+                llm_calls,
+                (staged_writes, opening),
+            ),
+        };
+        let settled = if result.is_ok() {
+            let relaxed = sync.relax(conn, Relaxed::Result)?;
+            let settled = finalize(relaxed.conn, result);
+            // Restore the sync level first, so an error below cannot skip it.
+            relaxed.restore()?;
+            settled?
+        } else {
+            finalize(conn, result)?
+        };
+        Ok(BodyFinalized { settled, refused })
+    })
 }
 
 /// How the finalize of a body result left its task, and the failure that
@@ -3953,7 +4017,7 @@ impl BodyRun {
 
 /// Run the body of a claimed task once, outside any transaction.
 async fn run_body(
-    conn: &mut Connection,
+    floor: &lanes::Floor<'_, '_>,
     exec_id: ExecutionId,
     owner: &RunOwner<'_>,
     task: &ClaimedTask,
@@ -3974,17 +4038,25 @@ async fn run_body(
     //
     // `Instant` measures the real runtime of the body, not the logical
     // `now`. Start-to-close is a real budget. The caller compares `elapsed`
-    // with it, see [`start_to_close_exceeded`].
+    // with it, see [`start_to_close_exceeded`]. The time that other lanes
+    // of the drain block the thread does not count, see [`stall`].
     //
     // The LLM calls of the attempt (issue #2275) come from a ledger
     // closure or from the `ActivityContext`. Only a completion writes them.
-    let started = std::time::Instant::now();
+    let cell = floor.cell;
+    let mut clock = stall::BodyClock::start(&floor.time);
     let mut llm_calls = Vec::new();
     let mut staged_writes = None;
     let mut silent = false;
+    let mut sink = RowSink {
+        cell,
+        task_id: &task.task_id,
+    };
     let result = match &spec.body {
         ActivityRunner::Closure(body) => {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(task.input.clone())))
+            let run = std::panic::AssertUnwindSafe(|| body(task.input.clone()));
+            clock
+                .turn(|_| std::panic::catch_unwind(run))
                 .unwrap_or_else(|payload| {
                     // Encode the panic as the typed `harvest_activity_failure_v1`
                     // envelope with `error_type = "HandlerPanic"` (issue #782,
@@ -4002,14 +4074,14 @@ async fn run_body(
                 })
         }
         ActivityRunner::Ledger(body) => {
-            let (result, calls) = run_ledger_body(body, &task.input, claim_now);
+            let (result, calls) = clock.turn(|_| run_ledger_body(body, &task.input, claim_now));
             llm_calls = calls;
             result
         }
         ActivityRunner::Handler(handler) => {
             let ctx = activity_context(exec_id, owner, task, claim_now, max_attempts);
-            let ctx = with_llm_budget(conn, exec_id, owner, ctx, claim_now)?;
-            let run = run_handler(&mut row_sink(conn, &task.task_id), handler, ctx, task).await;
+            let ctx = cell.with(|conn| with_llm_budget(conn, exec_id, owner, ctx, claim_now))?;
+            let run = run_handler(&mut sink, handler, ctx, task, &mut clock).await;
             llm_calls = run.llm_calls;
             staged_writes = run.staged_writes;
             silent = run.silent;
@@ -4017,16 +4089,15 @@ async fn run_body(
         }
         ActivityRunner::Context(body) => {
             let ctx = activity_context(exec_id, owner, task, claim_now, max_attempts);
-            let ctx = with_llm_budget(conn, exec_id, owner, ctx, claim_now)?;
-            let sink = &mut row_sink(conn, &task.task_id);
-            let run = run_handler(sink, body.as_ref(), ctx, task).await;
+            let ctx = cell.with(|conn| with_llm_budget(conn, exec_id, owner, ctx, claim_now))?;
+            let run = run_handler(&mut sink, body.as_ref(), ctx, task, &mut clock).await;
             llm_calls = run.llm_calls;
             staged_writes = run.staged_writes;
             silent = run.silent;
             run.result
         }
     };
-    let elapsed = started.elapsed();
+    let elapsed = clock.elapsed();
     let llm_calls = crate::llm_ledger::fill_unset_latency(llm_calls, elapsed);
     // Refuse a deep result at once, as the Postgres worker does. A timeout
     // branch below drops the result, and a deep tree drops by recursion.
@@ -4187,7 +4258,7 @@ pub fn start_to_close_exceeded(elapsed: std::time::Duration, budget_ms: Option<i
 ///
 /// The comparison is `>=`, as in the Postgres
 /// `schedule_to_close_deadline_exceeded` contract (`now + retry_delay >= deadline`):
-/// - The **pre-run** check in [`drain_ready`] passes the claim-time clock. A
+/// - The **pre-run** check in [`drain_runs`] passes the claim-time clock. A
 ///   task drained at or after its deadline times out before its body runs. The
 ///   Postgres scanner catches a `PENDING` row past its deadline the same way.
 /// - The **retry** check in [`finalize_within_tx`] passes the `run_at` of the
@@ -4769,6 +4840,7 @@ mod tests {
         local_attempt_events, payload_too_large_activity_envelope, schedule_to_close_exceeded,
         signal_timeout_name, silent_between, start_to_close_exceeded,
     };
+    use crate::commit_sync::{CommitSync, Relaxed};
     use crate::pause::CloseDeadline;
     use crate::queue::{self, ClaimedTask};
     use crate::runtime::ActivitySpec;
@@ -4941,6 +5013,7 @@ mod tests {
             fairness_key: None,
             write_ledger: None,
             progress: None,
+            sync: crate::commit_sync::CommitSync::each_commit(),
         }
     }
 
@@ -6161,10 +6234,18 @@ mod tests {
         seed_pending_activity(&conn, exec, "act");
         let activities = one_activity();
         let owner = test_owner();
-        let (task, spec, sync) =
-            super::claim_ready(&mut conn, exec, 0, 0, &activities, &owner, ClaimSync::Full)
-                .unwrap()
-                .expect("the task is claimed");
+        let (task, spec, sync) = super::claim_ready(
+            &mut conn,
+            exec,
+            0,
+            0,
+            &activities,
+            &owner,
+            ClaimSync::Full,
+            &mut crate::queue::FullKeys::default(),
+        )
+        .unwrap()
+        .expect("the task is claimed");
 
         // A second writer fails the task while the claim is in flight.
         conn.execute(
@@ -6854,6 +6935,7 @@ mod tests {
             &activities,
             &test_owner(),
             ClaimSync::Deferred,
+            &mut crate::queue::FullKeys::default(),
         )
         .unwrap();
 
@@ -6897,6 +6979,7 @@ mod tests {
             &activities,
             &test_owner(),
             ClaimSync::Deferred,
+            &mut crate::queue::FullKeys::default(),
         )
         .unwrap();
         assert!(claimed.is_some(), "the synced claim takes the task");
@@ -6919,6 +7002,7 @@ mod tests {
             &no_activities,
             &test_owner(),
             ClaimSync::Deferred,
+            &mut crate::queue::FullKeys::default(),
         );
 
         assert!(claimed.is_err(), "an unregistered activity is an error");
@@ -6943,6 +7027,7 @@ mod tests {
             &activities,
             &test_owner(),
             ClaimSync::Deferred,
+            &mut crate::queue::FullKeys::default(),
         )
         .unwrap();
 
@@ -6955,7 +7040,9 @@ mod tests {
     fn a_dropped_relaxed_sync_restores_the_sync_level() {
         let (_dir, mut conn, _exec) = wal_file_with_task(true);
 
-        let relaxed = super::RelaxedSync::begin(&mut conn).unwrap();
+        let relaxed = CommitSync::each_commit()
+            .relax(&mut conn, Relaxed::Claim)
+            .unwrap();
         assert_eq!(sync_level(relaxed.conn), 1, "the level is NORMAL inside");
         drop(relaxed);
 
@@ -6976,6 +7063,7 @@ mod tests {
             &activities,
             &test_owner(),
             ClaimSync::Full,
+            &mut crate::queue::FullKeys::default(),
         )
         .unwrap();
 

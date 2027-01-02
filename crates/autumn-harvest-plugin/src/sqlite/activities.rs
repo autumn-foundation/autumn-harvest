@@ -16,8 +16,8 @@
 //! The Postgres helpers build each body, so the two backends cannot drift
 //! on a field that an operator reads.
 //!
-//! The driver runs one command or one activity body at a time. So a
-//! fail-now waits until a body in flight returns. It cannot stop a hung
+//! The driver runs no command while a pass runs its activity bodies. So a
+//! fail-now waits until the bodies in flight return. It cannot stop a hung
 //! body, as a Postgres fail-now from another process can.
 
 // An audit route label such as `POST /workflows/{id}/fail-now` names an

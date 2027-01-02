@@ -21,10 +21,10 @@
 //! must not send SQL.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::Connection;
 
+use crate::commit_sync::Refusal;
 use crate::error::{SqliteError, SqliteResult};
 
 /// Decides whether a commit to a Harvest file may land now.
@@ -57,7 +57,7 @@ pub trait WriteFence: Send + Sync {
 #[derive(Clone)]
 pub(crate) struct FenceState {
     /// Set by the hook at its first refusal. It never clears.
-    refused: Arc<AtomicBool>,
+    refused: Arc<Refusal>,
     /// The epoch of the open.
     epoch: Option<u64>,
 }
@@ -65,7 +65,12 @@ pub(crate) struct FenceState {
 impl FenceState {
     /// Whether the hook has refused a commit.
     pub(crate) fn refused(&self) -> bool {
-        self.refused.load(Ordering::Acquire)
+        self.refused.refuses()
+    }
+
+    /// What closes the connection to each later commit.
+    pub(crate) fn refusal(&self) -> Arc<Refusal> {
+        Arc::clone(&self.refused)
     }
 
     /// The epoch of the open, or `None` with no ownership.
@@ -88,20 +93,36 @@ pub(crate) fn install(
     conn: &mut Connection,
     fence: Arc<dyn WriteFence>,
 ) -> SqliteResult<FenceState> {
-    let refused = Arc::new(AtomicBool::new(false));
+    let refused = Arc::new(Refusal::default());
     let state = FenceState {
         refused: Arc::clone(&refused),
         epoch: fence.epoch(),
     };
     // `true` turns the `COMMIT` into a `ROLLBACK`.
     conn.commit_hook(Some(move || {
-        if refused.load(Ordering::Acquire) || !fence.admits() {
-            refused.store(true, Ordering::Release);
-            return true;
+        if !refused.refuses() && fence.admits() {
+            return false;
         }
-        false
+        refused.close();
+        true
     }))?;
     Ok(state)
+}
+
+/// Install a commit hook with no fence on `conn`, and return what it asks.
+///
+/// The hook refuses each commit after a failed sync. See
+/// [`commit_sync`](crate::commit_sync).
+///
+/// # Errors
+///
+/// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when
+/// `SQLite` refuses the hook.
+pub(crate) fn install_refusal(conn: &mut Connection) -> SqliteResult<Arc<Refusal>> {
+    let refused = Arc::new(Refusal::default());
+    let asked = Arc::clone(&refused);
+    conn.commit_hook(Some(move || asked.refuses()))?;
+    Ok(refused)
 }
 
 /// Whether `error` is a commit that the hook refused.
@@ -116,7 +137,9 @@ pub(crate) const fn is_refusal(error: &rusqlite::Error) -> bool {
 /// The error of a refused commit.
 pub(crate) fn refused() -> SqliteError {
     SqliteError::Fenced {
-        detail: "another host may own the slot of this file now; the commit rolled back".to_owned(),
+        detail: "another host may own the slot of this file now, or a sync of the file failed; \
+                 the commit rolled back"
+            .to_owned(),
     }
 }
 

@@ -57,7 +57,7 @@ The other rows of the decision go to the queue in the same transaction.
 
 ### SQLite
 
-One file runs one body at a time. So a decision starts at most one row. The
+A decision starts at most one row. The claim starts the others. The
 cycle transaction reads the next ready task with the statement of the claim,
 as its last write. It starts that task only when this cycle scheduled it. So
 a new task never passes an older ready task, and holds, served queues and

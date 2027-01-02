@@ -32,6 +32,7 @@ mod codec_rotation;
 mod completion_callback;
 mod completion_trigger;
 mod composition;
+mod concurrent_bodies;
 mod context_headers;
 mod continue_as_new;
 mod control_metrics;

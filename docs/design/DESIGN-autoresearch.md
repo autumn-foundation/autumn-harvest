@@ -204,8 +204,8 @@ upstream. A deleted line earns the credit that an added line costs.
   GPT. It exists so the loop is testable offline.
 - The scripted researcher is not Claude. It tries a fixed list of ideas.
 - One writer process owns the database, as the SQLite backend requires.
-  On SQLite one activity runs at a time, so the GPU mutex orders grants.
-  Its exclusion matters on a Postgres fleet.
+  A bare SQLite runtime runs one activity at a time, so the GPU mutex orders
+  grants. Its exclusion matters under the plugin and on a Postgres fleet.
 - The cost ledger and LLM budgets need Postgres. AC24 builds that
   registration but does not run it.
 - Activity inputs are trusted. Whoever can start a session picks the lab

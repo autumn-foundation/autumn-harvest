@@ -27,7 +27,7 @@ use autumn_web::replication::{ReplicationSettings, ReplicationStatus, Replicator
 
 use super::{
     Hold, REPLICA_ENGINE, Replicas, Shipper, claim_for_close, discard, fence, publish, set_aside,
-    ship_until_caught_up, staging_of,
+    ship_committed, staging_of,
 };
 
 /// The folder of the shared control file under the replica base of the
@@ -226,7 +226,7 @@ impl Replicas {
                 .replicator
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let outcome = ship_until_caught_up(&mut replicator, &|| shipper.fenced());
+            let outcome = ship_committed(&mut replicator, &|| shipper.fenced());
             (outcome, replicator.fenced_by())
         };
         if let Some(newest) = newest {
@@ -250,7 +250,7 @@ impl Replicas {
             .replicator
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let outcome = ship_until_caught_up(&mut replicator, &|| shipper.fenced());
+        let outcome = ship_committed(&mut replicator, &|| shipper.fenced());
         if let Some(newest) = replicator.fenced_by() {
             drop(replicator);
             fence(&slot, &shipper, &format!("epoch {newest} took over"));

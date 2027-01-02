@@ -438,7 +438,8 @@ async fn run_cost(eager: bool, n: i64) -> (usize, usize) {
 }
 
 /// Each step of a sequential run drops its claim, its start transaction and
-/// the last claim that finds nothing. No commit changes its sync level.
+/// the last claim that finds nothing. Only the results and the first-cycle
+/// marker change the sync level.
 #[tokio::test]
 async fn a_sequential_run_opens_no_claim_and_no_start_transaction() {
     let (queued, queued_pragmas) = run_cost(false, 5).await;
@@ -446,8 +447,10 @@ async fn a_sequential_run_opens_no_claim_and_no_start_transaction() {
     assert_eq!(queued - eager, 3 * 5, "queued {queued}, eager {eager}");
     // Two transactions for each step, and one for the end of the run.
     assert_eq!(eager, 2 * 5 + 1);
-    assert_eq!(eager_pragmas, 0);
-    assert!(queued_pragmas > 0);
+    // Each result and the marker leave the sync level and restore it. A
+    // queued task does the same for its claim and for its start.
+    assert_eq!(eager_pragmas, 2 * (5 + 1));
+    assert!(queued_pragmas > eager_pragmas);
 }
 
 /// The switch is on by default. Off, the cycle leaves the task `PENDING`.

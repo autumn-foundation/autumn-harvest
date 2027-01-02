@@ -60,8 +60,8 @@ Three more rules on Postgres:
 A decision that these rules send to the queue counts no outcome. SQLite has
 none of these rules, and it counts each row.
 
-On SQLite, one file runs one body at a time. So a decision starts one row at
-most, and only the row that the next claim would take. The claim order does
+On SQLite, a decision starts one row at most, and only the row that the next
+claim would take. The claim order does
 not change there.
 
 ## The claim order
@@ -165,9 +165,10 @@ to the queue:
 | `short_timeout` | An attempt timeout is under one second, or the schedule-to-close deadline is that close. |
 
 On Postgres, a high `no_capacity` share means that the activity slots are
-full. Add workers or raise `max_concurrent_activities`. On SQLite, one body
-runs at a time. So each other row of a fan-out counts as `no_capacity`, which
-is normal.
+full. Add workers or raise `max_concurrent_activities`. On SQLite, a decision
+starts one row at most. So each other row of a fan-out counts as
+`no_capacity`, which is normal. The claim starts those rows at once, up to
+`max_concurrent_activities`.
 
 The built-in scrape endpoint renders the counter as
 `harvest_activity_eager_start_total`.

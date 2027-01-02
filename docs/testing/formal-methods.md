@@ -85,6 +85,7 @@ fails in these cases:
 | `AgentWorkspace` | Workspace head of a durable agent (issue #2274) | design, two defects, reachability |
 | `AgentWorkspaceRetention` | Workspace retention across the ops and lives of a durable agent (issue #2274) | design, three defects, reachability |
 | `OverrideCarry` | The carry of a DAG schedule override to its new shard (issues #2413, #2602) | design, three shards, two routing configs, skew, one limit, six defects, reachability |
+| `CommitSync` | Grouped commit syncs of the SQLite drive ([ADR 0027](../adr/0027-sqlite-grouped-syncs-and-concurrent-bodies.md)) | design, four defects, reachability |
 
 **Ghost sequence numbers.** Each claim in the two claim models gets a ghost
 `seq`. The code has no such column. An invariant that compared
@@ -604,6 +605,42 @@ always yields to the row of its destination lets a stale older row win.
 Without the lock of both shards, two carries in opposite directions both
 delete. With skewed clocks, a set within the skew of a clear on another
 shard can lose. See [`DESIGN-2602.md`](../design/DESIGN-2602.md).
+
+#### `CommitSync` — model (j)
+
+The SQLite drive leaves some commits unsynced, and a barrier syncs them
+before an effect depends on them. The WAL is one sequence. So a sync makes
+each earlier commit durable, and a power loss keeps at least that prefix.
+
+| Action | Code |
+|---|---|
+| `Decide` | The commit of a cycle, synced or not. It gives the activity a fresh id. |
+| `Body` | An activity body runs, after `CommitSync::before_body`. Its effect is outside the file. |
+| `Result` | The result commit. It is not synced. |
+| `Return` | A drive call returns, after its exit barrier. |
+| `SyncFails` | A sync fails once. A later sync then reports success and writes nothing. |
+| `Open` | A new open after a failed sync, with the checkpoint of `CommitSync::group`. |
+| `PowerLoss` | The file keeps its durable prefix, and possibly more. |
+
+Invariants:
+
+- `BodyHasADurableDecision`: the disk holds the decision of each body that
+  ran. So no body runs under an activity id that a power loss can remove.
+- `ReturnedIsDurable`: the disk holds each commit that a drive call returned.
+
+| Config | Defect | Must violate |
+|---|---|---|
+| `CommitSyncNoBodyBarrier.cfg` | No barrier before a body. | `BodyHasADurableDecision` |
+| `CommitSyncNoExitBarrier.cfg` | No barrier before a drive call returns. | `ReturnedIsDurable` |
+| `CommitSyncNoPoison.cfg` | The runtime goes on after a failed sync. | `BodyHasADurableDecision` |
+| `CommitSyncNoOpenCheckpoint.cfg` | The open trusts commits that only the page cache holds. | `BodyHasADurableDecision` |
+| `CommitSyncReach.cfg` | None. | `NoResultIsDropped` |
+
+The reachability row shows the price of the grouping. A power loss can drop
+a result, and its body then runs again.
+
+The model does not have the time limit of an unsynced result, the checkpoint
+of a long WAL, or a claim commit. `commit_sync_tests` covers the claim.
 
 ### Extend a model
 

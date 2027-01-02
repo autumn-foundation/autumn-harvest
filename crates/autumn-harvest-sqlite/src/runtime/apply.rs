@@ -3,6 +3,7 @@
 use autumn_harvest::eager_start::{Refusal, STARTED_LABEL};
 use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent};
 
+use crate::commit_sync::{Relaxed, RelaxedSync, stays_in_the_run};
 use crate::error::{SqliteError, SqliteResult};
 use crate::history_cap::CapCheck;
 use crate::{
@@ -16,6 +17,7 @@ use super::commands::{
     persist_started_timer, schedule_local_activity, waits_with_deferred_local,
 };
 use super::completion::Fire;
+use super::drains::CycleMode;
 use super::features::command_name;
 use super::fork::serve_recorded_activities;
 use super::remote_decisions::Recorded;
@@ -66,7 +68,19 @@ impl SqliteRuntime {
         let dedicated = session::is_dedicated_batch(commands);
         check_batch_shape(commands)?;
         let log_policy = self.log_policy;
-        let tx = self.conn.transaction()?;
+        // In a pass, the decision can share the sync of the next one. The
+        // barrier before the first body covers it. An error below drops the
+        // transaction before the level, so the level always comes back.
+        // `deliver_progress` and a reader act on some commands at once, so a
+        // batch with one of them keeps its own sync.
+        let shares_sync =
+            self.cycle_mode == CycleMode::Open { relaxed: true } && stays_in_the_run(commands);
+        let relaxed = if shares_sync {
+            self.commit_sync.relax(&mut self.conn, Relaxed::Decision)?
+        } else {
+            RelaxedSync::synced(&self.commit_sync, &mut self.conn)
+        };
+        let tx = relaxed.conn.transaction()?;
         // A body that no longer awaits a key gives up its queue place.
         mutex::drop_stale_waits(&tx, exec, &acquired_keys(commands))?;
         // The planned signals come first. Replay read them ahead of this
@@ -113,7 +127,7 @@ impl SqliteRuntime {
                     // schedule_to_close deadline) resolve ONCE from the command
                     // override or registered spec. They stay immutable for the run's
                     // life. A late registration (`self.activities.get(name)` is
-                    // `None`) enqueues the row UNFROZEN. Then [`worker::drain_ready`]
+                    // `None`) enqueues the row UNFROZEN. Then [`worker::drain_runs`]
                     // resolves and freezes the defaults from the spec at first CLAIM.
                     // `self.conn`, `self.activities` and `self.workflow_policies`
                     // are disjoint fields. So borrowing the registry and the
@@ -412,9 +426,10 @@ impl SqliteRuntime {
             }
         }
         tx.commit()?;
+        relaxed.restore()?;
         if let Some(outcome) = eager_outcome {
             self.metrics.record_activity_eager_start(outcome);
-            // One file runs one body at a time, so the others had no slot.
+            // A cycle starts one task, so each other one waits for a claim.
             for _ in 1..scheduled.len() {
                 self.metrics
                     .record_activity_eager_start(Refusal::NoCapacity.label());

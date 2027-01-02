@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted.
+Accepted. [ADR 0027](0027-sqlite-grouped-syncs-and-concurrent-bodies.md)
+changes one part: the commit of a result now shares a later sync.
 
 ## Context
 
@@ -159,7 +160,8 @@ again.
   clear the cache.
 - The commit of a result stays synced. A design that syncs a group of
   commits once would cut more, and it would widen the window in which a
-  body can run again. It needs its own decision.
+  body can run again. It needs its own decision, and
+  [ADR 0027](0027-sqlite-grouped-syncs-and-concurrent-bodies.md) is it.
 
 ## Alternatives
 

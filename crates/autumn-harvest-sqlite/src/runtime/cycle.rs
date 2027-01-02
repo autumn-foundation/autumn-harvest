@@ -65,12 +65,46 @@ impl SqliteRuntime {
         now: i64,
         failure_now: &(dyn Fn() -> i64 + Send + Sync),
     ) -> SqliteResult<RunState> {
+        self.drive_cycle(exec, now, failure_now, super::drains::CycleMode::Whole)
+            .await
+    }
+
+    /// As [`drive_one_cycle`](Self::drive_one_cycle), in `mode`. An open
+    /// cycle can leave its drain in `open_drain`. The pass then ends the
+    /// cycle, see [`drains`](super::drains).
+    pub(super) async fn drive_cycle(
+        &mut self,
+        exec: ExecutionId,
+        now: i64,
+        failure_now: &(dyn Fn() -> i64 + Send + Sync),
+        mode: super::drains::CycleMode,
+    ) -> SqliteResult<RunState> {
         // A drive dropped mid-cycle can leave the watch of its cycle. That
-        // cycle committed nothing, so this drive starts with no watch.
+        // cycle committed nothing, so this drive starts with no watch. The
+        // same holds for a drain that it left open. The gate of this cycle
+        // puts the task of that drain back.
         self.cycle_watch = None;
+        self.open_drain = None;
+        self.cycle_mode = mode;
         // The cycle future holds the workflow drive. On the heap, it adds only
         // a pointer to each caller frame in a debug build (issue #2752).
         let result = boxed(|| self.drive_one_cycle_inner(exec, now, failure_now)).await;
+        if let Some(open) = self.open_drain.as_mut().filter(|_| result.is_ok()) {
+            open.watch = self.cycle_watch.take();
+            self.forget_sealed_strikes()?;
+            return result;
+        }
+        self.close_cycle(exec, result, now, failure_now)
+    }
+
+    /// The seals and the metrics that end each cycle, after its drain.
+    pub(super) fn close_cycle(
+        &mut self,
+        exec: ExecutionId,
+        result: SqliteResult<RunState>,
+        now: i64,
+        failure_now: &(dyn Fn() -> i64 + Send + Sync),
+    ) -> SqliteResult<RunState> {
         let result = self.seal_after_error(exec, result, now, failure_now);
         // A seal after an error can deliver the signals of the cycle, so
         // the watch reads the history after the seal.

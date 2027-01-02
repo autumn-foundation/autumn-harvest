@@ -22,7 +22,7 @@ impl SqliteRuntime {
     /// backing-off activity retry (issue #1069). Each is
     /// checked against ground truth. A `WaitForSignal` command names the awaited
     /// signal. An armed-but-unfired row in `harvest_timers` proves a pending
-    /// timer. `drain_ready` already fired every *due* timer this cycle, so any
+    /// timer. The drain of this cycle already fired every *due* timer this cycle, so any
     /// survivor is genuinely not yet due. If none holds, the run made no
     /// progress and cannot be classified. The cause is an unsupported primitive,
     /// or a task stranded `RUNNING` by a crash that reclaim did not clear. That
