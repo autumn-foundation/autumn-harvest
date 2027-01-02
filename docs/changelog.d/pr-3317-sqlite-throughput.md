@@ -25,6 +25,11 @@ closes the runtime to each later write, `is_fenced()` is true and the driver
 stops. Open the file again. The new `has_unsynced_commits()` tells whether a
 commit still waits for its sync.
 
+**`ship_before_ack` no longer refuses a write that the replica holds.** A
+write that waited for the replica also waited for each later commit of the
+driver. So it could get `503` and `NotDurable` while another run made
+progress. It now waits only for the commits up to its own.
+
 Measured with runs of 3 activities: 5.2 syncs per run, not 9.2, and 2.3 in a
 pass with 50 slots. 200 runs with 5 ms bodies go from 44 to 467 runs per
 second. See `docs/performance-sqlite-throughput.md` and ADR 0027.
@@ -33,3 +38,7 @@ No new event. The SQLite schema gains the table `harvest_sync_barrier`, which
 each open creates. Proof: `formal/tla/CommitSync.tla`. Tests:
 `runtime::commit_sync_tests`, `concurrent_bodies` and
 `the_driver_runs_as_many_bodies_as_the_worker_config_allows`.
+
+**Sandbox fix in the same PR.** A dropped Firecracker launcher now unlocks its
+lease. Before, a fork of another thread could hold the lock for a moment, so
+a sweep saw the dead owner as live and left its cgroup for a later sweep.

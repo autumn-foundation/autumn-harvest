@@ -54,7 +54,7 @@ use autumn_web::db::fleet_tombstones::restore_allowed;
 use autumn_web::fleet_layout::{FleetDbKey, FleetName, replica_base};
 use autumn_web::replication::restore::{self, RestoreError, RestorePlan};
 use autumn_web::replication::{
-    ReplicaDestination, ReplicationSettings, ReplicationStatus, Replicator,
+    ReplicaDestination, ReplicationSettings, ReplicationStatus, Replicator, TickReport, segment,
 };
 use autumn_web::time::ClockSource;
 use jiff::Timestamp;
@@ -756,7 +756,7 @@ impl Replicas {
         }
         let (outcome, newest) = {
             let mut replicator = shipper.replicator();
-            let outcome = ship_until_caught_up(&mut replicator, &|| shipper.fenced());
+            let outcome = ship_committed(&mut replicator, &|| shipper.fenced());
             (outcome, replicator.fenced_by())
         };
         if let Some(newest) = newest {
@@ -831,7 +831,7 @@ impl Replicas {
         let caught_up = self.may_ship_closed(key, shipper) && {
             let mut replicator = shipper.replicator();
             let stop = || shipper.fenced() || deadline.is_some_and(|at| Instant::now() >= at);
-            let caught_up = ship_until_caught_up(&mut replicator, &stop).is_ok();
+            let caught_up = ship_committed(&mut replicator, &stop).is_ok();
             if let Some(newest) = replicator.fenced_by() {
                 fence(key, shipper, &format!("epoch {newest} took over"));
             }
@@ -866,7 +866,7 @@ impl Replicas {
             return;
         }
         let mut replicator = shipper.replicator();
-        let outcome = ship_until_caught_up(&mut replicator, &|| shipper.fenced());
+        let outcome = ship_committed(&mut replicator, &|| shipper.fenced());
         let newest = replicator.fenced_by();
         drop(replicator);
         if let Some(newest) = newest {
@@ -1115,17 +1115,31 @@ fn claim_for_close(shipper: &Shipper) -> bool {
     }
 }
 
-/// Tick until nothing committed is left to ship, or until `stop` is true.
-fn ship_until_caught_up(
-    replicator: &mut Replicator,
-    stop: &dyn Fn() -> bool,
-) -> Result<(), String> {
+/// Whether the replica holds each commit that the file had when the tick of
+/// `report` started.
+///
+/// A tick ships up to the last commit that it reads. Only the segment limit
+/// cuts that read. A cut tick leaves more than the limit in `bytes` and
+/// `pending_bytes` together. The tick measures `pending_bytes` at its end.
+/// So after each other tick, the pending bytes are newer than the tick, or
+/// they belong to a transaction that did not commit.
+const fn ships_all_before_it(report: &TickReport) -> bool {
+    report.pending_bytes == 0
+        || report.bytes.saturating_add(report.pending_bytes) <= segment::MAX_SEGMENT_BYTES
+}
+
+/// Tick until the replica holds each commit that the file had at the call,
+/// or until `stop` is true.
+///
+/// Another writer can commit during a tick. That commit is not a part of
+/// this ship, so it never delays or fails the ship.
+fn ship_committed(replicator: &mut Replicator, stop: &dyn Fn() -> bool) -> Result<(), String> {
     for _ in 0..FINAL_SHIP_MAX_TICKS {
         if stop() {
             return Err("the ship stopped".to_owned());
         }
         let report = replicator.tick().map_err(|error| error.to_string())?;
-        if report.pending_bytes == 0 {
+        if ships_all_before_it(&report) {
             return Ok(());
         }
         if report.segments == 0 && !report.snapshot_taken && !report.checkpointed {
@@ -1797,6 +1811,197 @@ mod tests {
             Arc::new(autumn_web::time::SystemClock),
             fleet(&dir.join("fleet")),
         )
+    }
+
+    /// A Harvest-like WAL file with one table `t`. Only the replicator
+    /// checkpoints it.
+    fn wal_file(path: &Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(path).expect("open");
+        conn.busy_timeout(Duration::from_secs(10)).expect("timeout");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE IF NOT EXISTS t (n INTEGER PRIMARY KEY);",
+        )
+        .expect("schema");
+        conn
+    }
+
+    fn insert(conn: &rusqlite::Connection, n: i64) {
+        conn.execute("INSERT INTO t (n) VALUES (?1)", [n])
+            .expect("insert");
+    }
+
+    /// Whether a restore of the replica holds the row `n`.
+    fn replica_holds(destination: &dyn ReplicaDestination, into: &Path, n: i64) -> bool {
+        let plan = restore::plan(destination, "app/test", None).expect("plan");
+        restore::apply(destination, &plan, into).expect("restore");
+        let conn = rusqlite::Connection::open(into).expect("open the restored file");
+        let held = conn
+            .query_row("SELECT COUNT(*) FROM t WHERE n = ?1", [n], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("count");
+        drop(conn);
+        discard(into);
+        held == 1
+    }
+
+    /// A clock that commits one row at each reading. A tick reads its clock
+    /// after it scanned the WAL and before it measures what is pending.
+    struct CommittingClock {
+        conn: Mutex<rusqlite::Connection>,
+        next: std::sync::atomic::AtomicI64,
+        on: Arc<AtomicBool>,
+    }
+
+    impl ClockSource for CommittingClock {
+        fn now(&self) -> Timestamp {
+            if self.on.load(Ordering::Acquire) {
+                let n = self.next.fetch_add(1, Ordering::AcqRel);
+                insert(&self.conn.lock().unwrap(), n);
+            }
+            Timestamp::now()
+        }
+    }
+
+    /// A write that waits for the replica must not fail because another
+    /// write lands while it ships. Each tick here ends with a pending commit
+    /// that is newer than the write.
+    #[test]
+    fn a_commit_during_the_ship_does_not_fail_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.db");
+        let conn = wal_file(&path);
+        let destination: Arc<dyn ReplicaDestination> =
+            Arc::new(FileDestination::new(dir.path().join("replicas")).expect("destination"));
+        let on = Arc::new(AtomicBool::new(false));
+        let clock = CommittingClock {
+            conn: Mutex::new(wal_file(&path)),
+            next: std::sync::atomic::AtomicI64::new(1000),
+            on: Arc::clone(&on),
+        };
+        let mut replicator = Replicator::new(
+            ReplicationSettings {
+                database_path: path,
+                ..settings()
+            },
+            Arc::clone(&destination),
+            Arc::new(ReplicationStatus::new("test")),
+        )
+        .with_clock(Arc::new(clock));
+        insert(&conn, 1);
+        ship_committed(&mut replicator, &|| false).expect("the first ship");
+        on.store(true, Ordering::Release);
+        // Nothing new is committed, so the tick ships nothing and finds a
+        // pending commit.
+        ship_committed(&mut replicator, &|| false).expect("a ship with nothing to ship");
+        insert(&conn, 2);
+        ship_committed(&mut replicator, &|| false).expect("a ship beside another writer");
+        assert!(replica_holds(&*destination, &dir.path().join("r.db"), 2));
+    }
+
+    /// The bytes of an open transaction are not owed to the replica. So they
+    /// do not fail the ship of an earlier commit.
+    #[test]
+    fn an_open_transaction_does_not_fail_the_ship() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.db");
+        let conn = wal_file(&path);
+        let destination: Arc<dyn ReplicaDestination> =
+            Arc::new(FileDestination::new(dir.path().join("replicas")).expect("destination"));
+        let mut replicator = Replicator::new(
+            ReplicationSettings {
+                database_path: path,
+                ..settings()
+            },
+            Arc::clone(&destination),
+            Arc::new(ReplicationStatus::new("test")),
+        );
+        ship_committed(&mut replicator, &|| false).expect("the first ship");
+        insert(&conn, 1);
+        // A small page cache spills the pages of an open transaction.
+        conn.execute_batch(
+            "PRAGMA cache_size = 1; BEGIN IMMEDIATE;
+             WITH RECURSIVE s (n) AS (SELECT 100 UNION ALL SELECT n + 1 FROM s WHERE n < 20000)
+             INSERT INTO t SELECT n FROM s;",
+        )
+        .expect("an open transaction");
+        ship_committed(&mut replicator, &|| false).expect("the ship");
+        let report = replicator.tick().expect("tick");
+        assert!(report.pending_bytes > 0, "the transaction must spill");
+        ship_committed(&mut replicator, &|| false).expect("a ship with nothing to ship");
+        assert!(replica_holds(&*destination, &dir.path().join("r.db"), 1));
+        assert!(!replica_holds(&*destination, &dir.path().join("r.db"), 100));
+    }
+
+    /// Each shipped write is in a restore that starts right after its ship,
+    /// while another connection commits all the time.
+    #[test]
+    fn a_shipped_write_is_on_the_replica_beside_a_busy_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.db");
+        let conn = wal_file(&path);
+        let destination: Arc<dyn ReplicaDestination> =
+            Arc::new(FileDestination::new(dir.path().join("replicas")).expect("destination"));
+        let mut replicator = Replicator::new(
+            ReplicationSettings {
+                database_path: path.clone(),
+                // Each few writes start a new WAL index.
+                max_wal_bytes: 64 * 1024,
+                ..settings()
+            },
+            Arc::clone(&destination),
+            Arc::new(ReplicationStatus::new("test")),
+        );
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let other = wal_file(&path);
+                let mut n = 1_000_000;
+                while !stop.load(Ordering::Acquire) {
+                    insert(&other, n);
+                    n += 1;
+                    // SQLite gives no fair turns, so a writer with no pause
+                    // can starve each other connection.
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for n in 0..12 {
+                    insert(&conn, n);
+                    // A writer can hold off the checkpoint of a snapshot.
+                    // That is a refusal, and a retry is correct.
+                    while let Err(error) = ship_committed(&mut replicator, &|| false) {
+                        assert!(error.contains("checkpoint"), "{error}");
+                    }
+                    let restored = dir.path().join("r.db");
+                    assert!(replica_holds(&*destination, &restored, n), "row {n}");
+                }
+            }));
+            stop.store(true, Ordering::Release);
+            if let Err(panic) = outcome {
+                std::panic::resume_unwind(panic);
+            }
+        });
+    }
+
+    /// A tick that the segment limit cut can leave an older commit behind.
+    /// Each other tick ships all that was committed before it.
+    #[test]
+    fn only_a_cut_tick_leaves_an_older_commit_behind() {
+        let report = |bytes, pending_bytes| TickReport {
+            bytes,
+            pending_bytes,
+            ..TickReport::default()
+        };
+        let most = segment::MAX_SEGMENT_BYTES;
+        assert!(ships_all_before_it(&report(0, 0)));
+        assert!(ships_all_before_it(&report(0, 4120)));
+        assert!(ships_all_before_it(&report(4120, 4120)));
+        assert!(ships_all_before_it(&report(most, 0)));
+        assert!(!ships_all_before_it(&report(most, 1)));
+        assert!(!ships_all_before_it(&report(0, most + 1)));
+        assert!(!ships_all_before_it(&report(1, u64::MAX)));
     }
 
     #[test]
