@@ -1,7 +1,7 @@
 //! The sweep of the VMs and cgroups that dead owners left.
 
 use super::running::kill_cgroup_now;
-use super::tenancy::{LEASE_SUFFIX, try_lock};
+use super::tenancy::{LEASE_SUFFIX, LockedFile};
 use super::{Confinement, FirecrackerLauncher};
 use crate::sandbox::firecracker::config::VM_ID_PREFIX;
 
@@ -58,10 +58,12 @@ impl FirecrackerLauncher {
                 continue;
             }
             match std::fs::OpenOptions::new().read(true).open(&path) {
-                Ok(file) if try_lock(&file) => dead_leases.push((owner, path, file)),
-                Ok(_) => {
-                    live.insert(owner);
-                }
+                Ok(file) => match LockedFile::try_new(file) {
+                    Some(lock) => dead_leases.push((owner, path, lock)),
+                    None => {
+                        live.insert(owner);
+                    }
+                },
                 Err(e) => {
                     tracing::warn!(
                         lease = %path.display(),

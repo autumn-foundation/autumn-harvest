@@ -119,7 +119,8 @@ impl Drop for Tenancy {
 #[derive(Debug)]
 pub struct InstanceLease {
     path: PathBuf,
-    file: std::fs::File,
+    /// Held for its lock only.
+    pub(super) lock: LockedFile,
     /// Leave the file after the drop.
     keep_file: bool,
 }
@@ -145,15 +146,15 @@ impl InstanceLease {
             .map_err(|e| {
                 SandboxError::Config(format!("cannot create the lease {}: {e}", path.display()))
             })?;
-        if !try_lock(&file) {
+        let Some(lock) = LockedFile::try_new(file) else {
             return Err(SandboxError::Config(format!(
                 "the lease {} is held by another launcher",
                 path.display()
             )));
-        }
+        };
         Ok(Self {
             path,
-            file,
+            lock,
             keep_file: false,
         })
     }
@@ -173,21 +174,52 @@ impl InstanceLease {
 
 impl Drop for InstanceLease {
     fn drop(&mut self) {
-        // Remove the file while the lock is held. Closing the file then
-        // releases the lock.
+        // Remove the file while the lock is held.
         if !self.keep_file {
             let _ = std::fs::remove_file(&self.path);
         }
-        let _ = &self.file;
+        self.lock.unlock();
     }
 }
 
 /// The suffix of a lease file.
 pub(super) const LEASE_SUFFIX: &str = ".lease";
 
-/// Take an exclusive `flock` on `file` without waiting.
-pub(super) fn try_lock(file: &std::fs::File) -> bool {
+/// A file with an exclusive `flock`. The drop releases the lock.
+///
+/// A close alone does not release it. Another thread can fork at any time,
+/// and the child holds a copy of the descriptor until its `exec`. The lock
+/// stays while a copy is open, so a sweep could see a dead owner as live.
+/// An explicit unlock releases the lock for each copy.
+#[derive(Debug)]
+pub(super) struct LockedFile(std::fs::File);
+
+impl LockedFile {
+    /// Lock `file` without waiting, or `None` when another holder has it.
+    pub(super) fn try_new(file: std::fs::File) -> Option<Self> {
+        flock(&file, libc::LOCK_EX | libc::LOCK_NB).then_some(Self(file))
+    }
+
+    /// Release the lock for each copy of the descriptor.
+    fn unlock(&self) {
+        flock(&self.0, libc::LOCK_UN);
+    }
+
+    /// A second descriptor of the same open file, as a fork gives a child.
+    #[cfg(test)]
+    pub(super) fn copy(&self) -> std::fs::File {
+        self.0.try_clone().expect("a copy of the descriptor")
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        self.unlock();
+    }
+}
+
+fn flock(file: &std::fs::File, op: libc::c_int) -> bool {
     use std::os::fd::AsRawFd as _;
     // SAFETY: flock on a descriptor that `file` owns.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    unsafe { libc::flock(file.as_raw_fd(), op) == 0 }
 }
