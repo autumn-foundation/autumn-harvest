@@ -625,6 +625,8 @@ pub fn nextest_invocation(want: &str, expr: &str, count: Option<&str>, index: i6
         "--test-threads",
         "1",
         "--no-fail-fast",
+        "--failure-output",
+        "immediate-final",
         "--no-tests",
         "warn",
         "-E",
@@ -1130,7 +1132,8 @@ linuxpart    autumn-harvest         integration   -                 store_tests
             inv.line(),
             "env cargo nextest run --binaries-metadata target/nextest/binaries-metadata.json \
              --cargo-metadata target/nextest/cargo-metadata.json --workspace-remap . \
-             --target-dir-remap target --test-threads 1 --no-fail-fast --no-tests warn -E E \
+             --target-dir-remap target --test-threads 1 --no-fail-fast \
+             --failure-output immediate-final --no-tests warn -E E \
              --partition hash:21/21"
         );
         let part = nextest_invocation("linuxpart", "E", None, 0);
