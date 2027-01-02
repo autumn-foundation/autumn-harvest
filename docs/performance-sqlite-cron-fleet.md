@@ -3,9 +3,10 @@
 An app on `SqliteRuntime` often hosts both kinds of run. Cron jobs start,
 work and end within one drive. Other runs wait days for a person. Each drive
 pass visits every open run. So each cron fire also pays for every parked run.
-This page measures that cost.
+This page measures that cost, and the change that removes most of it.
 
-Baseline at `trunk-dev` `2063caf`.
+Baseline at `trunk-dev` `2063caf`. [Measurement](#measurement) has the numbers
+after the change.
 
 Each number is an instruction count (`valgrind --tool=callgrind`) or a heap
 count (`valgrind --tool=dhat`). Wall-clock time is not evidence on this
@@ -90,6 +91,73 @@ So a resident can push the same wait again with its live channel. The check
 of issue #2008 then proves that the cycle only waits. That removes one replay
 of the history for each parked run in each pass.
 
+## Change
+
+`resident.rs` in `autumn-harvest`, private code only:
+
+- `Awaiting::into_wait` returns `WaitForSignal` for a parked signal. It
+  returned a command only for an activity.
+- `only_waits_again` compares each wait with the activity id or the signal
+  name that the cycle parked. It compared activity ids only.
+
+The checks of issue #2008 hold for a signal too. The cycle must only wait,
+and it must not read the replay position. Any other cycle is dropped, and the
+run replays cold. A new signal of another name still declines. A cancel still
+replays cold.
+
+A lone timer still declines. A cold replay emits its `StartTimer` again, so
+its second wait is not a silent one.
+
+Both backends use this module. This page measures SQLite only.
+
+## Measurement
+
+Whole program, the same harness and the same build flags:
+
+| Workload | `Ir` | Heap bytes | Heap blocks |
+|---|---|---|---|
+| cron, P=0, T=4 | 107,977,072 → 107,983,521 (+0.01%) | 67,687,438 → 67,687,438 (0.00%) | 57,758 → 57,758 (0.00%) |
+| cron, P=20, S=3, T=2 | 251,941,022 → 219,086,121 (-13.04%) | 87,387,041 → 78,115,361 (-10.61%) | 180,499 → 114,739 (-36.43%) |
+| cron, P=20, S=3, T=4 | 386,879,776 → 321,803,572 (-16.82%) | 142,225,914 → 123,608,307 (-13.09%) | 297,979 → 166,405 (-44.16%) |
+| cron, P=20, S=24, T=2 | 704,260,487 → 526,570,690 (-25.23%) | 219,280,085 → 180,639,965 (-17.62%) | 751,451 → 292,757 (-61.04%) |
+| cron, P=20, S=24, T=4 | 986,735,630 → 631,584,309 (-35.99%) | 304,161,238 → 226,376,119 (-25.57%) | 1,262,282 → 344,576 (-72.70%) |
+| cron, P=20, S=96, T=2 | 2,282,277,830 → 1,608,756,037 (-29.51%) | 680,589,721 → 540,285,139 (-20.62%) | 2,714,194 → 907,679 (-66.56%) |
+| cron, P=20, S=96, T=4 | 3,065,895,357 → 1,717,182,243 (-43.99%) | 867,616,896 → 585,144,357 (-32.56%) | 4,573,114 → 958,982 (-79.03%) |
+| entity, N=50 | 125,567,030 → 106,982,006 (-14.80%) | 35,490,036 → 30,799,457 (-13.22%) | 94,884 → 55,957 (-41.03%) |
+| entity, N=100 | 226,211,834 → 154,517,786 (-31.69%) | 65,249,602 → 47,482,411 (-27.23%) | 239,055 → 83,710 (-64.98%) |
+| entity, N=200 | 532,285,331 → 250,643,441 (-52.91%) | 150,367,648 → 81,255,764 (-45.96%) | 760,338 → 139,546 (-81.65%) |
+| control, M=50 | 197,501,135 → 197,285,743 (-0.11%) | -0.02% | -0.01% |
+| control, M=150 | 477,326,234 → 478,191,303 (+0.18%) | -0.46% | -0.15% |
+| activity fan-out, N=200 | 212,877,441 → 213,734,417 (+0.40%) | 68,899,792 → 69,058,792 (+0.23%) | 122,896 → 122,896 (0.00%) |
+
+The fan-out control is
+[`fan_out_drive_profile`](../crates/autumn-harvest-sqlite/benches/fan_out_drive_profile.rs).
+Each of its cycles waits again for many activities. The record of a parked
+await now holds an activity id or a signal name, so it is larger. This shape
+pays 0.40% more `Ir`.
+
+Two minutes of the cron jobs (`T=4` less `T=2`) with 20 parked runs:
+
+| `S` | `Ir` | Change | Heap blocks | Change |
+|---:|---|---:|---|---:|
+| 3 | 134,938,754 → 102,717,451 | -23.88% | 117,480 → 51,666 | -56.02% |
+| 24 | 282,475,143 → 105,013,619 | -62.82% | 510,831 → 51,819 | -89.86% |
+| 96 | 783,617,527 → 108,426,206 | -86.16% | 1,858,920 → 51,303 | -97.24% |
+
+The cost of a waiting run no longer grows with its history. An entity drive
+is now linear in `N`. An op cost 2.0 M `Ir` from N=50 to N=100, and 3.1 M
+from N=100 to N=200. It now costs 1.0 M in both.
+
+The gain needs the resident state. The first drive after a restart, and a run
+that the resident cache evicted, still replay cold once.
+
+## What is left
+
+- Each pass still visits each parked run, and a visit costs SQL. An empty
+  claim opens and commits a transaction (6.8% of `Ir`). A batch with no write
+  opens one too. A skip of runs with no new input needs a design decision.
+- A lone timer wait still replays cold on each pass.
+
 ## Reproduce
 
 ```bash
@@ -105,4 +173,5 @@ callgrind_annotate --inclusive=yes cg.24.4
 ```
 
 `CRON_PROFILE_PARKED=0` gives the jobs alone. Set `ENTITY_DECISION_PROFILE_N`
-for the entity and `SQLITE_THROUGHPUT_WORKFLOWS` for the control.
+for the entity, `SQLITE_THROUGHPUT_WORKFLOWS` for the control and
+`FAN_OUT_PROFILE_N` for the fan-out.

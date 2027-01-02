@@ -36,8 +36,10 @@
 //! them. Any other delta declines.
 //!
 //! A delta with no resolving event is a redundant wake. Each parked
-//! activity then waits again, as in a partial join. A lone timer or signal
-//! cannot wait again, so its redundant wake declines.
+//! activity then waits again, as in a partial join. A lone signal waits
+//! again in the same way: its wait writes no event, as the wait for a
+//! scheduled activity writes none. A lone timer cannot wait again, because a
+//! cold replay emits its `StartTimer` again. So its redundant wake declines.
 //!
 //! # Partial joins
 //!
@@ -105,7 +107,7 @@ pub enum ResumeDeclined {
     OwnEventsMismatch,
     /// The delta resolves no parked await, and the resume cannot wait
     /// again. The delta is shorter than the events of the last suspension,
-    /// or the lone parked await is a timer or a signal.
+    /// or the lone parked await is a timer.
     NoResolution,
     /// The delta holds an event after every parked await resolved, or a
     /// second result for one await.
@@ -366,9 +368,10 @@ impl Awaiting {
         }
     }
 
-    /// The command that parks this activity again, with its live sender
-    /// (issue #2008). A cold replay emits the same command for an activity
-    /// with no result. A timer or a signal cannot wait again this way.
+    /// The command that parks this activity or signal again, with its live
+    /// sender (issue #2008). A cold replay emits the same command for an
+    /// activity with no result and for a signal that did not arrive. Neither
+    /// command writes an event. A timer cannot wait again this way.
     fn into_wait(self) -> Option<WorkflowCommand> {
         match self {
             Self::Activity {
@@ -378,7 +381,14 @@ impl Awaiting {
                 activity_id,
                 result_tx,
             }),
-            Self::Timer { .. } | Self::Signal { .. } => None,
+            Self::Signal {
+                signal_name,
+                result_tx,
+            } => Some(WorkflowCommand::WaitForSignal {
+                signal_name,
+                result_tx,
+            }),
+            Self::Timer { .. } => None,
         }
     }
 
@@ -554,20 +564,57 @@ fn plan_suspension(commands: &[WorkflowCommand]) -> Result<SuspensionPlan, Resid
     }
 }
 
-/// Whether a cycle that re-parked the activities `reparked` only waits for
-/// them again (issue #2008).
+/// An await that a cycle parks again, without its channel (issue #2008).
+#[derive(Debug, PartialEq, Eq)]
+enum Reparked {
+    Activity(ActivityExecId),
+    Signal(String),
+}
+
+impl Reparked {
+    /// The await that `cmd` parks again. `None` for a command that parks no
+    /// await again.
+    fn of(cmd: &WorkflowCommand) -> Option<Self> {
+        match cmd {
+            WorkflowCommand::WaitForActivity { activity_id, .. } => {
+                Some(Self::Activity(*activity_id))
+            }
+            WorkflowCommand::WaitForSignal { signal_name, .. } => {
+                Some(Self::Signal(signal_name.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `cmd` is the wait for this await.
+    fn is_wait(&self, cmd: &WorkflowCommand) -> bool {
+        match (self, cmd) {
+            (Self::Activity(id), WorkflowCommand::WaitForActivity { activity_id, .. }) => {
+                id == activity_id
+            }
+            (Self::Signal(name), WorkflowCommand::WaitForSignal { signal_name, .. }) => {
+                name == signal_name
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether a cycle that re-parked the awaits `reparked` only waits for them
+/// again (issue #2008).
 ///
 /// The cycle must suspend with exactly these waits, and the capture must
 /// keep each of them. A dropped sibling has a closed receiver, so the
 /// capture refuses it.
-fn only_waits_again(drive: &DriveResult, reparked: &[ActivityExecId]) -> bool {
+fn only_waits_again(drive: &DriveResult, reparked: &[Reparked]) -> bool {
     let WorkflowOutcome::Suspended { commands } = &drive.outcome else {
         return false;
     };
     commands.len() == reparked.len()
-        && commands.iter().zip(reparked).all(|(cmd, id)| {
-            matches!(cmd, WorkflowCommand::WaitForActivity { activity_id, .. } if activity_id == id)
-        })
+        && commands
+            .iter()
+            .zip(reparked)
+            .all(|(cmd, parked)| parked.is_wait(cmd))
         && drive.resident.is_parked()
 }
 
@@ -764,8 +811,8 @@ impl ResidentWorkflow {
     /// event. A delta with several results runs one step per result.
     ///
     /// A redundant wake resolves nothing and runs one step over the whole
-    /// delta. That step only waits again. A lone timer or signal cannot wait
-    /// again, so the step declines it.
+    /// delta. That step only waits again. A lone timer cannot wait again, so
+    /// the step declines it.
     fn step_ends(&self, delta: &[WorkflowEvent]) -> Result<Vec<usize>, ResumeDeclined> {
         let mut ends: Vec<usize> = self
             .resolutions(delta)?
@@ -920,9 +967,9 @@ impl ResidentWorkflow {
 
     /// Runs one cycle that delivers the results in `delta`.
     ///
-    /// Each parked activity with no result waits again. Such a cycle runs
-    /// as a speculation: it must only wait, and it must not read the replay
-    /// position. A cold replay can read either one another way.
+    /// Each parked activity or signal with no result waits again. Such a
+    /// cycle runs as a speculation: it must only wait, and it must not read
+    /// the replay position. A cold replay can read either one another way.
     ///
     /// Returns the events of a lent delta too, so that no path drops them.
     /// The first list holds the events that the step did not take, because
@@ -960,14 +1007,12 @@ impl ResidentWorkflow {
                 }
                 continue;
             }
-            // Only an activity can wait again. A lone timer or signal that
-            // a redundant wake does not resolve declines here.
+            // Only an activity or a signal can wait again. A lone timer
+            // that a redundant wake does not resolve declines here.
             let Some(wait) = parked.into_wait() else {
                 return ((delta.into_lent(), None), Err(ResumeDeclined::NoResolution));
             };
-            if let WorkflowCommand::WaitForActivity { activity_id, .. } = &wait {
-                reparked.push(*activity_id);
-            }
+            reparked.extend(Reparked::of(&wait));
             waits.push(wait);
         }
         ctx.begin_resident_cycle(delta, waits);
@@ -2120,6 +2165,111 @@ mod tests {
         );
     }
 
+    /// Uses a side effect, then waits for a signal twice.
+    fn two_signals_workflow(ctx: &WorkflowContext, _input: Value) -> HandlerFuture<'_> {
+        Box::pin(async move {
+            let id = ctx.new_uuid();
+            let first = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+            let last = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+            Ok(json!([id, first, last]))
+        })
+    }
+
+    fn go(n: i64) -> WorkflowEvent {
+        WorkflowEvent::SignalReceived {
+            signal_name: "go".into(),
+            payload: json!(n),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wake_with_nothing_new_waits_again_for_a_lone_signal() {
+        let first = vec![started(Value::Null)];
+        let (outcome, resident, returned) =
+            start_lending(ExecutionId::new(), first, two_signals_workflow, Value::Null).await;
+        let WorkflowOutcome::Suspended { commands } = outcome else {
+            panic!("the first decision must suspend");
+        };
+        let mut history = returned.expect("a cold drive returns its history");
+        let mut delta_start = history.len();
+        history.extend(own_events(&commands));
+        let mut resident = resident.expect("a signal suspension is resident");
+
+        // The first wake brings the side effect of the suspension. The later
+        // ones bring no event. Each one waits as a cold replay does.
+        for wake in 0..3 {
+            let lent = stored_form(&history);
+            let (outcome, next) = resident
+                .resume_lending(&mut history, delta_start)
+                .await
+                .expect("a wake with nothing new must not decline");
+            assert!(
+                matches!(&outcome, WorkflowOutcome::Suspended { commands }
+                    if matches!(commands.as_slice(), [WorkflowCommand::WaitForSignal { signal_name, .. }] if signal_name == "go")),
+                "wake {wake} must only wait again: {outcome:?}"
+            );
+            let (cold, _) = start(
+                ExecutionId::new(),
+                history.clone(),
+                two_signals_workflow,
+                Value::Null,
+            )
+            .await;
+            assert_eq!(outcome_shape(&outcome), outcome_shape(&cold), "wake {wake}");
+            assert_eq!(stored_form(&history), lent, "the wake returns every event");
+            resident = next.expect("the workflow stays resident");
+            delta_start = history.len();
+        }
+
+        // The live channel survived the wakes, and both signals resolve.
+        for n in 1..=2 {
+            history.extend([decision_boundary(), go(n)]);
+            let (outcome, next) = resident
+                .resume_lending(&mut history, delta_start)
+                .await
+                .expect("the signal resolves");
+            let (cold, _) = start(
+                ExecutionId::new(),
+                history.clone(),
+                two_signals_workflow,
+                Value::Null,
+            )
+            .await;
+            assert_eq!(outcome_shape(&outcome), outcome_shape(&cold), "signal {n}");
+            delta_start = history.len();
+            let Some(next) = next else {
+                assert_eq!(n, 2, "only the last signal ends the run");
+                return;
+            };
+            resident = next;
+        }
+        panic!("the last signal must end the run");
+    }
+
+    #[tokio::test]
+    async fn a_wake_with_another_signal_declines_for_a_lone_signal() {
+        let (outcome, resident) = start(
+            ExecutionId::new(),
+            vec![started(Value::Null)],
+            two_signals_workflow,
+            Value::Null,
+        )
+        .await;
+        let WorkflowOutcome::Suspended { commands } = outcome else {
+            panic!("the first decision must suspend");
+        };
+        let other = WorkflowEvent::SignalReceived {
+            signal_name: "other".into(),
+            payload: Value::Null,
+        };
+        let delta = [own_events(&commands), vec![other]].concat();
+        let resident = resident.expect("a signal suspension is resident");
+        assert_eq!(
+            resident.resume(&delta).await.err(),
+            Some(ResumeDeclined::UnexpectedEvent("SignalReceived"))
+        );
+    }
+
     /// [`suspended_activity`], with the history lent, as the worker lends
     /// it. Returns the history after the decision wrote its own events. The
     /// delta starts at index 1.
@@ -2260,7 +2410,7 @@ mod tests {
         assert_eq!(
             resident.resume(&own).await.err(),
             Some(ResumeDeclined::NoResolution),
-            "only an activity can wait again"
+            "a timer cannot wait again"
         );
     }
 

@@ -3247,8 +3247,9 @@ standalone note rather than part of the claim-path attribution table above:
   -34.12% heap bytes and -3.19% `Ir` for one short run.
 * [`docs/performance-sqlite-cron-fleet.md`](performance-sqlite-cron-fleet.md)
   — cron jobs on `SqliteRuntime` beside runs that wait for a signal. Each
-  drive pass replays the whole history of each waiting run: 17% to 44% of all
-  `Ir`, and up to 73% of all heap blocks. Baseline only.
+  drive pass replayed the whole history of each waiting run: 17% to 44% of all
+  `Ir`, and up to 73% of all heap blocks. Such a run now stays in memory:
+  -35.99% `Ir` and -72.70% blocks with 20 runs of 24 steps.
 * [`docs/performance-child-fan-out-drive.md`](performance-child-fan-out-drive.md)
   — a parent that starts N child runs and joins them, on `SqliteRuntime`.
   Each parent cycle checked each open child again, and wrote nothing: up to
